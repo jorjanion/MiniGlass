@@ -1,0 +1,15 @@
+[package]
+name = "miniglass-launcher"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+miniglass-core = { path = "../miniglass-core" }
+miniglass-render = { path = "../miniglass-render" }
+anyhow.workspace = true
+once_cell.workspace = true
+tracing.workspace = true
+parking_lot.workspace = true
+windows.workspace = true
+windows-core.workspace = true
