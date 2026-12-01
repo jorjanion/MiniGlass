@@ -1,0 +1,264 @@
+use libloading::Library;
+use serde::{Deserialize, Serialize};
+use windows::core::w;
+use windows::Win32::System::Performance::{
+    PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterValue,
+    PdhOpenQueryW, PDH_FMT_COUNTERVALUE, PDH_FMT_DOUBLE,
+};
+use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct HardwareSnapshot {
+    pub cpu_percent: f32,
+    pub ram_percent: f32,
+    pub ram_used_gb: f32,
+    pub ram_total_gb: f32,
+    pub disk_percent: f32,
+    pub net_kb_per_sec: f32,
+    pub gpu_percent: Option<f32>,
+    pub gpu_temp_c: Option<u32>,
+    pub gpu_name: Option<String>,
+}
+
+type NvmlReturn = i32;
+const NVML_SUCCESS: NvmlReturn = 0;
+
+#[repr(C)]
+#[derive(Default)]
+struct NvmlUtilization {
+    gpu: u32,
+    memory: u32,
+}
+
+struct NvmlBridge {
+    _lib: Library,
+    device: *mut std::ffi::c_void,
+    fn_shutdown: unsafe extern "C" fn() -> NvmlReturn,
+    fn_get_util: unsafe extern "C" fn(*mut std::ffi::c_void, *mut NvmlUtilization) -> NvmlReturn,
+    fn_get_temp: unsafe extern "C" fn(*mut std::ffi::c_void, u32, *mut u32) -> NvmlReturn,
+    gpu_name: Option<String>,
+}
+
+unsafe impl Send for NvmlBridge {}
+
+impl NvmlBridge {
+    fn try_load() -> Option<Self> {
+        unsafe {
+            let lib = Library::new("nvml.dll")
+                .or_else(|_| Library::new(r"C:\Windows\System32\nvml.dll"))
+                .ok()?;
+
+            let init: libloading::Symbol<unsafe extern "C" fn() -> NvmlReturn> =
+                lib.get(b"nvmlInit_v2\0").ok()?;
+            if init() != NVML_SUCCESS {
+                return None;
+            }
+
+            let fn_shutdown: unsafe extern "C" fn() -> NvmlReturn =
+                *lib.get(b"nvmlShutdown\0").ok()?;
+            let fn_get_handle: libloading::Symbol<
+                unsafe extern "C" fn(u32, *mut *mut std::ffi::c_void) -> NvmlReturn,
+            > = lib.get(b"nvmlDeviceGetHandleByIndex_v2\0").ok()?;
+            let fn_get_util: unsafe extern "C" fn(
+                *mut std::ffi::c_void,
+                *mut NvmlUtilization,
+            ) -> NvmlReturn = *lib.get(b"nvmlDeviceGetUtilizationRates\0").ok()?;
+            let fn_get_temp: unsafe extern "C" fn(
+                *mut std::ffi::c_void,
+                u32,
+                *mut u32,
+            ) -> NvmlReturn = *lib.get(b"nvmlDeviceGetTemperature\0").ok()?;
+
+            let mut device = std::ptr::null_mut();
+            if fn_get_handle(0, &mut device) != NVML_SUCCESS || device.is_null() {
+                let _ = fn_shutdown();
+                return None;
+            }
+
+            let gpu_name = if let Ok(get_name) = lib.get::<unsafe extern "C" fn(
+                *mut std::ffi::c_void,
+                *mut i8,
+                u32,
+            ) -> NvmlReturn>(b"nvmlDeviceGetName\0")
+            {
+                let mut buf = [0i8; 96];
+                if get_name(device, buf.as_mut_ptr(), buf.len() as u32) == NVML_SUCCESS {
+                    let cstr = std::ffi::CStr::from_ptr(buf.as_ptr());
+                    Some(cstr.to_string_lossy().into_owned())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            Some(Self {
+                _lib: lib,
+                device,
+                fn_shutdown,
+                fn_get_util,
+                fn_get_temp,
+                gpu_name,
+            })
+        }
+    }
+
+    fn sample(&self) -> (Option<f32>, Option<u32>) {
+        unsafe {
+            let mut util = NvmlUtilization::default();
+            let gpu_pct = if (self.fn_get_util)(self.device, &mut util) == NVML_SUCCESS {
+                Some(util.gpu as f32)
+            } else {
+                None
+            };
+            let mut temp = 0u32;
+            let gpu_temp = if (self.fn_get_temp)(self.device, 0, &mut temp) == NVML_SUCCESS {
+                Some(temp)
+            } else {
+                None
+            };
+            (gpu_pct, gpu_temp)
+        }
+    }
+}
+
+impl Drop for NvmlBridge {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = (self.fn_shutdown)();
+        }
+    }
+}
+
+pub struct TelemetryCollector {
+    pdh_query: isize,
+    cpu_counter: isize,
+    disk_counter: isize,
+    net_counter: isize,
+    nvml: Option<NvmlBridge>,
+    warmed_up: bool,
+}
+
+impl TelemetryCollector {
+    pub fn new(enable_nvml: bool) -> Self {
+        let mut pdh_query = 0isize;
+        let mut cpu_counter = 0isize;
+        let mut disk_counter = 0isize;
+        let mut net_counter = 0isize;
+
+        unsafe {
+            if PdhOpenQueryW(None, 0, &mut pdh_query) == 0 {
+                let _ = PdhAddEnglishCounterW(
+                    pdh_query,
+                    w!(r"\Processor(_Total)\% Processor Time"),
+                    0,
+                    &mut cpu_counter,
+                );
+                let _ = PdhAddEnglishCounterW(
+                    pdh_query,
+                    w!(r"\PhysicalDisk(_Total)\% Disk Time"),
+                    0,
+                    &mut disk_counter,
+                );
+                let _ = PdhAddEnglishCounterW(
+                    pdh_query,
+                    w!(r"\Network Interface(*)\Bytes Total/sec"),
+                    0,
+                    &mut net_counter,
+                );
+                let _ = PdhCollectQueryData(pdh_query);
+            }
+        }
+
+        let nvml = if enable_nvml {
+            NvmlBridge::try_load()
+        } else {
+            None
+        };
+
+        Self {
+            pdh_query,
+            cpu_counter,
+            disk_counter,
+            net_counter,
+            nvml,
+            warmed_up: false,
+        }
+    }
+
+    pub fn sample(&mut self) -> HardwareSnapshot {
+        let mut snap = HardwareSnapshot::default();
+
+        unsafe {
+            let mut mem = MEMORYSTATUSEX {
+                dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+                ..Default::default()
+            };
+            if GlobalMemoryStatusEx(&mut mem).is_ok() {
+                let total = mem.ullTotalPhys as f64 / (1024.0 * 1024.0 * 1024.0);
+                let avail = mem.ullAvailPhys as f64 / (1024.0 * 1024.0 * 1024.0);
+                snap.ram_total_gb = total as f32;
+                snap.ram_used_gb = (total - avail).max(0.0) as f32;
+                snap.ram_percent = mem.dwMemoryLoad as f32;
+            }
+
+            if self.pdh_query != 0 && PdhCollectQueryData(self.pdh_query) == 0 {
+                if self.warmed_up {
+                    snap.cpu_percent = read_pdh_double(self.cpu_counter).clamp(0.0, 100.0) as f32;
+                    snap.disk_percent = read_pdh_double(self.disk_counter).clamp(0.0, 100.0) as f32;
+                    snap.net_kb_per_sec =
+                        (read_pdh_double(self.net_counter).max(0.0) / 1024.0) as f32;
+                } else {
+                    self.warmed_up = true;
+                }
+            }
+        }
+
+        if let Some(nvml) = &self.nvml {
+            let (gpu_pct, gpu_temp) = nvml.sample();
+            snap.gpu_percent = gpu_pct;
+            snap.gpu_temp_c = gpu_temp;
+            snap.gpu_name = nvml.gpu_name.clone();
+        }
+
+        snap
+    }
+}
+
+unsafe fn read_pdh_double(counter: isize) -> f64 {
+    if counter == 0 {
+        return 0.0;
+    }
+    let mut val = PDH_FMT_COUNTERVALUE::default();
+    if PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE, None, &mut val) == 0 {
+        val.Anonymous.doubleValue
+    } else {
+        0.0
+    }
+}
+
+impl Drop for TelemetryCollector {
+    fn drop(&mut self) {
+        if self.pdh_query != 0 {
+            unsafe {
+                let _ = PdhCloseQuery(self.pdh_query);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn telemetry_samples_memory_cleanly() {
+        let mut t = TelemetryCollector::new(false);
+        let s1 = t.sample();
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        let s2 = t.sample();
+        assert!(s2.ram_total_gb > 0.1);
+        assert!(s2.ram_percent >= 0.0 && s2.ram_percent <= 100.0);
+        assert!(s1.ram_total_gb > 0.1);
+    }
+}

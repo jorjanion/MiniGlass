@@ -1,0 +1,629 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeId {
+    #[default]
+    LiquidGlass,
+    FrostedMatte,
+    OledPure,
+    CrystalLight,
+}
+
+impl ThemeId {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::LiquidGlass => "Liquid Glass",
+            Self::FrostedMatte => "Frosted Matte",
+            Self::OledPure => "OLED Pure",
+            Self::CrystalLight => "Crystal Light",
+        }
+    }
+
+    pub fn all() -> [Self; 4] {
+        [
+            Self::LiquidGlass,
+            Self::FrostedMatte,
+            Self::OledPure,
+            Self::CrystalLight,
+        ]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AccentMode {
+    #[default]
+    AdaptiveWallpaper,
+    Manual,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DockPosition {
+    #[default]
+    Bottom,
+    Top,
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DockVisibilityMode {
+    #[default]
+    AlwaysOnTop,
+    ReserveWorkArea,
+    AutoHide,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct DockMonitorConfig {
+    pub enabled: bool,
+    pub position: DockPosition,
+    pub visibility: DockVisibilityMode,
+    pub scale: f32,
+    pub edge_margin: i32,
+    pub auto_hide_delay_ms: u32,
+    pub show_running_apps: bool,
+    pub show_clock: bool,
+    pub show_hardware_stats: bool,
+    pub show_media_controls: bool,
+    pub show_quick_controls: bool,
+    pub show_alarms_badge: bool,
+    pub show_tray_button: bool,
+}
+
+impl Default for DockMonitorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            position: DockPosition::Bottom,
+            visibility: DockVisibilityMode::AlwaysOnTop,
+            scale: 1.0,
+            edge_margin: 14,
+            auto_hide_delay_ms: 1400,
+            show_running_apps: true,
+            show_clock: true,
+            show_hardware_stats: true,
+            show_media_controls: true,
+            show_quick_controls: true,
+            show_alarms_badge: true,
+            show_tray_button: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PinnedApp {
+    pub id: String,
+    pub name: String,
+    pub exec_path: String,
+    pub args: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct DockConfig {
+    pub enabled: bool,
+    pub icon_size: f32,
+    pub hover_magnification: f32,
+    pub clock_24h: bool,
+    pub clock_show_seconds: bool,
+    pub pinned_apps: Vec<PinnedApp>,
+    pub per_monitor: BTreeMap<String, DockMonitorConfig>,
+    pub default_monitor: DockMonitorConfig,
+}
+
+impl Default for DockConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            icon_size: 46.0,
+            hover_magnification: 1.38,
+            clock_24h: true,
+            clock_show_seconds: false,
+            pinned_apps: vec![
+                PinnedApp {
+                    id: "explorer".into(),
+                    name: "Explorer".into(),
+                    exec_path: "explorer.exe".into(),
+                    args: String::new(),
+                },
+                PinnedApp {
+                    id: "terminal".into(),
+                    name: "Terminal".into(),
+                    exec_path: "wt.exe".into(),
+                    args: String::new(),
+                },
+                PinnedApp {
+                    id: "settings".into(),
+                    name: "MiniGlass Settings".into(),
+                    exec_path: "miniglass://settings".into(),
+                    args: String::new(),
+                },
+            ],
+            per_monitor: BTreeMap::new(),
+            default_monitor: DockMonitorConfig::default(),
+        }
+    }
+}
+
+impl DockConfig {
+    pub fn config_for_monitor(&self, monitor_id: &str) -> DockMonitorConfig {
+        self.per_monitor
+            .get(monitor_id)
+            .cloned()
+            .unwrap_or_else(|| self.default_monitor.clone())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LauncherHotkeyMode {
+    #[default]
+    WinKeySolo,
+    AltSpace,
+    Both,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct LaunchpadTile {
+    pub id: String,
+    pub label: String,
+    pub action: String,
+    pub tile_kind: String, // "app", "url", "command", "widget"
+    pub page: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct LauncherConfig {
+    pub enabled: bool,
+    pub hotkey_mode: LauncherHotkeyMode,
+    pub open_on_cursor_monitor: bool,
+    pub fixed_monitor_id: Option<String>,
+    pub columns: usize,
+    pub rows: usize,
+    pub web_search_template: String,
+    pub tiles: Vec<LaunchpadTile>,
+}
+
+impl Default for LauncherConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            hotkey_mode: LauncherHotkeyMode::WinKeySolo,
+            open_on_cursor_monitor: true,
+            fixed_monitor_id: None,
+            columns: 6,
+            rows: 3,
+            web_search_template: "https://duckduckgo.com/?q={query}".into(),
+            tiles: vec![
+                LaunchpadTile {
+                    id: "tile-clock".into(),
+                    label: "Clock".into(),
+                    action: "widget:clock_calendar".into(),
+                    tile_kind: "widget".into(),
+                    page: 0,
+                },
+                LaunchpadTile {
+                    id: "tile-media".into(),
+                    label: "Now Playing".into(),
+                    action: "widget:media_player".into(),
+                    tile_kind: "widget".into(),
+                    page: 0,
+                },
+                LaunchpadTile {
+                    id: "tile-stats".into(),
+                    label: "System Stats".into(),
+                    action: "widget:system_monitor".into(),
+                    tile_kind: "widget".into(),
+                    page: 0,
+                },
+                LaunchpadTile {
+                    id: "tile-explorer".into(),
+                    label: "Files".into(),
+                    action: "explorer.exe".into(),
+                    tile_kind: "app".into(),
+                    page: 0,
+                },
+                LaunchpadTile {
+                    id: "tile-terminal".into(),
+                    label: "Terminal".into(),
+                    action: "wt.exe".into(),
+                    tile_kind: "app".into(),
+                    page: 0,
+                },
+                LaunchpadTile {
+                    id: "tile-settings".into(),
+                    label: "MiniGlass".into(),
+                    action: "miniglass://settings".into(),
+                    tile_kind: "command".into(),
+                    page: 0,
+                },
+            ],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WidgetKind {
+    MediaPlayer,
+    ClockCalendar,
+    TodoNotes,
+    Calculator,
+    AlarmStopwatch,
+    SystemMonitor,
+}
+
+impl WidgetKind {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::MediaPlayer => "Media Player",
+            Self::ClockCalendar => "Clock & Calendar",
+            Self::TodoNotes => "To-Dos & Notes",
+            Self::Calculator => "Calculator",
+            Self::AlarmStopwatch => "Alarms & Stopwatch",
+            Self::SystemMonitor => "System Monitor",
+        }
+    }
+
+    pub fn default_size(self) -> (i32, i32) {
+        match self {
+            Self::MediaPlayer => (340, 148),
+            Self::ClockCalendar => (300, 320),
+            Self::TodoNotes => (300, 310),
+            Self::Calculator => (260, 330),
+            Self::AlarmStopwatch => (290, 220),
+            Self::SystemMonitor => (310, 210),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct WidgetInstanceConfig {
+    pub id: String,
+    pub kind: WidgetKind,
+    pub monitor_id: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub opacity: f32,
+    pub theme_override: Option<ThemeId>,
+    pub visible: bool,
+}
+
+impl Default for WidgetInstanceConfig {
+    fn default() -> Self {
+        Self {
+            id: "widget-default".into(),
+            kind: WidgetKind::MediaPlayer,
+            monitor_id: String::new(),
+            x: 64,
+            y: 64,
+            width: 340,
+            height: 148,
+            opacity: 1.0,
+            theme_override: None,
+            visible: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct WidgetsConfig {
+    pub enabled: bool,
+    pub edit_mode: bool,
+    pub snap_enabled: bool,
+    pub grid_size: i32,
+    pub instances: Vec<WidgetInstanceConfig>,
+    pub todos: Vec<TodoItem>,
+    pub quick_note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TodoItem {
+    pub id: String,
+    pub text: String,
+    pub done: bool,
+}
+
+impl Default for WidgetsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            edit_mode: false,
+            snap_enabled: true,
+            grid_size: 16,
+            instances: vec![
+                WidgetInstanceConfig {
+                    id: "w-clock".into(),
+                    kind: WidgetKind::ClockCalendar,
+                    monitor_id: String::new(),
+                    x: 48,
+                    y: 48,
+                    width: 296,
+                    height: 312,
+                    opacity: 1.0,
+                    theme_override: None,
+                    visible: true,
+                },
+                WidgetInstanceConfig {
+                    id: "w-media".into(),
+                    kind: WidgetKind::MediaPlayer,
+                    monitor_id: String::new(),
+                    x: 48,
+                    y: 380,
+                    width: 344,
+                    height: 148,
+                    opacity: 1.0,
+                    theme_override: None,
+                    visible: true,
+                },
+            ],
+            todos: vec![TodoItem {
+                id: "t1".into(),
+                text: "Customize MiniGlass widgets".into(),
+                done: false,
+            }],
+            quick_note: "Welcome to MiniGlass Liquid Glass Desktop.".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WallpaperTransition {
+    Fade,
+    #[default]
+    LiquidRipple,
+    InkContagion,
+    RadialWipe,
+}
+
+impl WallpaperTransition {
+    pub fn shader_mode(self) -> u32 {
+        match self {
+            Self::Fade => 0,
+            Self::LiquidRipple => 1,
+            Self::InkContagion => 2,
+            Self::RadialWipe => 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct WallpaperConfig {
+    pub enabled: bool,
+    pub folder_path: String,
+    pub rotate_interval_minutes: u32,
+    pub transition: WallpaperTransition,
+    pub transition_duration_ms: u32,
+    pub sync_across_monitors: bool,
+    pub pause_in_fullscreen: bool,
+    pub shuffle: bool,
+}
+
+impl Default for WallpaperConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false, // Enabled once user picks a folder or turns on Wallpaper Manager
+            folder_path: String::new(),
+            rotate_interval_minutes: 30,
+            transition: WallpaperTransition::LiquidRipple,
+            transition_duration_ms: 950,
+            sync_across_monitors: true,
+            pause_in_fullscreen: true,
+            shuffle: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ScreensaverConfig {
+    pub enabled: bool,
+    pub idle_timeout_seconds: u32,
+    pub transition_duration_ms: u32,
+    pub max_brightness: f32,
+    pub show_clock: bool,
+    pub show_media: bool,
+    pub oled_pixel_shift: bool,
+    pub block_on_fullscreen: bool,
+    pub block_on_media_playback: bool,
+    pub disabled_monitors: Vec<String>,
+}
+
+impl Default for ScreensaverConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            idle_timeout_seconds: 300,
+            transition_duration_ms: 1400,
+            max_brightness: 0.72,
+            show_clock: true,
+            show_media: true,
+            oled_pixel_shift: true,
+            block_on_fullscreen: true,
+            block_on_media_playback: true,
+            disabled_monitors: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct UpdaterConfig {
+    pub enabled: bool,
+    pub check_interval_minutes: u32,
+    pub auto_install_silent: bool,
+    pub defer_in_fullscreen: bool,
+    pub github_repo: String,
+}
+
+impl Default for UpdaterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            check_interval_minutes: 90,
+            auto_install_silent: true,
+            defer_in_fullscreen: true,
+            github_repo: "jorjanion/MiniGlass".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct TaskbarConfig {
+    pub hide_native: bool,
+}
+
+impl Default for TaskbarConfig {
+    fn default() -> Self {
+        Self { hide_native: true }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct MiniGlassConfig {
+    pub schema_version: u32,
+    pub theme: ThemeId,
+    pub accent_mode: AccentMode,
+    pub manual_accent_hex: String,
+    pub glass_opacity: f32,
+    pub blur_strength: f32,
+    pub enable_nvidia_nvml: bool,
+    pub external_telemetry_url: Option<String>,
+    pub taskbar: TaskbarConfig,
+    pub dock: DockConfig,
+    pub launcher: LauncherConfig,
+    pub widgets: WidgetsConfig,
+    pub wallpaper: WallpaperConfig,
+    pub screensaver: ScreensaverConfig,
+    pub updater: UpdaterConfig,
+}
+
+impl Default for MiniGlassConfig {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            theme: ThemeId::LiquidGlass,
+            accent_mode: AccentMode::AdaptiveWallpaper,
+            manual_accent_hex: "#6BB8FF".into(),
+            glass_opacity: 1.0,
+            blur_strength: 1.0,
+            enable_nvidia_nvml: true,
+            external_telemetry_url: None,
+            taskbar: TaskbarConfig::default(),
+            dock: DockConfig::default(),
+            launcher: LauncherConfig::default(),
+            widgets: WidgetsConfig::default(),
+            wallpaper: WallpaperConfig::default(),
+            screensaver: ScreensaverConfig::default(),
+            updater: UpdaterConfig::default(),
+        }
+    }
+}
+
+impl MiniGlassConfig {
+    pub fn config_dir() -> PathBuf {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            PathBuf::from(appdata).join("MiniGlass")
+        } else {
+            PathBuf::from(".miniglass")
+        }
+    }
+
+    pub fn default_config_path() -> PathBuf {
+        Self::config_dir().join("config.toml")
+    }
+
+    pub fn load_or_default(path: &Path) -> Self {
+        match fs::read_to_string(path) {
+            Ok(raw) => toml::from_str(&raw).unwrap_or_default(),
+            Err(_) => {
+                let cfg = Self::default();
+                let _ = cfg.save(path);
+                cfg
+            }
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> anyhow::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let serialized = toml::to_string_pretty(self)?;
+        let tmp = path.with_extension("toml.tmp");
+        fs::write(&tmp, serialized)?;
+        if path.exists() {
+            let _ = fs::remove_file(path);
+        }
+        fs::rename(tmp, path)?;
+        Ok(())
+    }
+
+    /// Restores every module to native Windows-friendly defaults (does not touch user todos/notes unless requested).
+    pub fn restore_windows_defaults(&mut self) {
+        self.taskbar.hide_native = false;
+        self.dock.enabled = false;
+        self.launcher.enabled = false;
+        self.widgets.enabled = false;
+        self.wallpaper.enabled = false;
+        self.screensaver.enabled = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_roundtrip_toml() {
+        let mut cfg = MiniGlassConfig::default();
+        cfg.theme = ThemeId::OledPure;
+        cfg.manual_accent_hex = "#FF5588".into();
+        cfg.dock.per_monitor.insert(
+            "DISPLAY1".into(),
+            DockMonitorConfig {
+                position: DockPosition::Left,
+                visibility: DockVisibilityMode::ReserveWorkArea,
+                ..Default::default()
+            },
+        );
+
+        let dir = std::env::temp_dir().join("miniglass_cfg_test");
+        let path = dir.join("config.toml");
+        cfg.save(&path).expect("save config");
+
+        let loaded = MiniGlassConfig::load_or_default(&path);
+        assert_eq!(loaded, cfg);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn restore_windows_defaults_disables_all_overrides() {
+        let mut cfg = MiniGlassConfig::default();
+        cfg.restore_windows_defaults();
+        assert!(!cfg.taskbar.hide_native);
+        assert!(!cfg.dock.enabled);
+        assert!(!cfg.launcher.enabled);
+        assert!(!cfg.widgets.enabled);
+        assert!(!cfg.wallpaper.enabled);
+        assert!(!cfg.screensaver.enabled);
+    }
+}
