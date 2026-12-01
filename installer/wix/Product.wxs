@@ -21,6 +21,18 @@
 
     <ui:WixUI Id="WixUI_Minimal" />
 
+    <CustomAction Id="EnableAutostartOnExit"
+                  FileRef="MiniGlassExe"
+                  ExeCommand="--enable-autostart"
+                  Execute="immediate"
+                  Return="ignore" />
+
+    <CustomAction Id="DisableAutostartOnExit"
+                  FileRef="MiniGlassExe"
+                  ExeCommand="--disable-autostart"
+                  Execute="immediate"
+                  Return="ignore" />
+
     <CustomAction Id="LaunchMiniGlassOnExit"
                   FileRef="MiniGlassExe"
                   ExeCommand=""
@@ -31,11 +43,24 @@
       <Publish Dialog="ExitDialog"
                Control="Finish"
                Event="DoAction"
-               Value="LaunchMiniGlassOnExit"
+               Value="EnableAutostartOnExit"
+               Order="1"
                Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 and NOT Installed" />
+      <Publish Dialog="ExitDialog"
+               Control="Finish"
+               Event="DoAction"
+               Value="LaunchMiniGlassOnExit"
+               Order="2"
+               Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 and NOT Installed" />
+      <Publish Dialog="ExitDialog"
+               Control="Finish"
+               Event="DoAction"
+               Value="DisableAutostartOnExit"
+               Order="1"
+               Condition="NOT WIXUI_EXITDIALOGOPTIONALCHECKBOX and NOT Installed" />
     </UI>
 
-    <!-- Autostart Registry Entry controlled by AUTOSTART=1 (checked by default) -->
+    <!-- Autostart Registry Entry: AUTOSTART=1 for silent installs, overridden on ExitDialog Finish -->
     <StandardDirectory Id="LocalAppDataFolder">
       <Directory Id="INSTALLFOLDER" Name="MiniGlass">
         <Component Id="MainExeComponent" Guid="3F4C8A1B-7E2D-4C69-88B3-1E7C14231D92">
@@ -45,7 +70,7 @@
         </Component>
 
         <Component Id="AutostartComponent" Guid="8E51B20D-3A91-49CF-9B24-662483F3C701"
-                   Condition="AUTOSTART = 1 OR WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1">
+                   Condition="AUTOSTART = 1">
           <RegistryValue Root="HKCU"
                          Key="Software\Microsoft\Windows\CurrentVersion\Run"
                          Name="MiniGlass"

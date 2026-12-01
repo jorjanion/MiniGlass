@@ -47,6 +47,16 @@ fn main() -> Result<()> {
         restore_native_taskbar();
         return Ok(());
     }
+    if args.iter().any(|a| a == "--disable-autostart") {
+        let exe = std::env::current_exe()?;
+        miniglass_core::autostart::set_autostart(false, &exe.to_string_lossy())?;
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--enable-autostart") {
+        let exe = std::env::current_exe()?;
+        miniglass_core::autostart::set_autostart(true, &exe.to_string_lossy())?;
+        return Ok(());
+    }
     if args.iter().any(|a| a == "--version") {
         println!("MiniGlass {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
@@ -423,6 +433,12 @@ fn main() -> Result<()> {
         let tokens = ThemeTokens::from_preset(cfg.theme);
         let accent = resolve_accent(&cfg, &tokens, &wallpaper);
 
+        if !needs_redraw
+            && dock.poll_cursor_state_changed(&cfg, get_cursor_screen(), fullscreen_active)
+        {
+            needs_redraw = true;
+        }
+
         let mut animating = false;
         if needs_redraw {
             let cursor_pt = get_cursor_screen();
@@ -472,7 +488,13 @@ fn main() -> Result<()> {
         }
 
         // Event-driven wait: ~0% CPU when idle, immediate wakeup on input or next frame
-        let wait_ms = if animating { 1 } else { 250 };
+        let wait_ms = if animating {
+            1
+        } else if dock.has_auto_hide(&cfg) || dock.has_active_hover() {
+            33
+        } else {
+            250
+        };
         unsafe {
             let _ = MsgWaitForMultipleObjects(None, false, wait_ms, QS_ALLINPUT);
         }

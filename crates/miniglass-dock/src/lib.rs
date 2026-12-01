@@ -65,8 +65,68 @@ struct DockMonitorInstance {
     hits: Vec<DockHitZone>,
     icon_cache: HashMap<String, ID2D1Bitmap1>,
     last_work_reserved: bool,
+    last_reserved_rect: Option<[i32; 4]>,
     last_length_dip: f32,
     last_rect: Option<DockRect>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkAreaTransition {
+    NoChange,
+    ApplyNow,
+    RestoreAndReapplyAll,
+}
+
+fn rect_to_arr(r: windows::Win32::Foundation::RECT) -> [i32; 4] {
+    [r.left, r.top, r.right, r.bottom]
+}
+
+fn plan_work_area_transition(
+    was_reserved: bool,
+    prev_rect: Option<[i32; 4]>,
+    wants_reserve: bool,
+    next_rect: [i32; 4],
+) -> WorkAreaTransition {
+    match (was_reserved, wants_reserve) {
+        (false, false) => WorkAreaTransition::NoChange,
+        (false, true) => WorkAreaTransition::ApplyNow,
+        (true, false) => WorkAreaTransition::RestoreAndReapplyAll,
+        (true, true) => {
+            if prev_rect == Some(next_rect) {
+                WorkAreaTransition::NoChange
+            } else {
+                WorkAreaTransition::RestoreAndReapplyAll
+            }
+        }
+    }
+}
+
+fn compute_should_hide(
+    monitor: &MonitorInfo,
+    mcfg: &miniglass_core::DockMonitorConfig,
+    base_rect: DockRect,
+    cursor_screen: Option<[i32; 2]>,
+    fullscreen_active: bool,
+) -> bool {
+    let near_edge = cursor_screen.is_some_and(|[cx, cy]| {
+        if !monitor.contains_point(cx, cy) {
+            return false;
+        }
+        let thresh = (18.0 * monitor.scale_factor.max(1.0)).round() as i32;
+        match mcfg.position {
+            DockPosition::Bottom => cy >= monitor.y + monitor.height - thresh,
+            DockPosition::Top => cy <= monitor.y + thresh,
+            DockPosition::Left => cx <= monitor.x + thresh,
+            DockPosition::Right => cx >= monitor.x + monitor.width - thresh,
+        }
+    });
+    let inside_dock = cursor_screen.is_some_and(|[cx, cy]| {
+        cx >= base_rect.x
+            && cx <= base_rect.x + base_rect.width
+            && cy >= base_rect.y
+            && cy <= base_rect.y + base_rect.height
+    });
+    fullscreen_active || (!near_edge && !inside_dock)
 }
 
 pub struct DockController {
@@ -104,6 +164,7 @@ impl DockController {
         }
 
         let mut need_work_area_restore = false;
+        let mut pending_apply_ids: Vec<String> = Vec::new();
         self.instances.retain(|inst| {
             let keep = monitors
                 .iter()
@@ -120,12 +181,33 @@ impl DockController {
                 continue;
             }
             let wants_reserve = matches!(mcfg.visibility, DockVisibilityMode::ReserveWorkArea);
+            let reserved_rect = compute_reserved_work_area(m, &mcfg, 66.0);
+            let reserved_arr = rect_to_arr(reserved_rect);
+
             if let Some(existing) = self.instances.iter_mut().find(|i| i.monitor.id == m.id) {
                 existing.monitor = m.clone();
                 existing.surface.set_topmost(!wants_reserve);
-                if existing.last_work_reserved && !wants_reserve {
-                    need_work_area_restore = true;
-                    existing.last_work_reserved = false;
+                match plan_work_area_transition(
+                    existing.last_work_reserved,
+                    existing.last_reserved_rect,
+                    wants_reserve,
+                    reserved_arr,
+                ) {
+                    WorkAreaTransition::NoChange => {}
+                    WorkAreaTransition::ApplyNow => {
+                        existing.last_work_reserved = true;
+                        existing.last_reserved_rect = Some(reserved_arr);
+                        pending_apply_ids.push(m.id.clone());
+                    }
+                    WorkAreaTransition::RestoreAndReapplyAll => {
+                        need_work_area_restore = true;
+                        existing.last_work_reserved = wants_reserve;
+                        existing.last_reserved_rect = if wants_reserve {
+                            Some(reserved_arr)
+                        } else {
+                            None
+                        };
+                    }
                 }
                 continue;
             }
@@ -152,7 +234,7 @@ impl DockController {
             surface.show();
 
             if wants_reserve {
-                set_monitor_work_area(compute_reserved_work_area(m, &mcfg, 66.0));
+                pending_apply_ids.push(m.id.clone());
             }
 
             self.instances.push(DockMonitorInstance {
@@ -164,6 +246,11 @@ impl DockController {
                 hits: Vec::new(),
                 icon_cache: HashMap::new(),
                 last_work_reserved: wants_reserve,
+                last_reserved_rect: if wants_reserve {
+                    Some(reserved_arr)
+                } else {
+                    None
+                },
                 last_length_dip: init_len,
                 last_rect: Some(rect),
             });
@@ -174,13 +261,83 @@ impl DockController {
             for inst in &mut self.instances {
                 let mcfg = cfg.dock.config_for_monitor(&inst.monitor.id);
                 if matches!(mcfg.visibility, DockVisibilityMode::ReserveWorkArea) {
-                    set_monitor_work_area(compute_reserved_work_area(&inst.monitor, &mcfg, 66.0));
+                    let r = compute_reserved_work_area(&inst.monitor, &mcfg, 66.0);
+                    set_monitor_work_area(r);
                     inst.last_work_reserved = true;
+                    inst.last_reserved_rect = Some(rect_to_arr(r));
+                } else {
+                    inst.last_work_reserved = false;
+                    inst.last_reserved_rect = None;
+                }
+            }
+        } else {
+            for id in pending_apply_ids {
+                if let Some(inst) = self.instances.iter_mut().find(|i| i.monitor.id == id) {
+                    let mcfg = cfg.dock.config_for_monitor(&inst.monitor.id);
+                    let r = compute_reserved_work_area(&inst.monitor, &mcfg, 66.0);
+                    set_monitor_work_area(r);
+                    inst.last_work_reserved = true;
+                    inst.last_reserved_rect = Some(rect_to_arr(r));
                 }
             }
         }
 
         Ok(())
+    }
+
+    pub fn has_auto_hide(&self, cfg: &MiniGlassConfig) -> bool {
+        cfg.dock.enabled
+            && self.instances.iter().any(|inst| {
+                matches!(
+                    cfg.dock.config_for_monitor(&inst.monitor.id).visibility,
+                    DockVisibilityMode::AutoHide
+                )
+            })
+    }
+
+    pub fn has_active_hover(&self) -> bool {
+        self.instances.iter().any(|inst| inst.hover_spring.target > 0.5)
+    }
+
+    pub fn poll_cursor_state_changed(
+        &self,
+        cfg: &MiniGlassConfig,
+        cursor_screen: Option<[i32; 2]>,
+        fullscreen_active: bool,
+    ) -> bool {
+        if !cfg.dock.enabled {
+            return false;
+        }
+        for inst in &self.instances {
+            let mcfg = cfg.dock.config_for_monitor(&inst.monitor.id);
+            let base_rect =
+                compute_dock_rect(&inst.monitor, &mcfg, inst.last_length_dip, 66.0, 0.0);
+            if matches!(mcfg.visibility, DockVisibilityMode::AutoHide) || fullscreen_active {
+                let should_hide = compute_should_hide(
+                    &inst.monitor,
+                    &mcfg,
+                    base_rect,
+                    cursor_screen,
+                    fullscreen_active,
+                );
+                let was_hiding = inst.hide_spring.target > 0.5;
+                if should_hide != was_hiding {
+                    return true;
+                }
+            }
+            if inst.hover_spring.target > 0.5 {
+                let inside_dock = cursor_screen.is_some_and(|[cx, cy]| {
+                    cx >= base_rect.x
+                        && cx <= base_rect.x + base_rect.width
+                        && cy >= base_rect.y
+                        && cy <= base_rect.y + base_rect.height
+                });
+                if !inside_dock {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub fn refresh_running_windows(&mut self) {
@@ -291,26 +448,14 @@ impl DockController {
             let dock_thick_dip = 66.0;
             let base_rect = compute_dock_rect(&inst.monitor, &mcfg, inst.last_length_dip, dock_thick_dip, 0.0);
             if matches!(mcfg.visibility, DockVisibilityMode::AutoHide) || fullscreen_active {
-                let near_edge = cursor_screen.is_some_and(|[cx, cy]| {
-                    if !inst.monitor.contains_point(cx, cy) {
-                        return false;
-                    }
-                    let thresh = 18;
-                    match mcfg.position {
-                        DockPosition::Bottom => cy >= inst.monitor.y + inst.monitor.height - thresh,
-                        DockPosition::Top => cy <= inst.monitor.y + thresh,
-                        DockPosition::Left => cx <= inst.monitor.x + thresh,
-                        DockPosition::Right => cx >= inst.monitor.x + inst.monitor.width - thresh,
-                    }
-                });
-                let inside_dock = cursor_screen.is_some_and(|[cx, cy]| {
-                    cx >= base_rect.x
-                        && cx <= base_rect.x + base_rect.width
-                        && cy >= base_rect.y
-                        && cy <= base_rect.y + base_rect.height
-                });
-
-                if fullscreen_active || (!near_edge && !inside_dock) {
+                let should_hide = compute_should_hide(
+                    &inst.monitor,
+                    &mcfg,
+                    base_rect,
+                    cursor_screen,
+                    fullscreen_active,
+                );
+                if should_hide {
                     inst.hide_spring.set_target(1.0);
                     inst.cursor_local = None;
                     inst.hover_spring.set_target(0.0);
@@ -420,12 +565,10 @@ impl DockController {
             if matches!(mcfg.visibility, DockVisibilityMode::ReserveWorkArea)
                 && !inst.last_work_reserved
             {
-                set_monitor_work_area(compute_reserved_work_area(
-                    &inst.monitor,
-                    &mcfg,
-                    dock_thick_dip,
-                ));
+                let r = compute_reserved_work_area(&inst.monitor, &mcfg, dock_thick_dip);
+                set_monitor_work_area(r);
                 inst.last_work_reserved = true;
+                inst.last_reserved_rect = Some(rect_to_arr(r));
             }
 
             let sw = inst.surface.width as f32;
@@ -1002,5 +1145,94 @@ fn current_clock_strings(use_24h: bool, show_seconds: bool) -> (String, String) 
         };
         let date = format!("{:02} {}", st.wDay, month_name);
         (time, date)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use miniglass_core::DockMonitorConfig;
+
+    fn sample_monitor() -> MonitorInfo {
+        MonitorInfo {
+            id: "DISPLAY1".into(),
+            is_primary: true,
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1440,
+            work_x: 0,
+            work_y: 0,
+            work_width: 2560,
+            work_height: 1440,
+            dpi_x: 96,
+            dpi_y: 96,
+            scale_factor: 1.0,
+            refresh_hz: 180,
+            is_portrait: false,
+            hmonitor_raw: 0,
+        }
+    }
+
+    #[test]
+    fn work_area_transition_handles_all_cases() {
+        let r1 = [0, 0, 2560, 1346];
+        let r2 = [0, 94, 2560, 1440];
+
+        assert_eq!(
+            plan_work_area_transition(false, None, false, r1),
+            WorkAreaTransition::NoChange
+        );
+        assert_eq!(
+            plan_work_area_transition(false, None, true, r1),
+            WorkAreaTransition::ApplyNow
+        );
+        assert_eq!(
+            plan_work_area_transition(true, Some(r1), false, r1),
+            WorkAreaTransition::RestoreAndReapplyAll
+        );
+        assert_eq!(
+            plan_work_area_transition(true, Some(r1), true, r1),
+            WorkAreaTransition::NoChange
+        );
+        assert_eq!(
+            plan_work_area_transition(true, Some(r1), true, r2),
+            WorkAreaTransition::RestoreAndReapplyAll
+        );
+    }
+
+    #[test]
+    fn auto_hide_reveals_at_edges_and_inside_dock_and_hides_in_fullscreen() {
+        let mon = sample_monitor();
+        let mut cfg = DockMonitorConfig {
+            visibility: DockVisibilityMode::AutoHide,
+            ..Default::default()
+        };
+        let base_rect = compute_dock_rect(&mon, &cfg, 760.0, 66.0, 0.0);
+
+        // Center of screen -> hidden
+        assert!(compute_should_hide(&mon, &cfg, base_rect, Some([1280, 720]), false));
+        // Bottom edge -> revealed
+        assert!(!compute_should_hide(&mon, &cfg, base_rect, Some([1280, 1435]), false));
+        // Inside revealed dock rect (above 18px edge) -> stays revealed
+        assert!(!compute_should_hide(
+            &mon,
+            &cfg,
+            base_rect,
+            Some([base_rect.x + 100, base_rect.y + 10]),
+            false
+        ));
+        // Fullscreen active -> always hidden even at edge
+        assert!(compute_should_hide(&mon, &cfg, base_rect, Some([1280, 1435]), true));
+        // Cursor on another monitor -> hidden
+        assert!(compute_should_hide(&mon, &cfg, base_rect, Some([-100, 1435]), false));
+        // Cursor unavailable -> hidden
+        assert!(compute_should_hide(&mon, &cfg, base_rect, None, false));
+
+        // Left edge dock
+        cfg.position = DockPosition::Left;
+        let left_rect = compute_dock_rect(&mon, &cfg, 500.0, 66.0, 0.0);
+        assert!(!compute_should_hide(&mon, &cfg, left_rect, Some([4, 700]), false));
+        assert!(compute_should_hide(&mon, &cfg, left_rect, Some([400, 700]), false));
     }
 }
