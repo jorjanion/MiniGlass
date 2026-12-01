@@ -1,0 +1,16 @@
+{
+  "id": "crystal_light",
+  "name": "Crystal Light",
+  "dark": false,
+  "tint": [0.92, 0.95, 0.99, 0.56],
+  "card_tint": [0.96, 0.98, 1.0, 0.66],
+  "specular": [1.0, 1.0, 1.0, 0.72],
+  "text_primary": [0.08, 0.10, 0.14, 0.94],
+  "text_secondary": [0.28, 0.33, 0.42, 0.78],
+  "default_accent": [0.16, 0.48, 0.92, 0.90],
+  "refraction_strength": 0.90,
+  "chromatic_strength": 0.40,
+  "blur_radius": 26.0,
+  "corner_radius": 22.0,
+  "oled_pure": false
+}

@@ -1,0 +1,91 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.toml', 'crates/**/Cargo.toml', 'apps/**/Cargo.toml') }}
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Build release binary
+        run: cargo build --release --bin miniglass
+
+      - name: Install WiX v5
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          wix extension add --global WixToolset.UI.wixext/5.0.2
+
+      - name: Extract version from tag
+        id: ver
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $version = $tag.TrimStart('v')
+          echo "tag=$tag" >> $env:GITHUB_OUTPUT
+          echo "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Stage portable zip package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/portable | Out-Null
+          Copy-Item target/release/miniglass.exe dist/portable/miniglass.exe
+          Copy-Item -Recurse assets dist/portable/assets
+          Copy-Item LICENSE dist/portable/LICENSE
+          Copy-Item README.md dist/portable/README.md
+          "portable=1" | Out-File -FilePath dist/portable/portable.flag -Encoding ascii
+          $zipName = "MiniGlass-${{ steps.ver.outputs.tag }}-x64-portable.zip"
+          Compress-Archive -Path dist/portable/* -DestinationPath "dist/$zipName" -Force
+
+      - name: Build WiX MSI installer
+        shell: pwsh
+        run: |
+          $msiName = "MiniGlass-${{ steps.ver.outputs.tag }}-x64.msi"
+          wix build installer/wix/Product.wxs `
+            -ext WixToolset.UI.wixext `
+            -d Version=${{ steps.ver.outputs.version }} `
+            -d BinPath=target/release/miniglass.exe `
+            -d AssetsDir=assets `
+            -d LicenseFile=LICENSE `
+            -o "dist/$msiName"
+
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          Set-Location dist
+          Get-FileHash -Algorithm SHA256 *.msi, *.zip | ForEach-Object {
+            "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)"
+          } | Out-File -FilePath SHA256SUMS.txt -Encoding ascii
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/MiniGlass-${{ steps.ver.outputs.tag }}-x64.msi
+            dist/MiniGlass-${{ steps.ver.outputs.tag }}-x64-portable.zip
+            dist/SHA256SUMS.txt
+          generate_release_notes: true

@@ -1,0 +1,16 @@
+{
+  "id": "oled_pure",
+  "name": "OLED Pure",
+  "dark": true,
+  "tint": [0.0, 0.0, 0.0, 0.84],
+  "card_tint": [0.02, 0.02, 0.03, 0.88],
+  "specular": [0.65, 0.72, 0.82, 0.14],
+  "text_primary": [0.92, 0.94, 0.97, 0.90],
+  "text_secondary": [0.62, 0.66, 0.72, 0.72],
+  "default_accent": [0.36, 0.68, 0.95, 0.78],
+  "refraction_strength": 0.25,
+  "chromatic_strength": 0.08,
+  "blur_radius": 16.0,
+  "corner_radius": 20.0,
+  "oled_pure": true
+}

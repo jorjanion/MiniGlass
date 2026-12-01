@@ -1,0 +1,16 @@
+{
+  "id": "frosted_matte",
+  "name": "Frosted Matte",
+  "dark": true,
+  "tint": [0.11, 0.12, 0.14, 0.74],
+  "card_tint": [0.15, 0.16, 0.19, 0.80],
+  "specular": [0.85, 0.88, 0.92, 0.18],
+  "text_primary": [0.96, 0.97, 0.99, 0.95],
+  "text_secondary": [0.72, 0.75, 0.80, 0.78],
+  "default_accent": [0.56, 0.69, 0.92, 0.88],
+  "refraction_strength": 0.12,
+  "chromatic_strength": 0.0,
+  "blur_radius": 32.0,
+  "corner_radius": 20.0,
+  "oled_pure": false
+}
