@@ -125,6 +125,31 @@ fn download_to_file(url: &str, dest: &Path) -> Result<()> {
     Ok(())
 }
 
+fn build_apply_update_script(pid: u32, downloaded_pkg: &Path, current_exe: &Path) -> String {
+    let ps_esc = |p: &Path| p.to_string_lossy().replace('\'', "''");
+    let pkg = ps_esc(downloaded_pkg);
+    let exe = ps_esc(current_exe);
+
+    if downloaded_pkg
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("msi"))
+    {
+        format!(
+            "Wait-Process -Id {pid} -ErrorAction SilentlyContinue\n\
+             Start-Process msiexec.exe -ArgumentList '/i','\"{pkg}\"','/qn','/norestart' -Wait\n\
+             Start-Process -FilePath '{exe}'\n",
+        )
+    } else {
+        let install_dir = ps_esc(current_exe.parent().unwrap_or_else(|| Path::new(".")));
+        format!(
+            "Wait-Process -Id {pid} -ErrorAction SilentlyContinue\n\
+             Expand-Archive -Path '{pkg}' -DestinationPath '{install_dir}' -Force\n\
+             Start-Process -FilePath '{exe}'\n",
+        )
+    }
+}
+
 /// Checks fullscreen state and either defers or spawns a silent external helper
 /// to apply the update after this process exits, then relaunches MiniGlass.
 pub fn apply_update_if_safe(
@@ -143,36 +168,7 @@ pub fn apply_update_if_safe(
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf();
     let script_path = stage_dir.join("apply_update.ps1");
-
-    let script = if downloaded_pkg
-        .extension()
-        .and_then(|s| s.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("msi"))
-    {
-        format!(
-            "Wait-Process -Id {pid} -ErrorAction SilentlyContinue\n\
-             Start-Process msiexec.exe -ArgumentList '/i','\"{pkg}\"','/qn','/norestart' -Wait\n\
-             Start-Process -FilePath '\"{exe}\"'\n",
-            pid = pid,
-            pkg = downloaded_pkg.display(),
-            exe = current_exe.display()
-        )
-    } else {
-        let install_dir = current_exe
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .display()
-            .to_string();
-        format!(
-            "Wait-Process -Id {pid} -ErrorAction SilentlyContinue\n\
-             Expand-Archive -Path '{pkg}' -DestinationPath '{dir}' -Force\n\
-             Start-Process -FilePath '{exe}'\n",
-            pid = pid,
-            pkg = downloaded_pkg.display(),
-            dir = install_dir,
-            exe = current_exe.display()
-        )
-    };
+    let script = build_apply_update_script(pid, downloaded_pkg, &current_exe);
 
     fs::write(&script_path, script)?;
 
@@ -193,4 +189,18 @@ pub fn apply_update_if_safe(
     }
 
     Ok(UpdateOutcome::InstallingAndRestarting(version.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_script_quotes_paths_cleanly() {
+        let msi = Path::new(r"C:\Temp\MiniGlass-v0.2.0-x64.msi");
+        let exe = Path::new(r"C:\Users\O'Connor\AppData\Local\MiniGlass\miniglass.exe");
+        let script = build_apply_update_script(1234, msi, exe);
+        assert!(script.contains("Start-Process -FilePath 'C:\\Users\\O''Connor\\AppData\\Local\\MiniGlass\\miniglass.exe'"));
+        assert!(!script.contains("-FilePath '\""));
+    }
 }

@@ -5,6 +5,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+};
 
 use miniglass_core::{
     extract_adaptive_palette, AdaptivePalette, MiniGlassConfig, MonitorInfo,
@@ -76,16 +79,37 @@ impl WallpaperController {
             return Ok(());
         }
 
+        let mut folder_changed = false;
         if cfg.wallpaper.folder_path != self.last_folder {
             self.last_folder = cfg.wallpaper.folder_path.clone();
             self.image_paths = Self::scan_folder(&self.last_folder);
             self.current_index = 0;
             self.elapsed_since_rotate = 0.0;
+            folder_changed = true;
+        }
+
+        let layout_changed = self.surfaces.len() != monitors.len()
+            || self.surfaces.iter().zip(monitors.iter()).any(|(s, m)| {
+                s._monitor.id != m.id
+                    || s._monitor.x != m.x
+                    || s._monitor.y != m.y
+                    || s._monitor.width != m.width
+                    || s._monitor.height != m.height
+            });
+
+        if layout_changed {
+            self.surfaces.clear();
         }
 
         if self.surfaces.is_empty() && !monitors.is_empty() {
+            let (vx, vy) = unsafe {
+                (
+                    GetSystemMetrics(SM_XVIRTUALSCREEN),
+                    GetSystemMetrics(SM_YVIRTUALSCREEN),
+                )
+            };
             for m in monitors {
-                let surf = CompositionSurface::new(
+                let mut surf = CompositionSurface::new(
                     self.device.clone(),
                     "MiniGlassWallpaperWindow",
                     &format!("MiniGlass Wallpaper {}", m.id),
@@ -101,7 +125,11 @@ impl WallpaperController {
                     m.scale_factor,
                     None,
                 )?;
-                let _ = attach_to_desktop_layer(surf.hwnd);
+                if attach_to_desktop_layer(surf.hwnd) {
+                    // When parented to desktop WorkerW/Progman, coordinates are relative
+                    // to the virtual screen top-left rather than global desktop origin.
+                    let _ = surf.set_bounds(m.x - vx, m.y - vy, m.width, m.height, m.scale_factor);
+                }
                 surf.send_to_bottom();
                 surf.show();
 
@@ -116,6 +144,8 @@ impl WallpaperController {
             if !self.image_paths.is_empty() {
                 let _ = self.apply_current_wallpaper();
             }
+        } else if folder_changed && !self.image_paths.is_empty() {
+            let _ = self.apply_current_wallpaper();
         }
         Ok(())
     }
@@ -205,6 +235,9 @@ impl WallpaperController {
                     dither_amp: 1.0 / 255.0,
                 };
 
+                let Some(rtv) = mw.surface.rtv.as_ref() else {
+                    continue;
+                };
                 let _guard = self.device.lock.lock();
                 unsafe {
                     let ctx = &self.device.d3d_context;
@@ -218,7 +251,7 @@ impl WallpaperController {
                     };
                     self.device
                         .update_constant_buffer(&self.device.shaders.transition_cb, &uni);
-                    ctx.OMSetRenderTargets(Some(&[Some(mw.surface.rtv.clone())]), None);
+                    ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
                     ctx.RSSetViewports(Some(&[vp]));
                     ctx.IASetPrimitiveTopology(
                         windows::Win32::Graphics::Direct3D::D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
@@ -243,7 +276,7 @@ impl WallpaperController {
                     let _ = mw
                         .surface
                         .swapchain
-                        .Present(1, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0));
+                        .Present(0, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0));
                     let _ = self.device.dcomp_device.Commit();
                 }
             }

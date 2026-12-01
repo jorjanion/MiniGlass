@@ -1,11 +1,12 @@
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, WPARAM};
+use windows::Win32::Storage::FileSystem::SearchPathW;
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassLongPtrW, GetClassNameW, GetForegroundWindow, GetWindow,
+    DestroyIcon, EnumWindows, GetClassLongPtrW, GetClassNameW, GetForegroundWindow, GetWindow,
     GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
     IsWindowVisible, SendMessageTimeoutW, SetForegroundWindow, ShowWindow, GCLP_HICON,
     GCLP_HICONSM, GWL_EXSTYLE, GW_OWNER, HICON, ICON_BIG, ICON_SMALL2, SMTO_ABORTIFHUNG,
@@ -113,7 +114,54 @@ unsafe fn query_hwnd_exe(hwnd: HWND) -> Option<String> {
     }
 }
 
-pub fn extract_window_hicon(hwnd_raw: isize, exe_path: &str) -> Option<HICON> {
+pub struct ExtractedIcon {
+    pub hicon: HICON,
+    pub owned: bool,
+}
+
+impl Drop for ExtractedIcon {
+    fn drop(&mut self) {
+        if self.owned && !self.hicon.is_invalid() {
+            unsafe {
+                let _ = DestroyIcon(self.hicon);
+            }
+        }
+    }
+}
+
+pub fn app_matches_window(pinned_exec: &str, window_exe: &str) -> bool {
+    if pinned_exec.is_empty() || window_exe.is_empty() {
+        return false;
+    }
+    let p = pinned_exec.to_ascii_lowercase();
+    let w = window_exe.to_ascii_lowercase();
+    if w.contains(&p) {
+        return true;
+    }
+    if p.ends_with("wt.exe") && w.ends_with("windowsterminal.exe") {
+        return true;
+    }
+    false
+}
+
+fn resolve_exe_path(exe_path: &str) -> Option<String> {
+    if exe_path.is_empty() || exe_path.contains("://") {
+        return None;
+    }
+    if std::path::Path::new(exe_path).exists() {
+        return Some(exe_path.to_string());
+    }
+    let wide: Vec<u16> = exe_path.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut buf = [0u16; 512];
+    let len = unsafe { SearchPathW(None, PCWSTR(wide.as_ptr()), None, Some(&mut buf), None) };
+    if len > 0 && (len as usize) < buf.len() {
+        Some(String::from_utf16_lossy(&buf[..len as usize]))
+    } else {
+        None
+    }
+}
+
+pub fn extract_window_hicon(hwnd_raw: isize, exe_path: &str) -> Option<ExtractedIcon> {
     unsafe {
         if hwnd_raw != 0 {
             let hwnd = HWND(hwnd_raw as *mut _);
@@ -128,7 +176,10 @@ pub fn extract_window_hicon(hwnd_raw: isize, exe_path: &str) -> Option<HICON> {
                 Some(&mut res),
             );
             if res != 0 {
-                return Some(HICON(res as *mut _));
+                return Some(ExtractedIcon {
+                    hicon: HICON(res as *mut _),
+                    owned: false,
+                });
             }
             let _ = SendMessageTimeoutW(
                 hwnd,
@@ -140,20 +191,29 @@ pub fn extract_window_hicon(hwnd_raw: isize, exe_path: &str) -> Option<HICON> {
                 Some(&mut res),
             );
             if res != 0 {
-                return Some(HICON(res as *mut _));
+                return Some(ExtractedIcon {
+                    hicon: HICON(res as *mut _),
+                    owned: false,
+                });
             }
             let ch = GetClassLongPtrW(hwnd, GCLP_HICON);
             if ch != 0 {
-                return Some(HICON(ch as *mut _));
+                return Some(ExtractedIcon {
+                    hicon: HICON(ch as *mut _),
+                    owned: false,
+                });
             }
             let chs = GetClassLongPtrW(hwnd, GCLP_HICONSM);
             if chs != 0 {
-                return Some(HICON(chs as *mut _));
+                return Some(ExtractedIcon {
+                    hicon: HICON(chs as *mut _),
+                    owned: false,
+                });
             }
         }
 
-        if !exe_path.is_empty() {
-            let wide: Vec<u16> = exe_path.encode_utf16().chain(std::iter::once(0)).collect();
+        if let Some(resolved) = resolve_exe_path(exe_path) {
+            let wide: Vec<u16> = resolved.encode_utf16().chain(std::iter::once(0)).collect();
             let mut sfi = SHFILEINFOW::default();
             let ok = SHGetFileInfoW(
                 PCWSTR(wide.as_ptr()),
@@ -163,7 +223,10 @@ pub fn extract_window_hicon(hwnd_raw: isize, exe_path: &str) -> Option<HICON> {
                 SHGFI_ICON | SHGFI_LARGEICON,
             );
             if ok != 0 && !sfi.hIcon.is_invalid() {
-                return Some(sfi.hIcon);
+                return Some(ExtractedIcon {
+                    hicon: sfi.hIcon,
+                    owned: true,
+                });
             }
         }
     }

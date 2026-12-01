@@ -10,10 +10,14 @@ use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_BACK, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP,
 };
-use windows::Win32::UI::WindowsAndMessaging::{SetForegroundWindow, WM_LBUTTONUP};
+use windows::Win32::UI::WindowsAndMessaging::{
+    BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow,
+    WM_LBUTTONUP, WM_MOUSEMOVE,
+};
 
 use miniglass_core::{
     cursor_monitor, enumerate_monitors, HardwareSnapshot, MediaSnapshot, MiniGlassConfig,
@@ -58,6 +62,7 @@ pub struct LauncherController {
     apps: Vec<IndexedApp>,
     results: Vec<SearchResult>,
     hits: Vec<HitRect>,
+    hover_pos_px: Option<[f32; 2]>,
 }
 
 impl LauncherController {
@@ -74,11 +79,12 @@ impl LauncherController {
             apps,
             results: Vec::new(),
             hits: Vec::new(),
+            hover_pos_px: None,
         }
     }
 
     pub fn is_open(&self) -> bool {
-        self.is_open || self.open_spring.value > 0.02
+        self.is_open
     }
 
     pub fn hwnd_raw(&self) -> Option<isize> {
@@ -124,9 +130,7 @@ impl LauncherController {
             surf.set_bounds(mon.x, mon.y, mon.width, mon.height, mon.scale_factor)?;
             surf.refresh_backdrop_blur(3);
             surf.show();
-            unsafe {
-                let _ = SetForegroundWindow(surf.hwnd);
-            }
+            force_foreground(surf.hwnd);
         } else {
             let mut surf = CompositionSurface::new(
                 self.device.clone(),
@@ -146,9 +150,7 @@ impl LauncherController {
             )?;
             surf.refresh_backdrop_blur(3);
             surf.show();
-            unsafe {
-                let _ = SetForegroundWindow(surf.hwnd);
-            }
+            force_foreground(surf.hwnd);
             self.surface = Some(surf);
         }
         self.active_monitor = Some(mon);
@@ -215,7 +217,14 @@ impl LauncherController {
         y_px: i32,
         cfg: &MiniGlassConfig,
     ) -> LauncherAction {
-        if !self.is_open || msg != WM_LBUTTONUP {
+        if !self.is_open {
+            return LauncherAction::None;
+        }
+        if msg == WM_MOUSEMOVE {
+            self.hover_pos_px = Some([x_px as f32, y_px as f32]);
+            return LauncherAction::None;
+        }
+        if msg != WM_LBUTTONUP {
             return LauncherAction::None;
         }
         let scale = self
@@ -310,7 +319,7 @@ impl LauncherController {
         dt: f32,
         time_sec: f32,
     ) -> Result<bool> {
-        if !self.is_open() {
+        if !self.is_open {
             return Ok(false);
         }
         let anim = self.open_spring.step(dt);
@@ -324,24 +333,53 @@ impl LauncherController {
         let sw = surf.width as f32;
         let sh = surf.height as f32;
         let alpha = self.open_spring.value.clamp(0.0, 1.0);
+        let cursor_px = self.hover_pos_px.unwrap_or([sw * 0.5, sh * 0.3]);
+        let hover_dip = self
+            .hover_pos_px
+            .map(|[x, y]| [x / mon.scale_factor.max(0.5), y / mon.scale_factor.max(0.5)]);
 
-        // Spotlight search bar glass panel + Launchpad canvas panel
+        // Fullscreen blurred desktop backdrop + Spotlight search bar glass panel + dropdown
+        let mut backdrop_glass = make_glass_uniforms_from_theme(
+            tokens,
+            accent,
+            sw,
+            sh,
+            [0.0, 0.0, sw, sh],
+            0.0,
+            time_sec,
+            0.0,
+            cursor_px,
+        );
+        backdrop_glass.tint_color = if tokens.oled_pure {
+            [0.0, 0.0, 0.0, 0.72 * alpha]
+        } else if tokens.dark {
+            [0.03, 0.05, 0.09, 0.44 * alpha]
+        } else {
+            [0.92, 0.95, 0.99, 0.36 * alpha]
+        };
+        backdrop_glass.refraction_strength = 0.0;
+        backdrop_glass.chromatic_strength = 0.0;
+        backdrop_glass.specular_color = [0.0; 4];
+
         let search_w_px = (680.0 * mon.scale_factor).min(sw * 0.85);
         let search_h_px = 58.0 * mon.scale_factor;
         let search_x_px = (sw - search_w_px) * 0.5;
         let search_y_px = sh * 0.13;
 
-        let mut panels = vec![make_glass_uniforms_from_theme(
-            tokens,
-            accent,
-            sw,
-            sh,
-            [search_x_px, search_y_px, search_w_px, search_h_px],
-            20.0 * mon.scale_factor,
-            time_sec,
-            0.35 * alpha,
-            [sw * 0.5, search_y_px + search_h_px * 0.5],
-        )];
+        let mut panels = vec![
+            backdrop_glass,
+            make_glass_uniforms_from_theme(
+                tokens,
+                accent,
+                sw,
+                sh,
+                [search_x_px, search_y_px, search_w_px, search_h_px],
+                20.0 * mon.scale_factor,
+                time_sec,
+                0.35 * alpha,
+                cursor_px,
+            ),
+        ];
 
         if !self.results.is_empty() {
             let drop_h_px = ((self.results.len() as f32 * 52.0 + 16.0) * mon.scale_factor).min(sh * 0.55);
@@ -359,7 +397,7 @@ impl LauncherController {
                 20.0 * mon.scale_factor,
                 time_sec,
                 0.2,
-                [sw * 0.5, sh * 0.35],
+                cursor_px,
             ));
         }
 
@@ -373,15 +411,6 @@ impl LauncherController {
         hits.clear();
 
         surf.render_frame(&panels, |ctx, dip_w, dip_h| {
-            // Subtle fullscreen dimming scrim
-            draw_glass_pill(
-                ctx,
-                [0.0, 0.0, dip_w, dip_h],
-                0.0,
-                [0.02, 0.03, 0.06, 0.58 * alpha],
-                [0.0; 4],
-                0.0,
-            );
             hits.push(HitRect {
                 rect: [0.0, 0.0, dip_w, dip_h],
                 action: ClickTarget::BackgroundDismiss,
@@ -428,13 +457,19 @@ impl LauncherController {
                 let mut ry = bar_y + 78.0;
                 for (i, res) in results.iter().enumerate() {
                     let row_r = [bar_x + 10.0, ry, bar_w - 20.0, 46.0];
-                    if i == selected_idx {
+                    let hovered = hover_dip.is_some_and(|[hx, hy]| {
+                        hx >= row_r[0]
+                            && hx <= row_r[0] + row_r[2]
+                            && hy >= row_r[1]
+                            && hy <= row_r[1] + row_r[3]
+                    });
+                    if i == selected_idx || hovered {
                         draw_glass_pill(
                             ctx,
                             row_r,
                             13.0,
-                            [accent[0], accent[1], accent[2], 0.25],
-                            [accent[0], accent[1], accent[2], 0.65],
+                            [accent[0], accent[1], accent[2], if i == selected_idx { 0.25 } else { 0.14 }],
+                            [accent[0], accent[1], accent[2], if i == selected_idx { 0.65 } else { 0.32 }],
                             1.1,
                         );
                     }
@@ -539,8 +574,22 @@ impl LauncherController {
                     let tx = grid_x + col as f32 * (tile_w + gap);
                     let ty = tiles_y + row as f32 * (tile_h + 18.0);
                     let tr = [tx, ty, tile_w, tile_h];
+                    let hovered = hover_dip.is_some_and(|[hx, hy]| {
+                        hx >= tr[0] && hx <= tr[0] + tr[2] && hy >= tr[1] && hy <= tr[1] + tr[3]
+                    });
 
-                    draw_glass_pill(ctx, tr, 20.0, tokens.card_tint, [1.0, 1.0, 1.0, 0.22], 1.1);
+                    draw_glass_pill(
+                        ctx,
+                        tr,
+                        20.0,
+                        if hovered {
+                            [accent[0], accent[1], accent[2], 0.22]
+                        } else {
+                            tokens.card_tint
+                        },
+                        if hovered { accent } else { [1.0, 1.0, 1.0, 0.22] },
+                        if hovered { 1.4 } else { 1.1 },
+                    );
                     let glyph = match tile.tile_kind.as_str() {
                         "widget" => "◈",
                         "command" => "⚙",
@@ -582,6 +631,25 @@ impl LauncherController {
         })?;
 
         Ok(anim)
+    }
+}
+
+fn force_foreground(hwnd: windows::Win32::Foundation::HWND) {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if !fg.0.is_null() && fg != hwnd {
+            let fg_tid = GetWindowThreadProcessId(fg, None);
+            let cur_tid = GetCurrentThreadId();
+            if fg_tid != 0 && fg_tid != cur_tid {
+                let _ = AttachThreadInput(cur_tid, fg_tid, true);
+                let _ = BringWindowToTop(hwnd);
+                let _ = SetForegroundWindow(hwnd);
+                let _ = AttachThreadInput(cur_tid, fg_tid, false);
+                return;
+            }
+        }
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
     }
 }
 

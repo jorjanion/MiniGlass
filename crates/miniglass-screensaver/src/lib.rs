@@ -206,10 +206,9 @@ impl ScreensaverController {
                 }
             }
             ScreensaverState::Active => {
-                // Keep subtle slow orbit ticks active (caller can throttle to low Hz when static!)
-                if cfg.screensaver.oled_pixel_shift {
-                    animating = true;
-                }
+                // Slow anti-burn-in pixel-shift updates cleanly on the 1Hz main-loop tick
+                // without spinning the GPU at 180Hz.
+                animating = false;
             }
             ScreensaverState::Inactive => {}
         }
@@ -242,7 +241,7 @@ impl ScreensaverController {
 
             let mut glass = make_glass_uniforms_from_theme(
                 &oled_tokens,
-                [accent[0] * bright, accent[1] * bright, accent[2] * bright, 0.65 * eased],
+                [accent[0] * bright, accent[1] * bright, accent[2] * bright, 0.55 * eased],
                 sw,
                 sh,
                 [cx_px, cy_px, card_w_px, card_h_px],
@@ -251,19 +250,31 @@ impl ScreensaverController {
                 0.0,
                 [cx_px + card_w_px * 0.5, cy_px + card_h_px * 0.5],
             );
-            glass.tint_color = [0.01, 0.01, 0.015, 0.88 * eased];
+            glass.tint_color = [0.008, 0.008, 0.012, 0.88 * eased];
+
+            // Dissolve smoothly from the blurred live desktop into pure #000000 OLED canvas
+            // behind the floating Liquid Glass OLED clock/media card.
+            let mut bg_dissolve = make_glass_uniforms_from_theme(
+                &oled_tokens,
+                accent,
+                sw,
+                sh,
+                [0.0, 0.0, sw, sh],
+                0.0,
+                time_sec,
+                0.0,
+                [sw * 0.5, sh * 0.5],
+            );
+            bg_dissolve.tint_color = [0.0, 0.0, 0.0, eased];
+            bg_dissolve.specular_color = [0.0; 4];
+            bg_dissolve.refraction_strength = 0.0;
+            bg_dissolve.chromatic_strength = 0.0;
+            bg_dissolve.blur_mix = eased;
+
+            let panels = [bg_dissolve, glass];
 
             let dwrite = ss.surface.device.dwrite_factory.clone();
-            ss.surface.render_frame(&[], |ctx, dip_w, dip_h| {
-                // Fullscreen smooth dissolve into pure #000000 OLED canvas
-                draw_glass_pill(
-                    ctx,
-                    [0.0, 0.0, dip_w, dip_h],
-                    0.0,
-                    [0.0, 0.0, 0.0, eased],
-                    [0.0; 4],
-                    0.0,
-                );
+            ss.surface.render_frame(&panels, |ctx, dip_w, dip_h| {
 
                 let cw = 340.0;
                 let ch = if cfg.screensaver.show_media && media.active {
@@ -274,12 +285,12 @@ impl ScreensaverController {
                 let cx = (dip_w - cw) * 0.5 + orbit[0];
                 let cy = (dip_h - ch) * 0.5 + orbit[1];
 
-                // Subtle low-luminance Liquid Glass OLED pill
+                // Subtle low-luminance hairline accent around Liquid Glass OLED pill
                 draw_glass_pill(
                     ctx,
                     [cx, cy, cw, ch],
                     24.0,
-                    [0.02, 0.02, 0.03, 0.82 * eased],
+                    [0.0; 4],
                     [1.0, 1.0, 1.0, 0.14 * bright * eased],
                     1.0,
                 );

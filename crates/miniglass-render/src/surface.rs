@@ -16,17 +16,19 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGISurface, IDXGISwapChain1, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
     DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
     ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, RegisterClassExW,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, CREATESTRUCTW, GWLP_USERDATA, HWND_BOTTOM,
-    HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
-    SW_HIDE, SW_SHOWNA, WM_NCCREATE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, IsWindowVisible,
+    LoadCursorW, RegisterClassExW, SetWindowLongPtrW, SetWindowPos, ShowWindow, CREATESTRUCTW,
+    GWLP_USERDATA, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNA, WM_NCCREATE, WNDCLASSEXW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 
 use crate::device::RenderDevice;
@@ -70,8 +72,8 @@ pub struct CompositionSurface {
     pub dcomp_target: IDCompositionTarget,
     pub dcomp_visual: IDCompositionVisual,
     pub d2d_ctx: ID2D1DeviceContext,
-    pub rtv: ID3D11RenderTargetView,
-    pub target_bitmap: ID2D1Bitmap1,
+    pub rtv: Option<ID3D11RenderTargetView>,
+    pub target_bitmap: Option<ID2D1Bitmap1>,
     pub width: u32,
     pub height: u32,
     pub dpi: f32,
@@ -97,6 +99,7 @@ impl CompositionSurface {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 lpfnWndProc: Some(surface_wnd_proc),
                 hInstance: hinst.into(),
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
                 lpszClassName: PCWSTR(class_w.as_ptr()),
                 ..Default::default()
             };
@@ -175,8 +178,8 @@ impl CompositionSurface {
                 dcomp_target,
                 dcomp_visual,
                 d2d_ctx,
-                rtv,
-                target_bitmap,
+                rtv: Some(rtv),
+                target_bitmap: Some(target_bitmap),
                 width: w,
                 height: h,
                 dpi,
@@ -225,20 +228,19 @@ impl CompositionSurface {
         unsafe {
             let _guard = self.device.lock.lock();
             self.d2d_ctx.SetTarget(None);
-            drop(self.target_bitmap.clone());
-            // Clear RTV before ResizeBuffers
-            self.rtv = {
-                // Temporarily release by swapping after resize
-                let dummy = self.rtv.clone();
-                drop(dummy);
-                self.swapchain
-                    .ResizeBuffers(2, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, Default::default())?;
-                self.d2d_ctx.SetDpi(dpi, dpi);
-                let (rtv, bmp) =
-                    Self::bind_backbuffer(&self.device, &self.swapchain, &self.d2d_ctx, dpi)?;
-                self.target_bitmap = bmp;
-                rtv
-            };
+            self.device.d3d_context.OMSetRenderTargets(None, None);
+            // Release every outstanding COM reference to backbuffer 0 before ResizeBuffers
+            self.target_bitmap.take();
+            self.rtv.take();
+            self.device.d3d_context.Flush();
+
+            self.swapchain
+                .ResizeBuffers(2, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, Default::default())?;
+            self.d2d_ctx.SetDpi(dpi, dpi);
+            let (rtv, bmp) =
+                Self::bind_backbuffer(&self.device, &self.swapchain, &self.d2d_ctx, dpi)?;
+            self.rtv = Some(rtv);
+            self.target_bitmap = Some(bmp);
             self.width = w;
             self.height = h;
             self.dpi = dpi;
@@ -322,8 +324,20 @@ impl CompositionSurface {
             }
             let w = (rect.right - rect.left).max(16);
             let h = (rect.bottom - rect.top).max(16);
+
+            // If this surface is currently visible, hide briefly for one DWM frame so
+            // BitBlt captures the underlying desktop/windows instead of our own glass.
+            let was_visible = IsWindowVisible(self.hwnd).as_bool();
+            if was_visible {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+                let _ = DwmFlush();
+            }
+
             let screen_dc = GetDC(None);
             if screen_dc.is_invalid() {
+                if was_visible {
+                    let _ = ShowWindow(self.hwnd, SW_SHOWNA);
+                }
                 return;
             }
             let mem_dc = CreateCompatibleDC(screen_dc);
@@ -364,6 +378,10 @@ impl CompositionSurface {
             let _ = DeleteDC(mem_dc);
             let _ = ReleaseDC(None, screen_dc);
 
+            if was_visible {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNA);
+            }
+
             if ok {
                 let _guard = self.device.lock.lock();
                 if let Ok(raw_srv) =
@@ -384,15 +402,18 @@ impl CompositionSurface {
     where
         F: FnOnce(&ID2D1DeviceContext, f32, f32),
     {
+        let (Some(rtv), Some(target_bmp)) = (&self.rtv, &self.target_bitmap) else {
+            return Ok(());
+        };
         let _guard = self.device.lock.lock();
         unsafe {
             self.device
                 .d3d_context
-                .ClearRenderTargetView(&self.rtv, &[0.0, 0.0, 0.0, 0.0]);
+                .ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 0.0]);
 
             for panel in glass_panels {
                 self.device.draw_glass_panel(
-                    &self.rtv,
+                    rtv,
                     self.width,
                     self.height,
                     self.backdrop_srv.as_ref(),
@@ -403,14 +424,16 @@ impl CompositionSurface {
             let dip_w = self.width as f32 * 96.0 / self.dpi;
             let dip_h = self.height as f32 * 96.0 / self.dpi;
 
-            self.d2d_ctx.SetTarget(&self.target_bitmap);
+            self.d2d_ctx.SetTarget(target_bmp);
             self.d2d_ctx.BeginDraw();
             draw_d2d(&self.d2d_ctx, dip_w, dip_h);
             self.d2d_ctx.EndDraw(None, None)?;
 
+            // Present(0, 0): DirectComposition commits synchronize with DWM VSync without
+            // blocking sequentially per swapchain across multi-monitor/multi-widget surfaces.
             let _ = self
                 .swapchain
-                .Present(1, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0));
+                .Present(0, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0));
             let _ = self.device.dcomp_device.Commit();
         }
         Ok(())
@@ -480,5 +503,42 @@ pub fn make_glass_uniforms_from_theme(
         cursor_pos: cursor_px,
         blur_mix: 0.85,
         is_oled_pure: if tokens.oled_pure { 1.0 } else { 0.0 },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn composition_surface_resize_and_render_succeeds() {
+        let dev = RenderDevice::new().expect("render device");
+        let mut surf = CompositionSurface::new(
+            dev,
+            "MiniGlassTestSurface",
+            "Test",
+            WindowPlacement {
+                x: 0,
+                y: 0,
+                width: 240,
+                height: 80,
+                topmost: false,
+                click_through: true,
+                no_activate: true,
+            },
+            1.0,
+            None,
+        )
+        .expect("create surface");
+
+        surf.resize(420, 128, 1.25).expect("resize must release RTV/bitmap cleanly");
+        assert_eq!(surf.width, 420);
+        assert_eq!(surf.height, 128);
+        let uni = GlassUniforms::default();
+        surf.render_frame(&[uni], |_ctx, dip_w, dip_h| {
+            assert!((dip_w - 420.0 / 1.25).abs() < 0.5);
+            assert!((dip_h - 128.0 / 1.25).abs() < 0.5);
+        })
+        .expect("render after resize");
     }
 }

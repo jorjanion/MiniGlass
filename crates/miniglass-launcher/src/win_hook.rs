@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_LWIN, VK_MENU,
-    VK_RWIN, VK_SPACE,
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+    KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_LWIN, VK_MENU, VK_RWIN, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT,
@@ -17,7 +17,7 @@ use miniglass_core::config::LauncherHotkeyMode;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookAction {
     PassThrough,
-    TriggerLauncherAndMaskWinMenu,
+    TriggerLauncherAndMaskWinMenu(u16),
     TriggerLauncherAndEatKey,
 }
 
@@ -71,7 +71,7 @@ impl WinKeyStateMachine {
                 self.win_down = false;
                 self.combo_used = false;
                 if should_trigger {
-                    HookAction::TriggerLauncherAndMaskWinMenu
+                    HookAction::TriggerLauncherAndMaskWinMenu(vk)
                 } else {
                     HookAction::PassThrough
                 }
@@ -153,15 +153,16 @@ unsafe extern "system" fn ll_keyboard_proc(
                 .on_key_event(kb.vkCode as u16, is_down, injected, mode);
 
             match action {
-                HookAction::TriggerLauncherAndMaskWinMenu => {
-                    // Inject an unassigned VK (0xE8) tap so Windows Start Menu treats
-                    // this Win key press as a combo and does not pop open on Win release.
+                HookAction::TriggerLauncherAndMaskWinMenu(vk_win) => {
+                    // Eat physical Win key-up and inject [0xE8 down, 0xE8 up, Win key-up]
+                    // in exact OS input order so Windows sees Win+0xE8 (preventing Start Menu)
+                    // and cleanly releases the Win modifier state.
                     let inputs = [
                         INPUT {
                             r#type: INPUT_KEYBOARD,
                             Anonymous: INPUT_0 {
                                 ki: KEYBDINPUT {
-                                    wVk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(0xE8),
+                                    wVk: VIRTUAL_KEY(0xE8),
                                     ..Default::default()
                                 },
                             },
@@ -170,8 +171,18 @@ unsafe extern "system" fn ll_keyboard_proc(
                             r#type: INPUT_KEYBOARD,
                             Anonymous: INPUT_0 {
                                 ki: KEYBDINPUT {
-                                    wVk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(0xE8),
+                                    wVk: VIRTUAL_KEY(0xE8),
                                     dwFlags: KEYEVENTF_KEYUP,
+                                    ..Default::default()
+                                },
+                            },
+                        },
+                        INPUT {
+                            r#type: INPUT_KEYBOARD,
+                            Anonymous: INPUT_0 {
+                                ki: KEYBDINPUT {
+                                    wVk: VIRTUAL_KEY(vk_win),
+                                    dwFlags: KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY,
                                     ..Default::default()
                                 },
                             },
@@ -182,6 +193,7 @@ unsafe extern "system" fn ll_keyboard_proc(
                     if let Some(tx) = &*TRIGGER_TX.lock() {
                         let _ = tx.send(());
                     }
+                    return LRESULT(1);
                 }
                 HookAction::TriggerLauncherAndEatKey => {
                     if let Some(tx) = &*TRIGGER_TX.lock() {
@@ -212,7 +224,7 @@ mod tests {
         );
         assert_eq!(
             sm.on_key_event(VK_LWIN.0, false, false, mode),
-            HookAction::TriggerLauncherAndMaskWinMenu
+            HookAction::TriggerLauncherAndMaskWinMenu(VK_LWIN.0)
         );
 
         // 2. Win + E combo must NOT trigger launcher

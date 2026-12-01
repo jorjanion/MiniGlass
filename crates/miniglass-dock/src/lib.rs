@@ -10,9 +10,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use miniglass_core::{
-    adjust_master_volume, get_master_volume, send_media_action, set_monitor_work_area,
-    toggle_master_mute, AudioStatus, DockPosition, DockVisibilityMode, HardwareSnapshot,
-    MediaAction, MediaSnapshot, MiniGlassConfig, MonitorInfo, ThemeTokens,
+    adjust_master_volume, get_master_volume, restore_all_work_areas, send_media_action,
+    set_monitor_work_area, toggle_master_mute, AudioStatus, DockPosition, DockVisibilityMode,
+    HardwareSnapshot, MediaAction, MediaSnapshot, MiniGlassConfig, MonitorInfo, ThemeTokens,
 };
 use miniglass_render::surface::make_glass_uniforms_from_theme;
 use miniglass_render::{
@@ -20,10 +20,12 @@ use miniglass_render::{
     RenderDevice, SpringValue, WindowPlacement,
 };
 
-use crate::layout::{compute_dock_rect, compute_reserved_work_area, hover_magnification_factor};
+use crate::layout::{
+    compute_dock_rect, compute_reserved_work_area, hover_magnification_factor, DockRect,
+};
 use crate::windows_enum::{
-    activate_or_toggle_window, enumerate_running_windows, extract_window_hicon, launch_app,
-    RunningWindow,
+    app_matches_window, activate_or_toggle_window, enumerate_running_windows, extract_window_hicon,
+    launch_app, RunningWindow,
 };
 
 #[derive(Debug, Clone)]
@@ -63,6 +65,8 @@ struct DockMonitorInstance {
     hits: Vec<DockHitZone>,
     icon_cache: HashMap<String, ID2D1Bitmap1>,
     last_work_reserved: bool,
+    last_length_dip: f32,
+    last_rect: Option<DockRect>,
 }
 
 pub struct DockController {
@@ -70,6 +74,14 @@ pub struct DockController {
     instances: Vec<DockMonitorInstance>,
     running_windows: Vec<RunningWindow>,
     pub active_alarm_label: Option<String>,
+}
+
+impl Drop for DockController {
+    fn drop(&mut self) {
+        if self.instances.iter().any(|i| i.last_work_reserved) {
+            restore_all_work_areas();
+        }
+    }
 }
 
 impl DockController {
@@ -84,15 +96,22 @@ impl DockController {
 
     pub fn sync_monitors(&mut self, cfg: &MiniGlassConfig, monitors: &[MonitorInfo]) -> Result<()> {
         if !cfg.dock.enabled {
+            if self.instances.iter().any(|i| i.last_work_reserved) {
+                restore_all_work_areas();
+            }
             self.instances.clear();
             return Ok(());
         }
 
-        // Remove docks for disconnected/disabled monitors
+        let mut need_work_area_restore = false;
         self.instances.retain(|inst| {
-            monitors
+            let keep = monitors
                 .iter()
-                .any(|m| m.id == inst.monitor.id && cfg.dock.config_for_monitor(&m.id).enabled)
+                .any(|m| m.id == inst.monitor.id && cfg.dock.config_for_monitor(&m.id).enabled);
+            if !keep && inst.last_work_reserved {
+                need_work_area_restore = true;
+            }
+            keep
         });
 
         for m in monitors {
@@ -100,12 +119,19 @@ impl DockController {
             if !mcfg.enabled {
                 continue;
             }
+            let wants_reserve = matches!(mcfg.visibility, DockVisibilityMode::ReserveWorkArea);
             if let Some(existing) = self.instances.iter_mut().find(|i| i.monitor.id == m.id) {
                 existing.monitor = m.clone();
+                existing.surface.set_topmost(!wants_reserve);
+                if existing.last_work_reserved && !wants_reserve {
+                    need_work_area_restore = true;
+                    existing.last_work_reserved = false;
+                }
                 continue;
             }
 
-            let rect = compute_dock_rect(m, &mcfg, 760.0, 68.0, 0.0);
+            let init_len = 760.0;
+            let rect = compute_dock_rect(m, &mcfg, init_len, 66.0, 0.0);
             let mut surface = CompositionSurface::new(
                 self.device.clone(),
                 "MiniGlassDockWindow",
@@ -115,7 +141,7 @@ impl DockController {
                     y: rect.y,
                     width: rect.width,
                     height: rect.height,
-                    topmost: !matches!(mcfg.visibility, DockVisibilityMode::ReserveWorkArea),
+                    topmost: !wants_reserve,
                     click_through: false,
                     no_activate: true,
                 },
@@ -125,8 +151,8 @@ impl DockController {
             surface.refresh_backdrop_blur(2);
             surface.show();
 
-            if matches!(mcfg.visibility, DockVisibilityMode::ReserveWorkArea) {
-                set_monitor_work_area(compute_reserved_work_area(m, &mcfg, 68.0));
+            if wants_reserve {
+                set_monitor_work_area(compute_reserved_work_area(m, &mcfg, 66.0));
             }
 
             self.instances.push(DockMonitorInstance {
@@ -137,8 +163,21 @@ impl DockController {
                 cursor_local: None,
                 hits: Vec::new(),
                 icon_cache: HashMap::new(),
-                last_work_reserved: matches!(mcfg.visibility, DockVisibilityMode::ReserveWorkArea),
+                last_work_reserved: wants_reserve,
+                last_length_dip: init_len,
+                last_rect: Some(rect),
             });
+        }
+
+        if need_work_area_restore {
+            restore_all_work_areas();
+            for inst in &mut self.instances {
+                let mcfg = cfg.dock.config_for_monitor(&inst.monitor.id);
+                if matches!(mcfg.visibility, DockVisibilityMode::ReserveWorkArea) {
+                    set_monitor_work_area(compute_reserved_work_area(&inst.monitor, &mcfg, 66.0));
+                    inst.last_work_reserved = true;
+                }
+            }
         }
 
         Ok(())
@@ -249,6 +288,8 @@ impl DockController {
             let is_vertical = matches!(mcfg.position, DockPosition::Left | DockPosition::Right);
 
             // Auto-hide cursor edge logic
+            let dock_thick_dip = 66.0;
+            let base_rect = compute_dock_rect(&inst.monitor, &mcfg, inst.last_length_dip, dock_thick_dip, 0.0);
             if matches!(mcfg.visibility, DockVisibilityMode::AutoHide) || fullscreen_active {
                 let near_edge = cursor_screen.is_some_and(|[cx, cy]| {
                     if !inst.monitor.contains_point(cx, cy) {
@@ -263,8 +304,10 @@ impl DockController {
                     }
                 });
                 let inside_dock = cursor_screen.is_some_and(|[cx, cy]| {
-                    let r = compute_dock_rect(&inst.monitor, &mcfg, 760.0, 68.0, 0.0);
-                    cx >= r.x && cx <= r.x + r.width && cy >= r.y && cy <= r.y + r.height
+                    cx >= base_rect.x
+                        && cx <= base_rect.x + base_rect.width
+                        && cy >= base_rect.y
+                        && cy <= base_rect.y + base_rect.height
                 });
 
                 if fullscreen_active || (!near_edge && !inside_dock) {
@@ -277,11 +320,14 @@ impl DockController {
             } else {
                 inst.hide_spring.set_target(0.0);
                 if let Some([cx, cy]) = cursor_screen {
-                    let r = compute_dock_rect(&inst.monitor, &mcfg, 760.0, 68.0, 0.0);
-                    if cx >= r.x && cx <= r.x + r.width && cy >= r.y && cy <= r.y + r.height {
+                    if cx >= base_rect.x
+                        && cx <= base_rect.x + base_rect.width
+                        && cy >= base_rect.y
+                        && cy <= base_rect.y + base_rect.height
+                    {
                         inst.cursor_local = Some([
-                            (cx - r.x) as f32 / inst.monitor.scale_factor,
-                            (cy - r.y) as f32 / inst.monitor.scale_factor,
+                            (cx - base_rect.x) as f32 / inst.monitor.scale_factor,
+                            (cy - base_rect.y) as f32 / inst.monitor.scale_factor,
                         ]);
                         inst.hover_spring.set_target(1.0);
                     } else {
@@ -299,34 +345,54 @@ impl DockController {
             }
 
             // Compute dynamic dock length in DIP
-            let app_count = cfg.dock.pinned_apps.len()
-                + if mcfg.show_running_apps {
-                    self.running_windows.len().min(8)
-                } else {
-                    0
-                };
-            let mut len_dip = 62.0 + app_count as f32 * 52.0;
-            if mcfg.show_media_controls && !is_vertical {
-                len_dip += 170.0;
+            let unpinned_running: Vec<&RunningWindow> = if mcfg.show_running_apps {
+                self.running_windows
+                    .iter()
+                    .filter(|w| !cfg.dock.pinned_apps.iter().any(|p| app_matches_window(&p.exec_path, &w.exe_path)))
+                    .take(8)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let app_count = cfg.dock.pinned_apps.len() + unpinned_running.len();
+            let mut len_dip = 74.0 + app_count as f32 * 48.0;
+            if is_vertical {
+                if mcfg.show_quick_controls {
+                    len_dip += 48.0;
+                }
+                if mcfg.show_alarms_badge && self.active_alarm_label.is_some() {
+                    len_dip += 38.0;
+                }
+                if mcfg.show_clock {
+                    len_dip += 48.0;
+                }
+                if mcfg.show_tray_button {
+                    len_dip += 46.0;
+                }
+                len_dip = len_dip.max(220.0);
+            } else {
+                if mcfg.show_media_controls {
+                    len_dip += 172.0;
+                }
+                if mcfg.show_hardware_stats {
+                    len_dip += 146.0;
+                }
+                if mcfg.show_quick_controls {
+                    len_dip += 74.0;
+                }
+                if mcfg.show_alarms_badge && self.active_alarm_label.is_some() {
+                    len_dip += 66.0;
+                }
+                if mcfg.show_clock {
+                    len_dip += 88.0;
+                }
+                if mcfg.show_tray_button {
+                    len_dip += 46.0;
+                }
+                len_dip = len_dip.max(260.0);
             }
-            if mcfg.show_hardware_stats && !is_vertical {
-                len_dip += 146.0;
-            }
-            if mcfg.show_quick_controls {
-                len_dip += if is_vertical { 48.0 } else { 72.0 };
-            }
-            if mcfg.show_alarms_badge && self.active_alarm_label.is_some() {
-                len_dip += 64.0;
-            }
-            if mcfg.show_clock {
-                len_dip += if is_vertical { 54.0 } else { 88.0 };
-            }
-            if mcfg.show_tray_button {
-                len_dip += 44.0;
-            }
-            len_dip = len_dip.max(240.0);
+            inst.last_length_dip = len_dip;
 
-            let dock_thick_dip = 66.0;
             let rect = compute_dock_rect(
                 &inst.monitor,
                 &mcfg,
@@ -334,13 +400,22 @@ impl DockController {
                 dock_thick_dip,
                 inst.hide_spring.value,
             );
-            inst.surface.set_bounds(
-                rect.x,
-                rect.y,
-                rect.width,
-                rect.height,
-                inst.monitor.scale_factor,
-            )?;
+            if inst.last_rect != Some(rect) {
+                let size_changed = inst
+                    .last_rect
+                    .is_some_and(|prev| prev.width != rect.width || prev.height != rect.height);
+                inst.surface.set_bounds(
+                    rect.x,
+                    rect.y,
+                    rect.width,
+                    rect.height,
+                    inst.monitor.scale_factor,
+                )?;
+                if size_changed {
+                    inst.surface.refresh_backdrop_blur(2);
+                }
+                inst.last_rect = Some(rect);
+            }
 
             if matches!(mcfg.visibility, DockVisibilityMode::ReserveWorkArea)
                 && !inst.last_work_reserved
@@ -366,7 +441,7 @@ impl DockController {
                 sw,
                 sh,
                 [4.0, 4.0, (sw - 8.0).max(16.0), (sh - 8.0).max(16.0)],
-                (tokens.corner_radius * inst.monitor.scale_factor).min(sh * 0.46),
+                (tokens.corner_radius * inst.monitor.scale_factor).min(sw.min(sh) * 0.46),
                 time_sec,
                 inst.hover_spring.value,
                 cursor_px,
@@ -385,6 +460,219 @@ impl DockController {
             inst.surface.render_frame(&[glass], |ctx, dip_w, dip_h| {
                 let text_pri = tokens.text_primary;
                 let text_sec = tokens.text_secondary;
+
+                if is_vertical {
+                    let center_x = dip_w * 0.5;
+                    let mut cur = 14.0f32;
+
+                    // 1. Launcher Orb
+                    let orb_rect = [center_x - 20.0, cur, 40.0, 40.0];
+                    draw_glass_pill(
+                        ctx,
+                        orb_rect,
+                        13.0,
+                        [accent[0], accent[1], accent[2], 0.28],
+                        [accent[0], accent[1], accent[2], 0.72],
+                        1.2,
+                    );
+                    draw_text_centered(ctx, &dwrite, "✦", orb_rect, 17.0, 600, text_pri);
+                    hits.push(DockHitZone {
+                        rect: orb_rect,
+                        kind: HitAction::Launcher,
+                    });
+                    cur += 48.0;
+
+                    // Horizontal Divider
+                    draw_glass_pill(
+                        ctx,
+                        [15.0, cur, dip_w - 30.0, 1.2],
+                        0.5,
+                        [text_sec[0], text_sec[1], text_sec[2], 0.25],
+                        [0.0; 4],
+                        0.0,
+                    );
+                    cur += 10.0;
+
+                    let mut bottom = dip_h - 14.0;
+                    if mcfg.show_tray_button {
+                        bottom -= 36.0;
+                        let r = [center_x - 18.0, bottom, 36.0, 36.0];
+                        draw_glass_pill(ctx, r, 10.0, [1.0, 1.0, 1.0, 0.08], [1.0, 1.0, 1.0, 0.16], 1.0);
+                        draw_text_centered(ctx, &dwrite, "⚙", r, 15.0, 500, text_pri);
+                        hits.push(DockHitZone {
+                            rect: r,
+                            kind: HitAction::Settings,
+                        });
+                        bottom -= 8.0;
+                    }
+                    if mcfg.show_clock {
+                        bottom -= 38.0;
+                        let r = [8.0, bottom, dip_w - 16.0, 38.0];
+                        draw_text_centered(ctx, &dwrite, &now_str.0, [r[0], r[1], r[2], 20.0], 12.5, 600, text_pri);
+                        draw_text_centered(ctx, &dwrite, &now_str.1, [r[0], r[1] + 18.0, r[2], 16.0], 9.5, 400, text_sec);
+                        bottom -= 8.0;
+                    }
+                    if mcfg.show_alarms_badge {
+                        if let Some(lbl) = alarm_lbl {
+                            bottom -= 28.0;
+                            let r = [8.0, bottom, dip_w - 16.0, 28.0];
+                            draw_glass_pill(ctx, r, 9.0, [accent[0], accent[1], accent[2], 0.20], accent, 1.0);
+                            draw_text_centered(ctx, &dwrite, lbl, r, 10.0, 600, text_pri);
+                            bottom -= 8.0;
+                        }
+                    }
+                    if mcfg.show_quick_controls {
+                        bottom -= 36.0;
+                        let r = [center_x - 22.0, bottom, 44.0, 36.0];
+                        draw_glass_pill(ctx, r, 10.0, [1.0, 1.0, 1.0, 0.08], [1.0, 1.0, 1.0, 0.15], 1.0);
+                        let lbl = if audio.muted {
+                            "🔇".to_string()
+                        } else {
+                            format!("{}%", audio.volume_percent.round() as i32)
+                        };
+                        draw_text_centered(ctx, &dwrite, &lbl, r, 11.0, 500, text_pri);
+                        hits.push(DockHitZone {
+                            rect: r,
+                            kind: HitAction::VolumeMute,
+                        });
+                        bottom -= 8.0;
+                    }
+
+                    // Pinned Apps vertically
+                    for app in pinned {
+                        if cur + 48.0 > bottom {
+                            break;
+                        }
+                        let mag = cursor_dip
+                            .map(|[_, my]| hover_magnification_factor(my - (cur + 21.0), 75.0, max_mag))
+                            .unwrap_or(1.0);
+                        let sz = 40.0 * mag;
+                        let r = [center_x - sz * 0.5, cur + (42.0 - sz) * 0.5, sz, sz];
+                        let is_open = running
+                            .iter()
+                            .any(|w| app_matches_window(&app.exec_path, &w.exe_path));
+                        draw_glass_pill(
+                            ctx,
+                            r,
+                            12.0,
+                            [1.0, 1.0, 1.0, if mag > 1.05 { 0.16 } else { 0.08 }],
+                            [1.0, 1.0, 1.0, 0.18],
+                            1.0,
+                        );
+                        if !icon_cache.contains_key(&app.exec_path) {
+                            if let Some(ext) = extract_window_hicon(0, &app.exec_path) {
+                                if let Some(bmp) = create_bitmap_from_hicon(ctx, ext.hicon) {
+                                    icon_cache.insert(app.exec_path.clone(), bmp);
+                                }
+                            }
+                        }
+                        if let Some(bmp) = icon_cache.get(&app.exec_path) {
+                            unsafe {
+                                let pad = sz * 0.18;
+                                ctx.DrawBitmap(
+                                    bmp,
+                                    Some(&windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                                        left: r[0] + pad,
+                                        top: r[1] + pad,
+                                        right: r[0] + sz - pad,
+                                        bottom: r[1] + sz - pad,
+                                    }),
+                                    1.0,
+                                    windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_LINEAR,
+                                    None,
+                                    None,
+                                );
+                            }
+                        } else {
+                            let initial = app.name.chars().next().unwrap_or('A').to_string();
+                            draw_text_centered(ctx, &dwrite, &initial, r, 15.0, 600, text_pri);
+                        }
+                        if is_open {
+                            draw_glass_pill(
+                                ctx,
+                                [dip_w - 9.0, cur + 17.0, 3.0, 8.0],
+                                1.5,
+                                accent,
+                                [0.0; 4],
+                                0.0,
+                            );
+                        }
+                        hits.push(DockHitZone {
+                            rect: [8.0, cur, dip_w - 16.0, 44.0],
+                            kind: HitAction::PinnedApp {
+                                exec: app.exec_path.clone(),
+                                args: app.args.clone(),
+                            },
+                        });
+                        cur += 48.0;
+                    }
+
+                    // Running Apps vertically
+                    if mcfg.show_running_apps {
+                        for w in &unpinned_running {
+                            if cur + 46.0 > bottom {
+                                break;
+                            }
+                            let mag = cursor_dip
+                                .map(|[_, my]| hover_magnification_factor(my - (cur + 21.0), 75.0, max_mag))
+                                .unwrap_or(1.0);
+                            let sz = 38.0 * mag;
+                            let r = [center_x - sz * 0.5, cur + (42.0 - sz) * 0.5, sz, sz];
+                            draw_glass_pill(
+                                ctx,
+                                r,
+                                11.0,
+                                [1.0, 1.0, 1.0, if w.is_foreground { 0.19 } else { 0.08 }],
+                                [1.0, 1.0, 1.0, if w.is_foreground { 0.34 } else { 0.14 }],
+                                1.0,
+                            );
+                            let cache_key = format!("hwnd:{}", w.hwnd_raw);
+                            if !icon_cache.contains_key(&cache_key) {
+                                if let Some(ext) = extract_window_hicon(w.hwnd_raw, &w.exe_path) {
+                                    if let Some(bmp) = create_bitmap_from_hicon(ctx, ext.hicon) {
+                                        icon_cache.insert(cache_key.clone(), bmp);
+                                    }
+                                }
+                            }
+                            if let Some(bmp) = icon_cache.get(&cache_key) {
+                                unsafe {
+                                    let pad = sz * 0.18;
+                                    ctx.DrawBitmap(
+                                        bmp,
+                                        Some(&windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                                            left: r[0] + pad,
+                                            top: r[1] + pad,
+                                            right: r[0] + sz - pad,
+                                            bottom: r[1] + sz - pad,
+                                        }),
+                                        1.0,
+                                        windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_LINEAR,
+                                        None,
+                                        None,
+                                    );
+                                }
+                            } else {
+                                let initial = w.title.chars().next().unwrap_or('W').to_string();
+                                draw_text_centered(ctx, &dwrite, &initial, r, 14.0, 600, text_pri);
+                            }
+                            draw_glass_pill(
+                                ctx,
+                                [dip_w - 9.0, cur + 17.0, 3.0, 8.0],
+                                1.5,
+                                if w.is_foreground { accent } else { text_sec },
+                                [0.0; 4],
+                                0.0,
+                            );
+                            hits.push(DockHitZone {
+                                rect: [8.0, cur, dip_w - 16.0, 44.0],
+                                kind: HitAction::RunningWin { hwnd: w.hwnd_raw },
+                            });
+                            cur += 46.0;
+                        }
+                    }
+                    return;
+                }
+
                 let mut cur = 14.0f32;
                 let center_y = dip_h * 0.5;
 
@@ -423,11 +711,9 @@ impl DockController {
                         .unwrap_or(1.0);
                     let sz = 40.0 * mag;
                     let r = [cur + (42.0 - sz) * 0.5, center_y - sz * 0.5, sz, sz];
-                    let is_open = running.iter().any(|w| {
-                        w.exe_path
-                            .to_ascii_lowercase()
-                            .contains(&app.exec_path.to_ascii_lowercase())
-                    });
+                    let is_open = running
+                        .iter()
+                        .any(|w| app_matches_window(&app.exec_path, &w.exe_path));
                     draw_glass_pill(
                         ctx,
                         r,
@@ -437,8 +723,8 @@ impl DockController {
                         1.0,
                     );
                     if !icon_cache.contains_key(&app.exec_path) {
-                        if let Some(hicon) = extract_window_hicon(0, &app.exec_path) {
-                            if let Some(bmp) = create_bitmap_from_hicon(ctx, hicon) {
+                        if let Some(ext) = extract_window_hicon(0, &app.exec_path) {
+                            if let Some(bmp) = create_bitmap_from_hicon(ctx, ext.hicon) {
                                 icon_cache.insert(app.exec_path.clone(), bmp);
                             }
                         }
@@ -485,17 +771,8 @@ impl DockController {
                 }
 
                 // 3. Running non-pinned windows
-                if mcfg.show_running_apps && !is_vertical {
-                    for w in running.iter().take(8) {
-                        let already_pinned = pinned.iter().any(|p| {
-                            !p.exec_path.is_empty()
-                                && w.exe_path
-                                    .to_ascii_lowercase()
-                                    .contains(&p.exec_path.to_ascii_lowercase())
-                        });
-                        if already_pinned {
-                            continue;
-                        }
+                if mcfg.show_running_apps {
+                    for w in &unpinned_running {
                         if cur + 52.0 > dip_w - 380.0 {
                             break;
                         }
@@ -515,8 +792,8 @@ impl DockController {
 
                         let cache_key = format!("hwnd:{}", w.hwnd_raw);
                         if !icon_cache.contains_key(&cache_key) {
-                            if let Some(hicon) = extract_window_hicon(w.hwnd_raw, &w.exe_path) {
-                                if let Some(bmp) = create_bitmap_from_hicon(ctx, hicon) {
+                            if let Some(ext) = extract_window_hicon(w.hwnd_raw, &w.exe_path) {
+                                if let Some(bmp) = create_bitmap_from_hicon(ctx, ext.hicon) {
                                     icon_cache.insert(cache_key.clone(), bmp);
                                 }
                             }

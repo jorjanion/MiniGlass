@@ -13,8 +13,9 @@ use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, MsgWaitForMultipleObjects,
     PeekMessageW, PostQuitMessage, RegisterClassExW, TranslateMessage, MSG, PM_REMOVE,
-    QS_ALLINPUT, WM_CHAR, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WNDCLASSEXW,
+    QS_ALLINPUT, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_RBUTTONUP, WNDCLASSEXW,
 };
 
 use miniglass_core::{
@@ -204,12 +205,27 @@ fn main() -> Result<()> {
                     monitors = enumerate_monitors();
                     let _ = dock.sync_monitors(&cfg, &monitors);
                     let _ = widgets.sync_widgets(&cfg, &monitors);
+                    let _ = wallpaper.sync_monitors(&cfg, &monitors);
                     needs_redraw = true;
                 } else if screensaver.owns_hwnd(hwnd_raw) {
+                    if msg.message == WM_CLOSE {
+                        screensaver.wake_up();
+                        needs_redraw = true;
+                        continue;
+                    }
                     screensaver.handle_input(msg.message, lx, ly);
                     needs_redraw = true;
                 } else if settings.owns_hwnd(hwnd_raw)
-                    && matches!(msg.message, WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE)
+                    && msg.message == WM_CLOSE
+                {
+                    settings.close();
+                    needs_redraw = true;
+                    continue;
+                } else if settings.owns_hwnd(hwnd_raw)
+                    && matches!(
+                        msg.message,
+                        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE | WM_CAPTURECHANGED
+                    )
                 {
                     match settings.handle_mouse(msg.message, lx, ly, &mut cfg, &monitors) {
                         SettingsEvent::ConfigChanged => {
@@ -252,6 +268,11 @@ fn main() -> Result<()> {
                     }
                     needs_redraw = true;
                 } else if launcher.hwnd_raw() == Some(hwnd_raw) {
+                    if msg.message == WM_CLOSE {
+                        launcher.close();
+                        needs_redraw = true;
+                        continue;
+                    }
                     match msg.message {
                         WM_CHAR => {
                             if let Some(ch) = char::from_u32(msg.wParam.0 as u32) {
@@ -273,6 +294,10 @@ fn main() -> Result<()> {
                             );
                             needs_redraw = true;
                         }
+                        WM_MOUSEMOVE => {
+                            let _ = launcher.handle_mouse(msg.message, lx, ly, &cfg);
+                            needs_redraw = true;
+                        }
                         WM_LBUTTONUP => {
                             let act = launcher.handle_mouse(msg.message, lx, ly, &cfg);
                             handle_launcher_action(
@@ -289,10 +314,32 @@ fn main() -> Result<()> {
                         }
                         _ => {}
                     }
+                } else if widgets.owns_hwnd(hwnd_raw) && msg.message == WM_CLOSE {
+                    continue;
                 } else if widgets.owns_hwnd(hwnd_raw)
-                    && matches!(msg.message, WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE)
+                    && matches!(
+                        msg.message,
+                        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE | WM_CAPTURECHANGED
+                    )
                 {
-                    widgets.handle_mouse(hwnd_raw, msg.message, lx, ly, &mut cfg);
+                    widgets.handle_mouse(hwnd_raw, msg.message, lx, ly, &mut cfg, &monitors);
+                    if widgets.config_dirty {
+                        widgets.config_dirty = false;
+                        let _ = cfg.save(&cfg_path);
+                    }
+                    needs_redraw = true;
+                } else if widgets.owns_hwnd(hwnd_raw) && matches!(msg.message, WM_CHAR | WM_KEYDOWN) {
+                    match msg.message {
+                        WM_CHAR => {
+                            if let Some(ch) = char::from_u32(msg.wParam.0 as u32) {
+                                widgets.handle_char(ch, &mut cfg);
+                            }
+                        }
+                        WM_KEYDOWN => {
+                            widgets.handle_key(msg.wParam.0 as u16, &mut cfg);
+                        }
+                        _ => {}
+                    }
                     if widgets.config_dirty {
                         widgets.config_dirty = false;
                         let _ = cfg.save(&cfg_path);

@@ -3,9 +3,12 @@ pub mod snap;
 use anyhow::Result;
 use std::collections::HashMap;
 use std::sync::Arc;
+use windows::Win32::Foundation::POINT;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VK_BACK, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    GetCursorPos, SetForegroundWindow, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE,
 };
 
 use miniglass_core::{
@@ -26,6 +29,8 @@ enum WidgetHitAction {
     MediaPlayPause,
     MediaNext,
     TodoToggle(usize),
+    TodoAdd,
+    NoteFocus,
     CalcButton(String),
     TimerStartPause,
     TimerReset,
@@ -148,7 +153,8 @@ struct WidgetWindow {
     hits: Vec<WidgetHit>,
     dragging: bool,
     resizing: bool,
-    drag_offset: [i32; 2],
+    drag_start_screen: [i32; 2],
+    drag_start_rect: [i32; 4],
     album_art_bmp: Option<ID2D1Bitmap1>,
     last_album_sig: String,
     calc: CalcState,
@@ -158,6 +164,7 @@ struct WidgetWindow {
 pub struct WidgetsController {
     device: Arc<RenderDevice>,
     windows: HashMap<String, WidgetWindow>,
+    pub focused_note_widget: Option<String>,
     pub config_dirty: bool,
 }
 
@@ -166,6 +173,7 @@ impl WidgetsController {
         Self {
             device,
             windows: HashMap::new(),
+            focused_note_widget: None,
             config_dirty: false,
         }
     }
@@ -254,7 +262,8 @@ impl WidgetsController {
                     hits: Vec::new(),
                     dragging: false,
                     resizing: false,
-                    drag_offset: [0, 0],
+                    drag_start_screen: [0, 0],
+                    drag_start_rect: [inst.x, inst.y, inst.width, inst.height],
                     album_art_bmp: None,
                     last_album_sig: String::new(),
                     calc: CalcState::default(),
@@ -271,6 +280,32 @@ impl WidgetsController {
             .any(|w| w.surface.hwnd.0 as isize == hwnd_raw)
     }
 
+    pub fn handle_char(&mut self, ch: char, cfg: &mut MiniGlassConfig) {
+        if self.focused_note_widget.is_none() {
+            return;
+        }
+        if !ch.is_control() || ch == '\r' || ch == '\n' {
+            if ch == '\r' {
+                cfg.widgets.quick_note.push('\n');
+            } else {
+                cfg.widgets.quick_note.push(ch);
+            }
+            self.config_dirty = true;
+        }
+    }
+
+    pub fn handle_key(&mut self, vk: u16, cfg: &mut MiniGlassConfig) {
+        if self.focused_note_widget.is_none() {
+            return;
+        }
+        if vk == VK_BACK.0 {
+            cfg.widgets.quick_note.pop();
+            self.config_dirty = true;
+        } else if vk == VK_ESCAPE.0 {
+            self.focused_note_widget = None;
+        }
+    }
+
     pub fn handle_mouse(
         &mut self,
         hwnd_raw: isize,
@@ -278,6 +313,7 @@ impl WidgetsController {
         x_px: i32,
         y_px: i32,
         cfg: &mut MiniGlassConfig,
+        monitors: &[MonitorInfo],
     ) {
         let Some((id, scale)) = self
             .windows
@@ -293,6 +329,7 @@ impl WidgetsController {
 
         if msg == WM_LBUTTONDOWN {
             let mut action_hit = None;
+            let mut start_drag_or_resize = false;
             if let Some(win) = self.windows.get_mut(&id) {
                 for h in win.hits.iter().rev() {
                     if dip_x >= h.rect[0]
@@ -307,15 +344,27 @@ impl WidgetsController {
                 if cfg.widgets.edit_mode {
                     if matches!(action_hit, Some(WidgetHitAction::ResizeCorner)) {
                         win.resizing = true;
-                        win.drag_offset = [x_px, y_px];
-                        return;
-                    }
-                    if action_hit.is_none() {
+                        start_drag_or_resize = true;
+                    } else if action_hit.is_none() {
                         win.dragging = true;
-                        win.drag_offset = [x_px, y_px];
+                        start_drag_or_resize = true;
+                    }
+                    if start_drag_or_resize {
+                        let mut pt = POINT::default();
+                        unsafe {
+                            let _ = GetCursorPos(&mut pt);
+                            SetCapture(win.surface.hwnd);
+                        }
+                        win.drag_start_screen = [pt.x, pt.y];
+                        if let Some(inst) = cfg.widgets.instances.iter().find(|i| i.id == id) {
+                            win.drag_start_rect = [inst.x, inst.y, inst.width, inst.height];
+                        }
                         return;
                     }
                 }
+            }
+            if !matches!(action_hit, Some(WidgetHitAction::NoteFocus)) {
+                self.focused_note_widget = None;
             }
             if let Some(act) = action_hit {
                 self.apply_hit_action(&id, act, cfg);
@@ -323,22 +372,31 @@ impl WidgetsController {
         } else if msg == WM_MOUSEMOVE {
             if let Some(win) = self.windows.get_mut(&id) {
                 if win.dragging || win.resizing {
+                    let mut pt = POINT::default();
+                    unsafe {
+                        let _ = GetCursorPos(&mut pt);
+                    }
+                    let dx_dip = ((pt.x - win.drag_start_screen[0]) as f32 / scale).round() as i32;
+                    let dy_dip = ((pt.y - win.drag_start_screen[1]) as f32 / scale).round() as i32;
+
                     if let Some(inst) = cfg.widgets.instances.iter_mut().find(|i| i.id == id) {
-                        let dx_dip = ((x_px - win.drag_offset[0]) as f32 / scale).round() as i32;
-                        let dy_dip = ((y_px - win.drag_offset[1]) as f32 / scale).round() as i32;
                         if win.dragging {
-                            inst.x += dx_dip;
-                            inst.y += dy_dip;
+                            inst.x = win.drag_start_rect[0] + dx_dip;
+                            inst.y = win.drag_start_rect[1] + dy_dip;
                         } else if win.resizing {
-                            inst.width = (inst.width + dx_dip).max(180);
-                            inst.height = (inst.height + dy_dip).max(120);
-                            win.drag_offset = [x_px, y_px];
+                            inst.width = (win.drag_start_rect[2] + dx_dip).max(180);
+                            inst.height = (win.drag_start_rect[3] + dy_dip).max(120);
                         }
+                        let gx = win.monitor.x + (inst.x as f32 * scale).round() as i32;
+                        let gy = win.monitor.y + (inst.y as f32 * scale).round() as i32;
+                        let gw = (inst.width as f32 * scale).round() as i32;
+                        let gh = (inst.height as f32 * scale).round() as i32;
+                        let _ = win.surface.set_bounds(gx, gy, gw, gh, scale);
                         self.config_dirty = true;
                     }
                 }
             }
-        } else if msg == WM_LBUTTONUP {
+        } else if msg == WM_LBUTTONUP || msg == WM_CAPTURECHANGED {
             let siblings: Vec<(i32, i32, i32, i32)> = cfg
                 .widgets
                 .instances
@@ -349,7 +407,28 @@ impl WidgetsController {
 
             if let Some(win) = self.windows.get_mut(&id) {
                 if win.dragging || win.resizing {
+                    if msg == WM_LBUTTONUP {
+                        unsafe {
+                            let _ = ReleaseCapture();
+                        }
+                    }
                     if let Some(inst) = cfg.widgets.instances.iter_mut().find(|i| i.id == id) {
+                        // Detect if dragged onto another monitor
+                        let center_gx = win.monitor.x
+                            + ((inst.x + inst.width / 2) as f32 * scale).round() as i32;
+                        let center_gy = win.monitor.y
+                            + ((inst.y + inst.height / 2) as f32 * scale).round() as i32;
+                        if let Some(target_mon) = monitors.iter().find(|m| m.contains_point(center_gx, center_gy)) {
+                            if target_mon.id != win.monitor.id {
+                                let abs_x = win.monitor.x + (inst.x as f32 * scale).round() as i32;
+                                let abs_y = win.monitor.y + (inst.y as f32 * scale).round() as i32;
+                                inst.monitor_id = target_mon.id.clone();
+                                inst.x = ((abs_x - target_mon.x) as f32 / target_mon.scale_factor).round() as i32;
+                                inst.y = ((abs_y - target_mon.y) as f32 / target_mon.scale_factor).round() as i32;
+                                win.monitor = target_mon.clone();
+                            }
+                        }
+
                         let (sx, sy, sw, sh) = snap_rect(
                             inst.x,
                             inst.y,
@@ -363,11 +442,12 @@ impl WidgetsController {
                         inst.y = sy;
                         inst.width = sw;
                         inst.height = sh;
-                        let gx = win.monitor.x + (sx as f32 * scale).round() as i32;
-                        let gy = win.monitor.y + (sy as f32 * scale).round() as i32;
-                        let gw = (sw as f32 * scale).round() as i32;
-                        let gh = (sh as f32 * scale).round() as i32;
-                        let _ = win.surface.set_bounds(gx, gy, gw, gh, scale);
+                        let cur_scale = win.monitor.scale_factor;
+                        let gx = win.monitor.x + (sx as f32 * cur_scale).round() as i32;
+                        let gy = win.monitor.y + (sy as f32 * cur_scale).round() as i32;
+                        let gw = (sw as f32 * cur_scale).round() as i32;
+                        let gh = (sh as f32 * cur_scale).round() as i32;
+                        let _ = win.surface.set_bounds(gx, gy, gw, gh, cur_scale);
                         win.surface.refresh_backdrop_blur(2);
                         self.config_dirty = true;
                     }
@@ -398,6 +478,35 @@ impl WidgetsController {
                 if let Some(todo) = cfg.widgets.todos.get_mut(idx) {
                     todo.done = !todo.done;
                     self.config_dirty = true;
+                }
+            }
+            WidgetHitAction::TodoAdd => {
+                let text = cfg
+                    .widgets
+                    .quick_note
+                    .lines()
+                    .last()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let item_text = if text.is_empty() {
+                    format!("Task {}", cfg.widgets.todos.len() + 1)
+                } else {
+                    text
+                };
+                cfg.widgets.todos.push(miniglass_core::config::TodoItem {
+                    id: format!("t-{}", cfg.widgets.todos.len() + 1),
+                    text: item_text,
+                    done: false,
+                });
+                self.config_dirty = true;
+            }
+            WidgetHitAction::NoteFocus => {
+                self.focused_note_widget = Some(widget_id.to_string());
+                if let Some(w) = self.windows.get(widget_id) {
+                    unsafe {
+                        let _ = SetForegroundWindow(w.surface.hwnd);
+                    }
                 }
             }
             WidgetHitAction::CalcButton(lbl) => {
@@ -493,7 +602,8 @@ impl WidgetsController {
 
             // Decode SMTC album art if changed
             if inst.kind == WidgetKind::MediaPlayer {
-                let sig = format!("{}:{}", media.title, media.artist);
+                let thumb_len = media.thumbnail_bytes.as_ref().map(|b| b.len()).unwrap_or(0);
+                let sig = format!("{}:{}:{}", media.title, media.artist, thumb_len);
                 if sig != win.last_album_sig {
                     win.last_album_sig = sig;
                     win.album_art_bmp = media.thumbnail_bytes.as_ref().and_then(|bytes| {
@@ -509,6 +619,7 @@ impl WidgetsController {
             hits.clear();
             let todos = &cfg.widgets.todos;
             let note = &cfg.widgets.quick_note;
+            let note_focused = self.focused_note_widget.as_deref() == Some(inst.id.as_str());
             let calc = &win.calc;
             let timer = &win.timer;
             let album_bmp = win.album_art_bmp.as_ref();
@@ -602,7 +713,12 @@ impl WidgetsController {
                         }
                     }
                     WidgetKind::TodoNotes => {
-                        draw_text(ctx, &dwrite, "To-Dos & Notes", [18.0, 16.0, dip_w - 36.0, 22.0], 15.0, 600, text_pri, false, false);
+                        draw_text(ctx, &dwrite, "To-Dos & Notes", [18.0, 16.0, dip_w - 72.0, 22.0], 15.0, 600, text_pri, false, false);
+                        let add_r = [dip_w - 44.0, 14.0, 28.0, 24.0];
+                        draw_glass_pill(ctx, add_r, 8.0, [accent[0], accent[1], accent[2], 0.24], accent, 1.0);
+                        draw_text_centered(ctx, &dwrite, "+", add_r, 14.0, 600, text_pri);
+                        hits.push(WidgetHit { rect: add_r, action: WidgetHitAction::TodoAdd });
+
                         let mut ty = 48.0;
                         for (i, t) in todos.iter().take(5).enumerate() {
                             let row = [16.0, ty, dip_w - 32.0, 30.0];
@@ -613,8 +729,21 @@ impl WidgetsController {
                             ty += 36.0;
                         }
                         let note_r = [16.0, (ty + 8.0).min(dip_h - 86.0), dip_w - 32.0, (dip_h - ty - 24.0).max(52.0)];
-                        draw_glass_pill(ctx, note_r, 12.0, [1.0, 1.0, 1.0, 0.05], [1.0, 1.0, 1.0, 0.12], 1.0);
-                        draw_text(ctx, &dwrite, note, [note_r[0] + 10.0, note_r[1] + 8.0, note_r[2] - 20.0, note_r[3] - 16.0], 12.0, 400, text_sec, false, true);
+                        draw_glass_pill(
+                            ctx,
+                            note_r,
+                            12.0,
+                            [1.0, 1.0, 1.0, if note_focused { 0.10 } else { 0.05 }],
+                            if note_focused { accent } else { [1.0, 1.0, 1.0, 0.12] },
+                            if note_focused { 1.3 } else { 1.0 },
+                        );
+                        let note_display = if note_focused {
+                            format!("{note}|")
+                        } else {
+                            note.clone()
+                        };
+                        draw_text(ctx, &dwrite, &note_display, [note_r[0] + 10.0, note_r[1] + 8.0, note_r[2] - 20.0, note_r[3] - 16.0], 12.0, 400, if note_focused { text_pri } else { text_sec }, false, true);
+                        hits.push(WidgetHit { rect: note_r, action: WidgetHitAction::NoteFocus });
                     }
                     WidgetKind::Calculator => {
                         let disp = [16.0, 16.0, dip_w - 32.0, 52.0];

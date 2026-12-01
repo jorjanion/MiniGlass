@@ -1,14 +1,18 @@
 use anyhow::Result;
 use std::sync::Arc;
 use windows::core::w;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::Shell::{BROWSEINFOW, SHBrowseForFolderW, SHGetPathFromIDListW};
-use windows::Win32::UI::WindowsAndMessaging::{SetForegroundWindow, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, SetForegroundWindow, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE,
+};
 
 use miniglass_core::{
     autostart::{is_autostart_enabled, set_autostart},
-    AccentMode, DockPosition, DockVisibilityMode, MiniGlassConfig, MonitorInfo, ThemeId,
-    ThemeTokens, WallpaperTransition, WidgetInstanceConfig, WidgetKind,
+    cursor_monitor, AccentMode, DockPosition, DockVisibilityMode, MiniGlassConfig, MonitorInfo,
+    ThemeId, ThemeTokens, WallpaperTransition, WidgetInstanceConfig, WidgetKind,
 };
 use miniglass_render::surface::make_glass_uniforms_from_theme;
 use miniglass_render::{
@@ -86,7 +90,8 @@ pub struct SettingsWindow {
     selected_monitor_idx: usize,
     hits: Vec<HitZone>,
     dragging: bool,
-    drag_start: [i32; 2],
+    drag_start_cursor: [i32; 2],
+    drag_start_win: [i32; 2],
     win_pos: [i32; 2],
     scale: f32,
     pub status_banner: String,
@@ -102,7 +107,8 @@ impl SettingsWindow {
             selected_monitor_idx: 0,
             hits: Vec::new(),
             dragging: false,
-            drag_start: [0, 0],
+            drag_start_cursor: [0, 0],
+            drag_start_win: [120, 80],
             win_pos: [120, 80],
             scale: 1.0,
             status_banner: String::new(),
@@ -120,7 +126,8 @@ impl SettingsWindow {
     }
 
     pub fn open(&mut self, monitors: &[MonitorInfo]) -> Result<()> {
-        let mon = monitors.first();
+        let cur_mon = cursor_monitor();
+        let mon = cur_mon.as_ref().or_else(|| monitors.first());
         self.scale = mon.map(|m| m.scale_factor).unwrap_or(1.0);
         let w = (860.0 * self.scale).round() as i32;
         let h = (580.0 * self.scale).round() as i32;
@@ -195,19 +202,36 @@ impl SettingsWindow {
                 }
             }
             if dip_y <= 54.0 {
+                let mut pt = POINT::default();
+                unsafe {
+                    let _ = GetCursorPos(&mut pt);
+                    if let Some(s) = &self.surface {
+                        SetCapture(s.hwnd);
+                    }
+                }
                 self.dragging = true;
-                self.drag_start = [x_px, y_px];
+                self.drag_start_cursor = [pt.x, pt.y];
+                self.drag_start_win = self.win_pos;
             }
         } else if msg == WM_MOUSEMOVE && self.dragging {
-            self.win_pos[0] += x_px - self.drag_start[0];
-            self.win_pos[1] += y_px - self.drag_start[1];
+            let mut pt = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut pt);
+            }
+            self.win_pos[0] = self.drag_start_win[0] + (pt.x - self.drag_start_cursor[0]);
+            self.win_pos[1] = self.drag_start_win[1] + (pt.y - self.drag_start_cursor[1]);
             if let Some(s) = &mut self.surface {
                 let w = s.width as i32;
                 let h = s.height as i32;
                 let _ = s.set_bounds(self.win_pos[0], self.win_pos[1], w, h, self.scale);
             }
-        } else if msg == WM_LBUTTONUP {
+        } else if msg == WM_LBUTTONUP || msg == WM_CAPTURECHANGED {
             if self.dragging {
+                if msg == WM_LBUTTONUP {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                }
                 if let Some(s) = &mut self.surface {
                     s.refresh_backdrop_blur(2);
                 }
