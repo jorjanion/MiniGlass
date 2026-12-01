@@ -1,0 +1,13 @@
+[package]
+name = "miniglass-screensaver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+miniglass-core = { path = "../miniglass-core" }
+miniglass-render = { path = "../miniglass-render" }
+anyhow.workspace = true
+tracing.workspace = true
+windows.workspace = true
+windows-core.workspace = true

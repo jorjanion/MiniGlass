@@ -1,0 +1,24 @@
+[package]
+name = "miniglass"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "miniglass"
+path = "src/main.rs"
+
+[dependencies]
+miniglass-core = { path = "../../crates/miniglass-core" }
+miniglass-render = { path = "../../crates/miniglass-render" }
+miniglass-dock = { path = "../../crates/miniglass-dock" }
+miniglass-launcher = { path = "../../crates/miniglass-launcher" }
+miniglass-widgets = { path = "../../crates/miniglass-widgets" }
+miniglass-wallpaper = { path = "../../crates/miniglass-wallpaper" }
+miniglass-screensaver = { path = "../../crates/miniglass-screensaver" }
+miniglass-updater = { path = "../../crates/miniglass-updater" }
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+windows.workspace = true
+windows-core.workspace = true
