@@ -1,0 +1,484 @@
+use anyhow::Result;
+use std::sync::Arc;
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::D2D1_ALPHA_MODE_PREMULTIPLIED;
+use windows::Win32::Graphics::Direct2D::{
+    ID2D1Bitmap1, ID2D1DeviceContext, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET,
+    D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+};
+use windows::Win32::Graphics::Direct3D11::{ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D};
+use windows::Win32::Graphics::DirectComposition::{IDCompositionTarget, IDCompositionVisual};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{
+    IDXGISurface, IDXGISwapChain1, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+};
+use windows::Win32::Graphics::Gdi::{
+    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
+    ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, RegisterClassExW,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, CREATESTRUCTW, GWLP_USERDATA, HWND_BOTTOM,
+    HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SW_HIDE, SW_SHOWNA, WM_NCCREATE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+};
+
+use crate::device::RenderDevice;
+use crate::shaders::GlassUniforms;
+
+#[derive(Debug, Clone, Copy)]
+pub struct WindowPlacement {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub topmost: bool,
+    pub click_through: bool,
+    pub no_activate: bool,
+}
+
+impl Default for WindowPlacement {
+    fn default() -> Self {
+        Self {
+            x: 100,
+            y: 100,
+            width: 400,
+            height: 120,
+            topmost: true,
+            click_through: false,
+            no_activate: true,
+        }
+    }
+}
+
+pub type WindowMsgCallback = Box<dyn FnMut(HWND, u32, WPARAM, LPARAM) -> Option<LRESULT>>;
+
+struct SurfaceCallbacks {
+    on_msg: Option<WindowMsgCallback>,
+}
+
+pub struct CompositionSurface {
+    pub hwnd: HWND,
+    pub device: Arc<RenderDevice>,
+    pub swapchain: IDXGISwapChain1,
+    pub dcomp_target: IDCompositionTarget,
+    pub dcomp_visual: IDCompositionVisual,
+    pub d2d_ctx: ID2D1DeviceContext,
+    pub rtv: ID3D11RenderTargetView,
+    pub target_bitmap: ID2D1Bitmap1,
+    pub width: u32,
+    pub height: u32,
+    pub dpi: f32,
+    pub backdrop_srv: Option<ID3D11ShaderResourceView>,
+    _callbacks: Box<SurfaceCallbacks>,
+}
+
+impl CompositionSurface {
+    pub fn new(
+        device: Arc<RenderDevice>,
+        class_name: &str,
+        title: &str,
+        placement: WindowPlacement,
+        dpi_scale: f32,
+        on_msg: Option<WindowMsgCallback>,
+    ) -> Result<Self> {
+        unsafe {
+            let hinst = GetModuleHandleW(None)?;
+            let class_w: Vec<u16> = class_name.encode_utf16().chain(std::iter::once(0)).collect();
+            let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(surface_wnd_proc),
+                hInstance: hinst.into(),
+                lpszClassName: PCWSTR(class_w.as_ptr()),
+                ..Default::default()
+            };
+            let _ = RegisterClassExW(&wc);
+
+            let mut ex_style = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW;
+            if placement.topmost {
+                ex_style |= WS_EX_TOPMOST;
+            }
+            if placement.no_activate {
+                ex_style |= WS_EX_NOACTIVATE;
+            }
+            if placement.click_through {
+                ex_style |= WS_EX_LAYERED | windows::Win32::UI::WindowsAndMessaging::WS_EX_TRANSPARENT;
+            }
+
+            let mut callbacks = Box::new(SurfaceCallbacks { on_msg });
+            let cb_ptr = &mut *callbacks as *mut SurfaceCallbacks as isize;
+
+            let w = placement.width.max(16) as u32;
+            let h = placement.height.max(16) as u32;
+
+            let hwnd = CreateWindowExW(
+                ex_style,
+                PCWSTR(class_w.as_ptr()),
+                PCWSTR(title_w.as_ptr()),
+                WS_POPUP,
+                placement.x,
+                placement.y,
+                w as i32,
+                h as i32,
+                None,
+                None,
+                hinst,
+                Some(cb_ptr as *const _),
+            )?;
+
+            let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: w,
+                Height: h,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                ..Default::default()
+            };
+
+            let swapchain = device
+                .dxgi_factory
+                .CreateSwapChainForComposition(&device.d3d_device, &sc_desc, None)?;
+
+            let dcomp_target = device.dcomp_device.CreateTargetForHwnd(hwnd, true)?;
+            let dcomp_visual = device.dcomp_device.CreateVisual()?;
+            dcomp_visual.SetContent(&swapchain)?;
+            dcomp_target.SetRoot(&dcomp_visual)?;
+            device.dcomp_device.Commit()?;
+
+            let d2d_ctx = device
+                .d2d_device
+                .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+            let dpi = (96.0 * dpi_scale).max(72.0);
+            d2d_ctx.SetDpi(dpi, dpi);
+
+            let (rtv, target_bitmap) = Self::bind_backbuffer(&device, &swapchain, &d2d_ctx, dpi)?;
+
+            Ok(Self {
+                hwnd,
+                device,
+                swapchain,
+                dcomp_target,
+                dcomp_visual,
+                d2d_ctx,
+                rtv,
+                target_bitmap,
+                width: w,
+                height: h,
+                dpi,
+                backdrop_srv: None,
+                _callbacks: callbacks,
+            })
+        }
+    }
+
+    unsafe fn bind_backbuffer(
+        device: &RenderDevice,
+        swapchain: &IDXGISwapChain1,
+        d2d_ctx: &ID2D1DeviceContext,
+        dpi: f32,
+    ) -> Result<(ID3D11RenderTargetView, ID2D1Bitmap1)> {
+        let backbuffer: ID3D11Texture2D = swapchain.GetBuffer(0)?;
+        let mut rtv = None;
+        device
+            .d3d_device
+            .CreateRenderTargetView(&backbuffer, None, Some(&mut rtv))?;
+        let rtv = rtv.unwrap();
+
+        let dxgi_surface: IDXGISurface = swapchain.GetBuffer(0)?;
+        let bmp_props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: windows::Win32::Graphics::Direct2D::Common::D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: dpi,
+            dpiY: dpi,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            ..Default::default()
+        };
+        let target_bitmap = d2d_ctx.CreateBitmapFromDxgiSurface(&dxgi_surface, Some(&bmp_props))?;
+        d2d_ctx.SetTarget(&target_bitmap);
+        Ok((rtv, target_bitmap))
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32, dpi_scale: f32) -> Result<()> {
+        let w = width.max(16);
+        let h = height.max(16);
+        let dpi = (96.0 * dpi_scale).max(72.0);
+        if w == self.width && h == self.height && (dpi - self.dpi).abs() < 0.1 {
+            return Ok(());
+        }
+        unsafe {
+            let _guard = self.device.lock.lock();
+            self.d2d_ctx.SetTarget(None);
+            drop(self.target_bitmap.clone());
+            // Clear RTV before ResizeBuffers
+            self.rtv = {
+                // Temporarily release by swapping after resize
+                let dummy = self.rtv.clone();
+                drop(dummy);
+                self.swapchain
+                    .ResizeBuffers(2, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, Default::default())?;
+                self.d2d_ctx.SetDpi(dpi, dpi);
+                let (rtv, bmp) =
+                    Self::bind_backbuffer(&self.device, &self.swapchain, &self.d2d_ctx, dpi)?;
+                self.target_bitmap = bmp;
+                rtv
+            };
+            self.width = w;
+            self.height = h;
+            self.dpi = dpi;
+        }
+        Ok(())
+    }
+
+    pub fn set_bounds(&mut self, x: i32, y: i32, width: i32, height: i32, dpi_scale: f32) -> Result<()> {
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                None,
+                x,
+                y,
+                width.max(16),
+                height.max(16),
+                SWP_NOACTIVATE,
+            );
+        }
+        self.resize(width.max(16) as u32, height.max(16) as u32, dpi_scale)
+    }
+
+    pub fn set_topmost(&self, topmost: bool) {
+        unsafe {
+            let insert_after = if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
+            let _ = SetWindowPos(
+                self.hwnd,
+                insert_after,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    pub fn send_to_bottom(&self) {
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                HWND_BOTTOM,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    pub fn show(&self) {
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_SHOWNA);
+            let _ = SetWindowPos(
+                self.hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+    }
+
+    pub fn hide(&self) {
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+    }
+
+    /// Captures and Dual-Kawase blurs the desktop area behind this window so the
+    /// Liquid Glass shader refracts real underlying desktop content.
+    pub fn refresh_backdrop_blur(&mut self, passes: u32) {
+        unsafe {
+            let mut rect = RECT::default();
+            if windows::Win32::UI::WindowsAndMessaging::GetWindowRect(self.hwnd, &mut rect).is_err()
+            {
+                return;
+            }
+            let w = (rect.right - rect.left).max(16);
+            let h = (rect.bottom - rect.top).max(16);
+            let screen_dc = GetDC(None);
+            if screen_dc.is_invalid() {
+                return;
+            }
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            let bmp = CreateCompatibleBitmap(screen_dc, w, h);
+            let old = SelectObject(mem_dc, bmp);
+
+            let ok = BitBlt(mem_dc, 0, 0, w, h, screen_dc, rect.left, rect.top, SRCCOPY).is_ok();
+            let mut pixels = vec![0u8; (w * h * 4) as usize];
+            if ok {
+                let mut bi = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: w,
+                        biHeight: -h, // top-down
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB.0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let _ = GetDIBits(
+                    mem_dc,
+                    bmp,
+                    0,
+                    h as u32,
+                    Some(pixels.as_mut_ptr() as *mut _),
+                    &mut bi,
+                    DIB_RGB_COLORS,
+                );
+                // Force opaque alpha on captured screen pixels
+                for px in pixels.as_chunks_mut::<4>().0 {
+                    px[3] = 255;
+                }
+            }
+            SelectObject(mem_dc, old);
+            let _ = DeleteObject(bmp);
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(None, screen_dc);
+
+            if ok {
+                let _guard = self.device.lock.lock();
+                if let Ok(raw_srv) =
+                    RenderDevice::create_srv_from_bgra(&self.device.d3d_device, w as u32, h as u32, &pixels)
+                {
+                    if let Ok(blurred) =
+                        self.device
+                            .blur_backdrop(&raw_srv, w as u32, h as u32, passes)
+                    {
+                        self.backdrop_srv = Some(blurred);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn render_frame<F>(&mut self, glass_panels: &[GlassUniforms], draw_d2d: F) -> Result<()>
+    where
+        F: FnOnce(&ID2D1DeviceContext, f32, f32),
+    {
+        let _guard = self.device.lock.lock();
+        unsafe {
+            self.device
+                .d3d_context
+                .ClearRenderTargetView(&self.rtv, &[0.0, 0.0, 0.0, 0.0]);
+
+            for panel in glass_panels {
+                self.device.draw_glass_panel(
+                    &self.rtv,
+                    self.width,
+                    self.height,
+                    self.backdrop_srv.as_ref(),
+                    panel,
+                );
+            }
+
+            let dip_w = self.width as f32 * 96.0 / self.dpi;
+            let dip_h = self.height as f32 * 96.0 / self.dpi;
+
+            self.d2d_ctx.SetTarget(&self.target_bitmap);
+            self.d2d_ctx.BeginDraw();
+            draw_d2d(&self.d2d_ctx, dip_w, dip_h);
+            self.d2d_ctx.EndDraw(None, None)?;
+
+            let _ = self
+                .swapchain
+                .Present(1, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0));
+            let _ = self.device.dcomp_device.Commit();
+        }
+        Ok(())
+    }
+}
+
+impl Drop for CompositionSurface {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.hwnd.0.is_null() {
+                let _ = SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn surface_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_NCCREATE {
+        let cs = &*(lparam.0 as *const CREATESTRUCTW);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SurfaceCallbacks;
+    if !ptr.is_null() {
+        let cbs = &mut *ptr;
+        if let Some(cb) = &mut cbs.on_msg {
+            if let Some(res) = cb(hwnd, msg, wparam, lparam) {
+                return res;
+            }
+        }
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn make_glass_uniforms_from_theme(
+    tokens: &miniglass_core::ThemeTokens,
+    accent: [f32; 4],
+    surface_w_px: f32,
+    surface_h_px: f32,
+    panel_rect_px: [f32; 4],
+    corner_radius_px: f32,
+    time_sec: f32,
+    hover: f32,
+    cursor_px: [f32; 2],
+) -> GlassUniforms {
+    GlassUniforms {
+        resolution: [surface_w_px, surface_h_px],
+        panel_origin: [panel_rect_px[0], panel_rect_px[1]],
+        panel_size: [panel_rect_px[2], panel_rect_px[3]],
+        corner_radius: corner_radius_px,
+        time: time_sec,
+        tint_color: tokens.tint,
+        accent_color: accent,
+        specular_color: tokens.specular,
+        refraction_strength: tokens.refraction_strength,
+        chromatic_strength: tokens.chromatic_strength,
+        noise_dither: 1.0 / 255.0,
+        hover_progress: hover,
+        cursor_pos: cursor_px,
+        blur_mix: 0.85,
+        is_oled_pure: if tokens.oled_pure { 1.0 } else { 0.0 },
+    }
+}
