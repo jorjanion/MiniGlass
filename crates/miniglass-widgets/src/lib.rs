@@ -588,13 +588,14 @@ impl WidgetsController {
 
             let sw = win.surface.width as f32;
             let sh = win.surface.height as f32;
+            let pad = 10.0 * win.monitor.scale_factor;
             let glass = make_glass_uniforms_from_theme(
                 &tokens,
                 accent,
                 sw,
                 sh,
-                [4.0, 4.0, (sw - 8.0).max(16.0), (sh - 8.0).max(16.0)],
-                tokens.corner_radius * win.monitor.scale_factor,
+                [pad, pad, (sw - pad * 2.0).max(16.0), (sh - pad * 2.0).max(16.0)],
+                (tokens.corner_radius * win.monitor.scale_factor).min((sw - pad * 2.0).min(sh - pad * 2.0) * 0.45),
                 time_sec,
                 if edit_mode { 0.4 } else { 0.0 },
                 [sw * 0.5, sh * 0.5],

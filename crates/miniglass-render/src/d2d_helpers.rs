@@ -1,11 +1,29 @@
 use windows::core::w;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
+    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
+    D2D_POINT_2F, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap1, ID2D1DeviceContext, ID2D1RenderTarget, D2D1_BITMAP_OPTIONS_NONE,
-    D2D1_BITMAP_PROPERTIES1, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ROUNDED_RECT,
+    ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory1, ID2D1RenderTarget, ID2D1StrokeStyle1,
+    D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND,
+    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_LINE_JOIN_ROUND,
+    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1,
 };
+
+unsafe fn create_round_stroke(d2d_factory: &ID2D1Factory1) -> Option<ID2D1StrokeStyle1> {
+    d2d_factory
+        .CreateStrokeStyle(
+            &D2D1_STROKE_STYLE_PROPERTIES1 {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                lineJoin: D2D1_LINE_JOIN_ROUND,
+                ..Default::default()
+            },
+            None,
+        )
+        .ok()
+}
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteTextFormat, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
@@ -296,14 +314,33 @@ pub fn create_bitmap_from_hicon(ctx: &ID2D1DeviceContext, hicon: HICON) -> Optio
                 &mut bi,
                 DIB_RGB_COLORS,
             );
+            let mut mask_bgra = Vec::new();
+            let any_alpha = lines > 0 && bgra.as_chunks::<4>().0.iter().any(|px| px[3] != 0);
+            if lines > 0 && !any_alpha && !ii.hbmMask.is_invalid() {
+                mask_bgra.resize((w * h * 4) as usize, 0);
+                let old_m = SelectObject(hdc, ii.hbmMask);
+                let _ = GetDIBits(
+                    hdc,
+                    ii.hbmMask,
+                    0,
+                    h,
+                    Some(mask_bgra.as_mut_ptr() as *mut _),
+                    &mut bi,
+                    DIB_RGB_COLORS,
+                );
+                SelectObject(hdc, old_m);
+            }
             SelectObject(hdc, old);
             let _ = DeleteDC(hdc);
 
             if lines > 0 {
-                let any_alpha = bgra.as_chunks::<4>().0.iter().any(|px| px[3] != 0);
-                for px in bgra.as_chunks_mut::<4>().0 {
+                for (idx, px) in bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                     if !any_alpha {
-                        px[3] = 255;
+                        px[3] = if !mask_bgra.is_empty() && mask_bgra[idx * 4] != 0 {
+                            0
+                        } else {
+                            255
+                        };
                     }
                     let a = px[3] as f32 / 255.0;
                     px[0] = (px[0] as f32 * a) as u8;
@@ -344,5 +381,315 @@ pub fn create_bitmap_from_hicon(ctx: &ID2D1DeviceContext, hicon: HICON) -> Optio
             let _ = DeleteObject(ii.hbmMask);
         }
         res
+    }
+}
+
+/// Decodes the best-matching PNG image entry from a `.ico` buffer into a D2D bitmap.
+pub fn create_bitmap_from_ico_bytes(
+    ctx: &ID2D1DeviceContext,
+    ico_bytes: &[u8],
+    preferred_size: i32,
+) -> Option<ID2D1Bitmap1> {
+    if ico_bytes.len() < 6 {
+        return None;
+    }
+    let count = u16::from_le_bytes([ico_bytes[4], ico_bytes[5]]) as usize;
+    if count == 0 || ico_bytes.len() < 6 + count * 16 {
+        return None;
+    }
+    let mut best: Option<(i32, usize, usize)> = None;
+    for i in 0..count {
+        let off = 6 + i * 16;
+        let w = if ico_bytes[off] == 0 { 256 } else { ico_bytes[off] as i32 };
+        let size = u32::from_le_bytes([
+            ico_bytes[off + 8],
+            ico_bytes[off + 9],
+            ico_bytes[off + 10],
+            ico_bytes[off + 11],
+        ]) as usize;
+        let img_off = u32::from_le_bytes([
+            ico_bytes[off + 12],
+            ico_bytes[off + 13],
+            ico_bytes[off + 14],
+            ico_bytes[off + 15],
+        ]) as usize;
+        if size == 0 || img_off.saturating_add(size) > ico_bytes.len() {
+            continue;
+        }
+        let score = -(w - preferred_size).abs();
+        if best.is_none_or(|(bs, ..)| score > bs) {
+            best = Some((score, img_off, size));
+        }
+    }
+    let (_, img_off, size) = best?;
+    let slice = &ico_bytes[img_off..img_off + size];
+    if let Ok(img) = image::load_from_memory(slice) {
+        let rgba = img.to_rgba8();
+        return create_bitmap_from_rgba(ctx, rgba.width(), rgba.height(), rgba.as_raw());
+    }
+    None
+}
+
+/// Draws the 4-pane Windows 11 logo cleanly centered inside `rect`.
+pub fn draw_win11_logo(ctx: &ID2D1DeviceContext, rect: [f32; 4], scale_boost: f32) {
+    let cx = rect[0] + rect[2] * 0.5;
+    let cy = rect[1] + rect[3] * 0.5;
+    let total = (rect[2].min(rect[3]) * 0.52 * scale_boost).max(12.0);
+    let gap = (total * 0.095).max(1.4);
+    let pane = (total - gap) * 0.5;
+    let r = (pane * 0.16).max(0.8);
+    let x0 = cx - total * 0.5;
+    let y0 = cy - total * 0.5;
+
+    // Subtle Windows 11 4-pane fluent blues
+    let tl = [0.47, 0.83, 1.0, 0.98];
+    let tr = [0.27, 0.71, 0.99, 0.98];
+    let bl = [0.14, 0.58, 0.96, 0.98];
+    let br = [0.05, 0.45, 0.88, 0.98];
+
+    draw_glass_pill(ctx, [x0, y0, pane, pane], r, tl, [0.0; 4], 0.0);
+    draw_glass_pill(ctx, [x0 + pane + gap, y0, pane, pane], r, tr, [0.0; 4], 0.0);
+    draw_glass_pill(ctx, [x0, y0 + pane + gap, pane, pane], r, bl, [0.0; 4], 0.0);
+    draw_glass_pill(ctx, [x0 + pane + gap, y0 + pane + gap, pane, pane], r, br, [0.0; 4], 0.0);
+}
+
+/// Draws a sleek dark vector Terminal squircle icon (`>_`) when no app icon is extracted yet.
+pub fn draw_terminal_vector_icon(ctx: &ID2D1DeviceContext, d2d_factory: &ID2D1Factory1, rect: [f32; 4], accent: [f32; 4]) {
+    let r = rect[2].min(rect[3]) * 0.24;
+    draw_glass_pill(
+        ctx,
+        rect,
+        r,
+        [0.09, 0.11, 0.15, 0.94],
+        [1.0, 1.0, 1.0, 0.20],
+        1.0,
+    );
+    let x = rect[0] + rect[2] * 0.26;
+    let y = rect[1] + rect[3] * 0.34;
+    let w = rect[2] * 0.48;
+    let h = rect[3] * 0.34;
+    unsafe {
+        if let (Some(brush), Some(stroke)) = (
+            ctx.CreateSolidColorBrush(&d2d_color([accent[0].max(0.45), accent[1].max(0.82), 1.0, 0.96]), None).ok(),
+            create_round_stroke(d2d_factory),
+        ) {
+            let sw = (rect[2] * 0.075).max(1.5);
+            ctx.DrawLine(
+                D2D_POINT_2F { x, y },
+                D2D_POINT_2F { x: x + w * 0.34, y: y + h * 0.44 },
+                &brush,
+                sw,
+                &stroke,
+            );
+            ctx.DrawLine(
+                D2D_POINT_2F { x: x + w * 0.34, y: y + h * 0.44 },
+                D2D_POINT_2F { x, y: y + h * 0.88 },
+                &brush,
+                sw,
+                &stroke,
+            );
+            ctx.DrawLine(
+                D2D_POINT_2F { x: x + w * 0.50, y: y + h * 0.88 },
+                D2D_POINT_2F { x: x + w * 0.96, y: y + h * 0.88 },
+                &brush,
+                sw,
+                &stroke,
+            );
+        }
+    }
+}
+
+/// Draws a crisp HaloBar-style vector speaker icon inside `rect`.
+pub fn draw_speaker_icon(
+    ctx: &ID2D1DeviceContext,
+    d2d_factory: &ID2D1Factory1,
+    rect: [f32; 4],
+    color: [f32; 4],
+    muted: bool,
+) {
+    let cx = rect[0] + rect[2] * 0.5;
+    let cy = rect[1] + rect[3] * 0.5;
+    let s = rect[2].min(rect[3]) * 0.45;
+    unsafe {
+        let Ok(brush) = ctx.CreateSolidColorBrush(&d2d_color(color), None) else {
+            return;
+        };
+        let Some(stroke) = create_round_stroke(d2d_factory) else {
+            return;
+        };
+        if let Ok(geom) = d2d_factory.CreatePathGeometry() {
+            if let Ok(sink) = geom.Open() {
+                sink.BeginFigure(D2D_POINT_2F { x: cx - s * 0.85, y: cy - s * 0.30 }, D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddLines(&[
+                    D2D_POINT_2F { x: cx - s * 0.42, y: cy - s * 0.30 },
+                    D2D_POINT_2F { x: cx + s * 0.05, y: cy - s * 0.72 },
+                    D2D_POINT_2F { x: cx + s * 0.05, y: cy + s * 0.72 },
+                    D2D_POINT_2F { x: cx - s * 0.42, y: cy + s * 0.30 },
+                    D2D_POINT_2F { x: cx - s * 0.85, y: cy + s * 0.30 },
+                ]);
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                let _ = sink.Close();
+                ctx.FillGeometry(&geom, &brush, None);
+            }
+        }
+        if muted {
+            if let Ok(red) = ctx.CreateSolidColorBrush(&d2d_color([0.96, 0.42, 0.45, 0.95]), None) {
+                ctx.DrawLine(
+                    D2D_POINT_2F { x: cx + s * 0.32, y: cy - s * 0.34 },
+                    D2D_POINT_2F { x: cx + s * 0.88, y: cy + s * 0.34 },
+                    &red,
+                    1.6,
+                    &stroke,
+                );
+                ctx.DrawLine(
+                    D2D_POINT_2F { x: cx + s * 0.88, y: cy - s * 0.34 },
+                    D2D_POINT_2F { x: cx + s * 0.32, y: cy + s * 0.34 },
+                    &red,
+                    1.6,
+                    &stroke,
+                );
+            }
+        } else {
+            // Subtle dual sound waves
+            for (r, op) in [(s * 0.48, 0.90), (s * 0.82, 0.55)] {
+                if let Ok(wb) = ctx.CreateSolidColorBrush(&d2d_color([color[0], color[1], color[2], color[3] * op]), None) {
+                    if let Ok(geom) = d2d_factory.CreatePathGeometry() {
+                        if let Ok(sink) = geom.Open() {
+                            sink.BeginFigure(D2D_POINT_2F { x: cx + r * 0.55, y: cy - r * 0.62 }, D2D1_FIGURE_BEGIN_HOLLOW);
+                            sink.AddQuadraticBezier(
+                                &windows::Win32::Graphics::Direct2D::D2D1_QUADRATIC_BEZIER_SEGMENT {
+                                    point1: D2D_POINT_2F { x: cx + r * 1.05, y: cy },
+                                    point2: D2D_POINT_2F { x: cx + r * 0.55, y: cy + r * 0.62 },
+                                },
+                            );
+                            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                            let _ = sink.Close();
+                            ctx.DrawGeometry(&geom, &wb, 1.4, &stroke);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Draws crisp minimalist settings sliders / gear icon inside `rect`.
+pub fn draw_gear_icon(
+    ctx: &ID2D1DeviceContext,
+    d2d_factory: &ID2D1Factory1,
+    rect: [f32; 4],
+    color: [f32; 4],
+) {
+    let cx = rect[0] + rect[2] * 0.5;
+    let cy = rect[1] + rect[3] * 0.5;
+    let r = rect[2].min(rect[3]) * 0.28;
+    unsafe {
+        let Ok(brush) = ctx.CreateSolidColorBrush(&d2d_color(color), None) else {
+            return;
+        };
+        let Some(stroke) = create_round_stroke(d2d_factory) else {
+            return;
+        };
+        // Outer ring
+        ctx.DrawEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: cx, y: cy },
+                radiusX: r * 0.72,
+                radiusY: r * 0.72,
+            },
+            &brush,
+            1.6,
+            &stroke,
+        );
+        // 8 crisp radial teeth
+        for i in 0..8 {
+            let ang = (i as f32) * std::f32::consts::FRAC_PI_4;
+            let (s, c) = ang.sin_cos();
+            ctx.DrawLine(
+                D2D_POINT_2F { x: cx + c * r * 0.88, y: cy + s * r * 0.88 },
+                D2D_POINT_2F { x: cx + c * r * 1.24, y: cy + s * r * 1.24 },
+                &brush,
+                1.8,
+                &stroke,
+            );
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaGlyph {
+    Prev,
+    Play,
+    Pause,
+    Next,
+}
+
+/// Draws crisp vector playback controls (Prev / Play / Pause / Next).
+pub fn draw_media_glyph(
+    ctx: &ID2D1DeviceContext,
+    d2d_factory: &ID2D1Factory1,
+    rect: [f32; 4],
+    kind: MediaGlyph,
+    color: [f32; 4],
+) {
+    let cx = rect[0] + rect[2] * 0.5;
+    let cy = rect[1] + rect[3] * 0.5;
+    let s = rect[2].min(rect[3]) * 0.34;
+    unsafe {
+        let Ok(brush) = ctx.CreateSolidColorBrush(&d2d_color(color), None) else {
+            return;
+        };
+        match kind {
+            MediaGlyph::Play => {
+                if let Ok(geom) = d2d_factory.CreatePathGeometry() {
+                    if let Ok(sink) = geom.Open() {
+                        sink.BeginFigure(D2D_POINT_2F { x: cx - s * 0.55, y: cy - s * 0.82 }, D2D1_FIGURE_BEGIN_FILLED);
+                        sink.AddLines(&[
+                            D2D_POINT_2F { x: cx + s * 0.85, y: cy },
+                            D2D_POINT_2F { x: cx - s * 0.55, y: cy + s * 0.82 },
+                        ]);
+                        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                        let _ = sink.Close();
+                        ctx.FillGeometry(&geom, &brush, None);
+                    }
+                }
+            }
+            MediaGlyph::Pause => {
+                let bw = (s * 0.42).max(2.0);
+                let bh = s * 1.45;
+                draw_glass_pill(ctx, [cx - bw - 1.3, cy - bh * 0.5, bw, bh], 1.0, color, [0.0; 4], 0.0);
+                draw_glass_pill(ctx, [cx + 1.3, cy - bh * 0.5, bw, bh], 1.0, color, [0.0; 4], 0.0);
+            }
+            MediaGlyph::Next => {
+                if let Ok(geom) = d2d_factory.CreatePathGeometry() {
+                    if let Ok(sink) = geom.Open() {
+                        sink.BeginFigure(D2D_POINT_2F { x: cx - s * 0.75, y: cy - s * 0.65 }, D2D1_FIGURE_BEGIN_FILLED);
+                        sink.AddLines(&[
+                            D2D_POINT_2F { x: cx + s * 0.38, y: cy },
+                            D2D_POINT_2F { x: cx - s * 0.75, y: cy + s * 0.65 },
+                        ]);
+                        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                        let _ = sink.Close();
+                        ctx.FillGeometry(&geom, &brush, None);
+                    }
+                }
+                draw_glass_pill(ctx, [cx + s * 0.45, cy - s * 0.62, 1.8, s * 1.24], 0.9, color, [0.0; 4], 0.0);
+            }
+            MediaGlyph::Prev => {
+                draw_glass_pill(ctx, [cx - s * 0.65, cy - s * 0.62, 1.8, s * 1.24], 0.9, color, [0.0; 4], 0.0);
+                if let Ok(geom) = d2d_factory.CreatePathGeometry() {
+                    if let Ok(sink) = geom.Open() {
+                        sink.BeginFigure(D2D_POINT_2F { x: cx + s * 0.75, y: cy - s * 0.65 }, D2D1_FIGURE_BEGIN_FILLED);
+                        sink.AddLines(&[
+                            D2D_POINT_2F { x: cx - s * 0.38, y: cy },
+                            D2D_POINT_2F { x: cx + s * 0.75, y: cy + s * 0.65 },
+                        ]);
+                        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                        let _ = sink.Close();
+                        ctx.FillGeometry(&geom, &brush, None);
+                    }
+                }
+            }
+        }
     }
 }

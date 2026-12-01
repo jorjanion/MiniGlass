@@ -1,5 +1,6 @@
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Storage::FileSystem::SearchPathW;
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -8,9 +9,9 @@ use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_L
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, EnumWindows, GetClassLongPtrW, GetClassNameW, GetForegroundWindow, GetWindow,
     GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-    IsWindowVisible, SendMessageTimeoutW, SetForegroundWindow, ShowWindow, GCLP_HICON,
-    GCLP_HICONSM, GWL_EXSTYLE, GW_OWNER, HICON, ICON_BIG, ICON_SMALL2, SMTO_ABORTIFHUNG,
-    SW_MINIMIZE, SW_RESTORE, WM_GETICON, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    IsWindowVisible, PrivateExtractIconsW, SendMessageTimeoutW, SetForegroundWindow, ShowWindow,
+    GCLP_HICON, GCLP_HICONSM, GWL_EXSTYLE, GW_OWNER, HICON, ICON_BIG, ICON_SMALL2,
+    SMTO_ABORTIFHUNG, SW_MINIMIZE, SW_RESTORE, WM_GETICON, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 
 #[derive(Debug, Clone)]
@@ -62,6 +63,19 @@ unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
             | "Shell_SecondaryTrayWnd"
             | "Windows.UI.Core.CoreWindow"
     ) || class_name.starts_with("MiniGlass")
+    {
+        return BOOL(1);
+    }
+
+    let mut cloaked = 0u32;
+    if DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_CLOAKED,
+        &mut cloaked as *mut u32 as *mut _,
+        std::mem::size_of::<u32>() as u32,
+    )
+    .is_ok()
+        && cloaked != 0
     {
         return BOOL(1);
     }
@@ -148,6 +162,20 @@ fn resolve_exe_path(exe_path: &str) -> Option<String> {
     if exe_path.is_empty() || exe_path.contains("://") {
         return None;
     }
+    if exe_path.eq_ignore_ascii_case("wt.exe") {
+        if let Ok(entries) = std::fs::read_dir(r"C:\Program Files\WindowsApps") {
+            for ent in entries.flatten() {
+                let name = ent.file_name().to_string_lossy().to_string();
+                if name.starts_with("Microsoft.WindowsTerminal_") {
+                    let candidate = ent.path().join("WindowsTerminal.exe");
+                    if candidate.exists() {
+                        return Some(candidate.to_string_lossy().to_string());
+                    }
+                }
+            }
+        }
+        return None;
+    }
     if std::path::Path::new(exe_path).exists() {
         return Some(exe_path.to_string());
     }
@@ -155,7 +183,14 @@ fn resolve_exe_path(exe_path: &str) -> Option<String> {
     let mut buf = [0u16; 512];
     let len = unsafe { SearchPathW(None, PCWSTR(wide.as_ptr()), None, Some(&mut buf), None) };
     if len > 0 && (len as usize) < buf.len() {
-        Some(String::from_utf16_lossy(&buf[..len as usize]))
+        let resolved = String::from_utf16_lossy(&buf[..len as usize]);
+        // Avoid 0-byte WindowsApps AppExecutionAlias stubs returning generic exe icons
+        if resolved.to_ascii_lowercase().contains("\\windowsapps\\")
+            && std::fs::metadata(&resolved).map(|m| m.len() == 0).unwrap_or(true)
+        {
+            return None;
+        }
+        Some(resolved)
     } else {
         None
     }
@@ -214,6 +249,28 @@ pub fn extract_window_hicon(hwnd_raw: isize, exe_path: &str) -> Option<Extracted
 
         if let Some(resolved) = resolve_exe_path(exe_path) {
             let wide: Vec<u16> = resolved.encode_utf16().chain(std::iter::once(0)).collect();
+            if wide.len() <= 260 {
+                let mut fixed = [0u16; 260];
+                fixed[..wide.len()].copy_from_slice(&wide);
+                let mut hicons = [HICON::default()];
+                let mut icon_id = 0u32;
+                let extracted = PrivateExtractIconsW(
+                    &fixed,
+                    0,
+                    64,
+                    64,
+                    Some(&mut hicons),
+                    Some(&mut icon_id),
+                    0,
+                );
+                if extracted > 0 && !hicons[0].is_invalid() {
+                    return Some(ExtractedIcon {
+                        hicon: hicons[0],
+                        owned: true,
+                    });
+                }
+            }
+
             let mut sfi = SHFILEINFOW::default();
             let ok = SHGetFileInfoW(
                 PCWSTR(wide.as_ptr()),

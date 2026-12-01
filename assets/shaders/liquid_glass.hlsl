@@ -65,10 +65,14 @@ float4 PSMain(VSOut input) : SV_TARGET
     float radius = min(CornerRadius, min(halfSize.x, halfSize.y));
     float dist = sdRoundedBox(rel, halfSize, radius);
 
-    // Soft outer ambient shadow + clean anti-aliased edge
+    // Soft outer ambient shadow that strictly reaches 0.0 before the window edge (no square halo!)
     float aa = 1.15;
     float inside = 1.0 - smoothstep(-aa, aa, dist);
-    float outerShadow = exp(-max(dist, 0.0) * 0.085) * step(0.0, dist) * 0.28 * (1.0 - IsOledPure * 0.85);
+    float edgeMargin = max(min(PanelOrigin.x, PanelOrigin.y), 1.0);
+    float shadowExtent = max(min(edgeMargin - 1.0, 9.5), 1.0);
+    float shadowNorm = saturate(max(dist, 0.0) / shadowExtent);
+    float shadowFade = (1.0 - shadowNorm) * (1.0 - shadowNorm);
+    float outerShadow = exp(-max(dist, 0.0) * 0.24) * shadowFade * step(0.0, dist) * 0.30 * (1.0 - IsOledPure * 0.85);
 
     if (inside <= 0.001 && outerShadow <= 0.001)
     {

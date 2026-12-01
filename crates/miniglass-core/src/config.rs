@@ -54,8 +54,8 @@ pub enum DockPosition {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum DockVisibilityMode {
-    #[default]
     AlwaysOnTop,
+    #[default]
     ReserveWorkArea,
     AutoHide,
 }
@@ -83,9 +83,9 @@ impl Default for DockMonitorConfig {
         Self {
             enabled: true,
             position: DockPosition::Bottom,
-            visibility: DockVisibilityMode::AlwaysOnTop,
+            visibility: DockVisibilityMode::ReserveWorkArea,
             scale: 1.0,
-            edge_margin: 14,
+            edge_margin: 12,
             auto_hide_delay_ms: 1400,
             show_running_apps: true,
             show_clock: true,
@@ -124,8 +124,8 @@ impl Default for DockConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            icon_size: 46.0,
-            hover_magnification: 1.38,
+            icon_size: 32.0,
+            hover_magnification: 1.18,
             clock_24h: true,
             clock_show_seconds: false,
             pinned_apps: vec![
@@ -520,7 +520,7 @@ pub struct MiniGlassConfig {
 impl Default for MiniGlassConfig {
     fn default() -> Self {
         Self {
-            schema_version: 1,
+            schema_version: 2,
             theme: ThemeId::LiquidGlass,
             accent_mode: AccentMode::AdaptiveWallpaper,
             manual_accent_hex: "#6BB8FF".into(),
@@ -554,7 +554,20 @@ impl MiniGlassConfig {
 
     pub fn load_or_default(path: &Path) -> Self {
         match fs::read_to_string(path) {
-            Ok(raw) => toml::from_str(&raw).unwrap_or_default(),
+            Ok(raw) => {
+                let mut cfg: Self = toml::from_str(&raw).unwrap_or_default();
+                if cfg.schema_version < 2 {
+                    cfg.schema_version = 2;
+                    if matches!(cfg.dock.default_monitor.visibility, DockVisibilityMode::AlwaysOnTop) {
+                        cfg.dock.default_monitor.visibility = DockVisibilityMode::ReserveWorkArea;
+                    }
+                    if cfg.dock.hover_magnification > 1.25 {
+                        cfg.dock.hover_magnification = 1.18;
+                    }
+                    let _ = cfg.save(path);
+                }
+                cfg
+            }
             Err(_) => {
                 let cfg = Self::default();
                 let _ = cfg.save(path);

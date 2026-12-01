@@ -40,6 +40,7 @@ pub enum SettingsEvent {
     CheckUpdatesNow,
     PreviewScreensaver,
     NextWallpaper,
+    QuitApp,
 }
 
 #[derive(Debug, Clone)]
@@ -56,6 +57,7 @@ enum HitBtn {
     ToggleUpdater,
     RestoreTaskbarNow,
     RestoreAllDefaults,
+    QuitApp,
     SetTheme(ThemeId),
     SetAccentMode(AccentMode),
     SetManualAccent(String),
@@ -293,6 +295,7 @@ impl SettingsWindow {
             }
             HitBtn::RestoreTaskbarNow => SettingsEvent::RestoreTaskbarNow,
             HitBtn::RestoreAllDefaults => SettingsEvent::RestoreAllDefaults,
+            HitBtn::QuitApp => SettingsEvent::QuitApp,
             HitBtn::SetTheme(t) => {
                 cfg.theme = t;
                 SettingsEvent::ConfigChanged
@@ -448,13 +451,14 @@ impl SettingsWindow {
         };
         let sw = surf.width as f32;
         let sh = surf.height as f32;
+        let pad = 10.0 * self.scale;
 
         let glass = make_glass_uniforms_from_theme(
             tokens,
             accent,
             sw,
             sh,
-            [6.0, 6.0, sw - 12.0, sh - 12.0],
+            [pad, pad, (sw - pad * 2.0).max(16.0), (sh - pad * 2.0).max(16.0)],
             22.0 * self.scale,
             time_sec,
             0.15,
@@ -534,14 +538,18 @@ impl SettingsWindow {
                         cy += 52.0;
                     }
 
-                    let b1 = [cx, cy + 8.0, (cw - 14.0) * 0.5, 42.0];
-                    let b2 = [cx + b1[2] + 14.0, cy + 8.0, b1[2], 42.0];
+                    let b1 = [cx, cy + 8.0, (cw - 24.0) * 0.36, 42.0];
+                    let b2 = [cx + b1[2] + 12.0, cy + 8.0, (cw - 24.0) * 0.42, 42.0];
+                    let b3 = [b2[0] + b2[2] + 12.0, cy + 8.0, (cw - 24.0) * 0.22, 42.0];
                     draw_glass_pill(ctx, b1, 12.0, [accent[0], accent[1], accent[2], 0.22], accent, 1.0);
-                    draw_glass_pill(ctx, b2, 12.0, [0.88, 0.28, 0.34, 0.24], [0.95, 0.4, 0.45, 0.6], 1.0);
-                    draw_text_centered(ctx, &dwrite, "Restore Windows Taskbar Now", b1, 13.0, 600, pri);
-                    draw_text_centered(ctx, &dwrite, "Restore All to Windows Defaults", b2, 13.0, 600, pri);
+                    draw_glass_pill(ctx, b2, 12.0, [0.88, 0.28, 0.34, 0.20], [0.95, 0.4, 0.45, 0.55], 1.0);
+                    draw_glass_pill(ctx, b3, 12.0, [1.0, 1.0, 1.0, 0.08], [1.0, 1.0, 1.0, 0.22], 1.0);
+                    draw_text_centered(ctx, &dwrite, "Restore Taskbar", b1, 12.5, 600, pri);
+                    draw_text_centered(ctx, &dwrite, "Restore All Defaults", b2, 12.5, 600, pri);
+                    draw_text_centered(ctx, &dwrite, "Quit", b3, 12.5, 600, pri);
                     hits.push(HitZone { rect: b1, btn: HitBtn::RestoreTaskbarNow });
                     hits.push(HitZone { rect: b2, btn: HitBtn::RestoreAllDefaults });
+                    hits.push(HitZone { rect: b3, btn: HitBtn::QuitApp });
                 }
                 SettingsTab::Themes => {
                     draw_text(ctx, &dwrite, "Visual Preset", [cx, cy, cw, 22.0], 14.0, 600, sec, false, false);
@@ -590,10 +598,15 @@ impl SettingsWindow {
                     if let Some(m) = monitors.get(sel_mon) {
                         let mc = cfg.dock.config_for_monitor(&m.id);
                         cy += 8.0;
+                        let vis_label = match mc.visibility {
+                            DockVisibilityMode::ReserveWorkArea => "Reserve Space (No Overlap)",
+                            DockVisibilityMode::AlwaysOnTop => "Float Above Windows",
+                            DockVisibilityMode::AutoHide => "Auto-Hide (OLED Safe)",
+                        };
                         let rows = [
                             (format!("Dock Enabled on {}: {}", m.id, if mc.enabled { "YES" } else { "NO" }), HitBtn::ToggleMonitorDock),
                             (format!("Dock Edge Position: {:?}", mc.position), HitBtn::CycleDockPos),
-                            (format!("Visibility Mode: {:?}", mc.visibility), HitBtn::CycleDockVisibility),
+                            (format!("Visibility Mode: {vis_label}"), HitBtn::CycleDockVisibility),
                         ];
                         for (lbl, act) in rows {
                             let r = [cx, cy, cw, 44.0];

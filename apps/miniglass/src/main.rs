@@ -23,9 +23,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use miniglass_core::{
-    enable_per_monitor_dpi_v2, ensure_taskbar_recovered_on_startup, enumerate_monitors,
-    hide_native_taskbar, is_fullscreen_or_busy, query_smtc_snapshot, restore_native_taskbar,
-    AccentMode, MiniGlassConfig, Rgba, TelemetryCollector, ThemeId, ThemeTokens,
+    enable_per_monitor_dpi_v2, enforce_native_taskbars_hidden, ensure_taskbar_recovered_on_startup,
+    enumerate_monitors, hide_native_taskbar, is_fullscreen_or_busy, query_smtc_snapshot,
+    restore_native_taskbar, AccentMode, MiniGlassConfig, Rgba, TelemetryCollector, ThemeId,
+    ThemeTokens,
 };
 use miniglass_dock::{DockController, DockEvent};
 use miniglass_launcher::win_hook::WinHotkeyGuard;
@@ -360,6 +361,9 @@ fn run_app() -> Result<()> {
                         SettingsEvent::NextWallpaper => {
                             wallpaper.next_wallpaper();
                         }
+                        SettingsEvent::QuitApp => {
+                            running = false;
+                        }
                         SettingsEvent::None => {}
                     }
                     needs_redraw = true;
@@ -507,9 +511,12 @@ fn run_app() -> Result<()> {
             }
         }
 
-        // 1 Hz low-overhead telemetry, SMTC, and running window list refresh
+        // 1 Hz low-overhead telemetry, SMTC, taskbar enforcement, and running window list refresh
         if now - last_1hz >= Duration::from_secs(1) {
             last_1hz = now;
+            if cfg.taskbar.hide_native {
+                enforce_native_taskbars_hidden();
+            }
             hw = telemetry.sample();
             media = query_smtc_snapshot(cfg.widgets.enabled);
             dock.refresh_running_windows();

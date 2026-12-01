@@ -139,7 +139,7 @@ mod tests {
         let cfg = DockMonitorConfig::default();
         let rect = compute_dock_rect(&mon, &cfg, 700.0, 72.0, 0.0);
         assert_eq!(rect.x, (2560 - 700) / 2);
-        assert_eq!(rect.y, 1440 - 72 - 14);
+        assert_eq!(rect.y, 1440 - 72 - cfg.edge_margin);
         let work = compute_reserved_work_area(&mon, &cfg, 72.0);
         assert!(work.bottom < rect.y);
     }
