@@ -134,6 +134,8 @@ fn main() -> Result<()> {
     let start_time = Instant::now();
     let mut last_frame = Instant::now();
     let mut last_1hz = Instant::now();
+    let mut last_fullscreen_check = Instant::now();
+    let mut fullscreen_active = is_fullscreen_or_busy().is_fullscreen();
     let mut needs_redraw = true;
     let mut running = true;
 
@@ -355,7 +357,9 @@ fn main() -> Result<()> {
                         let _ = cfg.save(&cfg_path);
                     }
                     needs_redraw = true;
-                } else if matches!(msg.message, WM_LBUTTONUP | WM_MOUSEMOVE | WM_MOUSEWHEEL) {
+                } else if dock.owns_hwnd(hwnd_raw)
+                    && matches!(msg.message, WM_LBUTTONUP | WM_MOUSEMOVE | WM_MOUSEWHEEL)
+                {
                     let events = dock.handle_mouse_input(hwnd_raw, msg.message, lx, ly, wheel);
                     for ev in events {
                         match ev {
@@ -367,8 +371,8 @@ fn main() -> Result<()> {
                             }
                             _ => {}
                         }
-                        needs_redraw = true;
                     }
+                    needs_redraw = true;
                 }
 
                 let _ = TranslateMessage(&msg);
@@ -429,18 +433,30 @@ fn main() -> Result<()> {
             needs_redraw = true;
         }
 
-        let fullscreen_active = is_fullscreen_or_busy().is_fullscreen();
-        let tokens = ThemeTokens::from_preset(cfg.theme);
-        let accent = resolve_accent(&cfg, &tokens, &wallpaper);
+        if needs_redraw || now - last_fullscreen_check >= Duration::from_millis(200) {
+            last_fullscreen_check = now;
+            let next_fullscreen = is_fullscreen_or_busy().is_fullscreen();
+            if next_fullscreen != fullscreen_active {
+                fullscreen_active = next_fullscreen;
+                needs_redraw = true;
+            }
+        }
 
-        if !needs_redraw
-            && dock.poll_cursor_state_changed(&cfg, get_cursor_screen(), fullscreen_active)
-        {
-            needs_redraw = true;
+        if !needs_redraw && dock.needs_cursor_poll(&cfg) {
+            let cursor_pt = get_cursor_screen();
+            if dock.poll_cursor_state_changed(&cfg, cursor_pt, fullscreen_active) {
+                last_fullscreen_check = now;
+                fullscreen_active = is_fullscreen_or_busy().is_fullscreen();
+                if dock.poll_cursor_state_changed(&cfg, cursor_pt, fullscreen_active) {
+                    needs_redraw = true;
+                }
+            }
         }
 
         let mut animating = false;
         if needs_redraw {
+            let tokens = ThemeTokens::from_preset(cfg.theme);
+            let accent = resolve_accent(&cfg, &tokens, &wallpaper);
             let cursor_pt = get_cursor_screen();
             animating |= wallpaper.update_and_render(&cfg, dt, fullscreen_active)?;
             animating |= dock.update_and_render(
@@ -490,7 +506,7 @@ fn main() -> Result<()> {
         // Event-driven wait: ~0% CPU when idle, immediate wakeup on input or next frame
         let wait_ms = if animating {
             1
-        } else if dock.has_auto_hide(&cfg) || dock.has_active_hover() {
+        } else if dock.needs_cursor_poll(&cfg) {
             33
         } else {
             250

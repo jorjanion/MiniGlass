@@ -44,8 +44,12 @@ pub fn set_autostart(enabled: bool, exe_path: &str) -> anyhow::Result<()> {
             let _ = RegCloseKey(hkey);
             res?;
         } else if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, 0, KEY_SET_VALUE, &mut hkey).is_ok() {
-            let _ = RegDeleteValueW(hkey, VALUE_NAME);
+            let err = RegDeleteValueW(hkey, VALUE_NAME);
             let _ = RegCloseKey(hkey);
+            // ERROR_FILE_NOT_FOUND (2) is expected if autostart was already disabled
+            if err.is_err() && err != windows::Win32::Foundation::ERROR_FILE_NOT_FOUND {
+                err.ok()?;
+            }
         }
     }
     Ok(())

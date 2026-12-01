@@ -101,13 +101,40 @@ fn plan_work_area_transition(
     }
 }
 
+fn point_in_dock_rect(cx: i32, cy: i32, rect: DockRect) -> bool {
+    cx >= rect.x && cx <= rect.x + rect.width && cy >= rect.y && cy <= rect.y + rect.height
+}
+
+fn update_cursor_hover(
+    inst: &mut DockMonitorInstance,
+    base_rect: DockRect,
+    cursor_screen: Option<[i32; 2]>,
+) {
+    if let Some([cx, cy]) = cursor_screen {
+        if point_in_dock_rect(cx, cy, base_rect) {
+            inst.cursor_local = Some([
+                (cx - base_rect.x) as f32 / inst.monitor.scale_factor.max(0.5),
+                (cy - base_rect.y) as f32 / inst.monitor.scale_factor.max(0.5),
+            ]);
+            inst.hover_spring.set_target(1.0);
+            return;
+        }
+    }
+    inst.cursor_local = None;
+    inst.hover_spring.set_target(0.0);
+}
+
 fn compute_should_hide(
     monitor: &MonitorInfo,
     mcfg: &miniglass_core::DockMonitorConfig,
     base_rect: DockRect,
     cursor_screen: Option<[i32; 2]>,
     fullscreen_active: bool,
+    currently_hidden: bool,
 ) -> bool {
+    if fullscreen_active {
+        return true;
+    }
     let near_edge = cursor_screen.is_some_and(|[cx, cy]| {
         if !monitor.contains_point(cx, cy) {
             return false;
@@ -120,13 +147,9 @@ fn compute_should_hide(
             DockPosition::Right => cx >= monitor.x + monitor.width - thresh,
         }
     });
-    let inside_dock = cursor_screen.is_some_and(|[cx, cy]| {
-        cx >= base_rect.x
-            && cx <= base_rect.x + base_rect.width
-            && cy >= base_rect.y
-            && cy <= base_rect.y + base_rect.height
-    });
-    fullscreen_active || (!near_edge && !inside_dock)
+    let inside_revealed_dock = !currently_hidden
+        && cursor_screen.is_some_and(|[cx, cy]| point_in_dock_rect(cx, cy, base_rect));
+    !near_edge && !inside_revealed_dock
 }
 
 pub struct DockController {
@@ -195,18 +218,10 @@ impl DockController {
                 ) {
                     WorkAreaTransition::NoChange => {}
                     WorkAreaTransition::ApplyNow => {
-                        existing.last_work_reserved = true;
-                        existing.last_reserved_rect = Some(reserved_arr);
                         pending_apply_ids.push(m.id.clone());
                     }
                     WorkAreaTransition::RestoreAndReapplyAll => {
                         need_work_area_restore = true;
-                        existing.last_work_reserved = wants_reserve;
-                        existing.last_reserved_rect = if wants_reserve {
-                            Some(reserved_arr)
-                        } else {
-                            None
-                        };
                     }
                 }
                 continue;
@@ -285,6 +300,12 @@ impl DockController {
         Ok(())
     }
 
+    pub fn owns_hwnd(&self, hwnd_raw: isize) -> bool {
+        self.instances
+            .iter()
+            .any(|inst| inst.surface.hwnd.0 as isize == hwnd_raw)
+    }
+
     pub fn has_auto_hide(&self, cfg: &MiniGlassConfig) -> bool {
         cfg.dock.enabled
             && self.instances.iter().any(|inst| {
@@ -297,6 +318,12 @@ impl DockController {
 
     pub fn has_active_hover(&self) -> bool {
         self.instances.iter().any(|inst| inst.hover_spring.target > 0.5)
+    }
+
+    pub fn needs_cursor_poll(&self, cfg: &MiniGlassConfig) -> bool {
+        self.has_auto_hide(cfg)
+            || self.has_active_hover()
+            || self.instances.iter().any(|inst| inst.hide_spring.target > 0.5)
     }
 
     pub fn poll_cursor_state_changed(
@@ -312,6 +339,7 @@ impl DockController {
             let mcfg = cfg.dock.config_for_monitor(&inst.monitor.id);
             let base_rect =
                 compute_dock_rect(&inst.monitor, &mcfg, inst.last_length_dip, 66.0, 0.0);
+            let was_hiding = inst.hide_spring.target > 0.5;
             if matches!(mcfg.visibility, DockVisibilityMode::AutoHide) || fullscreen_active {
                 let should_hide = compute_should_hide(
                     &inst.monitor,
@@ -319,19 +347,17 @@ impl DockController {
                     base_rect,
                     cursor_screen,
                     fullscreen_active,
+                    was_hiding,
                 );
-                let was_hiding = inst.hide_spring.target > 0.5;
                 if should_hide != was_hiding {
                     return true;
                 }
+            } else if was_hiding {
+                return true;
             }
             if inst.hover_spring.target > 0.5 {
-                let inside_dock = cursor_screen.is_some_and(|[cx, cy]| {
-                    cx >= base_rect.x
-                        && cx <= base_rect.x + base_rect.width
-                        && cy >= base_rect.y
-                        && cy <= base_rect.y + base_rect.height
-                });
+                let inside_dock =
+                    cursor_screen.is_some_and(|[cx, cy]| point_in_dock_rect(cx, cy, base_rect));
                 if !inside_dock {
                     return true;
                 }
@@ -448,12 +474,14 @@ impl DockController {
             let dock_thick_dip = 66.0;
             let base_rect = compute_dock_rect(&inst.monitor, &mcfg, inst.last_length_dip, dock_thick_dip, 0.0);
             if matches!(mcfg.visibility, DockVisibilityMode::AutoHide) || fullscreen_active {
+                let was_hidden = inst.hide_spring.target > 0.5;
                 let should_hide = compute_should_hide(
                     &inst.monitor,
                     &mcfg,
                     base_rect,
                     cursor_screen,
                     fullscreen_active,
+                    was_hidden,
                 );
                 if should_hide {
                     inst.hide_spring.set_target(1.0);
@@ -461,25 +489,11 @@ impl DockController {
                     inst.hover_spring.set_target(0.0);
                 } else {
                     inst.hide_spring.set_target(0.0);
+                    update_cursor_hover(inst, base_rect, cursor_screen);
                 }
             } else {
                 inst.hide_spring.set_target(0.0);
-                if let Some([cx, cy]) = cursor_screen {
-                    if cx >= base_rect.x
-                        && cx <= base_rect.x + base_rect.width
-                        && cy >= base_rect.y
-                        && cy <= base_rect.y + base_rect.height
-                    {
-                        inst.cursor_local = Some([
-                            (cx - base_rect.x) as f32 / inst.monitor.scale_factor,
-                            (cy - base_rect.y) as f32 / inst.monitor.scale_factor,
-                        ]);
-                        inst.hover_spring.set_target(1.0);
-                    } else {
-                        inst.cursor_local = None;
-                        inst.hover_spring.set_target(0.0);
-                    }
-                }
+                update_cursor_hover(inst, base_rect, cursor_screen);
             }
 
             if inst.hide_spring.step(dt) {
@@ -1211,28 +1225,106 @@ mod tests {
         let base_rect = compute_dock_rect(&mon, &cfg, 760.0, 66.0, 0.0);
 
         // Center of screen -> hidden
-        assert!(compute_should_hide(&mon, &cfg, base_rect, Some([1280, 720]), false));
-        // Bottom edge -> revealed
-        assert!(!compute_should_hide(&mon, &cfg, base_rect, Some([1280, 1435]), false));
+        assert!(compute_should_hide(&mon, &cfg, base_rect, Some([1280, 720]), false, true));
+        // Inside invisible dock rect while hidden (above 18px edge) -> stays hidden
+        assert!(compute_should_hide(
+            &mon,
+            &cfg,
+            base_rect,
+            Some([base_rect.x + 100, base_rect.y + 10]),
+            false,
+            true
+        ));
+        // Bottom edge while hidden -> reveals
+        assert!(!compute_should_hide(&mon, &cfg, base_rect, Some([1280, 1435]), false, true));
         // Inside revealed dock rect (above 18px edge) -> stays revealed
         assert!(!compute_should_hide(
             &mon,
             &cfg,
             base_rect,
             Some([base_rect.x + 100, base_rect.y + 10]),
+            false,
             false
         ));
         // Fullscreen active -> always hidden even at edge
-        assert!(compute_should_hide(&mon, &cfg, base_rect, Some([1280, 1435]), true));
+        assert!(compute_should_hide(&mon, &cfg, base_rect, Some([1280, 1435]), true, false));
         // Cursor on another monitor -> hidden
-        assert!(compute_should_hide(&mon, &cfg, base_rect, Some([-100, 1435]), false));
+        assert!(compute_should_hide(&mon, &cfg, base_rect, Some([-100, 1435]), false, false));
         // Cursor unavailable -> hidden
-        assert!(compute_should_hide(&mon, &cfg, base_rect, None, false));
+        assert!(compute_should_hide(&mon, &cfg, base_rect, None, false, false));
 
         // Left edge dock
         cfg.position = DockPosition::Left;
         let left_rect = compute_dock_rect(&mon, &cfg, 500.0, 66.0, 0.0);
-        assert!(!compute_should_hide(&mon, &cfg, left_rect, Some([4, 700]), false));
-        assert!(compute_should_hide(&mon, &cfg, left_rect, Some([400, 700]), false));
+        assert!(!compute_should_hide(&mon, &cfg, left_rect, Some([4, 700]), false, true));
+        assert!(compute_should_hide(&mon, &cfg, left_rect, Some([400, 700]), false, false));
+    }
+
+    #[test]
+    fn auto_hide_poll_and_hover_converge_without_infinite_redraw() {
+        let dev = RenderDevice::new().expect("render device");
+        let mon = sample_monitor();
+        let mut cfg = MiniGlassConfig::default();
+        cfg.dock.default_monitor.visibility = DockVisibilityMode::AutoHide;
+        let tokens = ThemeTokens::from_preset(cfg.theme);
+        let hw = HardwareSnapshot::default();
+        let media = MediaSnapshot::default();
+
+        let mut dock = DockController::new(dev);
+        dock.sync_monitors(&cfg, std::slice::from_ref(&mon))
+            .expect("sync auto-hide dock");
+
+        // Initial render with cursor in center -> dock hides
+        let _ = dock
+            .update_and_render(&cfg, &tokens, [0.4, 0.7, 1.0, 1.0], &hw, &media, 0.016, 0.1, Some([1280, 720]), false)
+            .expect("render");
+        assert!(dock.instances[0].hide_spring.target > 0.5);
+
+        // Moving cursor over invisible dock area while hidden must NOT pop it up
+        let base_rect = compute_dock_rect(
+            &mon,
+            &cfg.dock.config_for_monitor(&mon.id),
+            dock.instances[0].last_length_dip,
+            66.0,
+            0.0,
+        );
+        assert!(!dock.poll_cursor_state_changed(
+            &cfg,
+            Some([base_rect.x + 80, base_rect.y + 10]),
+            false
+        ));
+
+        // Moving cursor to bottom edge wakes up immediately
+        assert!(dock.poll_cursor_state_changed(&cfg, Some([1280, 1435]), false));
+        let _ = dock
+            .update_and_render(&cfg, &tokens, [0.4, 0.7, 1.0, 1.0], &hw, &media, 0.016, 0.2, Some([1280, 1435]), false)
+            .expect("reveal");
+        assert!(dock.instances[0].hide_spring.target < 0.5);
+
+        // Simulate hover inside dock via WM_MOUSEMOVE, then move cursor along edge outside dock
+        let hwnd_raw = dock.instances[0].surface.hwnd.0 as isize;
+        let _ = dock.handle_mouse_input(hwnd_raw, WM_MOUSEMOVE, 120, 30, 0);
+        assert!(dock.has_active_hover());
+
+        // Cursor moves to bottom-left corner (still near edge, outside dock rect) -> poll detects hover exit
+        assert!(dock.poll_cursor_state_changed(&cfg, Some([10, 1435]), false));
+        let _ = dock
+            .update_and_render(&cfg, &tokens, [0.4, 0.7, 1.0, 1.0], &hw, &media, 0.016, 0.3, Some([10, 1435]), false)
+            .expect("clear hover at edge");
+        assert!(!dock.has_active_hover());
+        // Subsequent idle poll at same position must be false (no infinite redraw loop!)
+        assert!(!dock.poll_cursor_state_changed(&cfg, Some([10, 1435]), false));
+
+        // Fullscreen enter & exit in AlwaysOnTop mode
+        cfg.dock.default_monitor.visibility = DockVisibilityMode::AlwaysOnTop;
+        dock.sync_monitors(&cfg, std::slice::from_ref(&mon))
+            .expect("sync always-on-top");
+        assert!(dock.poll_cursor_state_changed(&cfg, Some([1280, 720]), true));
+        let _ = dock
+            .update_and_render(&cfg, &tokens, [0.4, 0.7, 1.0, 1.0], &hw, &media, 0.016, 0.4, Some([1280, 720]), true)
+            .expect("hide in fullscreen");
+        assert!(dock.instances[0].hide_spring.target > 0.5);
+        // Exiting fullscreen immediately signals redraw
+        assert!(dock.poll_cursor_state_changed(&cfg, Some([1280, 720]), false));
     }
 }

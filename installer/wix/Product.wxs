@@ -57,7 +57,7 @@
                Event="DoAction"
                Value="DisableAutostartOnExit"
                Order="1"
-               Condition="NOT WIXUI_EXITDIALOGOPTIONALCHECKBOX and NOT Installed" />
+               Condition="NOT (WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1) and NOT Installed" />
     </UI>
 
     <!-- Autostart Registry Entry: AUTOSTART=1 for silent installs, overridden on ExitDialog Finish -->
