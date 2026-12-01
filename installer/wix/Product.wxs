@@ -1,0 +1,125 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <Package Name="MiniGlass"
+           Manufacturer="jorjanion"
+           Version="$(var.Version)"
+           UpgradeCode="7B9E2E2B-4F7A-4D2B-A9F1-902A9A7A4C10"
+           Scope="perUser"
+           Compressed="yes">
+
+    <SummaryInformation Description="MiniGlass Liquid Glass Desktop Suite (GPL-3.0)" />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of MiniGlass is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="MiniGlassAppIcon" SourceFile="assets\icons\miniglass.ico" />
+    <Property Id="ARPPRODUCTICON" Value="MiniGlassAppIcon" />
+    <Property Id="AUTOSTART" Value="1" />
+    <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Start MiniGlass with Windows &amp;&amp; Launch Now" />
+    <WixVariable Id="WixUILicenseRtf" Value="installer\wix\License.rtf" />
+
+    <ui:WixUI Id="WixUI_Minimal" />
+
+    <CustomAction Id="LaunchMiniGlassOnExit"
+                  FileRef="MiniGlassExe"
+                  ExeCommand=""
+                  Execute="immediate"
+                  Return="asyncNoWait" />
+
+    <UI>
+      <Publish Dialog="ExitDialog"
+               Control="Finish"
+               Event="DoAction"
+               Value="LaunchMiniGlassOnExit"
+               Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 and NOT Installed" />
+    </UI>
+
+    <!-- Autostart Registry Entry controlled by AUTOSTART=1 (checked by default) -->
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="INSTALLFOLDER" Name="MiniGlass">
+        <Component Id="MainExeComponent" Guid="3F4C8A1B-7E2D-4C69-88B3-1E7C14231D92">
+          <File Id="MiniGlassExe" Source="$(var.BinPath)" KeyPath="yes" />
+          <File Id="LicenseFile" Source="$(var.LicenseFile)" />
+          <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
+        </Component>
+
+        <Component Id="AutostartComponent" Guid="8E51B20D-3A91-49CF-9B24-662483F3C701"
+                   Condition="AUTOSTART = 1 OR WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1">
+          <RegistryValue Root="HKCU"
+                         Key="Software\Microsoft\Windows\CurrentVersion\Run"
+                         Name="MiniGlass"
+                         Type="string"
+                         Value='"[INSTALLFOLDER]miniglass.exe"'
+                         KeyPath="yes" />
+        </Component>
+
+        <Directory Id="AssetsDir" Name="assets">
+          <Directory Id="ShadersDir" Name="shaders">
+            <Component Id="ShadersComponent" Guid="B8B6C9B1-5217-4A21-A531-0D1A5D2F1C01">
+              <File Source="$(var.AssetsDir)\shaders\liquid_glass.hlsl" KeyPath="yes" />
+              <File Source="$(var.AssetsDir)\shaders\dual_kawase.hlsl" />
+              <File Source="$(var.AssetsDir)\shaders\wallpaper_transitions.hlsl" />
+            </Component>
+          </Directory>
+          <Directory Id="ThemesDir" Name="themes">
+            <Component Id="ThemesComponent" Guid="C2A8E3D4-6711-4A10-9F22-510C93D4C802">
+              <File Source="$(var.AssetsDir)\themes\liquid_glass.json" KeyPath="yes" />
+              <File Source="$(var.AssetsDir)\themes\frosted_matte.json" />
+              <File Source="$(var.AssetsDir)\themes\oled_pure.json" />
+              <File Source="$(var.AssetsDir)\themes\crystal_light.json" />
+            </Component>
+          </Directory>
+          <Directory Id="IconsDir" Name="icons">
+            <Component Id="IconsComponent" Guid="D10E4A22-91D4-47E9-8C33-6F1272B9A903">
+              <File Source="$(var.AssetsDir)\icons\miniglass.ico" KeyPath="yes" />
+            </Component>
+          </Directory>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="MiniGlass">
+        <Component Id="StartMenuShortcut" Guid="A9F1D32B-2C4B-4F8A-8B7C-43E1A22D5104">
+          <Shortcut Id="MiniGlassStartShortcut"
+                    Name="MiniGlass"
+                    Description="MiniGlass Liquid Glass Suite"
+                    Target="[INSTALLFOLDER]miniglass.exe"
+                    WorkingDirectory="INSTALLFOLDER"
+                    Icon="MiniGlassAppIcon" />
+          <RemoveFolder Id="CleanStartFolder" On="uninstall" />
+          <RegistryValue Root="HKCU"
+                         Key="Software\MiniGlass"
+                         Name="installed"
+                         Type="integer"
+                         Value="1"
+                         KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <!-- Guarantee native Windows taskbar restoration on uninstall -->
+    <CustomAction Id="RestoreWindowsTaskbar"
+                  FileRef="MiniGlassExe"
+                  ExeCommand="--restore-taskbar"
+                  Execute="deferred"
+                  Impersonate="yes"
+                  Return="ignore" />
+
+    <InstallExecuteSequence>
+      <Custom Action="RestoreWindowsTaskbar"
+              Before="RemoveFiles"
+              Condition='REMOVE="ALL"' />
+    </InstallExecuteSequence>
+
+    <Feature Id="MainFeature" Title="MiniGlass" Level="1">
+      <ComponentRef Id="MainExeComponent" />
+      <ComponentRef Id="AutostartComponent" />
+      <ComponentRef Id="ShadersComponent" />
+      <ComponentRef Id="ThemesComponent" />
+      <ComponentRef Id="IconsComponent" />
+      <ComponentRef Id="StartMenuShortcut" />
+    </Feature>
+  </Package>
+</Wix>
