@@ -218,13 +218,14 @@ impl DockController {
         }
     }
 
-    pub fn sync_monitors(&mut self, cfg: &MiniGlassConfig, monitors: &[MonitorInfo]) -> Result<()> {
+    pub fn sync_monitors(&mut self, cfg: &MiniGlassConfig, monitors: &[MonitorInfo]) -> Result<bool> {
         if !cfg.dock.enabled {
-            if self.instances.iter().any(|i| i.last_work_reserved) {
+            let had_reserved = self.instances.iter().any(|i| i.last_work_reserved);
+            if had_reserved {
                 restore_all_work_areas();
             }
             self.instances.clear();
-            return Ok(());
+            return Ok(had_reserved);
         }
 
         let mut need_work_area_restore = false;
@@ -350,7 +351,7 @@ impl DockController {
             enforce_native_taskbars_hidden();
         }
 
-        Ok(())
+        Ok(changed_work_area)
     }
 
     pub fn owns_hwnd(&self, hwnd_raw: isize) -> bool {
@@ -771,6 +772,37 @@ impl DockController {
     }
 }
 
+fn compute_horizontal_right_width_dip(
+    mcfg: &miniglass_core::DockMonitorConfig,
+    media: &MediaSnapshot,
+    alarm_lbl: Option<&str>,
+) -> f32 {
+    let mut w = 12.0; // right inner margin
+    if mcfg.show_tray_button {
+        w += 40.0;
+    }
+    if mcfg.show_clock {
+        w += 78.0;
+    }
+    if mcfg.show_alarms_badge && alarm_lbl.is_some() {
+        w += 72.0;
+    }
+    if mcfg.show_quick_controls {
+        w += 76.0;
+    }
+    if mcfg.show_hardware_stats {
+        w += 142.0;
+    }
+    if mcfg.show_media_controls {
+        w += if media.active && !media.title.is_empty() {
+            166.0
+        } else {
+            82.0
+        };
+    }
+    w
+}
+
 fn compute_dock_length_dip(
     cfg: &MiniGlassConfig,
     mcfg: &miniglass_core::DockMonitorConfig,
@@ -797,26 +829,7 @@ fn compute_dock_length_dip(
         }
         capsule_len = capsule_len.max(220.0);
     } else {
-        if mcfg.show_media_controls && media.active && !media.title.is_empty() {
-            capsule_len += 166.0;
-        } else if mcfg.show_media_controls {
-            capsule_len += 82.0;
-        }
-        if mcfg.show_hardware_stats {
-            capsule_len += 134.0;
-        }
-        if mcfg.show_quick_controls {
-            capsule_len += 74.0;
-        }
-        if mcfg.show_alarms_badge && alarm_lbl.is_some() {
-            capsule_len += 70.0;
-        }
-        if mcfg.show_clock {
-            capsule_len += 72.0;
-        }
-        if mcfg.show_tray_button {
-            capsule_len += 40.0;
-        }
+        capsule_len += compute_horizontal_right_width_dip(mcfg, media, alarm_lbl);
         capsule_len = capsule_len.max(250.0);
     }
     capsule_len + SHADOW_PAD_DIP * 2.0
@@ -1214,8 +1227,9 @@ fn draw_dock_d2d(
     }
 
     if mcfg.show_running_apps {
+        let right_reserved = compute_horizontal_right_width_dip(mcfg, media, alarm_lbl) + 8.0;
         for w in unpinned_running {
-            if cur + slot_step > cap_x + cap_w - 340.0 {
+            if cur + slot_step > cap_x + cap_w - right_reserved {
                 break;
             }
             let slot = [cur, cap_y + 4.0, slot_step - 2.0, cap_h - 8.0];

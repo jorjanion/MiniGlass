@@ -28,10 +28,11 @@ use miniglass_core::{
 };
 use miniglass_render::surface::make_glass_uniforms_from_theme;
 use miniglass_render::{
-    draw_app_icon_fallback, draw_external_icon, draw_gear_icon, draw_glass_pill,
-    draw_progress_bar, draw_search_icon, draw_terminal_vector_icon, draw_text,
-    draw_text_centered, draw_widget_icon, hairline_color, render_offscreen_glass_bgra,
-    surface_fill, CompositionSurface, GlassUniforms, RenderDevice, SpringValue, WindowPlacement,
+    draw_app_icon_fallback, draw_brand_mark, draw_external_icon, draw_folder_icon,
+    draw_gear_icon, draw_glass_pill, draw_music_icon, draw_progress_bar, draw_search_icon,
+    draw_telemetry_icon, draw_terminal_vector_icon, draw_text, draw_text_centered,
+    draw_timer_icon, draw_widget_icon, hairline_color, render_offscreen_glass_bgra, surface_fill,
+    CompositionSurface, GlassUniforms, RenderDevice, SpringValue, WindowPlacement,
 };
 
 use crate::apps_index::{index_installed_apps, IndexedApp};
@@ -756,14 +757,23 @@ fn draw_launcher_d2d(
                 [0.0; 4],
                 0.0,
             );
-            match tile.tile_kind.as_str() {
-                "widget" => draw_widget_icon(ctx, icon_r, accent),
-                "command" => draw_gear_icon(ctx, d2d_factory, icon_r, text_pri),
-                "url" => draw_external_icon(ctx, d2d_factory, icon_r, accent),
-                _ if tile.action.eq_ignore_ascii_case("wt.exe") => {
+            match tile.action.as_str() {
+                "widget:clock_calendar" => draw_timer_icon(ctx, d2d_factory, icon_r, accent),
+                "widget:media_player" => draw_music_icon(ctx, d2d_factory, icon_r, accent),
+                "widget:system_monitor" => draw_telemetry_icon(ctx, icon_r, accent),
+                "miniglass://settings" => draw_brand_mark(ctx, icon_r, accent, tokens.specular),
+                a if a.eq_ignore_ascii_case("explorer.exe") => {
+                    draw_folder_icon(ctx, icon_r, accent);
+                }
+                a if a.eq_ignore_ascii_case("wt.exe") => {
                     draw_terminal_vector_icon(ctx, d2d_factory, icon_r, accent);
                 }
-                _ => draw_app_icon_fallback(ctx, icon_r, text_pri),
+                _ => match tile.tile_kind.as_str() {
+                    "widget" => draw_widget_icon(ctx, icon_r, accent),
+                    "command" => draw_gear_icon(ctx, d2d_factory, icon_r, text_pri),
+                    "url" => draw_external_icon(ctx, d2d_factory, icon_r, accent),
+                    _ => draw_app_icon_fallback(ctx, icon_r, text_pri),
+                },
             }
             draw_text_centered(
                 ctx,

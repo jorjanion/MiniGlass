@@ -1,14 +1,19 @@
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
     NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, DestroyIcon, DestroyMenu,
-    GetCursorPos, PostMessageW, SetForegroundWindow, TrackPopupMenu, HICON, LR_DEFAULTCOLOR,
-    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_NULL, WM_USER,
+    AppendMenuW, BringWindowToTop, CreateIconFromResourceEx, CreatePopupMenu, DestroyIcon,
+    DestroyMenu, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, PostMessageW,
+    SetForegroundWindow, TrackPopupMenu, HICON, LR_DEFAULTCOLOR, MF_CHECKED, MF_SEPARATOR,
+    MF_STRING, MF_UNCHECKED, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TPM_TOPALIGN, WM_NULL, WM_USER,
 };
 
 pub const WM_TRAY_CALLBACK: u32 = WM_USER + 42;
@@ -90,6 +95,10 @@ impl TrayIcon {
         tray
     }
 
+    pub fn is_added(&self) -> bool {
+        self.added
+    }
+
     pub fn readd(&mut self) {
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -154,10 +163,15 @@ impl TrayIcon {
 
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
-            let _ = SetForegroundWindow(self.hwnd);
+            let valign = if cursor_in_upper_half(pt) {
+                TPM_TOPALIGN
+            } else {
+                TPM_BOTTOMALIGN
+            };
+            force_foreground_for_menu(self.hwnd);
             let cmd = TrackPopupMenu(
                 menu,
-                TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
+                TPM_LEFTALIGN | valign | TPM_RIGHTBUTTON | TPM_RETURNCMD,
                 pt.x,
                 pt.y,
                 0,
@@ -200,6 +214,36 @@ impl Drop for TrayIcon {
             }
         }
     }
+}
+
+unsafe fn cursor_in_upper_half(pt: POINT) -> bool {
+    let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+        let mid_y = (mi.rcMonitor.top + mi.rcMonitor.bottom) / 2;
+        return pt.y < mid_y;
+    }
+    false
+}
+
+unsafe fn force_foreground_for_menu(hwnd: HWND) {
+    let fg = GetForegroundWindow();
+    if !fg.0.is_null() && fg != hwnd {
+        let fg_tid = GetWindowThreadProcessId(fg, None);
+        let cur_tid = GetCurrentThreadId();
+        if fg_tid != 0 && fg_tid != cur_tid {
+            let _ = AttachThreadInput(cur_tid, fg_tid, true);
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+            let _ = AttachThreadInput(cur_tid, fg_tid, false);
+            return;
+        }
+    }
+    let _ = BringWindowToTop(hwnd);
+    let _ = SetForegroundWindow(hwnd);
 }
 
 #[cfg(test)]

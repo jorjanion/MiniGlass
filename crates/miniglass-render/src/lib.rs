@@ -10,9 +10,10 @@ pub use animation::{ease_in_out_cubic, ease_out_cubic, SpringValue};
 pub use d2d_helpers::{
     create_bitmap_from_hicon, create_bitmap_from_ico_bytes, create_bitmap_from_rgba, d2d_color,
     draw_app_icon_fallback, draw_brand_mark, draw_checkbox_icon, draw_close_icon,
-    draw_external_icon, draw_gear_icon, draw_glass_pill, draw_media_glyph, draw_music_icon,
-    draw_progress_bar, draw_search_icon, draw_speaker_icon, draw_terminal_vector_icon, draw_text,
-    draw_text_centered, draw_timer_icon, draw_widget_icon, draw_win11_logo, MediaGlyph,
+    draw_external_icon, draw_folder_icon, draw_gear_icon, draw_glass_pill, draw_media_glyph,
+    draw_music_icon, draw_progress_bar, draw_search_icon, draw_speaker_icon,
+    draw_telemetry_icon, draw_terminal_vector_icon, draw_text, draw_text_centered, draw_timer_icon,
+    draw_widget_icon, draw_win11_logo, MediaGlyph,
 };
 pub use device::RenderDevice;
 pub use shaders::{CompiledGlassShaders, GlassUniforms, KawaseUniforms, TransitionUniforms};

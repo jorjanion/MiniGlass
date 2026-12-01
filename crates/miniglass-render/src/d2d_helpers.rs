@@ -7,8 +7,8 @@ use windows::Win32::Graphics::Direct2D::Common::{
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory1, ID2D1RenderTarget, ID2D1StrokeStyle1,
     D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND,
-    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_LINE_JOIN_ROUND,
-    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE,
+    D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1,
 };
 
 unsafe fn create_round_stroke(d2d_factory: &ID2D1Factory1) -> Option<ID2D1StrokeStyle1> {
@@ -29,7 +29,8 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
     DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -98,6 +99,16 @@ pub fn create_text_format(
         } else {
             DWRITE_WORD_WRAPPING_NO_WRAP
         });
+        if !wrap {
+            if let Ok(ellipsis) = dwrite.CreateEllipsisTrimmingSign(&fmt) {
+                let trimming = DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    delimiter: 0,
+                    delimiterCount: 0,
+                };
+                let _ = fmt.SetTrimming(&trimming, Some(&ellipsis));
+            }
+        }
         Some(fmt)
     }
 }
@@ -135,7 +146,7 @@ pub fn draw_text(
                 &fmt,
                 &drect,
                 &brush,
-                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 DWRITE_MEASURING_MODE_NATURAL,
             );
         }
@@ -169,7 +180,7 @@ pub fn draw_text_centered(
                 &fmt,
                 &drect,
                 &brush,
-                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 DWRITE_MEASURING_MODE_NATURAL,
             );
         }
@@ -950,7 +961,7 @@ pub fn draw_brand_mark(ctx: &ID2D1DeviceContext, rect: [f32; 4], accent: [f32; 4
     );
 }
 
-/// Draws crisp minimalist settings sliders / gear icon inside `rect`.
+/// Draws a crisp minimalist settings gear icon inside `rect`.
 pub fn draw_gear_icon(
     ctx: &ID2D1DeviceContext,
     d2d_factory: &ID2D1Factory1,
@@ -967,30 +978,74 @@ pub fn draw_gear_icon(
         let Some(stroke) = create_round_stroke(d2d_factory) else {
             return;
         };
-        // Outer ring
+        // Outer gear body ring + inner hub
         ctx.DrawEllipse(
             &D2D1_ELLIPSE {
                 point: D2D_POINT_2F { x: cx, y: cy },
-                radiusX: r * 0.72,
-                radiusY: r * 0.72,
+                radiusX: r * 0.78,
+                radiusY: r * 0.78,
             },
             &brush,
-            1.6,
+            (r * 0.28).clamp(1.6, 2.8),
             &stroke,
         );
-        // 8 crisp radial teeth
+        ctx.DrawEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: cx, y: cy },
+                radiusX: r * 0.28,
+                radiusY: r * 0.28,
+            },
+            &brush,
+            (r * 0.16).clamp(1.1, 1.8),
+            &stroke,
+        );
+        // 8 short gear teeth anchored tightly to outer ring
+        let tooth_sw = (r * 0.30).clamp(1.8, 3.0);
         for i in 0..8 {
             let ang = (i as f32) * std::f32::consts::FRAC_PI_4;
             let (s, c) = ang.sin_cos();
             ctx.DrawLine(
-                D2D_POINT_2F { x: cx + c * r * 0.88, y: cy + s * r * 0.88 },
-                D2D_POINT_2F { x: cx + c * r * 1.24, y: cy + s * r * 1.24 },
+                D2D_POINT_2F { x: cx + c * r * 0.86, y: cy + s * r * 0.86 },
+                D2D_POINT_2F { x: cx + c * r * 1.12, y: cy + s * r * 1.12 },
                 &brush,
-                1.8,
+                tooth_sw,
                 &stroke,
             );
         }
     }
+}
+
+/// Draws a crisp 3-bar activity/telemetry icon inside `rect`.
+pub fn draw_telemetry_icon(ctx: &ID2D1DeviceContext, rect: [f32; 4], color: [f32; 4]) {
+    let s = rect[2].min(rect[3]) * 0.48;
+    let x0 = rect[0] + (rect[2] - s) * 0.5;
+    let y0 = rect[1] + (rect[3] - s) * 0.5;
+    let gap = (s * 0.18).max(2.0);
+    let bw = (s - gap * 2.0) / 3.0;
+    let r = (bw * 0.45).max(1.2);
+    let soft = [color[0], color[1], color[2], color[3] * 0.60];
+
+    let h1 = s * 0.52;
+    let h2 = s * 0.94;
+    let h3 = s * 0.70;
+    draw_glass_pill(ctx, [x0, y0 + s - h1, bw, h1], r, soft, [0.0; 4], 0.0);
+    draw_glass_pill(ctx, [x0 + bw + gap, y0 + s - h2, bw, h2], r, color, [0.0; 4], 0.0);
+    draw_glass_pill(ctx, [x0 + (bw + gap) * 2.0, y0 + s - h3, bw, h3], r, soft, [0.0; 4], 0.0);
+}
+
+/// Draws a crisp minimalist folder icon inside `rect`.
+pub fn draw_folder_icon(ctx: &ID2D1DeviceContext, rect: [f32; 4], accent: [f32; 4]) {
+    let w = rect[2] * 0.54;
+    let h = rect[3] * 0.42;
+    let x0 = rect[0] + (rect[2] - w) * 0.5;
+    let y0 = rect[1] + (rect[3] - h) * 0.52;
+    let tab_w = w * 0.42;
+    let tab_h = h * 0.24;
+    let r = (w * 0.16).max(2.5);
+    let tab_col = [accent[0], accent[1], accent[2], 0.85];
+    let body_col = [accent[0], accent[1], accent[2], 0.55];
+    draw_glass_pill(ctx, [x0, y0 - tab_h * 0.45, tab_w, tab_h + 2.0], r * 0.6, tab_col, [0.0; 4], 0.0);
+    draw_glass_pill(ctx, [x0, y0, w, h], r, body_col, [accent[0], accent[1], accent[2], 0.92], 1.2);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

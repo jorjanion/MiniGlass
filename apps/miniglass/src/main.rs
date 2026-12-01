@@ -19,7 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, MessageBoxW, MsgWaitForMultipleObjects, PeekMessageW, PostMessageW,
     PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetWindowLongPtrW,
     TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, MB_ICONERROR, MB_OK, MSG, PM_REMOVE,
-    QS_ALLINPUT, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
+    QS_ALLINPUT, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
     WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_RBUTTONUP, WNDCLASSEXW,
 };
@@ -29,7 +29,7 @@ use miniglass_core::{
     enumerate_monitors, hide_native_taskbar, is_fullscreen_or_busy, query_smtc_snapshot,
     restore_native_taskbar, AccentMode, AudioStatus, DockPosition, HardwareSnapshot,
     MediaSnapshot, MiniGlassConfig, MonitorInfo, Rgba, TelemetryCollector, ThemeId, ThemeTokens,
-    WidgetKind,
+    WidgetInstanceConfig, WidgetKind,
 };
 use miniglass_dock::{DockController, DockEvent};
 use miniglass_launcher::win_hook::WinHotkeyGuard;
@@ -43,7 +43,7 @@ use miniglass_updater::{
     apply_update_if_safe, check_latest_release, download_and_verify, UpdateOutcome,
 };
 use miniglass_wallpaper::WallpaperController;
-use miniglass_widgets::WidgetsController;
+use miniglass_widgets::{centered_widget_origin_dip, next_unique_widget_id, WidgetsController};
 
 use crate::settings_ui::{SettingsEvent, SettingsTab, SettingsWindow};
 use crate::tray::{TrayCommand, TrayIcon, WM_OPEN_SETTINGS, WM_TRAY_CALLBACK};
@@ -208,7 +208,9 @@ fn run_app() -> Result<()> {
     let mut media = query_smtc_snapshot(true);
 
     let mut dock = DockController::new(device.clone());
-    dock.sync_monitors(&cfg, &monitors)?;
+    if dock.sync_monitors(&cfg, &monitors)? {
+        monitors = enumerate_monitors();
+    }
     dock.refresh_running_windows();
 
     let mut launcher = LauncherController::new(device.clone());
@@ -271,9 +273,11 @@ fn run_app() -> Result<()> {
                 let ly = ((msg.lParam.0 >> 16) & 0xFFFF) as i16 as i32;
                 let wheel = ((msg.wParam.0 >> 16) & 0xFFFF) as i16;
 
-                if msg.hwnd != host_hwnd && matches!(msg.message, WM_DISPLAYCHANGE | WM_DPICHANGED) {
+                if msg.hwnd != host_hwnd && msg.message == WM_DPICHANGED {
                     monitors = enumerate_monitors();
-                    let _ = dock.sync_monitors(&cfg, &monitors);
+                    if dock.sync_monitors(&cfg, &monitors).unwrap_or(false) {
+                        monitors = enumerate_monitors();
+                    }
                     let _ = widgets.sync_widgets(&cfg, &monitors);
                     let _ = wallpaper.sync_monitors(&cfg, &monitors);
                     if cfg.taskbar.hide_native {
@@ -303,7 +307,7 @@ fn run_app() -> Result<()> {
                             apply_config_changes(
                                 &cfg,
                                 &cfg_path,
-                                &monitors,
+                                &mut monitors,
                                 &hotkey_guard,
                                 &mut dock,
                                 &mut widgets,
@@ -319,7 +323,9 @@ fn run_app() -> Result<()> {
                             cfg.restore_windows_defaults();
                             restore_native_taskbar();
                             hotkey_guard.set_enabled(false, cfg.launcher.hotkey_mode);
-                            let _ = dock.sync_monitors(&cfg, &monitors);
+                            if dock.sync_monitors(&cfg, &monitors).unwrap_or(false) {
+                                monitors = enumerate_monitors();
+                            }
                             let _ = widgets.sync_widgets(&cfg, &monitors);
                             let _ = wallpaper.sync_monitors(&cfg, &monitors);
                             let _ = cfg.save(&cfg_path);
@@ -391,6 +397,12 @@ fn run_app() -> Result<()> {
                 } else if widgets.owns_hwnd(hwnd_raw) && msg.message == WM_CLOSE {
                     continue;
                 } else if widgets.owns_hwnd(hwnd_raw)
+                    && msg.message == WM_ACTIVATE
+                    && (msg.wParam.0 & 0xFFFF) == 0
+                {
+                    widgets.handle_focus_lost(hwnd_raw, &cfg);
+                    needs_redraw = true;
+                } else if widgets.owns_hwnd(hwnd_raw)
                     && matches!(
                         msg.message,
                         WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE | WM_CAPTURECHANGED
@@ -444,7 +456,7 @@ fn run_app() -> Result<()> {
                                         cmd,
                                         &mut cfg,
                                         &cfg_path,
-                                        &monitors,
+                                        &mut monitors,
                                         &hotkey_guard,
                                         &mut dock,
                                         &mut launcher,
@@ -484,7 +496,9 @@ fn run_app() -> Result<()> {
                 }
                 HostEvent::DisplayChanged => {
                     monitors = enumerate_monitors();
-                    let _ = dock.sync_monitors(&cfg, &monitors);
+                    if dock.sync_monitors(&cfg, &monitors).unwrap_or(false) {
+                        monitors = enumerate_monitors();
+                    }
                     let _ = widgets.sync_widgets(&cfg, &monitors);
                     let _ = wallpaper.sync_monitors(&cfg, &monitors);
                     if cfg.taskbar.hide_native {
@@ -502,7 +516,7 @@ fn run_app() -> Result<()> {
                                 cmd,
                                 &mut cfg,
                                 &cfg_path,
-                                &monitors,
+                                &mut monitors,
                                 &hotkey_guard,
                                 &mut dock,
                                 &mut launcher,
@@ -567,6 +581,9 @@ fn run_app() -> Result<()> {
         // 1 Hz low-overhead telemetry, SMTC, taskbar enforcement, and running window list refresh
         if now - last_1hz >= Duration::from_secs(1) {
             last_1hz = now;
+            if !tray.is_added() {
+                tray.readd();
+            }
             if cfg.taskbar.hide_native {
                 enforce_native_taskbars_hidden();
             }
@@ -684,7 +701,7 @@ fn apply_tray_command(
     cmd: TrayCommand,
     cfg: &mut MiniGlassConfig,
     cfg_path: &Path,
-    monitors: &[MonitorInfo],
+    monitors: &mut Vec<MonitorInfo>,
     hotkey_guard: &WinHotkeyGuard,
     dock: &mut DockController,
     launcher: &mut LauncherController,
@@ -725,7 +742,9 @@ fn apply_tray_command(
             cfg.restore_windows_defaults();
             restore_native_taskbar();
             hotkey_guard.set_enabled(false, cfg.launcher.hotkey_mode);
-            let _ = dock.sync_monitors(cfg, monitors);
+            if dock.sync_monitors(cfg, monitors).unwrap_or(false) {
+                *monitors = enumerate_monitors();
+            }
             let _ = widgets.sync_widgets(cfg, monitors);
             let _ = wallpaper.sync_monitors(cfg, monitors);
             let _ = cfg.save(cfg_path);
@@ -1008,6 +1027,27 @@ fn run_snapshot_mode(out_dir: &Path) -> Result<()> {
         )?;
         composite_premul_bgra_over_rgba(&mut canvas, sw_bg, sh_bg, &fg, win_w, win_h, wx, wy);
         save_rgba_png(&out_dir.join("settings.png"), sw_bg, sh_bg, &canvas)?;
+
+        for (tab, fname) in [
+            (SettingsTab::Themes, "settings_themes.png"),
+            (SettingsTab::Dock, "settings_dock.png"),
+        ] {
+            let mut c_tab = create_realistic_desktop_backdrop(sw_bg, sh_bg);
+            let fg_tab = SettingsWindow::render_snapshot(
+                &device,
+                win_w,
+                win_h,
+                1.0,
+                &cfg,
+                &sample_monitors,
+                &tokens,
+                accent,
+                tab,
+                Some(&srv),
+            )?;
+            composite_premul_bgra_over_rgba(&mut c_tab, sw_bg, sh_bg, &fg_tab, win_w, win_h, wx, wy);
+            save_rgba_png(&out_dir.join(fname), sw_bg, sh_bg, &c_tab)?;
+        }
     }
 
     println!("Rendered snapshots to {}", out_dir.display());
@@ -1057,7 +1097,7 @@ fn get_cursor_screen() -> Option<[i32; 2]> {
 fn apply_config_changes(
     cfg: &MiniGlassConfig,
     cfg_path: &Path,
-    monitors: &[MonitorInfo],
+    monitors: &mut Vec<MonitorInfo>,
     hotkey_guard: &WinHotkeyGuard,
     dock: &mut DockController,
     widgets: &mut WidgetsController,
@@ -1069,7 +1109,9 @@ fn apply_config_changes(
         restore_native_taskbar();
     }
     hotkey_guard.set_enabled(cfg.launcher.enabled, cfg.launcher.hotkey_mode);
-    let _ = dock.sync_monitors(cfg, monitors);
+    if dock.sync_monitors(cfg, monitors).unwrap_or(false) {
+        *monitors = enumerate_monitors();
+    }
     let _ = widgets.sync_widgets(cfg, monitors);
     let _ = wallpaper.sync_monitors(cfg, monitors);
     if cfg.taskbar.hide_native {
@@ -1093,8 +1135,44 @@ fn handle_launcher_action(
         LauncherAction::OpenSettings => {
             let _ = settings.open(monitors);
         }
-        LauncherAction::LaunchWidget(_) => {
+        LauncherAction::LaunchWidget(action) => {
             cfg.widgets.enabled = true;
+            let kind = match action.as_str() {
+                "widget:clock_calendar" => Some(WidgetKind::ClockCalendar),
+                "widget:media_player" => Some(WidgetKind::MediaPlayer),
+                "widget:system_monitor" => Some(WidgetKind::SystemMonitor),
+                "widget:todo_notes" => Some(WidgetKind::TodoNotes),
+                "widget:calculator" => Some(WidgetKind::Calculator),
+                "widget:alarm_stopwatch" => Some(WidgetKind::AlarmStopwatch),
+                _ => None,
+            };
+            if let Some(k) = kind {
+                if let Some(existing) = cfg.widgets.instances.iter_mut().find(|i| i.kind == k) {
+                    existing.visible = true;
+                } else {
+                    let (w, h) = k.default_size();
+                    let id = next_unique_widget_id(&cfg.widgets.instances);
+                    let mon = miniglass_core::cursor_monitor().or_else(|| monitors.first().cloned());
+                    let (mon_id, cx, cy) = if let Some(m) = mon {
+                        let (x, y) = centered_widget_origin_dip(&m, w, h, cfg.widgets.instances.len());
+                        (m.id, x, y)
+                    } else {
+                        (String::new(), 120, 120)
+                    };
+                    cfg.widgets.instances.push(WidgetInstanceConfig {
+                        id,
+                        kind: k,
+                        monitor_id: mon_id,
+                        x: cx,
+                        y: cy,
+                        width: w,
+                        height: h,
+                        opacity: 1.0,
+                        theme_override: None,
+                        visible: true,
+                    });
+                }
+            }
             let _ = widgets.sync_widgets(cfg, monitors);
             let _ = cfg.save(cfg_path);
         }

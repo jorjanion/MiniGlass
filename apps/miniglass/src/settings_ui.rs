@@ -24,6 +24,7 @@ use miniglass_render::{
     render_offscreen_glass_bgra, surface_fill, CompositionSurface, GlassUniforms, RenderDevice,
     UiTokens, WindowPlacement,
 };
+use miniglass_widgets::{centered_widget_origin_dip, next_unique_widget_id};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
@@ -400,19 +401,12 @@ impl SettingsWindow {
             }
             HitBtn::AddWidget(kind) => {
                 let (w, h) = kind.default_size();
-                let id = format!("w-{}", cfg.widgets.instances.len() + 1);
+                let id = next_unique_widget_id(&cfg.widgets.instances);
                 let mon = monitors
                     .get(self.selected_monitor_idx)
                     .or_else(|| monitors.first());
                 let (mon_id, cx, cy) = if let Some(m) = mon {
-                    let scale = m.scale_factor.max(0.5);
-                    let work_x_dip = ((m.work_x - m.x) as f32 / scale).round() as i32;
-                    let work_y_dip = ((m.work_y - m.y) as f32 / scale).round() as i32;
-                    let work_w_dip = (m.work_width as f32 / scale).round() as i32;
-                    let work_h_dip = (m.work_height as f32 / scale).round() as i32;
-                    let cascade = ((cfg.widgets.instances.len() % 4) as i32 - 1) * 24;
-                    let x = work_x_dip + ((work_w_dip - w) / 2) + cascade;
-                    let y = work_y_dip + ((work_h_dip - h) / 2) + cascade;
+                    let (x, y) = centered_widget_origin_dip(m, w, h, cfg.widgets.instances.len());
                     (m.id.clone(), x, y)
                 } else {
                     (String::new(), 120, 120)
@@ -895,8 +889,8 @@ fn draw_settings_d2d(
                 draw_glass_pill(ctx, [cx, cy, cw, rows.len() as f32 * row_h], 14.0, soft_group, [0.0; 4], 0.0);
                 for (idx, (lbl, val, act)) in rows.into_iter().enumerate() {
                     let r = [cx, cy, cw, row_h];
-                    draw_text(ctx, dwrite, &lbl, [r[0] + 16.0, r[1] + 14.0, cw * 0.52, 20.0], 13.0, 500, pri, false, false);
-                    draw_text(ctx, dwrite, &val, [r[0] + cw * 0.45, r[1] + 14.0, cw * 0.55 - 16.0, 20.0], 12.5, 600, accent, true, false);
+                    draw_text(ctx, dwrite, &lbl, [r[0] + 16.0, r[1] + 14.0, cw * 0.44, 20.0], 13.0, 500, pri, false, false);
+                    draw_text(ctx, dwrite, &val, [r[0] + cw * 0.48, r[1] + 14.0, cw * 0.52 - 16.0, 20.0], 12.5, 600, accent, true, false);
                     if idx < 2 {
                         draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
                     }
@@ -995,11 +989,11 @@ fn draw_settings_d2d(
             ];
             for (idx, (lbl, val, is_toggle, toggle_val, act)) in rows.into_iter().enumerate() {
                 let r = [cx, cy, cw, row_h];
-                draw_text(ctx, dwrite, lbl, [r[0] + 16.0, r[1] + 14.0, cw * 0.55, 20.0], 13.0, 500, pri, false, false);
+                draw_text(ctx, dwrite, lbl, [r[0] + 16.0, r[1] + 14.0, cw * 0.45, 20.0], 13.0, 500, pri, false, false);
                 if is_toggle {
                     draw_toggle_switch(ctx, [r[0] + cw - 58.0, r[1] + 12.0, 42.0, 22.0], toggle_val.unwrap_or(false), accent, tokens);
                 } else {
-                    draw_text(ctx, dwrite, &val, [r[0] + cw * 0.45, r[1] + 14.0, cw * 0.55 - 16.0, 20.0], 12.5, 600, accent, true, false);
+                    draw_text(ctx, dwrite, &val, [r[0] + cw * 0.48, r[1] + 14.0, cw * 0.52 - 16.0, 20.0], 12.5, 600, accent, true, false);
                 }
                 if idx < 4 {
                     draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);

@@ -315,7 +315,34 @@ impl WidgetsController {
             cfg.widgets.quick_note.pop();
             self.config_dirty = true;
         } else if vk == VK_ESCAPE.0 {
+            if let Some(id) = self.focused_note_widget.take() {
+                if !cfg.widgets.edit_mode {
+                    if let Some(win) = self.windows.get(&id) {
+                        win.surface.set_topmost(false);
+                        win.surface.send_to_bottom();
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn handle_focus_lost(&mut self, hwnd_raw: isize, cfg: &MiniGlassConfig) {
+        let Some(id) = self
+            .windows
+            .iter()
+            .find(|(_, w)| w.surface.hwnd.0 as isize == hwnd_raw)
+            .map(|(id, _)| id.clone())
+        else {
+            return;
+        };
+        if self.focused_note_widget.as_deref() == Some(id.as_str()) {
             self.focused_note_widget = None;
+        }
+        if !cfg.widgets.edit_mode {
+            if let Some(win) = self.windows.get(&id) {
+                win.surface.set_topmost(false);
+                win.surface.send_to_bottom();
+            }
         }
     }
 
@@ -745,6 +772,35 @@ impl WidgetsController {
     }
 }
 
+pub fn next_unique_widget_id(instances: &[miniglass_core::WidgetInstanceConfig]) -> String {
+    let mut n = 1usize;
+    loop {
+        let candidate = format!("w-{n}");
+        if !instances.iter().any(|i| i.id == candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+pub fn centered_widget_origin_dip(
+    mon: &MonitorInfo,
+    w: i32,
+    h: i32,
+    cascade_index: usize,
+) -> (i32, i32) {
+    let scale = mon.scale_factor.max(0.5);
+    let work_x_dip = ((mon.work_x - mon.x) as f32 / scale).round() as i32;
+    let work_y_dip = ((mon.work_y - mon.y) as f32 / scale).round() as i32;
+    let work_w_dip = (mon.work_width as f32 / scale).round() as i32;
+    let work_h_dip = (mon.work_height as f32 / scale).round() as i32;
+    let cascade = ((cascade_index % 4) as i32 - 1) * 24;
+    let raw_x = work_x_dip + ((work_w_dip - w) / 2) + cascade;
+    let raw_y = work_y_dip + ((work_h_dip - h) / 2) + cascade;
+    let (cx, cy, _, _) = clamp_widget_dip(raw_x, raw_y, w, h, mon);
+    (cx, cy)
+}
+
 pub fn clamp_widget_dip(
     x: i32,
     y: i32,
@@ -1168,5 +1224,20 @@ mod tests {
         assert!(x >= 12);
         assert!(y + h <= (1368.0f32 / 1.25).round() as i32 - 12);
         assert_eq!((w, h), (300, 300));
+    }
+
+    #[test]
+    fn unique_widget_id_skips_existing_after_deletion() {
+        let list = vec![
+            miniglass_core::WidgetInstanceConfig {
+                id: "w-1".into(),
+                ..Default::default()
+            },
+            miniglass_core::WidgetInstanceConfig {
+                id: "w-3".into(),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(next_unique_widget_id(&list), "w-2");
     }
 }
