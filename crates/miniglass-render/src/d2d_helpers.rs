@@ -573,6 +573,383 @@ pub fn draw_speaker_icon(
     }
 }
 
+/// Draws a crisp vector magnifying glass icon inside `rect`.
+pub fn draw_search_icon(
+    ctx: &ID2D1DeviceContext,
+    d2d_factory: &ID2D1Factory1,
+    rect: [f32; 4],
+    color: [f32; 4],
+) {
+    let cx = rect[0] + rect[2] * 0.43;
+    let cy = rect[1] + rect[3] * 0.43;
+    let r = rect[2].min(rect[3]) * 0.25;
+    unsafe {
+        let Ok(brush) = ctx.CreateSolidColorBrush(&d2d_color(color), None) else {
+            return;
+        };
+        let Some(stroke) = create_round_stroke(d2d_factory) else {
+            return;
+        };
+        let sw = (rect[2].min(rect[3]) * 0.085).clamp(1.4, 2.4);
+        ctx.DrawEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: cx, y: cy },
+                radiusX: r,
+                radiusY: r,
+            },
+            &brush,
+            sw,
+            &stroke,
+        );
+        let d = r * 0.72;
+        ctx.DrawLine(
+            D2D_POINT_2F { x: cx + d, y: cy + d },
+            D2D_POINT_2F {
+                x: cx + r * 1.55,
+                y: cy + r * 1.55,
+            },
+            &brush,
+            sw * 1.05,
+            &stroke,
+        );
+    }
+}
+
+/// Draws a crisp vector close ('X') icon inside `rect`.
+pub fn draw_close_icon(
+    ctx: &ID2D1DeviceContext,
+    d2d_factory: &ID2D1Factory1,
+    rect: [f32; 4],
+    color: [f32; 4],
+) {
+    let cx = rect[0] + rect[2] * 0.5;
+    let cy = rect[1] + rect[3] * 0.5;
+    let half = rect[2].min(rect[3]) * 0.22;
+    unsafe {
+        let Ok(brush) = ctx.CreateSolidColorBrush(&d2d_color(color), None) else {
+            return;
+        };
+        let Some(stroke) = create_round_stroke(d2d_factory) else {
+            return;
+        };
+        let sw = (rect[2].min(rect[3]) * 0.075).clamp(1.3, 2.2);
+        ctx.DrawLine(
+            D2D_POINT_2F { x: cx - half, y: cy - half },
+            D2D_POINT_2F { x: cx + half, y: cy + half },
+            &brush,
+            sw,
+            &stroke,
+        );
+        ctx.DrawLine(
+            D2D_POINT_2F { x: cx + half, y: cy - half },
+            D2D_POINT_2F { x: cx - half, y: cy + half },
+            &brush,
+            sw,
+            &stroke,
+        );
+    }
+}
+
+/// Draws a crisp rounded vector checkbox with a geometric checkmark when checked.
+pub fn draw_checkbox_icon(
+    ctx: &ID2D1DeviceContext,
+    d2d_factory: &ID2D1Factory1,
+    rect: [f32; 4],
+    checked: bool,
+    accent: [f32; 4],
+    border: [f32; 4],
+) {
+    let sz = rect[2].min(rect[3]);
+    let bx = rect[0] + (rect[2] - sz) * 0.5;
+    let by = rect[1] + (rect[3] - sz) * 0.5;
+    let box_r = [bx, by, sz, sz];
+    let radius = (sz * 0.28).max(3.0);
+
+    if checked {
+        draw_glass_pill(ctx, box_r, radius, accent, accent, 1.0);
+        unsafe {
+            if let (Ok(brush), Some(stroke)) = (
+                ctx.CreateSolidColorBrush(&d2d_color([0.98, 0.99, 1.0, 0.98]), None),
+                create_round_stroke(d2d_factory),
+            ) {
+                let sw = (sz * 0.12).clamp(1.4, 2.2);
+                ctx.DrawLine(
+                    D2D_POINT_2F {
+                        x: bx + sz * 0.24,
+                        y: by + sz * 0.53,
+                    },
+                    D2D_POINT_2F {
+                        x: bx + sz * 0.43,
+                        y: by + sz * 0.72,
+                    },
+                    &brush,
+                    sw,
+                    &stroke,
+                );
+                ctx.DrawLine(
+                    D2D_POINT_2F {
+                        x: bx + sz * 0.43,
+                        y: by + sz * 0.72,
+                    },
+                    D2D_POINT_2F {
+                        x: bx + sz * 0.76,
+                        y: by + sz * 0.30,
+                    },
+                    &brush,
+                    sw,
+                    &stroke,
+                );
+            }
+        }
+    } else {
+        draw_glass_pill(ctx, box_r, radius, [0.0; 4], border, 1.25);
+    }
+}
+
+/// Draws a sleek minimalist vector music/audio mark inside `rect`.
+pub fn draw_music_icon(
+    ctx: &ID2D1DeviceContext,
+    d2d_factory: &ID2D1Factory1,
+    rect: [f32; 4],
+    color: [f32; 4],
+) {
+    let cx = rect[0] + rect[2] * 0.5;
+    let cy = rect[1] + rect[3] * 0.5;
+    let s = rect[2].min(rect[3]) * 0.38;
+    unsafe {
+        let Ok(brush) = ctx.CreateSolidColorBrush(&d2d_color(color), None) else {
+            return;
+        };
+        let Some(stroke) = create_round_stroke(d2d_factory) else {
+            return;
+        };
+        let sw = (s * 0.16).clamp(1.4, 2.6);
+        let note_r = (s * 0.24).max(2.2);
+        // Two noteheads
+        ctx.FillEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F {
+                    x: cx - s * 0.42,
+                    y: cy + s * 0.44,
+                },
+                radiusX: note_r,
+                radiusY: note_r * 0.78,
+            },
+            &brush,
+        );
+        ctx.FillEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F {
+                    x: cx + s * 0.36,
+                    y: cy + s * 0.32,
+                },
+                radiusX: note_r,
+                radiusY: note_r * 0.78,
+            },
+            &brush,
+        );
+        // Stems + angled top beam
+        ctx.DrawLine(
+            D2D_POINT_2F {
+                x: cx - s * 0.22,
+                y: cy + s * 0.40,
+            },
+            D2D_POINT_2F {
+                x: cx - s * 0.22,
+                y: cy - s * 0.52,
+            },
+            &brush,
+            sw,
+            &stroke,
+        );
+        ctx.DrawLine(
+            D2D_POINT_2F {
+                x: cx + s * 0.56,
+                y: cy + s * 0.28,
+            },
+            D2D_POINT_2F {
+                x: cx + s * 0.56,
+                y: cy - s * 0.66,
+            },
+            &brush,
+            sw,
+            &stroke,
+        );
+        ctx.DrawLine(
+            D2D_POINT_2F {
+                x: cx - s * 0.22,
+                y: cy - s * 0.52,
+            },
+            D2D_POINT_2F {
+                x: cx + s * 0.56,
+                y: cy - s * 0.66,
+            },
+            &brush,
+            sw * 1.4,
+            &stroke,
+        );
+    }
+}
+
+/// Draws a crisp minimalist timer/clock vector glyph inside `rect`.
+pub fn draw_timer_icon(
+    ctx: &ID2D1DeviceContext,
+    d2d_factory: &ID2D1Factory1,
+    rect: [f32; 4],
+    color: [f32; 4],
+) {
+    let cx = rect[0] + rect[2] * 0.5;
+    let cy = rect[1] + rect[3] * 0.53;
+    let r = rect[2].min(rect[3]) * 0.34;
+    unsafe {
+        let Ok(brush) = ctx.CreateSolidColorBrush(&d2d_color(color), None) else {
+            return;
+        };
+        let Some(stroke) = create_round_stroke(d2d_factory) else {
+            return;
+        };
+        let sw = (r * 0.22).clamp(1.2, 2.0);
+        ctx.DrawEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: cx, y: cy },
+                radiusX: r,
+                radiusY: r,
+            },
+            &brush,
+            sw,
+            &stroke,
+        );
+        // Top crown + clock hands
+        ctx.DrawLine(
+            D2D_POINT_2F { x: cx - r * 0.3, y: cy - r * 1.32 },
+            D2D_POINT_2F { x: cx + r * 0.3, y: cy - r * 1.32 },
+            &brush,
+            sw,
+            &stroke,
+        );
+        ctx.DrawLine(
+            D2D_POINT_2F { x: cx, y: cy },
+            D2D_POINT_2F { x: cx, y: cy - r * 0.55 },
+            &brush,
+            sw,
+            &stroke,
+        );
+        ctx.DrawLine(
+            D2D_POINT_2F { x: cx, y: cy },
+            D2D_POINT_2F { x: cx + r * 0.45, y: cy + r * 0.20 },
+            &brush,
+            sw,
+            &stroke,
+        );
+    }
+}
+
+/// Draws a crisp 2x2 rounded bento grid icon for widget tiles.
+pub fn draw_widget_icon(ctx: &ID2D1DeviceContext, rect: [f32; 4], color: [f32; 4]) {
+    let s = rect[2].min(rect[3]) * 0.48;
+    let x0 = rect[0] + (rect[2] - s) * 0.5;
+    let y0 = rect[1] + (rect[3] - s) * 0.5;
+    let gap = (s * 0.18).max(2.0);
+    let cell = (s - gap) * 0.5;
+    let r = (cell * 0.28).max(1.5);
+    let soft = [color[0], color[1], color[2], color[3] * 0.55];
+    draw_glass_pill(ctx, [x0, y0, cell, cell], r, color, [0.0; 4], 0.0);
+    draw_glass_pill(ctx, [x0 + cell + gap, y0, cell, cell], r, soft, [0.0; 4], 0.0);
+    draw_glass_pill(ctx, [x0, y0 + cell + gap, cell, cell], r, soft, [0.0; 4], 0.0);
+    draw_glass_pill(ctx, [x0 + cell + gap, y0 + cell + gap, cell, cell], r, color, [0.0; 4], 0.0);
+}
+
+/// Draws a crisp external-link / launch diagonal arrow icon.
+pub fn draw_external_icon(
+    ctx: &ID2D1DeviceContext,
+    d2d_factory: &ID2D1Factory1,
+    rect: [f32; 4],
+    color: [f32; 4],
+) {
+    let cx = rect[0] + rect[2] * 0.5;
+    let cy = rect[1] + rect[3] * 0.5;
+    let s = rect[2].min(rect[3]) * 0.24;
+    unsafe {
+        let Ok(brush) = ctx.CreateSolidColorBrush(&d2d_color(color), None) else {
+            return;
+        };
+        let Some(stroke) = create_round_stroke(d2d_factory) else {
+            return;
+        };
+        let sw = (s * 0.22).clamp(1.4, 2.2);
+        ctx.DrawLine(
+            D2D_POINT_2F { x: cx - s, y: cy + s },
+            D2D_POINT_2F { x: cx + s, y: cy - s },
+            &brush,
+            sw,
+            &stroke,
+        );
+        ctx.DrawLine(
+            D2D_POINT_2F { x: cx - s * 0.05, y: cy - s },
+            D2D_POINT_2F { x: cx + s, y: cy - s },
+            &brush,
+            sw,
+            &stroke,
+        );
+        ctx.DrawLine(
+            D2D_POINT_2F { x: cx + s, y: cy - s },
+            D2D_POINT_2F { x: cx + s, y: cy + s * 0.05 },
+            &brush,
+            sw,
+            &stroke,
+        );
+    }
+}
+
+/// Draws a crisp rounded app-window glyph when no extracted app icon is present.
+pub fn draw_app_icon_fallback(ctx: &ID2D1DeviceContext, rect: [f32; 4], color: [f32; 4]) {
+    let s = rect[2].min(rect[3]) * 0.52;
+    let x0 = rect[0] + (rect[2] - s) * 0.5;
+    let y0 = rect[1] + (rect[3] - s) * 0.5;
+    let r = (s * 0.25).max(3.0);
+    draw_glass_pill(
+        ctx,
+        [x0, y0, s, s],
+        r,
+        [color[0], color[1], color[2], color[3] * 0.18],
+        color,
+        1.5,
+    );
+    draw_glass_pill(
+        ctx,
+        [x0 + s * 0.2, y0 + s * 0.24, s * 0.6, (s * 0.12).max(1.8)],
+        1.0,
+        color,
+        [0.0; 4],
+        0.0,
+    );
+}
+
+/// Draws a sleek geometric Liquid Glass brand emblem (overlapping translucent lenses).
+pub fn draw_brand_mark(ctx: &ID2D1DeviceContext, rect: [f32; 4], accent: [f32; 4], specular: [f32; 4]) {
+    let s = rect[2].min(rect[3]);
+    let x = rect[0] + (rect[2] - s) * 0.5;
+    let y = rect[1] + (rect[3] - s) * 0.5;
+    let sub = s * 0.68;
+    let r = sub * 0.34;
+    draw_glass_pill(
+        ctx,
+        [x, y + s - sub, sub, sub],
+        r,
+        [accent[0], accent[1], accent[2], 0.55],
+        [accent[0], accent[1], accent[2], 0.85],
+        1.0,
+    );
+    draw_glass_pill(
+        ctx,
+        [x + s - sub, y, sub, sub],
+        r,
+        [specular[0], specular[1], specular[2], 0.28],
+        [specular[0], specular[1], specular[2], 0.65],
+        1.0,
+    );
+}
+
 /// Draws crisp minimalist settings sliders / gear icon inside `rect`.
 pub fn draw_gear_icon(
     ctx: &ID2D1DeviceContext,

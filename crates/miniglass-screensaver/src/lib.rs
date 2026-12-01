@@ -9,8 +9,8 @@ use miniglass_core::{
 };
 use miniglass_render::surface::make_glass_uniforms_from_theme;
 use miniglass_render::{
-    draw_glass_pill, draw_text_centered, ease_in_out_cubic, CompositionSurface, RenderDevice,
-    WindowPlacement,
+    draw_glass_pill, draw_music_icon, draw_text, draw_text_centered, ease_in_out_cubic,
+    CompositionSurface, RenderDevice, WindowPlacement,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -274,6 +274,7 @@ impl ScreensaverController {
             let panels = [bg_dissolve, glass];
 
             let dwrite = ss.surface.device.dwrite_factory.clone();
+            let d2d_factory = ss.surface.device.d2d_factory.clone();
             ss.surface.render_frame(&panels, |ctx, dip_w, dip_h| {
 
                 let cw = 340.0;
@@ -317,7 +318,11 @@ impl ScreensaverController {
                 }
 
                 if cfg.screensaver.show_media && media.active && !media.title.is_empty() {
-                    let song = format!("♫  {} — {}", media.title, media.artist);
+                    let song = if media.artist.is_empty() {
+                        media.title.clone()
+                    } else {
+                        format!("{} - {}", media.title, media.artist)
+                    };
                     draw_glass_pill(
                         ctx,
                         [cx + 22.0, cy + 122.0, cw - 44.0, 38.0],
@@ -326,14 +331,22 @@ impl ScreensaverController {
                         [1.0, 1.0, 1.0, 0.10 * eased],
                         1.0,
                     );
-                    draw_text_centered(
+                    draw_music_icon(
+                        ctx,
+                        &d2d_factory,
+                        [cx + 30.0, cy + 131.0, 20.0, 20.0],
+                        [accent[0] * bright, accent[1] * bright, accent[2] * bright, 0.90 * eased],
+                    );
+                    draw_text(
                         ctx,
                         &dwrite,
                         &song,
-                        [cx + 30.0, cy + 124.0, cw - 60.0, 34.0],
+                        [cx + 56.0, cy + 132.0, cw - 86.0, 20.0],
                         12.0,
                         500,
                         [0.82 * bright, 0.86 * bright, 0.92 * bright, 0.88 * eased],
+                        false,
+                        false,
                     );
                 }
             })?;

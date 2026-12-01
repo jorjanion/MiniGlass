@@ -1,12 +1,14 @@
 use windows::core::w;
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, DestroyIcon, DestroyMenu,
-    GetCursorPos, SetForegroundWindow, TrackPopupMenu, HICON, LR_DEFAULTCOLOR, MF_SEPARATOR,
-    MF_STRING, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, WM_USER,
+    GetCursorPos, PostMessageW, SetForegroundWindow, TrackPopupMenu, HICON, LR_DEFAULTCOLOR,
+    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_NULL, WM_USER,
 };
 
 pub const WM_TRAY_CALLBACK: u32 = WM_USER + 42;
@@ -102,7 +104,14 @@ impl TrayIcon {
         for (dst, ch) in nid.szTip.iter_mut().zip(tip.encode_utf16()) {
             *dst = ch;
         }
-        self.added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() };
+        unsafe {
+            if self.added && Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool() {
+                return;
+            }
+            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            self.added = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
+        }
+        tracing::info!("TrayIcon::readd added={}", self.added);
     }
 
     pub fn show_context_menu(&self, taskbar_hidden: bool, edit_mode: bool) -> Option<TrayCommand> {
@@ -112,10 +121,10 @@ impl TrayIcon {
             let _ = AppendMenuW(menu, MF_STRING, TrayCommand::OpenSettings as usize, w!("MiniGlass Settings"));
             let _ = AppendMenuW(
                 menu,
-                MF_STRING,
+                MF_STRING | if edit_mode { MF_CHECKED } else { MF_UNCHECKED },
                 TrayCommand::ToggleWidgetEdit as usize,
                 if edit_mode {
-                    w!("✓ Finish Editing Widgets")
+                    w!("Finish Editing Widgets")
                 } else {
                     w!("Edit Desktop Widgets")
                 },
@@ -148,13 +157,14 @@ impl TrayIcon {
             let _ = SetForegroundWindow(self.hwnd);
             let cmd = TrackPopupMenu(
                 menu,
-                TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD,
+                TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
                 pt.x,
                 pt.y,
                 0,
                 self.hwnd,
                 None,
             );
+            let _ = PostMessageW(self.hwnd, WM_NULL, WPARAM(0), LPARAM(0));
             let _ = DestroyMenu(menu);
 
             match cmd.0 as usize {

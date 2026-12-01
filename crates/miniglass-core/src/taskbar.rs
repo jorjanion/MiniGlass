@@ -2,8 +2,9 @@ use std::fs;
 use std::path::PathBuf;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, IsWindowVisible, ShowWindow, SystemParametersInfoW,
-    SPIF_SENDCHANGE, SPI_SETWORKAREA, SW_HIDE, SW_SHOWNA,
+    EnumWindows, GetClassNameW, IsWindowVisible, SetWindowPos, ShowWindow, SystemParametersInfoW,
+    HWND_BOTTOM, HWND_TOPMOST, SPIF_SENDCHANGE, SPI_SETWORKAREA, SWP_HIDEWINDOW, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNA,
 };
 
 use crate::config::MiniGlassConfig;
@@ -55,6 +56,15 @@ pub fn hide_native_taskbar() {
     unsafe {
         for hwnd in hwnds {
             let _ = ShowWindow(hwnd, SW_HIDE);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_BOTTOM,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_HIDEWINDOW,
+            );
         }
     }
 }
@@ -66,6 +76,15 @@ pub fn enforce_native_taskbars_hidden() {
         unsafe {
             if IsWindowVisible(hwnd).as_bool() {
                 let _ = ShowWindow(hwnd, SW_HIDE);
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_BOTTOM,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_HIDEWINDOW,
+                );
             }
         }
     }
@@ -75,6 +94,15 @@ pub fn restore_native_taskbar() {
     let hwnds = find_all_taskbar_hwnds();
     unsafe {
         for hwnd in hwnds {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
             let _ = ShowWindow(hwnd, SW_SHOWNA);
         }
     }

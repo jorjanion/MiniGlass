@@ -4,6 +4,7 @@ mod settings_ui;
 mod tray;
 
 use anyhow::Result;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
@@ -14,41 +15,63 @@ use windows::Win32::System::StationsAndDesktops::{
 };
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetCursorPos, MessageBoxW,
-    MsgWaitForMultipleObjects, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    RegisterWindowMessageW, TranslateMessage, MB_ICONERROR, MB_OK, MSG, PM_REMOVE, QS_ALLINPUT,
-    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP,
-    WNDCLASSEXW,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetCursorPos,
+    GetWindowLongPtrW, MessageBoxW, MsgWaitForMultipleObjects, PeekMessageW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetWindowLongPtrW,
+    TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, MB_ICONERROR, MB_OK, MSG, PM_REMOVE,
+    QS_ALLINPUT, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_RBUTTONUP, WNDCLASSEXW,
 };
 
 use miniglass_core::{
     enable_per_monitor_dpi_v2, enforce_native_taskbars_hidden, ensure_taskbar_recovered_on_startup,
     enumerate_monitors, hide_native_taskbar, is_fullscreen_or_busy, query_smtc_snapshot,
-    restore_native_taskbar, AccentMode, MiniGlassConfig, Rgba, TelemetryCollector, ThemeId,
-    ThemeTokens,
+    restore_native_taskbar, AccentMode, AudioStatus, DockPosition, HardwareSnapshot,
+    MediaSnapshot, MiniGlassConfig, MonitorInfo, Rgba, TelemetryCollector, ThemeId, ThemeTokens,
+    WidgetKind,
 };
 use miniglass_dock::{DockController, DockEvent};
 use miniglass_launcher::win_hook::WinHotkeyGuard;
 use miniglass_launcher::{LauncherAction, LauncherController};
-use miniglass_render::RenderDevice;
+use miniglass_render::{
+    composite_premul_bgra_over_rgba, create_blurred_backdrop_srv,
+    create_realistic_desktop_backdrop, save_rgba_png, RenderDevice,
+};
 use miniglass_screensaver::ScreensaverController;
-use miniglass_updater::{apply_update_if_safe, check_latest_release, download_and_verify, UpdateOutcome};
+use miniglass_updater::{
+    apply_update_if_safe, check_latest_release, download_and_verify, UpdateOutcome,
+};
 use miniglass_wallpaper::WallpaperController;
 use miniglass_widgets::WidgetsController;
 
-use crate::settings_ui::{SettingsEvent, SettingsWindow};
+use crate::settings_ui::{SettingsEvent, SettingsTab, SettingsWindow};
 use crate::tray::{TrayCommand, TrayIcon, WM_OPEN_SETTINGS, WM_TRAY_CALLBACK};
 
 enum BgUpdateMsg {
     Checked(String),
-    Downloaded { version: String, pkg: std::path::PathBuf },
+    Downloaded { version: String, pkg: PathBuf },
     Error(String),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum HostEvent {
+    TrayClick(u32),
+    OpenSettings,
+    DisplayChanged,
+    TaskbarCreated,
+}
+
+struct HostState {
+    tx: mpsc::Sender<HostEvent>,
+    wm_taskbar_created: u32,
 }
 
 fn current_desktop_name() -> String {
     unsafe {
-        if let Ok(hdesk) = windows::Win32::System::StationsAndDesktops::GetThreadDesktop(GetCurrentThreadId()) {
+        if let Ok(hdesk) =
+            windows::Win32::System::StationsAndDesktops::GetThreadDesktop(GetCurrentThreadId())
+        {
             let mut buf = [0u16; 128];
             let mut needed = 0u32;
             if GetUserObjectInformationW(
@@ -99,6 +122,14 @@ fn main() {
 
 fn run_app() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    if let Some(idx) = args.iter().position(|a| a == "--render-snapshot") {
+        let out_dir = args
+            .get(idx + 1)
+            .filter(|s| !s.starts_with("--"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("target/snapshots"));
+        return run_snapshot_mode(&out_dir);
+    }
     if args.iter().any(|a| a == "--restore-taskbar") {
         restore_native_taskbar();
         return Ok(());
@@ -164,9 +195,10 @@ fn run_app() -> Result<()> {
         hide_native_taskbar();
     }
 
-    let host_hwnd = create_hidden_host_window()?;
-    let mut tray = TrayIcon::new(host_hwnd);
     let wm_taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+    let (host_tx, host_rx) = mpsc::channel::<HostEvent>();
+    let (host_hwnd, host_state_box) = create_hidden_host_window(host_tx, wm_taskbar_created)?;
+    let mut tray = TrayIcon::new(host_hwnd);
 
     let device = RenderDevice::new()?;
     let mut monitors = enumerate_monitors();
@@ -208,13 +240,14 @@ fn run_app() -> Result<()> {
     }
 
     let (upd_tx, upd_rx) = mpsc::channel::<BgUpdateMsg>();
-    let mut pending_update: Option<(String, std::path::PathBuf)> = None;
+    let mut pending_update: Option<(String, PathBuf)> = None;
     let mut next_update_check = Instant::now() + Duration::from_secs(15);
 
     let start_time = Instant::now();
     let mut last_frame = Instant::now();
     let mut last_1hz = Instant::now();
     let mut last_fullscreen_check = Instant::now();
+    let mut last_tray_menu_closed = Instant::now() - Duration::from_secs(10);
     let mut fullscreen_active = is_fullscreen_or_busy().is_fullscreen();
     let mut needs_redraw = true;
     let mut running = true;
@@ -238,71 +271,14 @@ fn run_app() -> Result<()> {
                 let ly = ((msg.lParam.0 >> 16) & 0xFFFF) as i16 as i32;
                 let wheel = ((msg.wParam.0 >> 16) & 0xFFFF) as i16;
 
-                if msg.hwnd == host_hwnd && wm_taskbar_created != 0 && msg.message == wm_taskbar_created {
-                    tray.readd();
-                } else if msg.hwnd == host_hwnd && msg.message == WM_OPEN_SETTINGS {
-                    let _ = settings.open(&monitors);
-                    needs_redraw = true;
-                } else if msg.hwnd == host_hwnd && msg.message == WM_TRAY_CALLBACK {
-                    let event = (msg.lParam.0 & 0xFFFF) as u32;
-                    if event == WM_RBUTTONUP || event == WM_LBUTTONUP {
-                        if let Some(cmd) = tray.show_context_menu(cfg.taskbar.hide_native, cfg.widgets.edit_mode) {
-                            match cmd {
-                                TrayCommand::OpenLauncher => {
-                                    let _ = launcher.toggle(&cfg, None);
-                                    needs_redraw = true;
-                                }
-                                TrayCommand::OpenSettings => {
-                                    let _ = settings.open(&monitors);
-                                    needs_redraw = true;
-                                }
-                                TrayCommand::ToggleWidgetEdit => {
-                                    cfg.widgets.edit_mode = !cfg.widgets.edit_mode;
-                                    let _ = cfg.save(&cfg_path);
-                                    needs_redraw = true;
-                                }
-                                TrayCommand::NextWallpaper => {
-                                    wallpaper.next_wallpaper();
-                                    needs_redraw = true;
-                                }
-                                TrayCommand::PreviewScreensaver => {
-                                    let _ = screensaver.trigger_preview(&cfg, &monitors);
-                                    needs_redraw = true;
-                                }
-                                TrayCommand::RestoreTaskbar => {
-                                    cfg.taskbar.hide_native = !cfg.taskbar.hide_native;
-                                    if cfg.taskbar.hide_native {
-                                        hide_native_taskbar();
-                                    } else {
-                                        restore_native_taskbar();
-                                    }
-                                    let _ = cfg.save(&cfg_path);
-                                    needs_redraw = true;
-                                }
-                                TrayCommand::RestoreAllDefaults => {
-                                    cfg.restore_windows_defaults();
-                                    restore_native_taskbar();
-                                    hotkey_guard.set_enabled(false, cfg.launcher.hotkey_mode);
-                                    let _ = dock.sync_monitors(&cfg, &monitors);
-                                    let _ = widgets.sync_widgets(&cfg, &monitors);
-                                    let _ = wallpaper.sync_monitors(&cfg, &monitors);
-                                    let _ = cfg.save(&cfg_path);
-                                    needs_redraw = true;
-                                }
-                                TrayCommand::CheckUpdates => {
-                                    spawn_update_check(cfg.updater.github_repo.clone(), upd_tx.clone());
-                                }
-                                TrayCommand::Exit => {
-                                    running = false;
-                                }
-                            }
-                        }
-                    }
-                } else if matches!(msg.message, WM_DISPLAYCHANGE | WM_DPICHANGED) {
+                if msg.hwnd != host_hwnd && matches!(msg.message, WM_DISPLAYCHANGE | WM_DPICHANGED) {
                     monitors = enumerate_monitors();
                     let _ = dock.sync_monitors(&cfg, &monitors);
                     let _ = widgets.sync_widgets(&cfg, &monitors);
                     let _ = wallpaper.sync_monitors(&cfg, &monitors);
+                    if cfg.taskbar.hide_native {
+                        enforce_native_taskbars_hidden();
+                    }
                     needs_redraw = true;
                 } else if screensaver.owns_hwnd(hwnd_raw) {
                     if msg.message == WM_CLOSE {
@@ -312,9 +288,7 @@ fn run_app() -> Result<()> {
                     }
                     screensaver.handle_input(msg.message, lx, ly);
                     needs_redraw = true;
-                } else if settings.owns_hwnd(hwnd_raw)
-                    && msg.message == WM_CLOSE
-                {
+                } else if settings.owns_hwnd(hwnd_raw) && msg.message == WM_CLOSE {
                     settings.close();
                     needs_redraw = true;
                     continue;
@@ -351,7 +325,7 @@ fn run_app() -> Result<()> {
                             let _ = cfg.save(&cfg_path);
                         }
                         SettingsEvent::CheckUpdatesNow => {
-                            settings.status_banner = "Checking GitHub Releases…".into();
+                            settings.status_banner = "Checking GitHub Releases...".into();
                             spawn_update_check(cfg.updater.github_repo.clone(), upd_tx.clone());
                         }
                         SettingsEvent::PreviewScreensaver => {
@@ -446,7 +420,10 @@ fn run_app() -> Result<()> {
                     }
                     needs_redraw = true;
                 } else if dock.owns_hwnd(hwnd_raw)
-                    && matches!(msg.message, WM_LBUTTONUP | WM_MOUSEMOVE | WM_MOUSEWHEEL)
+                    && matches!(
+                        msg.message,
+                        WM_LBUTTONUP | WM_RBUTTONUP | WM_MOUSEMOVE | WM_MOUSEWHEEL
+                    )
                 {
                     let events = dock.handle_mouse_input(hwnd_raw, msg.message, lx, ly, wheel);
                     for ev in events {
@@ -457,6 +434,30 @@ fn run_app() -> Result<()> {
                             DockEvent::OpenSettings => {
                                 let _ = settings.open(&monitors);
                             }
+                            DockEvent::OpenContextMenu
+                                if last_tray_menu_closed.elapsed() >= Duration::from_millis(180) =>
+                            {
+                                if let Some(cmd) =
+                                    tray.show_context_menu(cfg.taskbar.hide_native, cfg.widgets.edit_mode)
+                                {
+                                    apply_tray_command(
+                                        cmd,
+                                        &mut cfg,
+                                        &cfg_path,
+                                        &monitors,
+                                        &hotkey_guard,
+                                        &mut dock,
+                                        &mut launcher,
+                                        &mut widgets,
+                                        &mut wallpaper,
+                                        &mut screensaver,
+                                        &mut settings,
+                                        &upd_tx,
+                                        &mut running,
+                                    );
+                                }
+                                last_tray_menu_closed = Instant::now();
+                            }
                             _ => {}
                         }
                     }
@@ -465,6 +466,58 @@ fn run_app() -> Result<()> {
 
                 let _ = TranslateMessage(&msg);
                 let _ = DispatchMessageW(&msg);
+            }
+        }
+
+        // Process host window events (covers BOTH posted and sent Win32 messages!)
+        while let Ok(hev) = host_rx.try_recv() {
+            match hev {
+                HostEvent::TaskbarCreated => {
+                    tray.readd();
+                    if cfg.taskbar.hide_native {
+                        hide_native_taskbar();
+                    }
+                }
+                HostEvent::OpenSettings => {
+                    let _ = settings.open(&monitors);
+                    needs_redraw = true;
+                }
+                HostEvent::DisplayChanged => {
+                    monitors = enumerate_monitors();
+                    let _ = dock.sync_monitors(&cfg, &monitors);
+                    let _ = widgets.sync_widgets(&cfg, &monitors);
+                    let _ = wallpaper.sync_monitors(&cfg, &monitors);
+                    if cfg.taskbar.hide_native {
+                        enforce_native_taskbars_hidden();
+                    }
+                    needs_redraw = true;
+                }
+                HostEvent::TrayClick(event) => {
+                    tracing::info!("Tray callback event=0x{:x}", event);
+                    if last_tray_menu_closed.elapsed() >= Duration::from_millis(180) {
+                        if let Some(cmd) =
+                            tray.show_context_menu(cfg.taskbar.hide_native, cfg.widgets.edit_mode)
+                        {
+                            apply_tray_command(
+                                cmd,
+                                &mut cfg,
+                                &cfg_path,
+                                &monitors,
+                                &hotkey_guard,
+                                &mut dock,
+                                &mut launcher,
+                                &mut widgets,
+                                &mut wallpaper,
+                                &mut screensaver,
+                                &mut settings,
+                                &upd_tx,
+                                &mut running,
+                            );
+                            needs_redraw = true;
+                        }
+                        last_tray_menu_closed = Instant::now();
+                    }
+                }
             }
         }
 
@@ -526,6 +579,9 @@ fn run_app() -> Result<()> {
 
         if needs_redraw || now - last_fullscreen_check >= Duration::from_millis(200) {
             last_fullscreen_check = now;
+            if cfg.taskbar.hide_native {
+                enforce_native_taskbars_hidden();
+            }
             let next_fullscreen = is_fullscreen_or_busy().is_fullscreen();
             if next_fullscreen != fullscreen_active {
                 fullscreen_active = next_fullscreen;
@@ -608,11 +664,365 @@ fn run_app() -> Result<()> {
     }
 
     // Guaranteed clean restoration on exit
+    drop(tray);
     drop(hotkey_guard);
     drop(dock);
+    unsafe {
+        if !host_hwnd.0.is_null() {
+            let _ = SetWindowLongPtrW(host_hwnd, GWLP_USERDATA, 0);
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(host_hwnd);
+        }
+    }
+    drop(host_state_box);
     restore_native_taskbar();
     let _ = cfg.save(&cfg_path);
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_tray_command(
+    cmd: TrayCommand,
+    cfg: &mut MiniGlassConfig,
+    cfg_path: &Path,
+    monitors: &[MonitorInfo],
+    hotkey_guard: &WinHotkeyGuard,
+    dock: &mut DockController,
+    launcher: &mut LauncherController,
+    widgets: &mut WidgetsController,
+    wallpaper: &mut WallpaperController,
+    screensaver: &mut ScreensaverController,
+    settings: &mut SettingsWindow,
+    upd_tx: &mpsc::Sender<BgUpdateMsg>,
+    running: &mut bool,
+) {
+    match cmd {
+        TrayCommand::OpenLauncher => {
+            let _ = launcher.toggle(cfg, None);
+        }
+        TrayCommand::OpenSettings => {
+            let _ = settings.open(monitors);
+        }
+        TrayCommand::ToggleWidgetEdit => {
+            cfg.widgets.edit_mode = !cfg.widgets.edit_mode;
+            let _ = cfg.save(cfg_path);
+        }
+        TrayCommand::NextWallpaper => {
+            wallpaper.next_wallpaper();
+        }
+        TrayCommand::PreviewScreensaver => {
+            let _ = screensaver.trigger_preview(cfg, monitors);
+        }
+        TrayCommand::RestoreTaskbar => {
+            cfg.taskbar.hide_native = !cfg.taskbar.hide_native;
+            if cfg.taskbar.hide_native {
+                hide_native_taskbar();
+            } else {
+                restore_native_taskbar();
+            }
+            let _ = cfg.save(cfg_path);
+        }
+        TrayCommand::RestoreAllDefaults => {
+            cfg.restore_windows_defaults();
+            restore_native_taskbar();
+            hotkey_guard.set_enabled(false, cfg.launcher.hotkey_mode);
+            let _ = dock.sync_monitors(cfg, monitors);
+            let _ = widgets.sync_widgets(cfg, monitors);
+            let _ = wallpaper.sync_monitors(cfg, monitors);
+            let _ = cfg.save(cfg_path);
+        }
+        TrayCommand::CheckUpdates => {
+            spawn_update_check(cfg.updater.github_repo.clone(), upd_tx.clone());
+        }
+        TrayCommand::Exit => {
+            *running = false;
+        }
+    }
+}
+
+/// Offscreen GPU snapshot pipeline (`--render-snapshot`) using real D3D11 + HLSL + Direct2D + DirectWrite.
+fn run_snapshot_mode(out_dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(out_dir)?;
+    let device = RenderDevice::new()?;
+    let cfg = MiniGlassConfig::default();
+    let tokens = ThemeTokens::from_preset(cfg.theme);
+    let accent = tokens.default_accent;
+
+    let hw = HardwareSnapshot {
+        cpu_percent: 24.0,
+        ram_percent: 42.0,
+        ram_used_gb: 13.4,
+        ram_total_gb: 32.0,
+        gpu_percent: Some(38.0),
+        gpu_temp_c: Some(54),
+        gpu_name: Some("NVIDIA RTX".into()),
+        disk_percent: 12.0,
+        net_kb_per_sec: 148.0,
+    };
+    let media = MediaSnapshot {
+        active: true,
+        is_playing: true,
+        title: "Midnight Aurora".into(),
+        artist: "Solaris Collective".into(),
+        album: "Liquid Glass".into(),
+        position_sec: 68.0,
+        duration_sec: 162.0,
+        thumbnail_bytes: None,
+    };
+    let audio = AudioStatus {
+        volume_percent: 68.0,
+        muted: false,
+    };
+
+    let mon_landscape = MonitorInfo {
+        id: "DISPLAY1".into(),
+        is_primary: true,
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+        work_x: 0,
+        work_y: 0,
+        work_width: 1920,
+        work_height: 1080,
+        dpi_x: 96,
+        dpi_y: 96,
+        scale_factor: 1.0,
+        refresh_hz: 180,
+        is_portrait: false,
+        hmonitor_raw: 0,
+    };
+    let mon_portrait = MonitorInfo {
+        id: "DISPLAY3".into(),
+        is_primary: false,
+        x: 0,
+        y: 0,
+        width: 1080,
+        height: 1920,
+        work_x: 0,
+        work_y: 0,
+        work_width: 1080,
+        work_height: 1920,
+        dpi_x: 96,
+        dpi_y: 96,
+        scale_factor: 1.0,
+        refresh_hz: 75,
+        is_portrait: true,
+        hmonitor_raw: 0,
+    };
+    let sample_monitors = vec![
+        mon_landscape.clone(),
+        MonitorInfo {
+            id: "DISPLAY2".into(),
+            is_primary: false,
+            x: 1920,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            work_x: 1920,
+            work_y: 0,
+            work_width: 1920,
+            work_height: 1080,
+            dpi_x: 96,
+            dpi_y: 96,
+            scale_factor: 1.0,
+            refresh_hz: 165,
+            is_portrait: false,
+            hmonitor_raw: 0,
+        },
+        mon_portrait.clone(),
+    ];
+
+    let bg_1080 = create_realistic_desktop_backdrop(1920, 1080);
+
+    // 1. Horizontal Dock (Bottom strip 1600x220 over 1920x1080 bottom)
+    {
+        let mut canvas = bg_1080.clone();
+        let srv = create_blurred_backdrop_srv(&device, &bg_1080, 1920, 1080, 0, 960, 1920, 120, 2)?;
+        let (rect, fg) = DockController::render_snapshot(
+            &device,
+            &mon_landscape,
+            &cfg,
+            &tokens,
+            accent,
+            &hw,
+            &media,
+            &audio,
+            ("21:42", "01 Dec"),
+            Some("14:52"),
+            Some(&srv),
+        )?;
+        composite_premul_bgra_over_rgba(
+            &mut canvas,
+            1920,
+            1080,
+            &fg,
+            rect.width as u32,
+            rect.height as u32,
+            rect.x,
+            rect.y,
+        );
+        let crop_w = 1400u32;
+        let crop_h = 220u32;
+        let crop_x = (1920 - crop_w) / 2;
+        let crop_y = 1080 - crop_h;
+        let cropped = crop_rgba(&canvas, 1920, crop_x, crop_y, crop_w, crop_h);
+        save_rgba_png(&out_dir.join("dock_horizontal.png"), crop_w, crop_h, &cropped)?;
+    }
+
+    // 2. Vertical Dock (Left edge on portrait monitor)
+    {
+        let bg_vert = create_realistic_desktop_backdrop(1080, 1920);
+        let mut vcfg = cfg.clone();
+        let mut vm = vcfg.dock.default_monitor.clone();
+        vm.position = DockPosition::Left;
+        vcfg.dock.per_monitor.insert("DISPLAY3".into(), vm);
+        let srv = create_blurred_backdrop_srv(&device, &bg_vert, 1080, 1920, 0, 0, 240, 1920, 2)?;
+        let (rect, fg) = DockController::render_snapshot(
+            &device,
+            &mon_portrait,
+            &vcfg,
+            &tokens,
+            accent,
+            &hw,
+            &media,
+            &audio,
+            ("21:42", "01 Dec"),
+            Some("14:52"),
+            Some(&srv),
+        )?;
+        let mut canvas = bg_vert;
+        composite_premul_bgra_over_rgba(
+            &mut canvas,
+            1080,
+            1920,
+            &fg,
+            rect.width as u32,
+            rect.height as u32,
+            rect.x,
+            rect.y,
+        );
+        let crop_w = 240u32;
+        let crop_h = 820u32;
+        let crop_y = (1920 - crop_h) / 2;
+        let cropped = crop_rgba(&canvas, 1080, 0, crop_y, crop_w, crop_h);
+        save_rgba_png(&out_dir.join("dock_vertical.png"), crop_w, crop_h, &cropped)?;
+    }
+
+    // 3. Widgets showcase (all 6 widgets over 1440x900 realistic backdrop)
+    {
+        let w_bg_w = 1440u32;
+        let w_bg_h = 900u32;
+        let mut canvas = create_realistic_desktop_backdrop(w_bg_w, w_bg_h);
+        let placements = [
+            (WidgetKind::ClockCalendar, 72, 64, 296, 312, false),
+            (WidgetKind::TodoNotes, 404, 64, 300, 312, false),
+            (WidgetKind::Calculator, 740, 64, 260, 312, false),
+            (WidgetKind::MediaPlayer, 72, 408, 344, 148, false),
+            (WidgetKind::SystemMonitor, 444, 408, 310, 210, false),
+            (WidgetKind::AlarmStopwatch, 782, 408, 290, 220, true),
+        ];
+        for (kind, x, y, w, h, edit_mode) in placements {
+            let srv = create_blurred_backdrop_srv(
+                &device,
+                &canvas,
+                w_bg_w,
+                w_bg_h,
+                x,
+                y,
+                w as u32,
+                h as u32,
+                2,
+            )?;
+            let fg = WidgetsController::render_widget_snapshot(
+                &device,
+                kind,
+                w,
+                h,
+                1.0,
+                &cfg,
+                &tokens,
+                accent,
+                &hw,
+                &media,
+                edit_mode,
+                Some(&srv),
+            )?;
+            composite_premul_bgra_over_rgba(&mut canvas, w_bg_w, w_bg_h, &fg, w as u32, h as u32, x, y);
+        }
+        save_rgba_png(&out_dir.join("widgets.png"), w_bg_w, w_bg_h, &canvas)?;
+    }
+
+    // 4. Launchpad + Spotlight Search
+    {
+        let lw = 1440u32;
+        let lh = 900u32;
+        let bg = create_realistic_desktop_backdrop(lw, lh);
+        let srv = create_blurred_backdrop_srv(&device, &bg, lw, lh, 0, 0, lw, lh, 3)?;
+
+        let mut c1 = bg.clone();
+        let fg1 = LauncherController::render_snapshot(
+            &device, lw, lh, 1.0, &cfg, &tokens, accent, &hw, &media, "", Some(&srv),
+        )?;
+        composite_premul_bgra_over_rgba(&mut c1, lw, lh, &fg1, lw, lh, 0, 0);
+        save_rgba_png(&out_dir.join("launcher.png"), lw, lh, &c1)?;
+
+        let mut c2 = bg;
+        let fg2 = LauncherController::render_snapshot(
+            &device,
+            lw,
+            lh,
+            1.0,
+            &cfg,
+            &tokens,
+            accent,
+            &hw,
+            &media,
+            "settings",
+            Some(&srv),
+        )?;
+        composite_premul_bgra_over_rgba(&mut c2, lw, lh, &fg2, lw, lh, 0, 0);
+        save_rgba_png(&out_dir.join("launcher_search.png"), lw, lh, &c2)?;
+    }
+
+    // 5. Settings Control Center
+    {
+        let sw_bg = 1120u32;
+        let sh_bg = 740u32;
+        let mut canvas = create_realistic_desktop_backdrop(sw_bg, sh_bg);
+        let win_w = 860u32;
+        let win_h = 580u32;
+        let wx = ((sw_bg - win_w) / 2) as i32;
+        let wy = ((sh_bg - win_h) / 2) as i32;
+        let srv = create_blurred_backdrop_srv(&device, &canvas, sw_bg, sh_bg, wx, wy, win_w, win_h, 2)?;
+        let fg = SettingsWindow::render_snapshot(
+            &device,
+            win_w,
+            win_h,
+            1.0,
+            &cfg,
+            &sample_monitors,
+            &tokens,
+            accent,
+            SettingsTab::Modules,
+            Some(&srv),
+        )?;
+        composite_premul_bgra_over_rgba(&mut canvas, sw_bg, sh_bg, &fg, win_w, win_h, wx, wy);
+        save_rgba_png(&out_dir.join("settings.png"), sw_bg, sh_bg, &canvas)?;
+    }
+
+    println!("Rendered snapshots to {}", out_dir.display());
+    Ok(())
+}
+
+fn crop_rgba(src: &[u8], src_w: u32, x: u32, y: u32, w: u32, h: u32) -> Vec<u8> {
+    let mut out = vec![0u8; (w * h * 4) as usize];
+    for row in 0..h {
+        let s_off = (((y + row) * src_w + x) * 4) as usize;
+        let d_off = (row * w * 4) as usize;
+        let bytes = (w * 4) as usize;
+        out[d_off..d_off + bytes].copy_from_slice(&src[s_off..s_off + bytes]);
+    }
+    out
 }
 
 fn resolve_accent(
@@ -646,8 +1056,8 @@ fn get_cursor_screen() -> Option<[i32; 2]> {
 
 fn apply_config_changes(
     cfg: &MiniGlassConfig,
-    cfg_path: &std::path::Path,
-    monitors: &[miniglass_core::MonitorInfo],
+    cfg_path: &Path,
+    monitors: &[MonitorInfo],
     hotkey_guard: &WinHotkeyGuard,
     dock: &mut DockController,
     widgets: &mut WidgetsController,
@@ -662,6 +1072,9 @@ fn apply_config_changes(
     let _ = dock.sync_monitors(cfg, monitors);
     let _ = widgets.sync_widgets(cfg, monitors);
     let _ = wallpaper.sync_monitors(cfg, monitors);
+    if cfg.taskbar.hide_native {
+        enforce_native_taskbars_hidden();
+    }
     let _ = cfg.save(cfg_path);
 }
 
@@ -669,8 +1082,8 @@ fn apply_config_changes(
 fn handle_launcher_action(
     act: LauncherAction,
     cfg: &mut MiniGlassConfig,
-    cfg_path: &std::path::Path,
-    monitors: &[miniglass_core::MonitorInfo],
+    cfg_path: &Path,
+    monitors: &[MonitorInfo],
     settings: &mut SettingsWindow,
     widgets: &mut WidgetsController,
     wallpaper: &mut WallpaperController,
@@ -768,7 +1181,15 @@ fn spawn_update_check(repo: String, tx: mpsc::Sender<BgUpdateMsg>) {
     });
 }
 
-fn create_hidden_host_window() -> Result<HWND> {
+fn create_hidden_host_window(
+    tx: mpsc::Sender<HostEvent>,
+    wm_taskbar_created: u32,
+) -> Result<(HWND, Box<HostState>)> {
+    let mut state = Box::new(HostState {
+        tx,
+        wm_taskbar_created,
+    });
+    let state_ptr = &mut *state as *mut HostState as isize;
     unsafe {
         let hinst = GetModuleHandleW(None)?;
         let cls = w!("MiniGlassHostWindow");
@@ -792,9 +1213,9 @@ fn create_hidden_host_window() -> Result<HWND> {
             None,
             None,
             hinst,
-            None,
+            Some(state_ptr as *const _),
         )?;
-        Ok(hwnd)
+        Ok((hwnd, state))
     }
 }
 
@@ -804,6 +1225,38 @@ unsafe extern "system" fn host_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg == WM_NCCREATE {
+        let cs = &*(lparam.0 as *const CREATESTRUCTW);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut HostState;
+    if !ptr.is_null() {
+        let st = &*ptr;
+        if st.wm_taskbar_created != 0 && msg == st.wm_taskbar_created {
+            let _ = st.tx.send(HostEvent::TaskbarCreated);
+            return LRESULT(0);
+        }
+        if msg == WM_OPEN_SETTINGS {
+            let _ = st.tx.send(HostEvent::OpenSettings);
+            return LRESULT(0);
+        }
+        if msg == WM_DISPLAYCHANGE || msg == WM_DPICHANGED {
+            let _ = st.tx.send(HostEvent::DisplayChanged);
+        }
+        if msg == WM_TRAY_CALLBACK {
+            let event = (lparam.0 & 0xFFFF) as u32;
+            if matches!(
+                event,
+                WM_RBUTTONUP | WM_LBUTTONUP | WM_CONTEXTMENU | WM_LBUTTONDBLCLK
+            ) {
+                let _ = st.tx.send(HostEvent::TrayClick(event));
+            }
+            return LRESULT(0);
+        }
+    }
+
     if msg == WM_DESTROY {
         PostQuitMessage(0);
         return LRESULT(0);
