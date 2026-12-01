@@ -6,16 +6,20 @@ mod tray;
 use anyhow::Result;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
-use windows::core::w;
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::StationsAndDesktops::{
+    GetUserObjectInformationW, UOI_NAME,
+};
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, MsgWaitForMultipleObjects,
-    PeekMessageW, PostQuitMessage, RegisterClassExW, TranslateMessage, MSG, PM_REMOVE,
-    QS_ALLINPUT, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_RBUTTONUP, WNDCLASSEXW,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetCursorPos, MessageBoxW,
+    MsgWaitForMultipleObjects, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    RegisterWindowMessageW, TranslateMessage, MB_ICONERROR, MB_OK, MSG, PM_REMOVE, QS_ALLINPUT,
+    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP,
+    WNDCLASSEXW,
 };
 
 use miniglass_core::{
@@ -33,7 +37,7 @@ use miniglass_wallpaper::WallpaperController;
 use miniglass_widgets::WidgetsController;
 
 use crate::settings_ui::{SettingsEvent, SettingsWindow};
-use crate::tray::{TrayCommand, TrayIcon, WM_TRAY_CALLBACK};
+use crate::tray::{TrayCommand, TrayIcon, WM_OPEN_SETTINGS, WM_TRAY_CALLBACK};
 
 enum BgUpdateMsg {
     Checked(String),
@@ -41,7 +45,58 @@ enum BgUpdateMsg {
     Error(String),
 }
 
-fn main() -> Result<()> {
+fn current_desktop_name() -> String {
+    unsafe {
+        if let Ok(hdesk) = windows::Win32::System::StationsAndDesktops::GetThreadDesktop(GetCurrentThreadId()) {
+            let mut buf = [0u16; 128];
+            let mut needed = 0u32;
+            if GetUserObjectInformationW(
+                windows::Win32::Foundation::HANDLE(hdesk.0),
+                UOI_NAME,
+                Some(buf.as_mut_ptr() as *mut _),
+                (buf.len() * 2) as u32,
+                Some(&mut needed),
+            )
+            .is_ok()
+            {
+                let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                let raw = String::from_utf16_lossy(&buf[..end]);
+                let clean: String = raw
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                    .collect();
+                if !clean.is_empty() {
+                    return clean;
+                }
+            }
+        }
+    }
+    "Default".to_string()
+}
+
+fn show_fatal_error(msg: &str) {
+    let text: Vec<u16> = msg.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let _ = MessageBoxW(
+            None,
+            PCWSTR(text.as_ptr()),
+            w!("MiniGlass Startup Error"),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+fn main() {
+    if let Err(err) = run_app() {
+        restore_native_taskbar();
+        let msg = format!("MiniGlass failed to start:\n\n{err:#}");
+        tracing::error!("{msg}");
+        show_fatal_error(&msg);
+        std::process::exit(1);
+    }
+}
+
+fn run_app() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--restore-taskbar") {
         restore_native_taskbar();
@@ -71,19 +126,35 @@ fn main() -> Result<()> {
         prev_hook(info);
     }));
 
-    // Single-instance check
-    unsafe {
-        let _mutex = CreateMutexW(None, true, w!("Local\\MiniGlassSingleInstanceMutex"));
+    // Desktop-scoped single-instance check; if already running on this desktop, open Settings
+    let mutex_name = format!("Local\\MiniGlassSingleInstanceMutex_{}", current_desktop_name());
+    let mutex_w: Vec<u16> = mutex_name.encode_utf16().chain(std::iter::once(0)).collect();
+    let _instance_mutex = unsafe {
+        let m = CreateMutexW(None, true, PCWSTR(mutex_w.as_ptr()))?;
         if windows::Win32::Foundation::GetLastError()
             == windows::Win32::Foundation::ERROR_ALREADY_EXISTS
         {
+            if let Ok(existing) = FindWindowW(w!("MiniGlassHostWindow"), None) {
+                if !existing.0.is_null() {
+                    let _ = PostMessageW(existing, WM_OPEN_SETTINGS, WPARAM(0), LPARAM(0));
+                }
+            }
             return Ok(());
         }
-    }
+        m
+    };
 
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter("info")
-        .try_init();
+    let log_dir = MiniGlassConfig::config_dir();
+    let _ = std::fs::create_dir_all(&log_dir);
+    if let Ok(log_file) = std::fs::File::create(log_dir.join("miniglass.log")) {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter("info")
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(log_file))
+            .try_init();
+    } else {
+        let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
+    }
 
     let cfg_path = MiniGlassConfig::default_config_path();
     let mut cfg = MiniGlassConfig::load_or_default(&cfg_path);
@@ -93,7 +164,8 @@ fn main() -> Result<()> {
     }
 
     let host_hwnd = create_hidden_host_window()?;
-    let tray = TrayIcon::new(host_hwnd);
+    let mut tray = TrayIcon::new(host_hwnd);
+    let wm_taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
 
     let device = RenderDevice::new()?;
     let mut monitors = enumerate_monitors();
@@ -119,6 +191,13 @@ fn main() -> Result<()> {
 
     let mut screensaver = ScreensaverController::new(device.clone());
     let mut settings = SettingsWindow::new(device.clone());
+    tracing::info!(
+        "MiniGlass started: desktop={}, monitors={}, hide_native={}, fullscreen_at_boot={}",
+        current_desktop_name(),
+        monitors.len(),
+        cfg.taskbar.hide_native,
+        is_fullscreen_or_busy().is_fullscreen()
+    );
 
     if args.iter().any(|a| a == "--settings") {
         let _ = settings.open(&monitors);
@@ -158,7 +237,12 @@ fn main() -> Result<()> {
                 let ly = ((msg.lParam.0 >> 16) & 0xFFFF) as i16 as i32;
                 let wheel = ((msg.wParam.0 >> 16) & 0xFFFF) as i16;
 
-                if msg.hwnd == host_hwnd && msg.message == WM_TRAY_CALLBACK {
+                if msg.hwnd == host_hwnd && wm_taskbar_created != 0 && msg.message == wm_taskbar_created {
+                    tray.readd();
+                } else if msg.hwnd == host_hwnd && msg.message == WM_OPEN_SETTINGS {
+                    let _ = settings.open(&monitors);
+                    needs_redraw = true;
+                } else if msg.hwnd == host_hwnd && msg.message == WM_TRAY_CALLBACK {
                     let event = (msg.lParam.0 & 0xFFFF) as u32;
                     if event == WM_RBUTTONUP || event == WM_LBUTTONUP {
                         if let Some(cmd) = tray.show_context_menu(cfg.taskbar.hide_native, cfg.widgets.edit_mode) {

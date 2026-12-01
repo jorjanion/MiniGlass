@@ -5,12 +5,12 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, DestroyIcon, DestroyMenu,
-    GetCursorPos, LookupIconIdFromDirectoryEx, SetForegroundWindow, TrackPopupMenu, HICON,
-    LR_DEFAULTCOLOR, MF_SEPARATOR, MF_STRING, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
-    WM_USER,
+    GetCursorPos, SetForegroundWindow, TrackPopupMenu, HICON, LR_DEFAULTCOLOR, MF_SEPARATOR,
+    MF_STRING, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, WM_USER,
 };
 
 pub const WM_TRAY_CALLBACK: u32 = WM_USER + 42;
+pub const WM_OPEN_SETTINGS: u32 = WM_USER + 43;
 
 const ICON_BYTES: &[u8] = include_bytes!("../../../assets/icons/miniglass.ico");
 
@@ -27,15 +27,47 @@ pub enum TrayCommand {
     Exit = 1009,
 }
 
+/// Parses a standard `.ico` (`ICONDIR` + 16-byte `ICONDIRENTRY`) and creates a 32x32 `HICON`.
 pub fn load_embedded_hicon() -> Option<HICON> {
-    unsafe {
-        let offset = LookupIconIdFromDirectoryEx(ICON_BYTES.as_ptr(), true, 32, 32, LR_DEFAULTCOLOR);
-        if offset <= 0 || offset as usize >= ICON_BYTES.len() {
-            return None;
-        }
-        let slice = &ICON_BYTES[offset as usize..];
-        CreateIconFromResourceEx(slice, true, 0x0003_0000, 32, 32, LR_DEFAULTCOLOR).ok()
+    if ICON_BYTES.len() < 6 {
+        return None;
     }
+    let reserved = u16::from_le_bytes([ICON_BYTES[0], ICON_BYTES[1]]);
+    let ico_type = u16::from_le_bytes([ICON_BYTES[2], ICON_BYTES[3]]);
+    let count = u16::from_le_bytes([ICON_BYTES[4], ICON_BYTES[5]]) as usize;
+    if reserved != 0 || ico_type != 1 || count == 0 || ICON_BYTES.len() < 6 + count * 16 {
+        return None;
+    }
+
+    let mut best: Option<(i32, usize, usize, i32, i32)> = None;
+    for i in 0..count {
+        let off = 6 + i * 16;
+        let w = if ICON_BYTES[off] == 0 { 256 } else { ICON_BYTES[off] as i32 };
+        let h = if ICON_BYTES[off + 1] == 0 { 256 } else { ICON_BYTES[off + 1] as i32 };
+        let size = u32::from_le_bytes([
+            ICON_BYTES[off + 8],
+            ICON_BYTES[off + 9],
+            ICON_BYTES[off + 10],
+            ICON_BYTES[off + 11],
+        ]) as usize;
+        let img_off = u32::from_le_bytes([
+            ICON_BYTES[off + 12],
+            ICON_BYTES[off + 13],
+            ICON_BYTES[off + 14],
+            ICON_BYTES[off + 15],
+        ]) as usize;
+        if size == 0 || img_off.saturating_add(size) > ICON_BYTES.len() {
+            continue;
+        }
+        let score = -(w - 32).abs();
+        if best.is_none_or(|(bscore, ..)| score > bscore) {
+            best = Some((score, img_off, size, w, h));
+        }
+    }
+
+    let (_, img_off, size, w, h) = best?;
+    let slice = &ICON_BYTES[img_off..img_off + size];
+    unsafe { CreateIconFromResourceEx(slice, true, 0x0003_0000, w, h, LR_DEFAULTCOLOR).ok() }
 }
 
 pub struct TrayIcon {
@@ -47,21 +79,30 @@ pub struct TrayIcon {
 impl TrayIcon {
     pub fn new(hwnd: HWND) -> Self {
         let hicon = load_embedded_hicon();
+        let mut tray = Self {
+            hwnd,
+            hicon,
+            added: false,
+        };
+        tray.readd();
+        tray
+    }
+
+    pub fn readd(&mut self) {
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: hwnd,
+            hWnd: self.hwnd,
             uID: 1,
-            uFlags: NIF_MESSAGE | NIF_TIP | if hicon.is_some() { NIF_ICON } else { Default::default() },
+            uFlags: NIF_MESSAGE | NIF_TIP | if self.hicon.is_some() { NIF_ICON } else { Default::default() },
             uCallbackMessage: WM_TRAY_CALLBACK,
-            hIcon: hicon.unwrap_or_default(),
+            hIcon: self.hicon.unwrap_or_default(),
             ..Default::default()
         };
         let tip = "MiniGlass Liquid Glass Suite";
         for (dst, ch) in nid.szTip.iter_mut().zip(tip.encode_utf16()) {
             *dst = ch;
         }
-        let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() };
-        Self { hwnd, hicon, added }
+        self.added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() };
     }
 
     pub fn show_context_menu(&self, taskbar_hidden: bool, edit_mode: bool) -> Option<TrayCommand> {
@@ -147,6 +188,19 @@ impl Drop for TrayIcon {
             if let Some(h) = self.hicon {
                 let _ = DestroyIcon(h);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_tray_icon_loads_valid_hicon() {
+        let icon = load_embedded_hicon().expect("embedded miniglass.ico must produce a valid HICON");
+        unsafe {
+            let _ = DestroyIcon(icon);
         }
     }
 }
