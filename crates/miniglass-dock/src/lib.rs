@@ -1,4 +1,7 @@
+pub mod context_menu;
 pub mod layout;
+pub mod timers_flyout;
+pub mod widgets_render;
 pub mod windows_enum;
 
 use anyhow::Result;
@@ -17,37 +20,49 @@ use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP,
+    WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP,
 };
 
 use miniglass_core::{
     adjust_master_volume, apply_monitor_work_areas_async, get_master_volume,
-    restore_all_work_areas, send_media_action, toggle_master_mute, AudioStatus, DockPosition,
-    DockVisibilityMode, HardwareSnapshot, MediaAction, MediaSnapshot, MiniGlassConfig, MonitorInfo,
-    ThemeTokens,
+    restore_all_work_areas, send_media_action, toggle_master_mute, AudioStatus, DockAlarmItem,
+    DockConfig, DockMonitorConfig, DockPosition, DockVisibilityMode, DockWidgetConfig,
+    DockWidgetKind, DockZone, HardwareSnapshot, LyricsService, LyricsState, MediaAction,
+    MediaSnapshot, MiniGlassConfig, MonitorInfo, PinnedApp, ThemeTokens, WeatherService,
+    WeatherSnapshot,
 };
-use miniglass_render::d2d_helpers::{create_text_format, d2d_color, draw_app_icon_fallback};
+use miniglass_render::d2d_helpers::{
+    create_text_format, d2d_color, draw_app_icon_fallback, draw_external_icon,
+};
 use miniglass_render::surface::make_glass_uniforms_from_theme;
 use miniglass_render::{
     create_bitmap_from_hicon, draw_gear_icon, draw_glass_pill, draw_hairline_h, draw_hairline_v,
-    draw_media_glyph, draw_speaker_icon, draw_text_centered, draw_timer_icon, draw_win11_logo,
-    hairline_color, render_offscreen_glass_bgra, surface_fill, CompositionSurface, GlassUniforms,
-    MediaGlyph, RenderDevice, SpringValue, WindowPlacement,
+    draw_media_glyph, draw_speaker_icon, draw_text, draw_text_centered, draw_timer_icon,
+    draw_win11_logo, hairline_color, render_offscreen_glass_bgra, surface_fill, CompositionSurface,
+    GlassUniforms, MediaGlyph, RenderDevice, SpringValue, WindowPlacement,
 };
 
+use crate::context_menu::{
+    show_dock_app_menu, show_dock_widget_menu, show_general_dock_menu, AppMenuTarget,
+    DockContextChoice,
+};
 use crate::layout::{
     compute_dock_rect, compute_reserved_work_area, hover_magnification_factor, DockRect,
 };
+use crate::timers_flyout::DockTimerState;
+use crate::widgets_render::{draw_weather_pill_h, draw_weather_pill_v};
 use crate::windows_enum::{
-    activate_or_toggle_window, app_matches_window, enumerate_running_windows, extract_window_hicon,
-    launch_app, RunningWindow,
+    activate_or_toggle_window, app_matches_window, close_window, enumerate_running_windows,
+    extract_window_hicon, launch_app, RunningWindow,
 };
 
 const SHADOW_PAD_DIP: f32 = 10.0;
 const CAPSULE_THICK_DIP_H: f32 = 52.0;
 const CAPSULE_THICK_DIP_V: f32 = 54.0;
 const AUTO_HIDE_LEAVE_DELAY_MS: u64 = 260;
+const DRAG_THRESHOLD_DIP: f32 = 6.0;
 
 fn capsule_thick_dip(is_vertical: bool) -> f32 {
     if is_vertical {
@@ -61,19 +76,48 @@ fn surface_thick_dip(is_vertical: bool) -> f32 {
     capsule_thick_dip(is_vertical) + SHADOW_PAD_DIP * 2.0
 }
 
-fn surface_cfg(mcfg: &miniglass_core::DockMonitorConfig) -> miniglass_core::DockMonitorConfig {
+fn surface_cfg(mcfg: &DockMonitorConfig) -> DockMonitorConfig {
     let mut c = mcfg.clone();
     c.edge_margin = (mcfg.edge_margin - SHADOW_PAD_DIP as i32).max(0);
     c
 }
 
-fn step_hover(weights: &mut HashMap<String, f32>, key: &str, hovered: bool, dt: f32, any_anim: &mut bool) -> f32 {
+fn step_hover(
+    weights: &mut HashMap<String, f32>,
+    key: &str,
+    hovered: bool,
+    dt: f32,
+    any_anim: &mut bool,
+) -> f32 {
     let cur = weights.entry(key.to_string()).or_insert(0.0);
     let target = if hovered { 1.0 } else { 0.0 };
     if (*cur - target).abs() > 0.005 {
         let rate = 1.0 - (-18.0 * dt).exp();
         *cur += (target - *cur) * rate;
         if (*cur - target).abs() <= 0.005 {
+            *cur = target;
+        } else {
+            *any_anim = true;
+        }
+    } else {
+        *cur = target;
+    }
+    *cur
+}
+
+fn step_smooth_val(
+    weights: &mut HashMap<String, f32>,
+    key: &str,
+    target: f32,
+    speed: f32,
+    dt: f32,
+    any_anim: &mut bool,
+) -> f32 {
+    let cur = weights.entry(key.to_string()).or_insert(target);
+    if (*cur - target).abs() > 0.25 {
+        let rate = 1.0 - (-speed * dt).exp();
+        *cur += (target - *cur) * rate;
+        if (*cur - target).abs() <= 0.25 {
             *cur = target;
         } else {
             *any_anim = true;
@@ -97,6 +141,171 @@ pub enum DockEvent {
     PrevMedia,
     PlayPauseMedia,
     VolumeChanged(AudioStatus),
+    ReorderPinnedApp {
+        from_index: usize,
+        to_index: usize,
+    },
+    MovePinnedAppLeft {
+        index: usize,
+    },
+    MovePinnedAppRight {
+        index: usize,
+    },
+    PinRunningApp {
+        name: String,
+        exec_path: String,
+        args: String,
+        icon_path: String,
+    },
+    UnpinApp {
+        id: String,
+        index: usize,
+    },
+    EditPinnedApp {
+        id: String,
+        index: usize,
+    },
+    CloseAppWindow {
+        hwnd: isize,
+    },
+    ConfigureDockWidget {
+        monitor_id: String,
+        widget_id: String,
+        kind: DockWidgetKind,
+    },
+    MoveDockWidgetLeft {
+        monitor_id: String,
+        widget_id: String,
+    },
+    MoveDockWidgetRight {
+        monitor_id: String,
+        widget_id: String,
+    },
+    SetDockWidgetZone {
+        monitor_id: String,
+        widget_id: String,
+        zone: DockZone,
+    },
+    HideDockWidget {
+        monitor_id: String,
+        widget_id: String,
+        kind: DockWidgetKind,
+    },
+    AddDockWidget {
+        monitor_id: String,
+        kind: DockWidgetKind,
+    },
+    AddCustomDockButton {
+        monitor_id: String,
+    },
+    UpdateDockAlarms {
+        alarms: Vec<DockAlarmItem>,
+    },
+    ToggleDesktopWidgetsEdit,
+}
+
+/// Applies config-mutating `DockEvent`s cleanly to `MiniGlassConfig`.
+/// Returns `true` if `cfg` was modified and should be saved/re-synced.
+pub fn apply_dock_event(cfg: &mut MiniGlassConfig, event: &DockEvent) -> bool {
+    match event {
+        DockEvent::ReorderPinnedApp {
+            from_index,
+            to_index,
+        } => cfg.dock.reorder_pinned_app(*from_index, *to_index),
+        DockEvent::MovePinnedAppLeft { index } => cfg.dock.move_pinned_app_by(*index, -1),
+        DockEvent::MovePinnedAppRight { index } => cfg.dock.move_pinned_app_by(*index, 1),
+        DockEvent::PinRunningApp {
+            name,
+            exec_path,
+            args,
+            icon_path,
+        } => {
+            let clean_id = name
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() {
+                        c.to_ascii_lowercase()
+                    } else {
+                        '-'
+                    }
+                })
+                .collect::<String>()
+                .trim_matches('-')
+                .to_string();
+            let id = if clean_id.is_empty() {
+                format!("pinned-{}", cfg.dock.pinned_apps.len() + 1)
+            } else {
+                clean_id
+            };
+            cfg.dock.pin_app(PinnedApp {
+                id,
+                name: name.clone(),
+                exec_path: exec_path.clone(),
+                args: args.clone(),
+                icon_path: icon_path.clone(),
+            })
+        }
+        DockEvent::UnpinApp { index, .. } => cfg.dock.unpin_app_at(*index).is_some(),
+        DockEvent::MoveDockWidgetLeft {
+            monitor_id,
+            widget_id,
+        } => cfg
+            .dock
+            .config_for_monitor_mut(monitor_id)
+            .move_widget(widget_id, -1),
+        DockEvent::MoveDockWidgetRight {
+            monitor_id,
+            widget_id,
+        } => cfg
+            .dock
+            .config_for_monitor_mut(monitor_id)
+            .move_widget(widget_id, 1),
+        DockEvent::SetDockWidgetZone {
+            monitor_id,
+            widget_id,
+            zone,
+        } => {
+            if let Some(btn) = cfg.dock.custom_buttons.iter_mut().find(|b| &b.id == widget_id) {
+                btn.zone = *zone;
+            }
+            cfg.dock
+                .config_for_monitor_mut(monitor_id)
+                .set_widget_zone(widget_id, *zone)
+        }
+        DockEvent::HideDockWidget {
+            monitor_id,
+            widget_id,
+            kind,
+        } => {
+            if *kind == DockWidgetKind::CustomButton {
+                cfg.dock.custom_buttons.retain(|b| &b.id != widget_id);
+                cfg.dock
+                    .config_for_monitor_mut(monitor_id)
+                    .widgets
+                    .retain(|w| &w.id != widget_id);
+            } else {
+                cfg.dock
+                    .config_for_monitor_mut(monitor_id)
+                    .set_widget_visible(widget_id, *kind, false);
+            }
+            true
+        }
+        DockEvent::AddDockWidget { monitor_id, kind } => {
+            let mcfg = cfg.dock.config_for_monitor_mut(monitor_id);
+            let cur = mcfg.legacy_flag_visible(*kind);
+            mcfg.set_widget_visible(kind.default_id(), *kind, !cur);
+            true
+        }
+        DockEvent::UpdateDockAlarms { alarms } => {
+            cfg.dock.alarms = alarms.clone();
+            true
+        }
+        DockEvent::ToggleDesktopWidgetsEdit => {
+            cfg.widgets.edit_mode = !cfg.widgets.edit_mode;
+            true
+        }
+        _ => false,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -109,16 +318,61 @@ struct DockHitZone {
 enum HitAction {
     Launcher,
     PinnedApp {
+        pinned_index: usize,
+        id: String,
+        name: String,
         exec: String,
         args: String,
+        icon_path: String,
         running_hwnd: Option<isize>,
+        is_foreground: bool,
+        is_minimized: bool,
     },
-    RunningWin { hwnd: isize },
+    RunningWin {
+        hwnd: isize,
+        title: String,
+        exe_path: String,
+    },
     MediaPrev,
     MediaPlayPause,
     MediaNext,
-    VolumeMute,
-    Settings,
+    MediaWidgetZone {
+        widget_id: String,
+    },
+    Weather {
+        widget_id: String,
+    },
+    AlarmsTimers {
+        widget_id: String,
+    },
+    HardwareStats {
+        widget_id: String,
+    },
+    VolumeMute {
+        widget_id: String,
+    },
+    Clock {
+        widget_id: String,
+    },
+    Settings {
+        widget_id: String,
+    },
+    CustomButton {
+        widget_id: String,
+        command: String,
+        args: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct PinnedDragState {
+    from_index: usize,
+    current_index: usize,
+    start_dip: [f32; 2],
+    current_dip: [f32; 2],
+    active: bool,
+    slot_rects: Vec<[f32; 4]>,
+    is_vertical: bool,
 }
 
 struct DockMonitorInstance {
@@ -130,7 +384,6 @@ struct DockMonitorInstance {
     pos_y_spring: SpringValue,
     width_spring: SpringValue,
     height_spring: SpringValue,
-    needs_backdrop_refresh: bool,
     leave_started_at: Option<Instant>,
     revealed_by_cursor: bool,
     cursor_local: Option<[f32; 2]>,
@@ -140,6 +393,10 @@ struct DockMonitorInstance {
     last_length_dip: f32,
     last_rect: Option<DockRect>,
     was_fullscreen_topmost: bool,
+    is_topmost: bool,
+    drag_state: Option<PinnedDragState>,
+    cached_mcfg: DockMonitorConfig,
+    last_pinned_slots: Vec<[f32; 4]>,
 }
 
 fn rect_to_arr(r: windows::Win32::Foundation::RECT) -> [i32; 4] {
@@ -149,10 +406,12 @@ fn rect_to_arr(r: windows::Win32::Foundation::RECT) -> [i32; 4] {
 fn compute_desired_work_area(
     monitor: &MonitorInfo,
     cfg: &MiniGlassConfig,
-    mcfg: &miniglass_core::DockMonitorConfig,
+    mcfg: &DockMonitorConfig,
 ) -> Option<windows::Win32::Foundation::RECT> {
     let is_vertical = matches!(mcfg.position, DockPosition::Left | DockPosition::Right);
-    if cfg.dock.enabled && mcfg.enabled && matches!(mcfg.visibility, DockVisibilityMode::ReserveWorkArea)
+    if cfg.dock.enabled
+        && mcfg.enabled
+        && matches!(mcfg.visibility, DockVisibilityMode::ReserveWorkArea)
     {
         Some(compute_reserved_work_area(
             monitor,
@@ -190,13 +449,15 @@ fn update_cursor_hover(
             return;
         }
     }
-    inst.cursor_local = None;
-    inst.hover_spring.set_target(0.0);
+    if inst.drag_state.as_ref().is_none_or(|d| !d.active) {
+        inst.cursor_local = None;
+        inst.hover_spring.set_target(0.0);
+    }
 }
 
 fn compute_should_hide(
     monitor: &MonitorInfo,
-    mcfg: &miniglass_core::DockMonitorConfig,
+    mcfg: &DockMonitorConfig,
     base_rect: DockRect,
     cursor_screen: Option<[i32; 2]>,
     fullscreen_active: bool,
@@ -230,6 +491,13 @@ pub struct DockController {
     last_applied_work_area: HashMap<String, [i32; 4]>,
     any_work_reserved: bool,
     pub active_alarm_label: Option<String>,
+    lyrics: LyricsService,
+    weather: WeatherService,
+    timers: DockTimerState,
+    last_weather: WeatherSnapshot,
+    last_lyrics: LyricsState,
+    cached_dock_cfg: DockConfig,
+    widgets_edit_mode: bool,
 }
 
 impl Drop for DockController {
@@ -250,6 +518,13 @@ impl DockController {
             last_applied_work_area: HashMap::new(),
             any_work_reserved: false,
             active_alarm_label: None,
+            lyrics: LyricsService::new(),
+            weather: WeatherService::new(),
+            timers: DockTimerState::default(),
+            last_weather: WeatherSnapshot::default(),
+            last_lyrics: LyricsState::default(),
+            cached_dock_cfg: DockConfig::default(),
+            widgets_edit_mode: false,
         }
     }
 
@@ -258,6 +533,8 @@ impl DockController {
     }
 
     pub fn sync_monitors(&mut self, cfg: &MiniGlassConfig, monitors: &[MonitorInfo]) -> Result<bool> {
+        self.cached_dock_cfg = cfg.dock.clone();
+        self.widgets_edit_mode = cfg.widgets.edit_mode;
         self.last_applied_work_area
             .retain(|id, _| monitors.iter().any(|m| &m.id == id));
 
@@ -273,9 +550,13 @@ impl DockController {
             }
             if let Some(desired) = compute_desired_work_area(m, cfg, &mcfg) {
                 let desired_arr = rect_to_arr(desired);
-                let current_arr = [m.work_x, m.work_y, m.work_x + m.work_width, m.work_y + m.work_height];
-                let cached = self.last_applied_work_area.get(&m.id).copied();
-                if cached != Some(desired_arr) && current_arr != desired_arr {
+                let current_arr = [
+                    m.work_x,
+                    m.work_y,
+                    m.work_x + m.work_width,
+                    m.work_y + m.work_height,
+                ];
+                if current_arr != desired_arr {
                     changed_rects.push(desired);
                 }
                 self.last_applied_work_area.insert(m.id.clone(), desired_arr);
@@ -287,6 +568,7 @@ impl DockController {
 
         if !cfg.dock.enabled {
             self.instances.clear();
+            self.timers.close_flyout();
             let changed = !changed_rects.is_empty();
             if changed {
                 apply_monitor_work_areas_async(changed_rects, cfg.taskbar.hide_native);
@@ -310,13 +592,15 @@ impl DockController {
 
             if let Some(existing) = self.instances.iter_mut().find(|i| i.monitor.id == m.id) {
                 existing.monitor = m.clone();
-                if !existing.was_fullscreen_topmost {
+                existing.cached_mcfg = mcfg;
+                if !existing.was_fullscreen_topmost && !existing.is_topmost {
                     existing.surface.set_topmost(true);
+                    existing.is_topmost = true;
                 }
                 continue;
             }
 
-            let init_len = 740.0 + SHADOW_PAD_DIP * 2.0;
+            let init_len = 860.0 + SHADOW_PAD_DIP * 2.0;
             let scfg = surface_cfg(&mcfg);
             let rect = compute_dock_rect(m, &scfg, init_len, surf_thick, 0.0);
             let mut surface = CompositionSurface::new(
@@ -335,19 +619,19 @@ impl DockController {
                 m.scale_factor,
                 None,
             )?;
+            // Capture initial blurred backdrop BEFORE showing so there is zero visible flicker.
             surface.refresh_backdrop_blur(2);
             surface.show();
 
             self.instances.push(DockMonitorInstance {
                 monitor: m.clone(),
                 surface,
-                hide_spring: SpringValue::with_params(0.0, 260.0, 26.0),
-                hover_spring: SpringValue::new(0.0),
-                pos_x_spring: SpringValue::with_params(rect.x as f32, 280.0, 30.0),
-                pos_y_spring: SpringValue::with_params(rect.y as f32, 280.0, 30.0),
-                width_spring: SpringValue::with_params(rect.width as f32, 280.0, 30.0),
-                height_spring: SpringValue::with_params(rect.height as f32, 280.0, 30.0),
-                needs_backdrop_refresh: false,
+                hide_spring: SpringValue::with_params(0.0, 300.0, 32.0),
+                hover_spring: SpringValue::with_params(0.0, 360.0, 32.0),
+                pos_x_spring: SpringValue::with_params(rect.x as f32, 300.0, 32.0),
+                pos_y_spring: SpringValue::with_params(rect.y as f32, 300.0, 32.0),
+                width_spring: SpringValue::with_params(rect.width as f32, 300.0, 32.0),
+                height_spring: SpringValue::with_params(rect.height as f32, 300.0, 32.0),
                 leave_started_at: None,
                 revealed_by_cursor: false,
                 cursor_local: None,
@@ -357,6 +641,10 @@ impl DockController {
                 last_length_dip: init_len,
                 last_rect: Some(rect),
                 was_fullscreen_topmost: false,
+                is_topmost: true,
+                drag_state: None,
+                cached_mcfg: mcfg,
+                last_pinned_slots: Vec::new(),
             });
         }
 
@@ -372,6 +660,7 @@ impl DockController {
         self.instances
             .iter()
             .any(|inst| inst.surface.hwnd.0 as isize == hwnd_raw)
+            || self.timers.owns_hwnd(hwnd_raw)
     }
 
     pub fn has_auto_hide(&self, cfg: &MiniGlassConfig) -> bool {
@@ -385,12 +674,16 @@ impl DockController {
     }
 
     pub fn has_active_hover(&self) -> bool {
-        self.instances.iter().any(|inst| inst.hover_spring.target > 0.5)
+        self.instances.iter().any(|inst| {
+            inst.hover_spring.target > 0.5
+                || inst.drag_state.as_ref().is_some_and(|d| d.active)
+        })
     }
 
     pub fn needs_cursor_poll(&self, cfg: &MiniGlassConfig) -> bool {
         self.has_auto_hide(cfg)
             || self.has_active_hover()
+            || self.timers.flyout_open
             || self
                 .instances
                 .iter()
@@ -435,10 +728,9 @@ impl DockController {
                     if !should_hide {
                         return true;
                     }
-                    if inst
-                        .leave_started_at
-                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(AUTO_HIDE_LEAVE_DELAY_MS))
-                    {
+                    if inst.leave_started_at.is_none_or(|t| {
+                        t.elapsed() >= Duration::from_millis(AUTO_HIDE_LEAVE_DELAY_MS)
+                    }) {
                         return true;
                     }
                 } else if inst.leave_started_at.is_some() && !should_hide {
@@ -447,7 +739,8 @@ impl DockController {
             } else if was_hiding || inst.leave_started_at.is_some() {
                 return true;
             }
-            if inst.hover_spring.target > 0.5 {
+            if inst.hover_spring.target > 0.5 && inst.drag_state.as_ref().is_none_or(|d| !d.active)
+            {
                 let inside_dock =
                     cursor_screen.is_some_and(|[cx, cy]| point_in_dock_rect(cx, cy, base_rect));
                 if !inside_dock {
@@ -484,6 +777,18 @@ impl DockController {
         wheel_delta: i16,
     ) -> Vec<DockEvent> {
         let mut out = Vec::new();
+        if self.timers.owns_hwnd(hwnd_raw) {
+            if let Some(updated_alarms) = self.timers.handle_mouse(hwnd_raw, msg, x_px, y_px) {
+                out.push(DockEvent::UpdateDockAlarms {
+                    alarms: updated_alarms,
+                });
+            }
+            return out;
+        }
+
+        let pinned_count = self.cached_dock_cfg.pinned_apps.len();
+        let mut toggle_flyout_req: Option<(MonitorInfo, DockPosition, DockRect, f32, f32)> = None;
+
         for inst in &mut self.instances {
             if inst.surface.hwnd.0 as isize != hwnd_raw {
                 continue;
@@ -495,69 +800,372 @@ impl DockController {
                 out.push(DockEvent::VolumeChanged(st));
                 continue;
             }
+
             let dip_x = x_px as f32 / inst.monitor.scale_factor.max(0.5);
             let dip_y = y_px as f32 / inst.monitor.scale_factor.max(0.5);
             inst.cursor_local = Some([dip_x, dip_y]);
             inst.hover_spring.set_target(1.0);
 
-            if msg == WM_LBUTTONUP {
-                for h in &inst.hits {
-                    if dip_x >= h.rect[0]
-                        && dip_x <= h.rect[0] + h.rect[2]
-                        && dip_y >= h.rect[1]
-                        && dip_y <= h.rect[1] + h.rect[3]
-                    {
-                        match &h.kind {
-                            HitAction::Launcher => {
-                                out.push(DockEvent::OpenLauncher(inst.monitor.id.clone()));
-                            }
-                            HitAction::PinnedApp {
-                                exec,
-                                args,
-                                running_hwnd,
-                            } => {
-                                if exec == "miniglass://settings" {
-                                    out.push(DockEvent::OpenSettings);
-                                } else if let Some(hwnd) = running_hwnd {
-                                    activate_or_toggle_window(*hwnd);
-                                } else {
-                                    launch_app(exec, args);
-                                }
-                            }
-                            HitAction::RunningWin { hwnd } => {
-                                activate_or_toggle_window(*hwnd);
-                            }
-                            HitAction::MediaPrev => {
-                                send_media_action(MediaAction::Previous);
-                                out.push(DockEvent::PrevMedia);
-                            }
-                            HitAction::MediaPlayPause => {
-                                send_media_action(MediaAction::PlayPause);
-                                out.push(DockEvent::PlayPauseMedia);
-                            }
-                            HitAction::MediaNext => {
-                                send_media_action(MediaAction::Next);
-                                out.push(DockEvent::NextMedia);
-                            }
-                            HitAction::VolumeMute => {
-                                let st = toggle_master_mute();
-                                self.audio = st;
-                                out.push(DockEvent::VolumeChanged(st));
-                            }
-                            HitAction::Settings => {
-                                out.push(DockEvent::OpenSettings);
-                            }
+            if msg == WM_LBUTTONDOWN {
+                if let Some(hit) = inst
+                    .hits
+                    .iter()
+                    .rev()
+                    .find(|h| pt_in_rect(Some([dip_x, dip_y]), h.rect))
+                {
+                    if let HitAction::PinnedApp { pinned_index, .. } = hit.kind {
+                        let is_vertical = matches!(
+                            inst.cached_mcfg.position,
+                            DockPosition::Left | DockPosition::Right
+                        );
+                        inst.drag_state = Some(PinnedDragState {
+                            from_index: pinned_index,
+                            current_index: pinned_index,
+                            start_dip: [dip_x, dip_y],
+                            current_dip: [dip_x, dip_y],
+                            active: false,
+                            slot_rects: inst.last_pinned_slots.clone(),
+                            is_vertical,
+                        });
+                        unsafe {
+                            SetCapture(inst.surface.hwnd);
                         }
-                        break;
                     }
                 }
-            } else if msg == WM_RBUTTONUP {
-                out.push(DockEvent::OpenContextMenu);
             } else if msg == WM_MOUSEMOVE {
                 inst.hide_spring.set_target(0.0);
                 inst.leave_started_at = None;
+                if let Some(ds) = inst.drag_state.as_mut() {
+                    ds.current_dip = [dip_x, dip_y];
+                    let dist = ((dip_x - ds.start_dip[0]).powi(2)
+                        + (dip_y - ds.start_dip[1]).powi(2))
+                    .sqrt();
+                    if !ds.active && dist >= DRAG_THRESHOLD_DIP {
+                        ds.active = true;
+                    }
+                    if ds.active && !ds.slot_rects.is_empty() {
+                        let mut best_idx = ds.current_index;
+                        let mut best_dist = f32::MAX;
+                        for (idx, r) in ds.slot_rects.iter().enumerate() {
+                            let center = if ds.is_vertical {
+                                r[1] + r[3] * 0.5
+                            } else {
+                                r[0] + r[2] * 0.5
+                            };
+                            let coord = if ds.is_vertical { dip_y } else { dip_x };
+                            let d = (coord - center).abs();
+                            if d < best_dist {
+                                best_dist = d;
+                                best_idx = idx;
+                            }
+                        }
+                        ds.current_index = best_idx;
+                    }
+                }
+            } else if msg == WM_LBUTTONUP || msg == WM_CAPTURECHANGED {
+                if let Some(ds) = inst.drag_state.take() {
+                    if msg == WM_LBUTTONUP {
+                        unsafe {
+                            let _ = ReleaseCapture();
+                        }
+                    }
+                    if ds.active {
+                        if ds.from_index != ds.current_index {
+                            out.push(DockEvent::ReorderPinnedApp {
+                                from_index: ds.from_index,
+                                to_index: ds.current_index,
+                            });
+                        }
+                        continue;
+                    }
+                }
+                if msg == WM_CAPTURECHANGED {
+                    continue;
+                }
+
+                if let Some(h) = inst
+                    .hits
+                    .iter()
+                    .rev()
+                    .find(|h| pt_in_rect(Some([dip_x, dip_y]), h.rect))
+                {
+                    match &h.kind {
+                        HitAction::Launcher => {
+                            out.push(DockEvent::OpenLauncher(inst.monitor.id.clone()));
+                        }
+                        HitAction::PinnedApp {
+                            exec,
+                            args,
+                            running_hwnd,
+                            ..
+                        } => {
+                            if exec == "miniglass://settings" {
+                                out.push(DockEvent::OpenSettings);
+                            } else if let Some(hwnd) = running_hwnd {
+                                activate_or_toggle_window(*hwnd);
+                            } else {
+                                launch_app(exec, args);
+                            }
+                        }
+                        HitAction::RunningWin { hwnd, .. } => {
+                            activate_or_toggle_window(*hwnd);
+                        }
+                        HitAction::MediaPrev => {
+                            send_media_action(MediaAction::Previous);
+                            out.push(DockEvent::PrevMedia);
+                        }
+                        HitAction::MediaPlayPause => {
+                            send_media_action(MediaAction::PlayPause);
+                            out.push(DockEvent::PlayPauseMedia);
+                        }
+                        HitAction::MediaNext => {
+                            send_media_action(MediaAction::Next);
+                            out.push(DockEvent::NextMedia);
+                        }
+                        HitAction::MediaWidgetZone { .. } => {}
+                        HitAction::Weather { .. } => {
+                            self.weather.force_refresh(
+                                &self.cached_dock_cfg.weather_city,
+                                self.cached_dock_cfg.weather_fahrenheit,
+                            );
+                        }
+                        HitAction::AlarmsTimers { .. } => {
+                            if let Some(rect) = inst.last_rect {
+                                toggle_flyout_req = Some((
+                                    inst.monitor.clone(),
+                                    inst.cached_mcfg.position,
+                                    rect,
+                                    h.rect[0] + h.rect[2] * 0.5,
+                                    h.rect[1] + h.rect[3] * 0.5,
+                                ));
+                            }
+                        }
+                        HitAction::HardwareStats { .. } | HitAction::Clock { .. } => {}
+                        HitAction::VolumeMute { .. } => {
+                            let st = toggle_master_mute();
+                            self.audio = st;
+                            out.push(DockEvent::VolumeChanged(st));
+                        }
+                        HitAction::Settings { .. } => {
+                            out.push(DockEvent::OpenSettings);
+                        }
+                        HitAction::CustomButton { command, args, .. } => {
+                            if command == "miniglass://settings" {
+                                out.push(DockEvent::OpenSettings);
+                            } else if command == "miniglass://launcher" {
+                                out.push(DockEvent::OpenLauncher(inst.monitor.id.clone()));
+                            } else if !command.trim().is_empty() {
+                                launch_app(command, args);
+                            }
+                        }
+                    }
+                }
+            } else if msg == WM_RBUTTONUP {
+                let hit = inst
+                    .hits
+                    .iter()
+                    .rev()
+                    .find(|h| pt_in_rect(Some([dip_x, dip_y]), h.rect))
+                    .cloned();
+                let hwnd = inst.surface.hwnd;
+                let mon_id = inst.monitor.id.clone();
+                let mcfg = &inst.cached_mcfg;
+
+                match hit.map(|h| h.kind) {
+                    Some(HitAction::PinnedApp {
+                        pinned_index,
+                        id,
+                        name,
+                        exec,
+                        args,
+                        icon_path,
+                        running_hwnd,
+                        is_foreground,
+                        is_minimized,
+                    }) => {
+                        let target = AppMenuTarget {
+                            is_pinned: true,
+                            pinned_index: Some(pinned_index),
+                            pinned_count,
+                            id: id.clone(),
+                            name,
+                            exec_path: exec.clone(),
+                            args: args.clone(),
+                            icon_path,
+                            running_hwnd,
+                            is_foreground,
+                            is_minimized,
+                        };
+                        if let Some(choice) = show_dock_app_menu(hwnd, &target) {
+                            match choice {
+                                DockContextChoice::LaunchOrFocusApp => {
+                                    if exec == "miniglass://settings" {
+                                        out.push(DockEvent::OpenSettings);
+                                    } else if let Some(rh) = running_hwnd {
+                                        activate_or_toggle_window(rh);
+                                    } else {
+                                        launch_app(&exec, &args);
+                                    }
+                                }
+                                DockContextChoice::UnpinApp => {
+                                    out.push(DockEvent::UnpinApp {
+                                        id,
+                                        index: pinned_index,
+                                    });
+                                }
+                                DockContextChoice::MoveAppLeft => {
+                                    out.push(DockEvent::MovePinnedAppLeft {
+                                        index: pinned_index,
+                                    });
+                                }
+                                DockContextChoice::MoveAppRight => {
+                                    out.push(DockEvent::MovePinnedAppRight {
+                                        index: pinned_index,
+                                    });
+                                }
+                                DockContextChoice::EditApp => {
+                                    out.push(DockEvent::EditPinnedApp {
+                                        id,
+                                        index: pinned_index,
+                                    });
+                                }
+                                DockContextChoice::CloseAppWindow => {
+                                    if let Some(rh) = running_hwnd {
+                                        close_window(rh);
+                                        out.push(DockEvent::CloseAppWindow { hwnd: rh });
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Some(HitAction::RunningWin {
+                        hwnd: rh,
+                        title,
+                        exe_path,
+                    }) => {
+                        let app_name = std::path::Path::new(&exe_path)
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&title)
+                            .to_string();
+                        let win_meta = self.running_windows.iter().find(|w| w.hwnd_raw == rh);
+                        let target = AppMenuTarget {
+                            is_pinned: false,
+                            pinned_index: None,
+                            pinned_count,
+                            id: String::new(),
+                            name: app_name.clone(),
+                            exec_path: exe_path.clone(),
+                            args: String::new(),
+                            icon_path: String::new(),
+                            running_hwnd: Some(rh),
+                            is_foreground: win_meta.is_some_and(|w| w.is_foreground),
+                            is_minimized: win_meta.is_some_and(|w| w.is_minimized),
+                        };
+                        if let Some(choice) = show_dock_app_menu(hwnd, &target) {
+                            match choice {
+                                DockContextChoice::LaunchOrFocusApp => {
+                                    activate_or_toggle_window(rh);
+                                }
+                                DockContextChoice::PinApp => {
+                                    out.push(DockEvent::PinRunningApp {
+                                        name: app_name,
+                                        exec_path: exe_path,
+                                        args: String::new(),
+                                        icon_path: String::new(),
+                                    });
+                                }
+                                DockContextChoice::CloseAppWindow => {
+                                    close_window(rh);
+                                    out.push(DockEvent::CloseAppWindow { hwnd: rh });
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Some(
+                        ref act @ (HitAction::MediaPrev
+                        | HitAction::MediaPlayPause
+                        | HitAction::MediaNext
+                        | HitAction::MediaWidgetZone { .. }
+                        | HitAction::Weather { .. }
+                        | HitAction::AlarmsTimers { .. }
+                        | HitAction::HardwareStats { .. }
+                        | HitAction::VolumeMute { .. }
+                        | HitAction::Clock { .. }
+                        | HitAction::Settings { .. }
+                        | HitAction::CustomButton { .. }),
+                    ) => {
+                        let (wid, wkind) = match act {
+                            HitAction::MediaPrev
+                            | HitAction::MediaPlayPause
+                            | HitAction::MediaNext => (
+                                DockWidgetKind::MediaLyrics.default_id().to_string(),
+                                DockWidgetKind::MediaLyrics,
+                            ),
+                            HitAction::MediaWidgetZone { widget_id } => {
+                                (widget_id.clone(), DockWidgetKind::MediaLyrics)
+                            }
+                            HitAction::Weather { widget_id } => {
+                                (widget_id.clone(), DockWidgetKind::Weather)
+                            }
+                            HitAction::AlarmsTimers { widget_id } => {
+                                (widget_id.clone(), DockWidgetKind::AlarmsTimers)
+                            }
+                            HitAction::HardwareStats { widget_id } => {
+                                (widget_id.clone(), DockWidgetKind::HardwareStats)
+                            }
+                            HitAction::VolumeMute { widget_id } => {
+                                (widget_id.clone(), DockWidgetKind::QuickControls)
+                            }
+                            HitAction::Clock { widget_id } => {
+                                (widget_id.clone(), DockWidgetKind::Clock)
+                            }
+                            HitAction::Settings { widget_id } => {
+                                (widget_id.clone(), DockWidgetKind::TraySettings)
+                            }
+                            HitAction::CustomButton { widget_id, .. } => {
+                                (widget_id.clone(), DockWidgetKind::CustomButton)
+                            }
+                            _ => unreachable!(),
+                        };
+                        let effective = mcfg.effective_widgets(&self.cached_dock_cfg.custom_buttons);
+                        let wcfg = effective
+                            .into_iter()
+                            .find(|w| w.id == wid)
+                            .unwrap_or(DockWidgetConfig {
+                                id: wid.clone(),
+                                kind: wkind,
+                                zone: wkind.default_zone(),
+                                visible: true,
+                                label: String::new(),
+                                command: String::new(),
+                                args: String::new(),
+                                icon_path: String::new(),
+                            });
+                        if let Some(choice) = show_dock_widget_menu(hwnd, &wcfg, mcfg) {
+                            push_context_choice_event(choice, &mon_id, Some((wid, wkind)), &mut out);
+                        }
+                    }
+                    Some(HitAction::Launcher) | None => {
+                        if let Some(choice) =
+                            show_general_dock_menu(hwnd, mcfg, self.widgets_edit_mode)
+                        {
+                            push_context_choice_event(choice, &mon_id, None, &mut out);
+                        }
+                    }
+                }
             }
         }
+
+        if let Some((mon, pos, dock_rect, cx, cy)) = toggle_flyout_req {
+            let _ = self
+                .timers
+                .toggle_flyout(&self.device, &mon, pos, dock_rect, cx, cy);
+        }
+
         out
     }
 
@@ -578,17 +1186,43 @@ impl DockController {
             return Ok(false);
         }
 
-        let mut any_animating = false;
+        self.cached_dock_cfg = cfg.dock.clone();
+        self.widgets_edit_mode = cfg.widgets.edit_mode;
+        self.timers.sync_alarms_from_config(&cfg.dock.alarms);
+
+        let mut any_animating = self.timers.tick(dt);
+        self.last_weather = self
+            .weather
+            .poll(&cfg.dock.weather_city, cfg.dock.weather_fahrenheit);
+        self.last_lyrics = if cfg.dock.show_lyrics_in_dock && media.active && !media.title.is_empty()
+        {
+            self.lyrics.request_or_get(
+                &media.title,
+                &media.artist,
+                &media.album,
+                media.duration_sec,
+                media.position_sec,
+            )
+        } else {
+            LyricsState::default()
+        };
+
         let audio = self.audio;
         let now_str = current_clock_strings(cfg.dock.clock_24h, cfg.dock.clock_show_seconds);
+        let (timer_badge, timer_active) =
+            self.timers.pill_badge(self.active_alarm_label.as_deref());
+
+        if self.timers.flyout_open {
+            let _ = self.timers.render_flyout(tokens, accent, time_sec);
+        }
 
         for inst in &mut self.instances {
             let mcfg = cfg.dock.config_for_monitor(&inst.monitor.id);
+            inst.cached_mcfg = mcfg.clone();
             let scfg = surface_cfg(&mcfg);
             let is_vertical = matches!(mcfg.position, DockPosition::Left | DockPosition::Right);
             let surf_thick = surface_thick_dip(is_vertical);
 
-            // Auto-hide cursor edge logic with subtle leave grace delay
             let base_rect = compute_dock_rect(
                 &inst.monitor,
                 &scfg,
@@ -652,7 +1286,11 @@ impl DockController {
 
             if fullscreen_active != inst.was_fullscreen_topmost {
                 inst.was_fullscreen_topmost = fullscreen_active;
-                inst.surface.set_topmost(!fullscreen_active);
+                let desired_top = !fullscreen_active;
+                if inst.is_topmost != desired_top {
+                    inst.surface.set_topmost(desired_top);
+                    inst.is_topmost = desired_top;
+                }
             }
 
             if inst.hide_spring.step(dt) {
@@ -662,22 +1300,36 @@ impl DockController {
                 any_animating = true;
             }
 
-            // Compute dynamic dock length in DIP (capsule + transparent shadow air)
             let unpinned_running: Vec<&RunningWindow> = if mcfg.show_running_apps {
                 self.running_windows
                     .iter()
-                    .filter(|w| !cfg.dock.pinned_apps.iter().any(|p| app_matches_window(p, &w.exe_path)))
+                    .filter(|w| {
+                        !cfg.dock
+                            .pinned_apps
+                            .iter()
+                            .any(|p| app_matches_window(p, &w.exe_path))
+                    })
                     .take(8)
                     .collect()
             } else {
                 Vec::new()
             };
+
+            let effective_widgets = mcfg.effective_widgets(&cfg.dock.custom_buttons);
+            let active_lyric = if cfg.dock.show_lyrics_in_dock && mcfg.show_lyrics {
+                self.last_lyrics.active_line.as_deref()
+            } else {
+                None
+            };
             let len_dip = compute_dock_length_dip(
                 cfg,
                 &mcfg,
+                &effective_widgets,
                 unpinned_running.len(),
                 media,
-                self.active_alarm_label.as_deref(),
+                active_lyric,
+                &self.last_weather,
+                timer_badge.as_deref(),
             );
             inst.last_length_dip = len_dip;
 
@@ -716,11 +1368,12 @@ impl DockController {
                     rect.height,
                     inst.monitor.scale_factor,
                 )?;
-                inst.needs_backdrop_refresh = true;
                 inst.last_rect = Some(rect);
-            } else if !bounds_animating && inst.needs_backdrop_refresh && inst.hide_spring.value < 0.05 {
-                inst.surface.refresh_backdrop_blur(2);
-                inst.needs_backdrop_refresh = false;
+            }
+
+            // Skip GPU rendering when auto-hide has completely slid offscreen to avoid idle work.
+            if inst.hide_spring.value >= 0.999 && inst.hide_spring.target > 0.5 && !bounds_animating {
+                continue;
             }
 
             let sw = inst.surface.width as f32;
@@ -746,7 +1399,10 @@ impl DockController {
             hits.clear();
             let icon_cache = &mut inst.icon_cache;
             let hover_weights = &mut inst.hover_weights;
-            let alarm_lbl = self.active_alarm_label.as_deref();
+            let drag_ref = inst.drag_state.as_ref();
+            let last_pinned_slots = &mut inst.last_pinned_slots;
+            last_pinned_slots.clear();
+            let weather_snap = &self.last_weather;
 
             inst.surface.render_frame(&[glass], |ctx, dip_w, dip_h| {
                 draw_dock_d2d(
@@ -757,19 +1413,25 @@ impl DockController {
                     dip_h,
                     mcfg.position,
                     &mcfg,
+                    &effective_widgets,
                     tokens,
                     accent,
                     hw,
                     media,
+                    active_lyric,
+                    weather_snap,
                     &audio,
                     &now_str,
                     pinned,
                     all_running,
                     &unpinned_running,
-                    alarm_lbl,
+                    timer_badge.as_deref(),
+                    timer_active,
                     cursor_dip,
                     max_mag,
                     dt,
+                    drag_ref,
+                    last_pinned_slots,
                     hits,
                     icon_cache,
                     hover_weights,
@@ -799,7 +1461,18 @@ impl DockController {
         let mcfg = cfg.dock.config_for_monitor(&monitor.id);
         let scfg = surface_cfg(&mcfg);
         let is_vertical = matches!(mcfg.position, DockPosition::Left | DockPosition::Right);
-        let len_dip = compute_dock_length_dip(cfg, &mcfg, 0, media, alarm_lbl);
+        let effective_widgets = mcfg.effective_widgets(&cfg.dock.custom_buttons);
+        let weather_snap = WeatherSnapshot::default();
+        let len_dip = compute_dock_length_dip(
+            cfg,
+            &mcfg,
+            &effective_widgets,
+            0,
+            media,
+            None,
+            &weather_snap,
+            alarm_lbl,
+        );
         let rect = compute_dock_rect(
             monitor,
             &scfg,
@@ -823,6 +1496,7 @@ impl DockController {
         let dwrite = device.dwrite_factory.clone();
         let d2d_factory = device.d2d_factory.clone();
         let mut hits = Vec::new();
+        let mut pinned_slots = Vec::new();
         let mut icon_cache = HashMap::new();
         let mut hover_weights = HashMap::new();
         let mut anim = false;
@@ -846,19 +1520,25 @@ impl DockController {
                     dip_h,
                     mcfg.position,
                     &mcfg,
+                    &effective_widgets,
                     tokens,
                     accent,
                     hw,
                     media,
+                    None,
+                    &weather_snap,
                     audio,
                     &now_str,
                     &cfg.dock.pinned_apps,
                     &empty_all,
                     &empty_running,
                     alarm_lbl,
+                    alarm_lbl.is_some(),
                     None,
                     cfg.dock.hover_magnification.clamp(1.0, 1.22),
                     0.016,
+                    None,
+                    &mut pinned_slots,
                     &mut hits,
                     &mut icon_cache,
                     &mut hover_weights,
@@ -870,146 +1550,209 @@ impl DockController {
     }
 }
 
-fn horizontal_clock_width_dip(cfg: &MiniGlassConfig) -> f32 {
-    if cfg.dock.clock_show_seconds || !cfg.dock.clock_24h {
-        70.0
-    } else {
-        58.0
+fn push_context_choice_event(
+    choice: DockContextChoice,
+    mon_id: &str,
+    widget: Option<(String, DockWidgetKind)>,
+    out: &mut Vec<DockEvent>,
+) {
+    match choice {
+        DockContextChoice::OpenLauncher => out.push(DockEvent::OpenLauncher(mon_id.to_string())),
+        DockContextChoice::OpenSettings => out.push(DockEvent::OpenSettings),
+        DockContextChoice::ToggleDesktopWidgetsEdit => {
+            out.push(DockEvent::ToggleDesktopWidgetsEdit)
+        }
+        DockContextChoice::OpenTrayMenu => out.push(DockEvent::OpenContextMenu),
+        DockContextChoice::ConfigureWidget => {
+            if let Some((wid, kind)) = widget {
+                out.push(DockEvent::ConfigureDockWidget {
+                    monitor_id: mon_id.to_string(),
+                    widget_id: wid,
+                    kind,
+                });
+            }
+        }
+        DockContextChoice::MoveWidgetLeft => {
+            if let Some((wid, _)) = widget {
+                out.push(DockEvent::MoveDockWidgetLeft {
+                    monitor_id: mon_id.to_string(),
+                    widget_id: wid,
+                });
+            }
+        }
+        DockContextChoice::MoveWidgetRight => {
+            if let Some((wid, _)) = widget {
+                out.push(DockEvent::MoveDockWidgetRight {
+                    monitor_id: mon_id.to_string(),
+                    widget_id: wid,
+                });
+            }
+        }
+        DockContextChoice::SetWidgetZone(zone) => {
+            if let Some((wid, _)) = widget {
+                out.push(DockEvent::SetDockWidgetZone {
+                    monitor_id: mon_id.to_string(),
+                    widget_id: wid,
+                    zone,
+                });
+            }
+        }
+        DockContextChoice::HideWidget => {
+            if let Some((wid, kind)) = widget {
+                out.push(DockEvent::HideDockWidget {
+                    monitor_id: mon_id.to_string(),
+                    widget_id: wid,
+                    kind,
+                });
+            }
+        }
+        DockContextChoice::AddWidget(kind) => {
+            out.push(DockEvent::AddDockWidget {
+                monitor_id: mon_id.to_string(),
+                kind,
+            });
+        }
+        DockContextChoice::AddCustomButton => {
+            out.push(DockEvent::AddCustomDockButton {
+                monitor_id: mon_id.to_string(),
+            });
+        }
+        _ => {}
     }
 }
 
-fn horizontal_media_width_dip(media: &MediaSnapshot) -> f32 {
+fn horizontal_media_width_dip(media: &MediaSnapshot, lyric: Option<&str>) -> f32 {
     if media.active && !media.title.is_empty() {
-        200.0
+        if lyric.is_some() {
+            232.0
+        } else {
+            200.0
+        }
     } else {
         76.0
     }
 }
 
-fn compute_horizontal_right_width_dip(
-    cfg: &MiniGlassConfig,
-    mcfg: &miniglass_core::DockMonitorConfig,
+fn horizontal_widget_width_dip(
+    w: &DockWidgetConfig,
+    clock_is_wide: bool,
     media: &MediaSnapshot,
+    lyric: Option<&str>,
+    weather: &WeatherSnapshot,
     alarm_lbl: Option<&str>,
 ) -> f32 {
-    let mut w = 12.0; // right inner margin
-    let mut has_prev = false;
-    if mcfg.show_tray_button {
-        w += 32.0;
-        has_prev = true;
-    }
-    if mcfg.show_clock {
-        if has_prev {
-            w += 8.0;
+    match w.kind {
+        DockWidgetKind::Launcher => 34.0,
+        DockWidgetKind::AppsStrip => 0.0,
+        DockWidgetKind::MediaLyrics => horizontal_media_width_dip(media, lyric),
+        DockWidgetKind::Weather => {
+            if weather.available {
+                56.0
+            } else {
+                48.0
+            }
         }
-        w += horizontal_clock_width_dip(cfg);
-        has_prev = true;
-    }
-    if mcfg.show_alarms_badge && alarm_lbl.is_some() {
-        if has_prev {
-            w += 17.0;
+        DockWidgetKind::AlarmsTimers => {
+            if alarm_lbl.is_some() {
+                68.0
+            } else {
+                30.0
+            }
         }
-        w += 66.0;
-        has_prev = true;
-    }
-    if mcfg.show_quick_controls {
-        if has_prev {
-            w += 17.0;
+        DockWidgetKind::HardwareStats => 138.0,
+        DockWidgetKind::QuickControls => 60.0,
+        DockWidgetKind::Clock => {
+            if clock_is_wide {
+                70.0
+            } else {
+                58.0
+            }
         }
-        w += 60.0;
-        has_prev = true;
-    }
-    if mcfg.show_hardware_stats {
-        if has_prev {
-            w += 17.0;
+        DockWidgetKind::TraySettings => 32.0,
+        DockWidgetKind::CustomButton => {
+            if w.label.trim().is_empty() {
+                32.0
+            } else {
+                78.0
+            }
         }
-        w += 138.0;
-        has_prev = true;
     }
-    if mcfg.show_media_controls {
-        if has_prev {
-            w += 17.0;
-        }
-        w += horizontal_media_width_dip(media);
-        has_prev = true;
-    }
-    if has_prev {
-        // Apps -> System island hairline divider (6 + 1 + 10)
-        w += 17.0;
-    }
-    w
 }
 
-fn compute_vertical_bottom_height_dip(
-    mcfg: &miniglass_core::DockMonitorConfig,
-    alarm_lbl: Option<&str>,
-) -> f32 {
-    let mut bh = 10.0; // bottom inner margin
-    let mut has_prev = false;
-    if mcfg.show_tray_button {
-        bh += 32.0;
-        has_prev = true;
-    }
-    if mcfg.show_clock {
-        if has_prev {
-            bh += 6.0;
+fn vertical_widget_height_dip(w: &DockWidgetConfig, alarm_lbl: Option<&str>) -> f32 {
+    match w.kind {
+        DockWidgetKind::Launcher => 34.0,
+        DockWidgetKind::AppsStrip => 0.0,
+        DockWidgetKind::MediaLyrics => 44.0,
+        DockWidgetKind::Weather => 30.0,
+        DockWidgetKind::AlarmsTimers => {
+            if alarm_lbl.is_some() {
+                22.0
+            } else {
+                24.0
+            }
         }
-        bh += 31.0;
-        has_prev = true;
+        DockWidgetKind::HardwareStats => 32.0,
+        DockWidgetKind::QuickControls => 34.0,
+        DockWidgetKind::Clock => 31.0,
+        DockWidgetKind::TraySettings => 32.0,
+        DockWidgetKind::CustomButton => 32.0,
     }
-    if mcfg.show_alarms_badge && alarm_lbl.is_some() {
-        if has_prev {
-            bh += 7.0;
-        }
-        bh += 22.0;
-        has_prev = true;
-    }
-    if mcfg.show_quick_controls {
-        if has_prev {
-            bh += 6.0;
-        }
-        bh += 34.0;
-        has_prev = true;
-    }
-    if mcfg.show_hardware_stats {
-        if has_prev {
-            bh += 14.0;
-        }
-        bh += 32.0;
-        has_prev = true;
-    }
-    if mcfg.show_media_controls {
-        if has_prev {
-            bh += 14.0;
-        }
-        bh += 44.0;
-        has_prev = true;
-    }
-    if has_prev {
-        // Apps -> System island hairline divider (6 + 1 + 7)
-        bh += 14.0;
-    }
-    bh
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_dock_length_dip(
     cfg: &MiniGlassConfig,
-    mcfg: &miniglass_core::DockMonitorConfig,
+    mcfg: &DockMonitorConfig,
+    widgets: &[DockWidgetConfig],
     unpinned_count: usize,
     media: &MediaSnapshot,
+    lyric: Option<&str>,
+    weather: &WeatherSnapshot,
     alarm_lbl: Option<&str>,
 ) -> f32 {
     let is_vertical = matches!(mcfg.position, DockPosition::Left | DockPosition::Right);
     let app_count = cfg.dock.pinned_apps.len() + unpinned_count;
     let slot_step = 42.0f32;
-    let capsule_len = if is_vertical {
-        let top_len = 60.0 + app_count as f32 * slot_step;
-        (top_len + compute_vertical_bottom_height_dip(mcfg, alarm_lbl)).max(220.0)
-    } else {
-        let left_len = 63.0 + app_count as f32 * slot_step;
-        (left_len + compute_horizontal_right_width_dip(cfg, mcfg, media, alarm_lbl)).max(250.0)
+    let apps_len = app_count as f32 * slot_step;
+
+    let clock_is_wide = cfg.dock.clock_show_seconds || !cfg.dock.clock_24h;
+    let zone_len = |zone: DockZone| -> f32 {
+        let items: Vec<&DockWidgetConfig> = widgets
+            .iter()
+            .filter(|w| w.visible && w.zone == zone && w.kind != DockWidgetKind::AppsStrip)
+            .collect();
+        if items.is_empty() {
+            return 0.0;
+        }
+        let mut total = 0.0f32;
+        for (idx, w) in items.iter().enumerate() {
+            if idx > 0 {
+                total += if is_vertical { 10.0 } else { 14.0 };
+            }
+            total += if is_vertical {
+                vertical_widget_height_dip(w, alarm_lbl)
+            } else {
+                horizontal_widget_width_dip(w, clock_is_wide, media, lyric, weather, alarm_lbl)
+            };
+        }
+        total
     };
-    capsule_len + SHADOW_PAD_DIP * 2.0
+
+    let left_z = zone_len(DockZone::Left);
+    let center_z = zone_len(DockZone::Center);
+    let right_z = zone_len(DockZone::Right);
+
+    let mut capsule_len = if is_vertical { 20.0 } else { 24.0 };
+    if left_z > 0.0 {
+        capsule_len += left_z + if is_vertical { 16.0 } else { 17.0 };
+    }
+    capsule_len += apps_len + center_z;
+    if right_z > 0.0 {
+        capsule_len += right_z + if is_vertical { 14.0 } else { 17.0 };
+    }
+    let min_len = if is_vertical { 220.0 } else { 250.0 };
+    capsule_len.max(min_len) + SHADOW_PAD_DIP * 2.0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1124,7 +1867,6 @@ fn step_scale(
     *cur
 }
 
-/// Crisp Direct2D MiniGlass Liquid Lens icon without any square box halo.
 fn draw_miniglass_lens_icon(ctx: &ID2D1DeviceContext, rect: [f32; 4], accent: [f32; 4]) {
     let sz = rect[2].min(rect[3]);
     let cx = rect[0] + rect[2] * 0.5;
@@ -1152,7 +1894,6 @@ fn draw_miniglass_lens_icon(ctx: &ID2D1DeviceContext, rect: [f32; 4], accent: [f
         [1.0, 1.0, 1.0, 0.28],
         0.65,
     );
-    // Subtle off-center top-left optical specular highlight
     draw_glass_pill(
         ctx,
         [
@@ -1168,7 +1909,6 @@ fn draw_miniglass_lens_icon(ctx: &ID2D1DeviceContext, rect: [f32; 4], accent: [f
     );
 }
 
-/// Sleek obsidian squircle Terminal icon (`>_`) without a harsh white outline box.
 fn draw_dock_terminal_icon(
     ctx: &ID2D1DeviceContext,
     d2d_factory: &ID2D1Factory1,
@@ -1312,6 +2052,7 @@ fn draw_app_slot(
     hwnd_raw: isize,
     is_running: bool,
     is_foreground: bool,
+    force_lift_scale: Option<f32>,
     accent: [f32; 4],
     text_sec: [f32; 4],
     hover_bg: [f32; 4],
@@ -1323,10 +2064,12 @@ fn draw_app_slot(
     let slot_cx = slot[0] + slot[2] * 0.5;
     let slot_cy = slot[1] + slot[3] * 0.5;
 
-    let hovered = pt_in_rect(cursor_dip, slot);
+    let hovered = force_lift_scale.is_some() || pt_in_rect(cursor_dip, slot);
     let h_t = step_hover(hover_weights, cache_key, hovered, dt, any_animating);
 
-    let target_scale = if strip_active {
+    let target_scale = if let Some(forced) = force_lift_scale {
+        forced
+    } else if strip_active {
         if let Some([cx, cy]) = cursor_dip {
             let dist = if is_vertical { cy - slot_cy } else { cx - slot_cx };
             hover_magnification_factor(dist, 64.0, max_mag)
@@ -1355,7 +2098,7 @@ fn draw_app_slot(
     let icon_rect = [icon_x, icon_y, sz, sz];
 
     if h_t > 0.01 {
-        let aura_sz = (sz + 6.0).min(39.0);
+        let aura_sz = (sz + 6.0).min(42.0);
         let aura_cx = icon_x + sz * 0.5;
         let aura_cy = icon_y + sz * 0.5;
         draw_glass_pill(
@@ -1368,8 +2111,8 @@ fn draw_app_slot(
             ],
             11.0,
             [hover_bg[0], hover_bg[1], hover_bg[2], hover_bg[3] * 0.85 * h_t],
-            [accent[0], accent[1], accent[2], 0.20 * h_t],
-            0.7,
+            [accent[0], accent[1], accent[2], 0.25 * h_t],
+            0.75,
         );
     }
 
@@ -1385,7 +2128,7 @@ fn draw_app_slot(
         icon_cache,
     );
 
-    if is_running {
+    if is_running && force_lift_scale.is_none() {
         let dot_len = if is_foreground { 10.0 } else { 4.5 };
         let dot_col = if is_foreground {
             accent
@@ -1425,88 +2168,61 @@ fn draw_status_dot(ctx: &ID2D1DeviceContext, cx: f32, cy: f32, diameter: f32, co
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_dock_d2d(
+fn draw_widget_h(
     ctx: &ID2D1DeviceContext,
     dwrite: &IDWriteFactory,
     d2d_factory: &ID2D1Factory1,
-    dip_w: f32,
-    dip_h: f32,
-    position: DockPosition,
-    mcfg: &miniglass_core::DockMonitorConfig,
+    w: &DockWidgetConfig,
+    r: [f32; 4],
+    center_y: f32,
     tokens: &ThemeTokens,
     accent: [f32; 4],
     hw: &HardwareSnapshot,
     media: &MediaSnapshot,
+    lyric: Option<&str>,
+    weather: &WeatherSnapshot,
     audio: &AudioStatus,
     now_str: &(String, String),
-    pinned: &[miniglass_core::config::PinnedApp],
-    all_running: &[RunningWindow],
-    unpinned_running: &[&RunningWindow],
     alarm_lbl: Option<&str>,
+    alarm_active: bool,
     cursor_dip: Option<[f32; 2]>,
-    max_mag: f32,
     dt: f32,
     hits: &mut Vec<DockHitZone>,
     icon_cache: &mut HashMap<String, ID2D1Bitmap1>,
     hover_weights: &mut HashMap<String, f32>,
     any_animating: &mut bool,
 ) {
-    let is_vertical = matches!(position, DockPosition::Left | DockPosition::Right);
-    let pad = SHADOW_PAD_DIP;
-    let cap_x = pad;
-    let cap_y = pad;
-    let cap_w = (dip_w - pad * 2.0).max(20.0);
-    let cap_h = (dip_h - pad * 2.0).max(20.0);
-    // Avoid drawing clipped contents during transient horizontal<->vertical morph frames
-    if (is_vertical && cap_w > cap_h) || (!is_vertical && cap_h > cap_w) {
-        return;
-    }
     let text_pri = tokens.text_primary;
     let text_sec = tokens.text_secondary;
-    let div_col = hairline_color(tokens, 0.17);
     let hover_bg = surface_fill(tokens, 0.14);
-    let slot_step = 42.0f32;
-    let cap_bounds = [cap_x, cap_y, cap_w, cap_h];
 
-    if is_vertical {
-        let center_x = cap_x + cap_w * 0.5;
-        let mut cur = cap_y + 10.0;
-
-        let orb_rect = [center_x - 17.0, cur, 34.0, 34.0];
-        let h_win = step_hover(
-            hover_weights,
-            "launcher",
-            pt_in_rect(cursor_dip, orb_rect),
-            dt,
-            any_animating,
-        );
-        if h_win > 0.01 {
-            draw_glass_pill(
-                ctx,
-                orb_rect,
-                10.5,
-                [accent[0], accent[1], accent[2], 0.16 * h_win],
-                [accent[0], accent[1], accent[2], 0.30 * h_win],
-                0.8,
+    match w.kind {
+        DockWidgetKind::Launcher => {
+            let h_win = step_hover(
+                hover_weights,
+                "launcher",
+                pt_in_rect(cursor_dip, r),
+                dt,
+                any_animating,
             );
+            if h_win > 0.01 {
+                draw_glass_pill(
+                    ctx,
+                    r,
+                    10.5,
+                    [accent[0], accent[1], accent[2], 0.16 * h_win],
+                    [accent[0], accent[1], accent[2], 0.32 * h_win],
+                    0.8,
+                );
+            }
+            draw_win11_logo(ctx, r, 1.0 + 0.08 * h_win);
+            hits.push(DockHitZone {
+                rect: r,
+                kind: HitAction::Launcher,
+            });
         }
-        draw_win11_logo(ctx, orb_rect, 1.0 + 0.08 * h_win);
-        hits.push(DockHitZone {
-            rect: orb_rect,
-            kind: HitAction::Launcher,
-        });
-        cur += 41.0;
-
-        draw_hairline_h(ctx, cap_x + 12.0, cur, cap_w - 24.0, div_col);
-        cur += 9.0;
-
-        // Bottom-up layout for System Island so apps fill cleanly between top and bottom
-        let mut bottom = cap_y + cap_h - 10.0;
-        let mut has_bottom = false;
-
-        if mcfg.show_tray_button {
-            bottom -= 32.0;
-            let r = [center_x - 16.0, bottom, 32.0, 32.0];
+        DockWidgetKind::AppsStrip => {}
+        DockWidgetKind::TraySettings => {
             let h = step_hover(
                 hover_weights,
                 "settings",
@@ -1533,29 +2249,23 @@ fn draw_dock_d2d(
             draw_gear_icon(
                 ctx,
                 d2d_factory,
-                [center_x - 12.0, bottom + 4.0, 24.0, 24.0],
+                [r[0] + 4.0, center_y - 12.0, 24.0, 24.0],
                 gear_col,
             );
             hits.push(DockHitZone {
                 rect: r,
-                kind: HitAction::Settings,
+                kind: HitAction::Settings {
+                    widget_id: w.id.clone(),
+                },
             });
-            has_bottom = true;
         }
-
-        if mcfg.show_clock {
-            if has_bottom {
-                bottom -= 6.0;
-            }
-            bottom -= 31.0;
-            let r = [cap_x + 4.0, bottom, cap_w - 8.0, 31.0];
-            let time_size = if now_str.0.len() > 5 { 10.0 } else { 12.5 };
+        DockWidgetKind::Clock => {
             draw_text_centered(
                 ctx,
                 dwrite,
                 &now_str.0,
-                [r[0], r[1], r[2], 17.0],
-                time_size,
+                [r[0], r[1], r[2], 18.0],
+                13.0,
                 600,
                 text_pri,
             );
@@ -1563,40 +2273,94 @@ fn draw_dock_d2d(
                 ctx,
                 dwrite,
                 &now_str.1,
-                [r[0], r[1] + 16.0, r[2], 14.0],
-                9.0,
+                [r[0], r[1] + 16.5, r[2], 14.0],
+                9.5,
                 500,
                 text_sec,
             );
-            has_bottom = true;
+            hits.push(DockHitZone {
+                rect: r,
+                kind: HitAction::Clock {
+                    widget_id: w.id.clone(),
+                },
+            });
         }
-
-        if mcfg.show_alarms_badge {
+        DockWidgetKind::AlarmsTimers => {
+            let h = step_hover(
+                hover_weights,
+                &format!("w:{}", w.id),
+                pt_in_rect(cursor_dip, r),
+                dt,
+                any_animating,
+            );
             if let Some(lbl) = alarm_lbl {
-                if has_bottom {
-                    bottom -= 7.0;
-                }
-                bottom -= 22.0;
-                let r = [cap_x + 6.0, bottom, cap_w - 12.0, 22.0];
+                let fill_a = if alarm_active { 0.19 + 0.08 * h } else { 0.10 + 0.08 * h };
                 draw_glass_pill(
                     ctx,
                     r,
-                    11.0,
-                    [accent[0], accent[1], accent[2], 0.15],
-                    [accent[0], accent[1], accent[2], 0.34],
+                    12.5,
+                    [accent[0], accent[1], accent[2], fill_a],
+                    [accent[0], accent[1], accent[2], if alarm_active { 0.42 } else { 0.22 }],
                     0.75,
                 );
-                draw_text_centered(ctx, dwrite, lbl, r, 9.5, 600, text_pri);
-                has_bottom = true;
+                draw_timer_icon(
+                    ctx,
+                    d2d_factory,
+                    [r[0] + 7.0, center_y - 7.0, 14.0, 14.0],
+                    accent,
+                );
+                draw_text_vcenter(
+                    ctx,
+                    dwrite,
+                    lbl,
+                    [r[0] + 23.0, r[1], (r[2] - 26.0).max(20.0), r[3]],
+                    10.5,
+                    600,
+                    text_pri,
+                    false,
+                );
+            } else {
+                if h > 0.01 {
+                    draw_glass_pill(
+                        ctx,
+                        r,
+                        10.0,
+                        [hover_bg[0], hover_bg[1], hover_bg[2], hover_bg[3] * h],
+                        [0.0; 4],
+                        0.0,
+                    );
+                }
+                draw_timer_icon(
+                    ctx,
+                    d2d_factory,
+                    [r[0] + (r[2] - 16.0) * 0.5, center_y - 8.0, 16.0, 16.0],
+                    text_sec,
+                );
             }
+            hits.push(DockHitZone {
+                rect: r,
+                kind: HitAction::AlarmsTimers {
+                    widget_id: w.id.clone(),
+                },
+            });
         }
-
-        if mcfg.show_quick_controls {
-            if has_bottom {
-                bottom -= 6.0;
-            }
-            bottom -= 34.0;
-            let r = [center_x - 19.0, bottom, 38.0, 34.0];
+        DockWidgetKind::Weather => {
+            let h = step_hover(
+                hover_weights,
+                &format!("w:{}", w.id),
+                pt_in_rect(cursor_dip, r),
+                dt,
+                any_animating,
+            );
+            draw_weather_pill_h(ctx, dwrite, d2d_factory, r, weather, tokens, accent, h);
+            hits.push(DockHitZone {
+                rect: r,
+                kind: HitAction::Weather {
+                    widget_id: w.id.clone(),
+                },
+            });
+        }
+        DockWidgetKind::QuickControls => {
             let h = step_hover(
                 hover_weights,
                 "volume",
@@ -1614,10 +2378,575 @@ fn draw_dock_d2d(
                     0.0,
                 );
             }
+            let lbl = if audio.muted {
+                "Mute".to_string()
+            } else {
+                format!("{}%", audio.volume_percent.round() as i32)
+            };
+            let lbl_w = measure_text_width(dwrite, &lbl, 10.5, 500);
+            let icon_w = 16.0;
+            let gap = 4.5;
+            let group_w = icon_w + gap + lbl_w;
+            let start_x = r[0] + (r[2] - group_w).max(4.0) * 0.5;
             draw_speaker_icon(
                 ctx,
                 d2d_factory,
-                [center_x - 8.5, bottom + 2.0, 17.0, 16.0],
+                [start_x, center_y - 8.0, icon_w, 16.0],
+                text_pri,
+                audio.muted,
+            );
+            draw_text_vcenter(
+                ctx,
+                dwrite,
+                &lbl,
+                [
+                    start_x + icon_w + gap,
+                    r[1],
+                    (lbl_w + 4.0).min(r[2] - icon_w - gap),
+                    r[3],
+                ],
+                10.5,
+                500,
+                text_pri,
+                false,
+            );
+            hits.push(DockHitZone {
+                rect: r,
+                kind: HitAction::VolumeMute {
+                    widget_id: w.id.clone(),
+                },
+            });
+        }
+        DockWidgetKind::HardwareStats => {
+            let font_sz = 10.5;
+            let cpu_val = format!("{:.0}%", hw.cpu_percent);
+            let (dot_col, lbl2, val2) = match (hw.gpu_percent, hw.gpu_temp_c) {
+                (_, Some(t)) => {
+                    let c = if t >= 78 {
+                        [0.98, 0.45, 0.42, 0.95]
+                    } else {
+                        [0.35, 0.88, 0.65, 0.95]
+                    };
+                    (c, "GPU", format!("{t}°"))
+                }
+                _ => (
+                    [0.52, 0.80, 0.98, 0.92],
+                    "RAM",
+                    format!("{:.0}%", hw.ram_percent),
+                ),
+            };
+
+            let dot_d = 5.5;
+            let dot_gap = 5.0;
+            let kv_gap = 4.0;
+            let cluster_gap = 12.0;
+
+            let w_cpu_lbl = measure_text_width(dwrite, "CPU", font_sz, 500);
+            let w_cpu_val = measure_text_width(dwrite, &cpu_val, font_sz, 600);
+            let w_gpu_lbl = measure_text_width(dwrite, lbl2, font_sz, 500);
+            let w_gpu_val = measure_text_width(dwrite, &val2, font_sz, 600);
+
+            let total_w = dot_d
+                + dot_gap
+                + w_cpu_lbl
+                + kv_gap
+                + w_cpu_val
+                + cluster_gap
+                + dot_d
+                + dot_gap
+                + w_gpu_lbl
+                + kv_gap
+                + w_gpu_val;
+            let mut sx = r[0] + (r[2] - total_w) * 0.5;
+            let dot_y = center_y + 0.5;
+
+            draw_status_dot(ctx, sx + dot_d * 0.5, dot_y, dot_d, accent);
+            sx += dot_d + dot_gap;
+            draw_text_vcenter(
+                ctx,
+                dwrite,
+                "CPU",
+                [sx, r[1], w_cpu_lbl + 2.0, r[3]],
+                font_sz,
+                500,
+                text_sec,
+                false,
+            );
+            sx += w_cpu_lbl + kv_gap;
+            draw_text_vcenter(
+                ctx,
+                dwrite,
+                &cpu_val,
+                [sx, r[1], w_cpu_val + 2.0, r[3]],
+                font_sz,
+                600,
+                text_pri,
+                false,
+            );
+            sx += w_cpu_val + cluster_gap;
+
+            draw_status_dot(ctx, sx + dot_d * 0.5, dot_y, dot_d, dot_col);
+            sx += dot_d + dot_gap;
+            draw_text_vcenter(
+                ctx,
+                dwrite,
+                lbl2,
+                [sx, r[1], w_gpu_lbl + 2.0, r[3]],
+                font_sz,
+                500,
+                text_sec,
+                false,
+            );
+            sx += w_gpu_lbl + kv_gap;
+            draw_text_vcenter(
+                ctx,
+                dwrite,
+                &val2,
+                [sx, r[1], w_gpu_val + 2.0, r[3]],
+                font_sz,
+                600,
+                text_pri,
+                false,
+            );
+            hits.push(DockHitZone {
+                rect: r,
+                kind: HitAction::HardwareStats {
+                    widget_id: w.id.clone(),
+                },
+            });
+        }
+        DockWidgetKind::MediaLyrics => {
+            hits.push(DockHitZone {
+                rect: r,
+                kind: HitAction::MediaWidgetZone {
+                    widget_id: w.id.clone(),
+                },
+            });
+            let ctrl_x = if media.active && !media.title.is_empty() {
+                draw_status_dot(
+                    ctx,
+                    r[0] + 4.0,
+                    center_y,
+                    5.5,
+                    if media.is_playing { accent } else { text_sec },
+                );
+                let text_w = (r[2] - 88.0).max(76.0);
+                let title = truncate_str(&media.title, if lyric.is_some() { 22 } else { 16 });
+                let sub = lyric
+                    .filter(|l| !l.trim().is_empty())
+                    .map(|l| (truncate_str(l, 26), accent))
+                    .or_else(|| {
+                        (!media.artist.trim().is_empty())
+                            .then(|| (truncate_str(&media.artist, 22), text_sec))
+                    });
+                if let Some((sub_txt, sub_col)) = sub {
+                    draw_text(
+                        ctx,
+                        dwrite,
+                        &title,
+                        [r[0] + 12.0, r[1] + 1.0, text_w, 15.0],
+                        10.4,
+                        600,
+                        text_pri,
+                        false,
+                        false,
+                    );
+                    draw_text(
+                        ctx,
+                        dwrite,
+                        &sub_txt,
+                        [r[0] + 12.0, r[1] + 15.5, text_w, 14.0],
+                        9.2,
+                        500,
+                        sub_col,
+                        false,
+                        false,
+                    );
+                } else {
+                    draw_text_vcenter(
+                        ctx,
+                        dwrite,
+                        &title,
+                        [r[0] + 12.0, r[1], text_w, r[3]],
+                        10.8,
+                        500,
+                        text_pri,
+                        false,
+                    );
+                }
+                r[0] + r[2] - 75.0
+            } else {
+                r[0] + 1.0
+            };
+
+            let prev_r = [ctrl_x, center_y - 13.0, 22.0, 26.0];
+            let play_r = [ctrl_x + 24.0, center_y - 13.0, 26.0, 26.0];
+            let next_r = [ctrl_x + 52.0, center_y - 13.0, 22.0, 26.0];
+
+            let hp = step_hover(
+                hover_weights,
+                "m_prev",
+                pt_in_rect(cursor_dip, prev_r),
+                dt,
+                any_animating,
+            );
+            let hl = step_hover(
+                hover_weights,
+                "m_play",
+                pt_in_rect(cursor_dip, play_r),
+                dt,
+                any_animating,
+            );
+            let hn = step_hover(
+                hover_weights,
+                "m_next",
+                pt_in_rect(cursor_dip, next_r),
+                dt,
+                any_animating,
+            );
+            if hp > 0.01 {
+                draw_glass_pill(
+                    ctx,
+                    prev_r,
+                    8.0,
+                    [hover_bg[0], hover_bg[1], hover_bg[2], hover_bg[3] * hp],
+                    [0.0; 4],
+                    0.0,
+                );
+            }
+            let play_alpha = if media.is_playing {
+                0.13 + 0.10 * hl
+            } else {
+                0.06 + 0.10 * hl
+            };
+            draw_glass_pill(
+                ctx,
+                play_r,
+                9.0,
+                [accent[0], accent[1], accent[2], play_alpha],
+                [
+                    accent[0],
+                    accent[1],
+                    accent[2],
+                    if media.is_playing { 0.24 } else { 0.0 },
+                ],
+                0.7,
+            );
+            if hn > 0.01 {
+                draw_glass_pill(
+                    ctx,
+                    next_r,
+                    8.0,
+                    [hover_bg[0], hover_bg[1], hover_bg[2], hover_bg[3] * hn],
+                    [0.0; 4],
+                    0.0,
+                );
+            }
+
+            draw_media_glyph(ctx, d2d_factory, prev_r, MediaGlyph::Prev, text_sec);
+            draw_media_glyph(
+                ctx,
+                d2d_factory,
+                play_r,
+                if media.is_playing {
+                    MediaGlyph::Pause
+                } else {
+                    MediaGlyph::Play
+                },
+                if media.is_playing { accent } else { text_pri },
+            );
+            draw_media_glyph(ctx, d2d_factory, next_r, MediaGlyph::Next, text_sec);
+
+            hits.push(DockHitZone {
+                rect: prev_r,
+                kind: HitAction::MediaPrev,
+            });
+            hits.push(DockHitZone {
+                rect: play_r,
+                kind: HitAction::MediaPlayPause,
+            });
+            hits.push(DockHitZone {
+                rect: next_r,
+                kind: HitAction::MediaNext,
+            });
+        }
+        DockWidgetKind::CustomButton => {
+            let h = step_hover(
+                hover_weights,
+                &format!("cb:{}", w.id),
+                pt_in_rect(cursor_dip, r),
+                dt,
+                any_animating,
+            );
+            draw_glass_pill(
+                ctx,
+                r,
+                10.0,
+                [
+                    hover_bg[0],
+                    hover_bg[1],
+                    hover_bg[2],
+                    hover_bg[3] * (0.45 + 0.55 * h),
+                ],
+                [accent[0], accent[1], accent[2], 0.22 * h],
+                0.7,
+            );
+            let has_lbl = !w.label.trim().is_empty();
+            let icon_r = if has_lbl {
+                [r[0] + 6.0, center_y - 9.0, 18.0, 18.0]
+            } else {
+                [r[0] + (r[2] - 20.0) * 0.5, center_y - 10.0, 20.0, 20.0]
+            };
+            if !w.icon_path.trim().is_empty()
+                || (!w.command.trim().is_empty() && !w.command.contains("://"))
+            {
+                let ckey = format!("cb:{}:{}:{}", w.id, w.command, w.icon_path);
+                draw_app_icon(
+                    ctx,
+                    d2d_factory,
+                    &ckey,
+                    &w.command,
+                    &w.icon_path,
+                    0,
+                    icon_r,
+                    accent,
+                    icon_cache,
+                );
+            } else {
+                draw_external_icon(ctx, d2d_factory, icon_r, accent);
+            }
+            if has_lbl {
+                draw_text_vcenter(
+                    ctx,
+                    dwrite,
+                    &truncate_str(w.label.trim(), 7),
+                    [r[0] + 27.0, r[1], (r[2] - 31.0).max(20.0), r[3]],
+                    10.2,
+                    500,
+                    text_pri,
+                    false,
+                );
+            }
+            hits.push(DockHitZone {
+                rect: r,
+                kind: HitAction::CustomButton {
+                    widget_id: w.id.clone(),
+                    command: w.command.clone(),
+                    args: w.args.clone(),
+                },
+            });
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_widget_v(
+    ctx: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    d2d_factory: &ID2D1Factory1,
+    w: &DockWidgetConfig,
+    r: [f32; 4],
+    cap_x: f32,
+    cap_w: f32,
+    tokens: &ThemeTokens,
+    accent: [f32; 4],
+    hw: &HardwareSnapshot,
+    media: &MediaSnapshot,
+    weather: &WeatherSnapshot,
+    audio: &AudioStatus,
+    now_str: &(String, String),
+    alarm_lbl: Option<&str>,
+    alarm_active: bool,
+    cursor_dip: Option<[f32; 2]>,
+    dt: f32,
+    hits: &mut Vec<DockHitZone>,
+    icon_cache: &mut HashMap<String, ID2D1Bitmap1>,
+    hover_weights: &mut HashMap<String, f32>,
+    any_animating: &mut bool,
+) {
+    let text_pri = tokens.text_primary;
+    let text_sec = tokens.text_secondary;
+    let hover_bg = surface_fill(tokens, 0.14);
+    let center_x = cap_x + cap_w * 0.5;
+    let top = r[1];
+
+    match w.kind {
+        DockWidgetKind::Launcher => {
+            let orb_rect = [center_x - 17.0, top, 34.0, 34.0];
+            let h_win = step_hover(
+                hover_weights,
+                "launcher",
+                pt_in_rect(cursor_dip, orb_rect),
+                dt,
+                any_animating,
+            );
+            if h_win > 0.01 {
+                draw_glass_pill(
+                    ctx,
+                    orb_rect,
+                    10.5,
+                    [accent[0], accent[1], accent[2], 0.16 * h_win],
+                    [accent[0], accent[1], accent[2], 0.30 * h_win],
+                    0.8,
+                );
+            }
+            draw_win11_logo(ctx, orb_rect, 1.0 + 0.08 * h_win);
+            hits.push(DockHitZone {
+                rect: orb_rect,
+                kind: HitAction::Launcher,
+            });
+        }
+        DockWidgetKind::AppsStrip => {}
+        DockWidgetKind::TraySettings => {
+            let btn = [center_x - 16.0, top, 32.0, 32.0];
+            let h = step_hover(
+                hover_weights,
+                "settings",
+                pt_in_rect(cursor_dip, btn),
+                dt,
+                any_animating,
+            );
+            if h > 0.01 {
+                draw_glass_pill(
+                    ctx,
+                    btn,
+                    10.0,
+                    [hover_bg[0], hover_bg[1], hover_bg[2], hover_bg[3] * h],
+                    [0.0; 4],
+                    0.0,
+                );
+            }
+            let gear_col = [
+                text_sec[0] + (text_pri[0] - text_sec[0]) * (0.45 + 0.55 * h),
+                text_sec[1] + (text_pri[1] - text_sec[1]) * (0.45 + 0.55 * h),
+                text_sec[2] + (text_pri[2] - text_sec[2]) * (0.45 + 0.55 * h),
+                0.92,
+            ];
+            draw_gear_icon(
+                ctx,
+                d2d_factory,
+                [center_x - 12.0, top + 4.0, 24.0, 24.0],
+                gear_col,
+            );
+            hits.push(DockHitZone {
+                rect: btn,
+                kind: HitAction::Settings {
+                    widget_id: w.id.clone(),
+                },
+            });
+        }
+        DockWidgetKind::Clock => {
+            let cr = [cap_x + 4.0, top, cap_w - 8.0, 31.0];
+            let time_size = if now_str.0.len() > 5 { 10.0 } else { 12.5 };
+            draw_text_centered(
+                ctx,
+                dwrite,
+                &now_str.0,
+                [cr[0], cr[1], cr[2], 17.0],
+                time_size,
+                600,
+                text_pri,
+            );
+            draw_text_centered(
+                ctx,
+                dwrite,
+                &now_str.1,
+                [cr[0], cr[1] + 16.0, cr[2], 14.0],
+                9.0,
+                500,
+                text_sec,
+            );
+            hits.push(DockHitZone {
+                rect: cr,
+                kind: HitAction::Clock {
+                    widget_id: w.id.clone(),
+                },
+            });
+        }
+        DockWidgetKind::AlarmsTimers => {
+            let ar = [cap_x + 6.0, top, cap_w - 12.0, r[3]];
+            let h = step_hover(
+                hover_weights,
+                &format!("w:{}", w.id),
+                pt_in_rect(cursor_dip, ar),
+                dt,
+                any_animating,
+            );
+            if let Some(lbl) = alarm_lbl {
+                draw_glass_pill(
+                    ctx,
+                    ar,
+                    11.0,
+                    [accent[0], accent[1], accent[2], if alarm_active { 0.19 } else { 0.11 }],
+                    [accent[0], accent[1], accent[2], 0.34],
+                    0.75,
+                );
+                draw_text_centered(ctx, dwrite, lbl, ar, 9.5, 600, text_pri);
+            } else {
+                if h > 0.01 {
+                    draw_glass_pill(
+                        ctx,
+                        ar,
+                        9.0,
+                        [hover_bg[0], hover_bg[1], hover_bg[2], hover_bg[3] * h],
+                        [0.0; 4],
+                        0.0,
+                    );
+                }
+                draw_timer_icon(
+                    ctx,
+                    d2d_factory,
+                    [center_x - 7.0, top + (r[3] - 14.0) * 0.5, 14.0, 14.0],
+                    text_sec,
+                );
+            }
+            hits.push(DockHitZone {
+                rect: ar,
+                kind: HitAction::AlarmsTimers {
+                    widget_id: w.id.clone(),
+                },
+            });
+        }
+        DockWidgetKind::Weather => {
+            let wr = [cap_x + 5.0, top, cap_w - 10.0, r[3]];
+            let h = step_hover(
+                hover_weights,
+                &format!("w:{}", w.id),
+                pt_in_rect(cursor_dip, wr),
+                dt,
+                any_animating,
+            );
+            draw_weather_pill_v(ctx, dwrite, d2d_factory, wr, weather, tokens, accent, h);
+            hits.push(DockHitZone {
+                rect: wr,
+                kind: HitAction::Weather {
+                    widget_id: w.id.clone(),
+                },
+            });
+        }
+        DockWidgetKind::QuickControls => {
+            let vr = [center_x - 19.0, top, 38.0, 34.0];
+            let h = step_hover(
+                hover_weights,
+                "volume",
+                pt_in_rect(cursor_dip, vr),
+                dt,
+                any_animating,
+            );
+            if h > 0.01 {
+                draw_glass_pill(
+                    ctx,
+                    vr,
+                    10.0,
+                    [hover_bg[0], hover_bg[1], hover_bg[2], hover_bg[3] * h],
+                    [0.0; 4],
+                    0.0,
+                );
+            }
+            draw_speaker_icon(
+                ctx,
+                d2d_factory,
+                [center_x - 8.5, top + 2.0, 17.0, 16.0],
                 text_pri,
                 audio.muted,
             );
@@ -1630,28 +2959,21 @@ fn draw_dock_d2d(
                 ctx,
                 dwrite,
                 &lbl,
-                [cap_x + 4.0, bottom + 18.0, cap_w - 8.0, 14.0],
+                [cap_x + 4.0, top + 18.0, cap_w - 8.0, 14.0],
                 9.2,
                 500,
                 text_sec,
             );
             hits.push(DockHitZone {
-                rect: r,
-                kind: HitAction::VolumeMute,
+                rect: vr,
+                kind: HitAction::VolumeMute {
+                    widget_id: w.id.clone(),
+                },
             });
-            has_bottom = true;
         }
-
-        if mcfg.show_hardware_stats {
-            if has_bottom {
-                bottom -= 7.0;
-                draw_hairline_h(ctx, cap_x + 12.0, bottom, cap_w - 24.0, div_col);
-                bottom -= 6.0;
-            }
-            bottom -= 32.0;
-            let row1 = [cap_x + 7.0, bottom, cap_w - 14.0, 15.0];
-            let row2 = [cap_x + 7.0, bottom + 16.0, cap_w - 14.0, 15.0];
-
+        DockWidgetKind::HardwareStats => {
+            let row1 = [cap_x + 7.0, top, cap_w - 14.0, 15.0];
+            let row2 = [cap_x + 7.0, top + 16.0, cap_w - 14.0, 15.0];
             draw_text_vcenter(ctx, dwrite, "CPU", row1, 8.8, 500, text_sec, false);
             draw_text_vcenter(
                 ctx,
@@ -1663,7 +2985,6 @@ fn draw_dock_d2d(
                 text_pri,
                 true,
             );
-
             let (lbl2, val2, col2) = match hw.gpu_temp_c {
                 Some(t) => {
                     let c = if t >= 78 {
@@ -1681,19 +3002,24 @@ fn draw_dock_d2d(
             };
             draw_text_vcenter(ctx, dwrite, lbl2, row2, 8.8, 500, col2, false);
             draw_text_vcenter(ctx, dwrite, &val2, row2, 8.8, 600, text_pri, true);
-            has_bottom = true;
+            hits.push(DockHitZone {
+                rect: [cap_x + 4.0, top, cap_w - 8.0, 32.0],
+                kind: HitAction::HardwareStats {
+                    widget_id: w.id.clone(),
+                },
+            });
         }
-
-        if mcfg.show_media_controls {
-            if has_bottom {
-                bottom -= 7.0;
-                draw_hairline_h(ctx, cap_x + 12.0, bottom, cap_w - 24.0, div_col);
-                bottom -= 6.0;
-            }
-            bottom -= 44.0;
-            let play_r = [center_x - 19.0, bottom, 38.0, 22.0];
-            let prev_r = [center_x - 19.0, bottom + 24.0, 18.0, 18.0];
-            let next_r = [center_x + 1.0, bottom + 24.0, 18.0, 18.0];
+        DockWidgetKind::MediaLyrics => {
+            let mr = [cap_x + 4.0, top, cap_w - 8.0, 44.0];
+            hits.push(DockHitZone {
+                rect: mr,
+                kind: HitAction::MediaWidgetZone {
+                    widget_id: w.id.clone(),
+                },
+            });
+            let play_r = [center_x - 19.0, top, 38.0, 22.0];
+            let prev_r = [center_x - 19.0, top + 24.0, 18.0, 18.0];
+            let next_r = [center_x + 1.0, top + 24.0, 18.0, 18.0];
 
             let hl = step_hover(
                 hover_weights,
@@ -1716,7 +3042,6 @@ fn draw_dock_d2d(
                 dt,
                 any_animating,
             );
-
             let play_fill_alpha = if media.is_playing {
                 0.15 + 0.10 * hl
             } else {
@@ -1746,7 +3071,6 @@ fn draw_dock_d2d(
                 },
                 if media.is_playing { accent } else { text_pri },
             );
-
             if hp > 0.01 {
                 draw_glass_pill(
                     ctx,
@@ -1783,543 +3107,146 @@ fn draw_dock_d2d(
                 rect: next_r,
                 kind: HitAction::MediaNext,
             });
-            has_bottom = true;
         }
-
-        if has_bottom {
-            bottom -= 7.0;
-            draw_hairline_h(ctx, cap_x + 12.0, bottom, cap_w - 24.0, div_col);
-            bottom -= 6.0;
-        }
-
-        let apps_strip_rect = [cap_x, cur, cap_w, (bottom - cur).max(0.0)];
-        let strip_active = pt_in_rect(cursor_dip, apps_strip_rect);
-
-        for app in pinned {
-            if cur + slot_step > bottom + 2.0 {
-                break;
-            }
-            let slot = [cap_x + 4.0, cur, cap_w - 8.0, 40.0];
-            let matched_win = all_running.iter().find(|w| app_matches_window(app, &w.exe_path));
-            let win_hwnd = matched_win.map(|w| w.hwnd_raw).unwrap_or(0);
-            let win_exe = matched_win
-                .map(|w| w.exe_path.as_str())
-                .unwrap_or(&app.exec_path);
-            let cache_key = format!("pin:{}:{}:{}", app.exec_path, app.args, app.icon_path);
-
-            draw_app_slot(
-                ctx,
-                d2d_factory,
-                position,
-                cap_bounds,
-                slot,
-                29.0,
-                strip_active,
-                cursor_dip,
-                max_mag,
-                dt,
-                &cache_key,
-                win_exe,
-                &app.icon_path,
-                win_hwnd,
-                matched_win.is_some(),
-                matched_win.is_some_and(|w| w.is_foreground),
-                accent,
-                text_sec,
-                hover_bg,
-                icon_cache,
+        DockWidgetKind::CustomButton => {
+            let br = [center_x - 16.0, top, 32.0, 32.0];
+            let h = step_hover(
                 hover_weights,
+                &format!("cb:{}", w.id),
+                pt_in_rect(cursor_dip, br),
+                dt,
                 any_animating,
             );
-            hits.push(DockHitZone {
-                rect: slot,
-                kind: HitAction::PinnedApp {
-                    exec: app.exec_path.clone(),
-                    args: app.args.clone(),
-                    running_hwnd: matched_win.map(|w| w.hwnd_raw),
-                },
-            });
-            cur += slot_step;
-        }
-
-        if mcfg.show_running_apps {
-            for w in unpinned_running {
-                if cur + slot_step > bottom + 2.0 {
-                    break;
-                }
-                let slot = [cap_x + 4.0, cur, cap_w - 8.0, 40.0];
-                let cache_key = format!("hwnd:{}", w.hwnd_raw);
-
-                draw_app_slot(
+            draw_glass_pill(
+                ctx,
+                br,
+                10.0,
+                [
+                    hover_bg[0],
+                    hover_bg[1],
+                    hover_bg[2],
+                    hover_bg[3] * (0.45 + 0.55 * h),
+                ],
+                [accent[0], accent[1], accent[2], 0.22 * h],
+                0.7,
+            );
+            let icon_r = [br[0] + 6.0, br[1] + 6.0, 20.0, 20.0];
+            if !w.icon_path.trim().is_empty()
+                || (!w.command.trim().is_empty() && !w.command.contains("://"))
+            {
+                let ckey = format!("cb:{}:{}:{}", w.id, w.command, w.icon_path);
+                draw_app_icon(
                     ctx,
                     d2d_factory,
-                    position,
-                    cap_bounds,
-                    slot,
-                    28.5,
-                    strip_active,
-                    cursor_dip,
-                    max_mag,
-                    dt,
-                    &cache_key,
-                    &w.exe_path,
-                    "",
-                    w.hwnd_raw,
-                    true,
-                    w.is_foreground,
+                    &ckey,
+                    &w.command,
+                    &w.icon_path,
+                    0,
+                    icon_r,
                     accent,
-                    text_sec,
-                    hover_bg,
                     icon_cache,
-                    hover_weights,
-                    any_animating,
                 );
-                hits.push(DockHitZone {
-                    rect: slot,
-                    kind: HitAction::RunningWin { hwnd: w.hwnd_raw },
-                });
-                cur += slot_step;
-            }
-        }
-        return;
-    }
-
-    // === HORIZONTAL HALOBAR-INSPIRED DOCK ===
-    let mut cur = cap_x + 12.0;
-    let center_y = cap_y + cap_h * 0.5;
-
-    let orb_rect = [cur, center_y - 17.0, 34.0, 34.0];
-    let h_win = step_hover(
-        hover_weights,
-        "launcher",
-        pt_in_rect(cursor_dip, orb_rect),
-        dt,
-        any_animating,
-    );
-    if h_win > 0.01 {
-        draw_glass_pill(
-            ctx,
-            orb_rect,
-            10.5,
-            [accent[0], accent[1], accent[2], 0.16 * h_win],
-            [accent[0], accent[1], accent[2], 0.32 * h_win],
-            0.8,
-        );
-    }
-    draw_win11_logo(ctx, orb_rect, 1.0 + 0.08 * h_win);
-    hits.push(DockHitZone {
-        rect: orb_rect,
-        kind: HitAction::Launcher,
-    });
-    cur += 42.0;
-
-    draw_hairline_v(ctx, cur, center_y - 11.0, 22.0, div_col);
-    cur += 9.0;
-
-    // Draw right-side System Island first (right-to-left) to know exact boundary for apps
-    let mut right = cap_x + cap_w - 12.0;
-    let mut has_right = false;
-
-    if mcfg.show_tray_button {
-        right -= 32.0;
-        let r = [right, center_y - 16.0, 32.0, 32.0];
-        let h = step_hover(
-            hover_weights,
-            "settings",
-            pt_in_rect(cursor_dip, r),
-            dt,
-            any_animating,
-        );
-        if h > 0.01 {
-            draw_glass_pill(
-                ctx,
-                r,
-                10.0,
-                [hover_bg[0], hover_bg[1], hover_bg[2], hover_bg[3] * h],
-                [0.0; 4],
-                0.0,
-            );
-        }
-        let gear_col = [
-            text_sec[0] + (text_pri[0] - text_sec[0]) * (0.45 + 0.55 * h),
-            text_sec[1] + (text_pri[1] - text_sec[1]) * (0.45 + 0.55 * h),
-            text_sec[2] + (text_pri[2] - text_sec[2]) * (0.45 + 0.55 * h),
-            0.92,
-        ];
-        draw_gear_icon(
-            ctx,
-            d2d_factory,
-            [r[0] + 4.0, center_y - 12.0, 24.0, 24.0],
-            gear_col,
-        );
-        hits.push(DockHitZone {
-            rect: r,
-            kind: HitAction::Settings,
-        });
-        has_right = true;
-    }
-
-    if mcfg.show_clock {
-        if has_right {
-            right -= 8.0;
-        }
-        let cw = if now_str.0.len() > 5 { 70.0 } else { 58.0 };
-        right -= cw;
-        let r = [right, center_y - 16.0, cw, 32.0];
-        draw_text_centered(
-            ctx,
-            dwrite,
-            &now_str.0,
-            [r[0], r[1], r[2], 18.0],
-            13.0,
-            600,
-            text_pri,
-        );
-        draw_text_centered(
-            ctx,
-            dwrite,
-            &now_str.1,
-            [r[0], r[1] + 16.5, r[2], 14.0],
-            9.5,
-            500,
-            text_sec,
-        );
-        has_right = true;
-    }
-
-    if mcfg.show_alarms_badge {
-        if let Some(lbl) = alarm_lbl {
-            if has_right {
-                right -= 8.5;
-                draw_hairline_v(ctx, right, center_y - 11.0, 22.0, div_col);
-                right -= 8.5;
-            }
-            right -= 66.0;
-            let r = [right, center_y - 12.5, 66.0, 25.0];
-            draw_glass_pill(
-                ctx,
-                r,
-                12.5,
-                [accent[0], accent[1], accent[2], 0.15],
-                [accent[0], accent[1], accent[2], 0.34],
-                0.75,
-            );
-            draw_timer_icon(
-                ctx,
-                d2d_factory,
-                [r[0] + 7.0, center_y - 7.0, 14.0, 14.0],
-                accent,
-            );
-            draw_text_vcenter(
-                ctx,
-                dwrite,
-                lbl,
-                [r[0] + 23.0, r[1], 38.0, r[3]],
-                10.5,
-                600,
-                text_pri,
-                false,
-            );
-            has_right = true;
-        }
-    }
-
-    if mcfg.show_quick_controls {
-        if has_right {
-            right -= 8.5;
-            draw_hairline_v(ctx, right, center_y - 11.0, 22.0, div_col);
-            right -= 8.5;
-        }
-        right -= 60.0;
-        let r = [right, center_y - 15.0, 60.0, 30.0];
-        let h = step_hover(
-            hover_weights,
-            "volume",
-            pt_in_rect(cursor_dip, r),
-            dt,
-            any_animating,
-        );
-        if h > 0.01 {
-            draw_glass_pill(
-                ctx,
-                r,
-                10.0,
-                [hover_bg[0], hover_bg[1], hover_bg[2], hover_bg[3] * h],
-                [0.0; 4],
-                0.0,
-            );
-        }
-        let lbl = if audio.muted {
-            "Mute".to_string()
-        } else {
-            format!("{}%", audio.volume_percent.round() as i32)
-        };
-        let lbl_w = measure_text_width(dwrite, &lbl, 10.5, 500);
-        let icon_w = 16.0;
-        let gap = 4.5;
-        let group_w = icon_w + gap + lbl_w;
-        let start_x = r[0] + (r[2] - group_w).max(4.0) * 0.5;
-        draw_speaker_icon(
-            ctx,
-            d2d_factory,
-            [start_x, center_y - 8.0, icon_w, 16.0],
-            text_pri,
-            audio.muted,
-        );
-        draw_text_vcenter(
-            ctx,
-            dwrite,
-            &lbl,
-            [start_x + icon_w + gap, r[1], (lbl_w + 4.0).min(r[2] - icon_w - gap), r[3]],
-            10.5,
-            500,
-            text_pri,
-            false,
-        );
-        hits.push(DockHitZone {
-            rect: r,
-            kind: HitAction::VolumeMute,
-        });
-        has_right = true;
-    }
-
-    if mcfg.show_hardware_stats && right - cur > 170.0 {
-        if has_right {
-            right -= 8.5;
-            draw_hairline_v(ctx, right, center_y - 11.0, 22.0, div_col);
-            right -= 8.5;
-        }
-        right -= 138.0;
-        let r = [right, center_y - 15.0, 138.0, 30.0];
-        let font_sz = 10.5;
-        let cpu_val = format!("{:.0}%", hw.cpu_percent);
-        let (dot_col, lbl2, val2) = match (hw.gpu_percent, hw.gpu_temp_c) {
-            (_, Some(t)) => {
-                let c = if t >= 78 {
-                    [0.98, 0.45, 0.42, 0.95]
-                } else {
-                    [0.35, 0.88, 0.65, 0.95]
-                };
-                (c, "GPU", format!("{t}°"))
-            }
-            _ => (
-                [0.52, 0.80, 0.98, 0.92],
-                "RAM",
-                format!("{:.0}%", hw.ram_percent),
-            ),
-        };
-
-        let dot_d = 5.5;
-        let dot_gap = 5.0;
-        let kv_gap = 4.0;
-        let cluster_gap = 12.0;
-
-        let w_cpu_lbl = measure_text_width(dwrite, "CPU", font_sz, 500);
-        let w_cpu_val = measure_text_width(dwrite, &cpu_val, font_sz, 600);
-        let w_gpu_lbl = measure_text_width(dwrite, lbl2, font_sz, 500);
-        let w_gpu_val = measure_text_width(dwrite, &val2, font_sz, 600);
-
-        let total_w = dot_d
-            + dot_gap
-            + w_cpu_lbl
-            + kv_gap
-            + w_cpu_val
-            + cluster_gap
-            + dot_d
-            + dot_gap
-            + w_gpu_lbl
-            + kv_gap
-            + w_gpu_val;
-        let mut sx = r[0] + (r[2] - total_w) * 0.5;
-        let dot_y = center_y + 0.5;
-
-        draw_status_dot(ctx, sx + dot_d * 0.5, dot_y, dot_d, accent);
-        sx += dot_d + dot_gap;
-        draw_text_vcenter(
-            ctx,
-            dwrite,
-            "CPU",
-            [sx, r[1], w_cpu_lbl + 2.0, r[3]],
-            font_sz,
-            500,
-            text_sec,
-            false,
-        );
-        sx += w_cpu_lbl + kv_gap;
-        draw_text_vcenter(
-            ctx,
-            dwrite,
-            &cpu_val,
-            [sx, r[1], w_cpu_val + 2.0, r[3]],
-            font_sz,
-            600,
-            text_pri,
-            false,
-        );
-        sx += w_cpu_val + cluster_gap;
-
-        draw_status_dot(ctx, sx + dot_d * 0.5, dot_y, dot_d, dot_col);
-        sx += dot_d + dot_gap;
-        draw_text_vcenter(
-            ctx,
-            dwrite,
-            lbl2,
-            [sx, r[1], w_gpu_lbl + 2.0, r[3]],
-            font_sz,
-            500,
-            text_sec,
-            false,
-        );
-        sx += w_gpu_lbl + kv_gap;
-        draw_text_vcenter(
-            ctx,
-            dwrite,
-            &val2,
-            [sx, r[1], w_gpu_val + 2.0, r[3]],
-            font_sz,
-            600,
-            text_pri,
-            false,
-        );
-        has_right = true;
-    }
-
-    if mcfg.show_media_controls && right - cur > 100.0 {
-        if has_right {
-            right -= 8.5;
-            draw_hairline_v(ctx, right, center_y - 11.0, 22.0, div_col);
-            right -= 8.5;
-        }
-        let block_w = horizontal_media_width_dip(media);
-        right -= block_w;
-        let r = [right, center_y - 15.0, block_w, 30.0];
-        let ctrl_x = if media.active && !media.title.is_empty() {
-            draw_status_dot(
-                ctx,
-                r[0] + 4.0,
-                center_y,
-                5.5,
-                if media.is_playing { accent } else { text_sec },
-            );
-            let title = truncate_str(&media.title, 16);
-            draw_text_vcenter(
-                ctx,
-                dwrite,
-                &title,
-                [r[0] + 12.0, r[1], 106.0, r[3]],
-                10.8,
-                500,
-                text_pri,
-                false,
-            );
-            r[0] + 122.0
-        } else {
-            r[0] + 1.0
-        };
-        let prev_r = [ctrl_x, center_y - 13.0, 22.0, 26.0];
-        let play_r = [ctrl_x + 24.0, center_y - 13.0, 26.0, 26.0];
-        let next_r = [ctrl_x + 52.0, center_y - 13.0, 22.0, 26.0];
-
-        let hp = step_hover(
-            hover_weights,
-            "m_prev",
-            pt_in_rect(cursor_dip, prev_r),
-            dt,
-            any_animating,
-        );
-        let hl = step_hover(
-            hover_weights,
-            "m_play",
-            pt_in_rect(cursor_dip, play_r),
-            dt,
-            any_animating,
-        );
-        let hn = step_hover(
-            hover_weights,
-            "m_next",
-            pt_in_rect(cursor_dip, next_r),
-            dt,
-            any_animating,
-        );
-        if hp > 0.01 {
-            draw_glass_pill(
-                ctx,
-                prev_r,
-                8.0,
-                [hover_bg[0], hover_bg[1], hover_bg[2], hover_bg[3] * hp],
-                [0.0; 4],
-                0.0,
-            );
-        }
-        let play_alpha = if media.is_playing {
-            0.13 + 0.10 * hl
-        } else {
-            0.06 + 0.10 * hl
-        };
-        draw_glass_pill(
-            ctx,
-            play_r,
-            9.0,
-            [accent[0], accent[1], accent[2], play_alpha],
-            [accent[0], accent[1], accent[2], if media.is_playing { 0.24 } else { 0.0 }],
-            0.7,
-        );
-        if hn > 0.01 {
-            draw_glass_pill(
-                ctx,
-                next_r,
-                8.0,
-                [hover_bg[0], hover_bg[1], hover_bg[2], hover_bg[3] * hn],
-                [0.0; 4],
-                0.0,
-            );
-        }
-
-        draw_media_glyph(ctx, d2d_factory, prev_r, MediaGlyph::Prev, text_sec);
-        draw_media_glyph(
-            ctx,
-            d2d_factory,
-            play_r,
-            if media.is_playing {
-                MediaGlyph::Pause
             } else {
-                MediaGlyph::Play
-            },
-            if media.is_playing { accent } else { text_pri },
-        );
-        draw_media_glyph(ctx, d2d_factory, next_r, MediaGlyph::Next, text_sec);
-
-        hits.push(DockHitZone {
-            rect: prev_r,
-            kind: HitAction::MediaPrev,
-        });
-        hits.push(DockHitZone {
-            rect: play_r,
-            kind: HitAction::MediaPlayPause,
-        });
-        hits.push(DockHitZone {
-            rect: next_r,
-            kind: HitAction::MediaNext,
-        });
-        has_right = true;
+                draw_external_icon(ctx, d2d_factory, icon_r, accent);
+            }
+            hits.push(DockHitZone {
+                rect: br,
+                kind: HitAction::CustomButton {
+                    widget_id: w.id.clone(),
+                    command: w.command.clone(),
+                    args: w.args.clone(),
+                },
+            });
+        }
     }
+}
 
-    let apps_limit = if has_right {
-        right -= 8.5;
-        draw_hairline_v(ctx, right, center_y - 11.0, 22.0, div_col);
-        right - 8.5
+#[allow(clippy::too_many_arguments)]
+fn draw_apps_strip(
+    ctx: &ID2D1DeviceContext,
+    d2d_factory: &ID2D1Factory1,
+    position: DockPosition,
+    cap_bounds: [f32; 4],
+    mut cur: f32,
+    apps_limit: f32,
+    is_vertical: bool,
+    mcfg: &DockMonitorConfig,
+    tokens: &ThemeTokens,
+    accent: [f32; 4],
+    pinned: &[PinnedApp],
+    all_running: &[RunningWindow],
+    unpinned_running: &[&RunningWindow],
+    cursor_dip: Option<[f32; 2]>,
+    max_mag: f32,
+    dt: f32,
+    drag_state: Option<&PinnedDragState>,
+    last_pinned_slots: &mut Vec<[f32; 4]>,
+    hits: &mut Vec<DockHitZone>,
+    icon_cache: &mut HashMap<String, ID2D1Bitmap1>,
+    hover_weights: &mut HashMap<String, f32>,
+    any_animating: &mut bool,
+) -> f32 {
+    let slot_step = 42.0f32;
+    let text_sec = tokens.text_secondary;
+    let hover_bg = surface_fill(tokens, 0.14);
+    let [cap_x, cap_y, cap_w, cap_h] = cap_bounds;
+
+    let apps_strip_rect = if is_vertical {
+        [cap_x, cur, cap_w, (apps_limit - cur).max(0.0)]
     } else {
-        cap_x + cap_w - 10.0
+        [cur, cap_y, (apps_limit - cur).max(0.0), cap_h]
     };
+    let strip_active = drag_state.is_none_or(|d| !d.active) && pt_in_rect(cursor_dip, apps_strip_rect);
 
-    let apps_strip_rect = [cur, cap_y, (apps_limit - cur).max(0.0), cap_h];
-    let strip_active = pt_in_rect(cursor_dip, apps_strip_rect);
+    let active_drag = drag_state.filter(|d| d.active);
+    let mut deferred_drag_draw: Option<(usize, &PinnedApp, [f32; 4])> = None;
 
-    for app in pinned {
-        if cur + slot_step - 2.0 > apps_limit + 1.0 {
+    for (idx, app) in pinned.iter().enumerate() {
+        if cur + slot_step - 2.0 > apps_limit + 2.0 {
             break;
         }
-        let slot = [cur, cap_y + 3.0, slot_step - 2.0, cap_h - 6.0];
+        let base_slot = if is_vertical {
+            [cap_x + 4.0, cur, cap_w - 8.0, 40.0]
+        } else {
+            [cur, cap_y + 3.0, slot_step - 2.0, cap_h - 6.0]
+        };
+        last_pinned_slots.push(base_slot);
+
+        let shift_slots = if let Some(ds) = active_drag {
+            if idx == ds.from_index {
+                deferred_drag_draw = Some((idx, app, base_slot));
+                cur += slot_step;
+                continue;
+            }
+            if ds.from_index < ds.current_index && idx > ds.from_index && idx <= ds.current_index {
+                -1.0
+            } else if ds.from_index > ds.current_index
+                && idx >= ds.current_index
+                && idx < ds.from_index
+            {
+                1.0
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+
+        let target_offset = shift_slots * slot_step;
+        let offset = step_smooth_val(
+            hover_weights,
+            &format!("drag_off:{}", app.id),
+            target_offset,
+            24.0,
+            dt,
+            any_animating,
+        );
+        let slot = if is_vertical {
+            [base_slot[0], base_slot[1] + offset, base_slot[2], base_slot[3]]
+        } else {
+            [base_slot[0] + offset, base_slot[1], base_slot[2], base_slot[3]]
+        };
+
         let matched_win = all_running.iter().find(|w| app_matches_window(app, &w.exe_path));
         let win_hwnd = matched_win.map(|w| w.hwnd_raw).unwrap_or(0);
         let win_exe = matched_win
@@ -2333,7 +3260,7 @@ fn draw_dock_d2d(
             position,
             cap_bounds,
             slot,
-            29.5,
+            if is_vertical { 29.0 } else { 29.5 },
             strip_active,
             cursor_dip,
             max_mag,
@@ -2344,6 +3271,7 @@ fn draw_dock_d2d(
             win_hwnd,
             matched_win.is_some(),
             matched_win.is_some_and(|w| w.is_foreground),
+            None,
             accent,
             text_sec,
             hover_bg,
@@ -2352,11 +3280,17 @@ fn draw_dock_d2d(
             any_animating,
         );
         hits.push(DockHitZone {
-            rect: slot,
+            rect: base_slot,
             kind: HitAction::PinnedApp {
+                pinned_index: idx,
+                id: app.id.clone(),
+                name: app.name.clone(),
                 exec: app.exec_path.clone(),
                 args: app.args.clone(),
+                icon_path: app.icon_path.clone(),
                 running_hwnd: matched_win.map(|w| w.hwnd_raw),
+                is_foreground: matched_win.is_some_and(|w| w.is_foreground),
+                is_minimized: matched_win.is_some_and(|w| w.is_minimized),
             },
         });
         cur += slot_step;
@@ -2364,10 +3298,14 @@ fn draw_dock_d2d(
 
     if mcfg.show_running_apps {
         for w in unpinned_running {
-            if cur + slot_step - 2.0 > apps_limit + 1.0 {
+            if cur + slot_step - 2.0 > apps_limit + 2.0 {
                 break;
             }
-            let slot = [cur, cap_y + 3.0, slot_step - 2.0, cap_h - 6.0];
+            let slot = if is_vertical {
+                [cap_x + 4.0, cur, cap_w - 8.0, 40.0]
+            } else {
+                [cur, cap_y + 3.0, slot_step - 2.0, cap_h - 6.0]
+            };
             let cache_key = format!("hwnd:{}", w.hwnd_raw);
 
             draw_app_slot(
@@ -2387,6 +3325,7 @@ fn draw_dock_d2d(
                 w.hwnd_raw,
                 true,
                 w.is_foreground,
+                None,
                 accent,
                 text_sec,
                 hover_bg,
@@ -2396,10 +3335,448 @@ fn draw_dock_d2d(
             );
             hits.push(DockHitZone {
                 rect: slot,
-                kind: HitAction::RunningWin { hwnd: w.hwnd_raw },
+                kind: HitAction::RunningWin {
+                    hwnd: w.hwnd_raw,
+                    title: w.title.clone(),
+                    exe_path: w.exe_path.clone(),
+                },
             });
             cur += slot_step;
         }
+    }
+
+    // Draw floating dragged icon on top
+    if let (Some(ds), Some((_idx, app, orig_slot))) = (active_drag, deferred_drag_draw) {
+        let drag_slot = if is_vertical {
+            let cy = ds.current_dip[1].clamp(cap_y + 20.0, apps_limit - 20.0);
+            [orig_slot[0], cy - orig_slot[3] * 0.5, orig_slot[2], orig_slot[3]]
+        } else {
+            let cx = ds.current_dip[0].clamp(cap_x + 20.0, apps_limit - 20.0);
+            [cx - orig_slot[2] * 0.5, orig_slot[1], orig_slot[2], orig_slot[3]]
+        };
+        let cache_key = format!("pin:{}:{}:{}", app.exec_path, app.args, app.icon_path);
+        draw_app_slot(
+            ctx,
+            d2d_factory,
+            position,
+            cap_bounds,
+            drag_slot,
+            if is_vertical { 29.0 } else { 29.5 },
+            false,
+            cursor_dip,
+            max_mag,
+            dt,
+            &cache_key,
+            &app.exec_path,
+            &app.icon_path,
+            0,
+            false,
+            false,
+            Some(1.16),
+            accent,
+            text_sec,
+            hover_bg,
+            icon_cache,
+            hover_weights,
+            any_animating,
+        );
+    }
+
+    cur
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_dock_d2d(
+    ctx: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    d2d_factory: &ID2D1Factory1,
+    dip_w: f32,
+    dip_h: f32,
+    position: DockPosition,
+    mcfg: &DockMonitorConfig,
+    widgets: &[DockWidgetConfig],
+    tokens: &ThemeTokens,
+    accent: [f32; 4],
+    hw: &HardwareSnapshot,
+    media: &MediaSnapshot,
+    lyric: Option<&str>,
+    weather: &WeatherSnapshot,
+    audio: &AudioStatus,
+    now_str: &(String, String),
+    pinned: &[PinnedApp],
+    all_running: &[RunningWindow],
+    unpinned_running: &[&RunningWindow],
+    alarm_lbl: Option<&str>,
+    alarm_active: bool,
+    cursor_dip: Option<[f32; 2]>,
+    max_mag: f32,
+    dt: f32,
+    drag_state: Option<&PinnedDragState>,
+    last_pinned_slots: &mut Vec<[f32; 4]>,
+    hits: &mut Vec<DockHitZone>,
+    icon_cache: &mut HashMap<String, ID2D1Bitmap1>,
+    hover_weights: &mut HashMap<String, f32>,
+    any_animating: &mut bool,
+) {
+    let is_vertical = matches!(position, DockPosition::Left | DockPosition::Right);
+    let pad = SHADOW_PAD_DIP;
+    let cap_x = pad;
+    let cap_y = pad;
+    let cap_w = (dip_w - pad * 2.0).max(20.0);
+    let cap_h = (dip_h - pad * 2.0).max(20.0);
+    if (is_vertical && cap_w > cap_h) || (!is_vertical && cap_h > cap_w) {
+        return;
+    }
+    let div_col = hairline_color(tokens, 0.17);
+    let cap_bounds = [cap_x, cap_y, cap_w, cap_h];
+
+    let left_widgets: Vec<&DockWidgetConfig> = widgets
+        .iter()
+        .filter(|w| w.visible && w.zone == DockZone::Left && w.kind != DockWidgetKind::AppsStrip)
+        .collect();
+    let center_widgets: Vec<&DockWidgetConfig> = widgets
+        .iter()
+        .filter(|w| w.visible && w.zone == DockZone::Center && w.kind != DockWidgetKind::AppsStrip)
+        .collect();
+    let right_widgets: Vec<&DockWidgetConfig> = widgets
+        .iter()
+        .filter(|w| w.visible && w.zone == DockZone::Right && w.kind != DockWidgetKind::AppsStrip)
+        .collect();
+
+    if is_vertical {
+        let mut cur = cap_y + 10.0;
+        if !left_widgets.is_empty() {
+            for (idx, w) in left_widgets.iter().enumerate() {
+                if idx > 0 {
+                    cur += 4.0;
+                    draw_hairline_h(ctx, cap_x + 12.0, cur, cap_w - 24.0, div_col);
+                    cur += 5.0;
+                }
+                let h = vertical_widget_height_dip(w, alarm_lbl);
+                draw_widget_v(
+                    ctx,
+                    dwrite,
+                    d2d_factory,
+                    w,
+                    [cap_x + 4.0, cur, cap_w - 8.0, h],
+                    cap_x,
+                    cap_w,
+                    tokens,
+                    accent,
+                    hw,
+                    media,
+                    weather,
+                    audio,
+                    now_str,
+                    alarm_lbl,
+                    alarm_active,
+                    cursor_dip,
+                    dt,
+                    hits,
+                    icon_cache,
+                    hover_weights,
+                    any_animating,
+                );
+                cur += h;
+            }
+            cur += 7.0;
+            draw_hairline_h(ctx, cap_x + 12.0, cur, cap_w - 24.0, div_col);
+            cur += 9.0;
+        }
+
+        let mut bottom = cap_y + cap_h - 10.0;
+        if !right_widgets.is_empty() {
+            for (idx, w) in right_widgets.iter().rev().enumerate() {
+                if idx > 0 {
+                    bottom -= 5.0;
+                    draw_hairline_h(ctx, cap_x + 12.0, bottom, cap_w - 24.0, div_col);
+                    bottom -= 5.0;
+                }
+                let h = vertical_widget_height_dip(w, alarm_lbl);
+                bottom -= h;
+                draw_widget_v(
+                    ctx,
+                    dwrite,
+                    d2d_factory,
+                    w,
+                    [cap_x + 4.0, bottom, cap_w - 8.0, h],
+                    cap_x,
+                    cap_w,
+                    tokens,
+                    accent,
+                    hw,
+                    media,
+                    weather,
+                    audio,
+                    now_str,
+                    alarm_lbl,
+                    alarm_active,
+                    cursor_dip,
+                    dt,
+                    hits,
+                    icon_cache,
+                    hover_weights,
+                    any_animating,
+                );
+            }
+            bottom -= 7.0;
+            draw_hairline_h(ctx, cap_x + 12.0, bottom, cap_w - 24.0, div_col);
+            bottom -= 6.0;
+        }
+
+        let mut center_reserve = 0.0;
+        for w in &center_widgets {
+            center_reserve += vertical_widget_height_dip(w, alarm_lbl) + 10.0;
+        }
+        let apps_end = draw_apps_strip(
+            ctx,
+            d2d_factory,
+            position,
+            cap_bounds,
+            cur,
+            (bottom - center_reserve).max(cur),
+            true,
+            mcfg,
+            tokens,
+            accent,
+            pinned,
+            all_running,
+            unpinned_running,
+            cursor_dip,
+            max_mag,
+            dt,
+            drag_state,
+            last_pinned_slots,
+            hits,
+            icon_cache,
+            hover_weights,
+            any_animating,
+        );
+        let mut cy = apps_end + 4.0;
+        for w in center_widgets {
+            let h = vertical_widget_height_dip(w, alarm_lbl);
+            if cy + h > bottom {
+                break;
+            }
+            draw_widget_v(
+                ctx,
+                dwrite,
+                d2d_factory,
+                w,
+                [cap_x + 4.0, cy, cap_w - 8.0, h],
+                cap_x,
+                cap_w,
+                tokens,
+                accent,
+                hw,
+                media,
+                weather,
+                audio,
+                now_str,
+                alarm_lbl,
+                alarm_active,
+                cursor_dip,
+                dt,
+                hits,
+                icon_cache,
+                hover_weights,
+                any_animating,
+            );
+            cy += h + 10.0;
+        }
+        return;
+    }
+
+    // === HORIZONTAL HALOBAR-INSPIRED DOCK ===
+    let mut cur = cap_x + 12.0;
+    let center_y = cap_y + cap_h * 0.5;
+
+    let clock_is_wide = now_str.0.len() > 5;
+    if !left_widgets.is_empty() {
+        for (idx, w) in left_widgets.iter().enumerate() {
+            if idx > 0 {
+                cur += 7.0;
+                draw_hairline_v(ctx, cur, center_y - 11.0, 22.0, div_col);
+                cur += 7.0;
+            }
+            let ww = horizontal_widget_width_dip(
+                w,
+                clock_is_wide,
+                media,
+                lyric,
+                weather,
+                alarm_lbl,
+            );
+            let h = if w.kind == DockWidgetKind::Launcher { 34.0 } else { 30.0 };
+            draw_widget_h(
+                ctx,
+                dwrite,
+                d2d_factory,
+                w,
+                [cur, center_y - h * 0.5, ww, h],
+                center_y,
+                tokens,
+                accent,
+                hw,
+                media,
+                lyric,
+                weather,
+                audio,
+                now_str,
+                alarm_lbl,
+                alarm_active,
+                cursor_dip,
+                dt,
+                hits,
+                icon_cache,
+                hover_weights,
+                any_animating,
+            );
+            cur += ww;
+        }
+        cur += 8.0;
+        draw_hairline_v(ctx, cur, center_y - 11.0, 22.0, div_col);
+        cur += 9.0;
+    }
+
+    let mut right = cap_x + cap_w - 12.0;
+    let mut has_right = false;
+    for w in right_widgets.iter().rev() {
+        let ww = horizontal_widget_width_dip(
+            w,
+            clock_is_wide,
+            media,
+            lyric,
+            weather,
+            alarm_lbl,
+        );
+        let sep_cost = if has_right { 14.0 } else { 0.0 };
+        if right - cur < ww + sep_cost + 24.0 {
+            continue;
+        }
+        if has_right {
+            right -= 7.0;
+            draw_hairline_v(ctx, right, center_y - 11.0, 22.0, div_col);
+            right -= 7.0;
+        }
+        right -= ww;
+        let h = match w.kind {
+            DockWidgetKind::TraySettings | DockWidgetKind::Clock => 32.0,
+            DockWidgetKind::AlarmsTimers if alarm_lbl.is_some() => 25.0,
+            _ => 30.0,
+        };
+        draw_widget_h(
+            ctx,
+            dwrite,
+            d2d_factory,
+            w,
+            [right, center_y - h * 0.5, ww, h],
+            center_y,
+            tokens,
+            accent,
+            hw,
+            media,
+            lyric,
+            weather,
+            audio,
+            now_str,
+            alarm_lbl,
+            alarm_active,
+            cursor_dip,
+            dt,
+            hits,
+            icon_cache,
+            hover_weights,
+            any_animating,
+        );
+        has_right = true;
+    }
+
+    let apps_limit = if has_right {
+        right -= 8.5;
+        draw_hairline_v(ctx, right, center_y - 11.0, 22.0, div_col);
+        right - 8.5
+    } else {
+        cap_x + cap_w - 10.0
+    };
+
+    let mut center_reserve = 0.0;
+    for w in &center_widgets {
+        center_reserve += horizontal_widget_width_dip(
+            w,
+            clock_is_wide,
+            media,
+            lyric,
+            weather,
+            alarm_lbl,
+        ) + 14.0;
+    }
+
+    let apps_end = draw_apps_strip(
+        ctx,
+        d2d_factory,
+        position,
+        cap_bounds,
+        cur,
+        (apps_limit - center_reserve).max(cur),
+        false,
+        mcfg,
+        tokens,
+        accent,
+        pinned,
+        all_running,
+        unpinned_running,
+        cursor_dip,
+        max_mag,
+        dt,
+        drag_state,
+        last_pinned_slots,
+        hits,
+        icon_cache,
+        hover_weights,
+        any_animating,
+    );
+
+    let mut cx = apps_end + 4.0;
+    for w in center_widgets {
+        let ww = horizontal_widget_width_dip(
+            w,
+            clock_is_wide,
+            media,
+            lyric,
+            weather,
+            alarm_lbl,
+        );
+        if cx + ww > apps_limit {
+            break;
+        }
+        draw_hairline_v(ctx, cx, center_y - 11.0, 22.0, div_col);
+        cx += 7.0;
+        draw_widget_h(
+            ctx,
+            dwrite,
+            d2d_factory,
+            w,
+            [cx, center_y - 15.0, ww, 30.0],
+            center_y,
+            tokens,
+            accent,
+            hw,
+            media,
+            lyric,
+            weather,
+            audio,
+            now_str,
+            alarm_lbl,
+            alarm_active,
+            cursor_dip,
+            dt,
+            hits,
+            icon_cache,
+            hover_weights,
+            any_animating,
+        );
+        cx += ww + 7.0;
     }
 }
 
@@ -2450,7 +3827,6 @@ fn current_clock_strings(use_24h: bool, show_seconds: bool) -> (String, String) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use miniglass_core::DockMonitorConfig;
 
     fn sample_monitor() -> MonitorInfo {
         MonitorInfo {
@@ -2481,26 +3857,28 @@ mod tests {
         assert!(cfg.dock.enabled);
         assert!(cfg.dock.default_monitor.enabled);
 
-        // AutoHide with hidden native taskbar -> full monitor bounds (zero bottom gap on maximize)
         cfg.dock.default_monitor.visibility = DockVisibilityMode::AutoHide;
         let auto_rect = compute_desired_work_area(&mon, &cfg, &cfg.dock.default_monitor)
             .expect("AutoHide with hide_native=true sets full work area");
-        assert_eq!(rect_to_arr(auto_rect), [mon.x, mon.y, mon.x + mon.width, mon.y + mon.height]);
+        assert_eq!(
+            rect_to_arr(auto_rect),
+            [mon.x, mon.y, mon.x + mon.width, mon.y + mon.height]
+        );
 
-        // AlwaysOnTop with hidden native taskbar -> full monitor bounds
         cfg.dock.default_monitor.visibility = DockVisibilityMode::AlwaysOnTop;
         let float_rect = compute_desired_work_area(&mon, &cfg, &cfg.dock.default_monitor)
             .expect("AlwaysOnTop with hide_native=true sets full work area");
-        assert_eq!(rect_to_arr(float_rect), [mon.x, mon.y, mon.x + mon.width, mon.y + mon.height]);
+        assert_eq!(
+            rect_to_arr(float_rect),
+            [mon.x, mon.y, mon.x + mon.width, mon.y + mon.height]
+        );
 
-        // ReserveWorkArea -> shrunk bottom work area matching edge margin
         cfg.dock.default_monitor.visibility = DockVisibilityMode::ReserveWorkArea;
         let res_rect = compute_desired_work_area(&mon, &cfg, &cfg.dock.default_monitor)
             .expect("ReserveWorkArea reserves dock strip");
         assert!(res_rect.bottom < mon.y + mon.height);
         assert_eq!(res_rect.top, mon.y);
 
-        // AutoHide with native taskbar restored -> returns None so Windows manages work area
         cfg.taskbar.hide_native = false;
         cfg.dock.default_monitor.visibility = DockVisibilityMode::AutoHide;
         assert!(compute_desired_work_area(&mon, &cfg, &cfg.dock.default_monitor).is_none());
@@ -2515,9 +3893,14 @@ mod tests {
         };
         let base_rect = compute_dock_rect(&mon, &cfg, 760.0, 66.0, 0.0);
 
-        // Center of screen -> hidden
-        assert!(compute_should_hide(&mon, &cfg, base_rect, Some([1280, 720]), false, true));
-        // Inside invisible dock rect while hidden (above 18px edge) -> stays hidden
+        assert!(compute_should_hide(
+            &mon,
+            &cfg,
+            base_rect,
+            Some([1280, 720]),
+            false,
+            true
+        ));
         assert!(compute_should_hide(
             &mon,
             &cfg,
@@ -2526,9 +3909,14 @@ mod tests {
             false,
             true
         ));
-        // Bottom edge while hidden -> reveals
-        assert!(!compute_should_hide(&mon, &cfg, base_rect, Some([1280, 1435]), false, true));
-        // Inside revealed dock rect (above 18px edge) -> stays revealed
+        assert!(!compute_should_hide(
+            &mon,
+            &cfg,
+            base_rect,
+            Some([1280, 1435]),
+            false,
+            true
+        ));
         assert!(!compute_should_hide(
             &mon,
             &cfg,
@@ -2537,18 +3925,49 @@ mod tests {
             false,
             false
         ));
-        // Fullscreen active -> always hidden even at edge
-        assert!(compute_should_hide(&mon, &cfg, base_rect, Some([1280, 1435]), true, false));
-        // Cursor on another monitor -> hidden
-        assert!(compute_should_hide(&mon, &cfg, base_rect, Some([-100, 1435]), false, false));
-        // Cursor unavailable -> hidden
-        assert!(compute_should_hide(&mon, &cfg, base_rect, None, false, false));
+        assert!(compute_should_hide(
+            &mon,
+            &cfg,
+            base_rect,
+            Some([1280, 1435]),
+            true,
+            false
+        ));
+        assert!(compute_should_hide(
+            &mon,
+            &cfg,
+            base_rect,
+            Some([-100, 1435]),
+            false,
+            false
+        ));
+        assert!(compute_should_hide(
+            &mon,
+            &cfg,
+            base_rect,
+            None,
+            false,
+            false
+        ));
 
-        // Left edge dock
         cfg.position = DockPosition::Left;
         let left_rect = compute_dock_rect(&mon, &cfg, 500.0, 66.0, 0.0);
-        assert!(!compute_should_hide(&mon, &cfg, left_rect, Some([4, 700]), false, true));
-        assert!(compute_should_hide(&mon, &cfg, left_rect, Some([400, 700]), false, false));
+        assert!(!compute_should_hide(
+            &mon,
+            &cfg,
+            left_rect,
+            Some([4, 700]),
+            false,
+            true
+        ));
+        assert!(compute_should_hide(
+            &mon,
+            &cfg,
+            left_rect,
+            Some([400, 700]),
+            false,
+            false
+        ));
     }
 
     #[test]
@@ -2565,13 +3984,21 @@ mod tests {
         dock.sync_monitors(&cfg, std::slice::from_ref(&mon))
             .expect("sync auto-hide dock");
 
-        // Initial render with cursor in center -> dock hides
         let _ = dock
-            .update_and_render(&cfg, &tokens, [0.4, 0.7, 1.0, 1.0], &hw, &media, 0.016, 0.1, Some([1280, 720]), false)
+            .update_and_render(
+                &cfg,
+                &tokens,
+                [0.4, 0.7, 1.0, 1.0],
+                &hw,
+                &media,
+                0.016,
+                0.1,
+                Some([1280, 720]),
+                false,
+            )
             .expect("render");
         assert!(dock.instances[0].hide_spring.target > 0.5);
 
-        // Moving cursor over invisible dock area while hidden must NOT pop it up
         let base_rect = compute_dock_rect(
             &mon,
             &surface_cfg(&cfg.dock.config_for_monitor(&mon.id)),
@@ -2585,38 +4012,161 @@ mod tests {
             false
         ));
 
-        // Moving cursor to bottom edge wakes up immediately
         assert!(dock.poll_cursor_state_changed(&cfg, Some([1280, 1435]), false));
         let _ = dock
-            .update_and_render(&cfg, &tokens, [0.4, 0.7, 1.0, 1.0], &hw, &media, 0.016, 0.2, Some([1280, 1435]), false)
+            .update_and_render(
+                &cfg,
+                &tokens,
+                [0.4, 0.7, 1.0, 1.0],
+                &hw,
+                &media,
+                0.016,
+                0.2,
+                Some([1280, 1435]),
+                false,
+            )
             .expect("reveal");
         assert!(dock.instances[0].hide_spring.target < 0.5);
 
-        // Simulate hover inside dock via WM_MOUSEMOVE, then move cursor along edge outside dock
         let hwnd_raw = dock.instances[0].surface.hwnd.0 as isize;
         let _ = dock.handle_mouse_input(hwnd_raw, WM_MOUSEMOVE, 120, 30, 0);
         assert!(dock.has_active_hover());
 
-        // Cursor moves to bottom-left corner (still near edge, outside dock rect) -> poll detects hover exit
         assert!(dock.poll_cursor_state_changed(&cfg, Some([10, 1435]), false));
         let _ = dock
-            .update_and_render(&cfg, &tokens, [0.4, 0.7, 1.0, 1.0], &hw, &media, 0.016, 0.3, Some([10, 1435]), false)
+            .update_and_render(
+                &cfg,
+                &tokens,
+                [0.4, 0.7, 1.0, 1.0],
+                &hw,
+                &media,
+                0.016,
+                0.3,
+                Some([10, 1435]),
+                false,
+            )
             .expect("clear hover at edge");
         assert!(!dock.has_active_hover());
-        // Subsequent idle poll at same position must be false (no infinite redraw loop!)
         assert!(!dock.poll_cursor_state_changed(&cfg, Some([10, 1435]), false));
 
-        // Fullscreen enter & exit in AlwaysOnTop mode
         cfg.dock.default_monitor.visibility = DockVisibilityMode::AlwaysOnTop;
         dock.sync_monitors(&cfg, std::slice::from_ref(&mon))
             .expect("sync always-on-top");
         assert!(dock.poll_cursor_state_changed(&cfg, Some([1280, 720]), true));
         let _ = dock
-            .update_and_render(&cfg, &tokens, [0.4, 0.7, 1.0, 1.0], &hw, &media, 0.016, 0.4, Some([1280, 720]), true)
+            .update_and_render(
+                &cfg,
+                &tokens,
+                [0.4, 0.7, 1.0, 1.0],
+                &hw,
+                &media,
+                0.016,
+                0.4,
+                Some([1280, 720]),
+                true,
+            )
             .expect("hide in fullscreen");
         assert!(dock.instances[0].hide_spring.target > 0.5);
-        // Exiting fullscreen immediately signals redraw
         assert!(dock.poll_cursor_state_changed(&cfg, Some([1280, 720]), false));
+    }
+
+    #[test]
+    fn pinned_app_drag_reorders_and_apply_dock_event_mutates_config() {
+        let dev = RenderDevice::new().expect("render device");
+        let mon = sample_monitor();
+        let mut cfg = MiniGlassConfig::default();
+        let tokens = ThemeTokens::from_preset(cfg.theme);
+        let hw = HardwareSnapshot::default();
+        let media = MediaSnapshot::default();
+
+        let mut dock = DockController::new(dev);
+        dock.sync_monitors(&cfg, std::slice::from_ref(&mon))
+            .expect("sync dock");
+        let _ = dock
+            .update_and_render(
+                &cfg,
+                &tokens,
+                [0.4, 0.7, 1.0, 1.0],
+                &hw,
+                &media,
+                0.016,
+                0.1,
+                None,
+                false,
+            )
+            .expect("initial render");
+
+        let hwnd_raw = dock.instances[0].surface.hwnd.0 as isize;
+        let slots = dock.instances[0].last_pinned_slots.clone();
+        assert!(slots.len() >= 3);
+        let s0 = slots[0];
+        let s2 = slots[2];
+
+        let _ = dock.handle_mouse_input(
+            hwnd_raw,
+            WM_LBUTTONDOWN,
+            (s0[0] + s0[2] * 0.5) as i32,
+            (s0[1] + s0[3] * 0.5) as i32,
+            0,
+        );
+        let _ = dock.handle_mouse_input(
+            hwnd_raw,
+            WM_MOUSEMOVE,
+            (s2[0] + s2[2] * 0.5) as i32,
+            (s2[1] + s2[3] * 0.5) as i32,
+            0,
+        );
+        let events = dock.handle_mouse_input(
+            hwnd_raw,
+            WM_LBUTTONUP,
+            (s2[0] + s2[2] * 0.5) as i32,
+            (s2[1] + s2[3] * 0.5) as i32,
+            0,
+        );
+        assert!(matches!(
+            events.first(),
+            Some(DockEvent::ReorderPinnedApp {
+                from_index: 0,
+                to_index: 2
+            })
+        ));
+        assert!(apply_dock_event(&mut cfg, &events[0]));
+        assert_eq!(cfg.dock.pinned_apps[2].id, "explorer");
+
+        // Test MovePinnedAppLeft, widget zone/order, custom button, and visibility events
+        assert!(apply_dock_event(
+            &mut cfg,
+            &DockEvent::MovePinnedAppLeft { index: 2 }
+        ));
+        assert_eq!(cfg.dock.pinned_apps[1].id, "explorer");
+
+        assert!(apply_dock_event(
+            &mut cfg,
+            &DockEvent::SetDockWidgetZone {
+                monitor_id: "DISPLAY1".into(),
+                widget_id: "weather".into(),
+                zone: DockZone::Center,
+            }
+        ));
+        let eff = cfg
+            .dock
+            .config_for_monitor("DISPLAY1")
+            .effective_widgets(&cfg.dock.custom_buttons);
+        assert_eq!(
+            eff.iter()
+                .find(|w| w.id == "weather")
+                .map(|w| w.zone),
+            Some(DockZone::Center)
+        );
+        assert!(apply_dock_event(
+            &mut cfg,
+            &DockEvent::HideDockWidget {
+                monitor_id: "DISPLAY1".into(),
+                widget_id: "weather".into(),
+                kind: DockWidgetKind::Weather,
+            }
+        ));
+        assert!(!cfg.dock.default_monitor.show_weather);
     }
 
     #[test]
