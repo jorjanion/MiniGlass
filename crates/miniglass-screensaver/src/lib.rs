@@ -1,22 +1,20 @@
+mod renderer;
+
 use anyhow::Result;
 use std::sync::Arc;
 use windows::Win32::Foundation::SYSTEMTIME;
-use windows::Win32::Graphics::Direct2D::{ID2D1DeviceContext, ID2D1Factory1};
 use windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView;
-use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
-use windows::Win32::UI::WindowsAndMessaging::{WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_RBUTTONDOWN};
+use windows::Win32::UI::WindowsAndMessaging::{
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_RBUTTONDOWN,
+};
 
-use miniglass_core::{
-    MediaSnapshot, MiniGlassConfig, MonitorInfo, ThemeId, ThemeTokens,
-};
-use miniglass_render::surface::make_glass_uniforms_from_theme;
-use miniglass_render::{
-    draw_glass_pill, draw_hairline_h, draw_music_icon, draw_progress_bar, draw_text,
-    draw_text_centered, ease_in_out_cubic, render_offscreen_glass_bgra, CompositionSurface,
-    GlassUniforms, RenderDevice, WindowPlacement,
-};
+use miniglass_core::{MediaSnapshot, MiniGlassConfig, MonitorInfo};
+use miniglass_render::{ease_in_out_cubic, render_offscreen_glass_bgra, CompositionSurface, RenderDevice, WindowPlacement};
+
+pub use renderer::cap_oled_color;
+use renderer::{draw_screensaver_d2d, make_screensaver_panels};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScreensaverState {
@@ -85,7 +83,11 @@ impl ScreensaverController {
             .any(|s| s.surface.hwnd.0 as isize == hwnd_raw)
     }
 
-    pub fn trigger_preview(&mut self, cfg: &MiniGlassConfig, monitors: &[MonitorInfo]) -> Result<()> {
+    pub fn trigger_preview(
+        &mut self,
+        cfg: &MiniGlassConfig,
+        monitors: &[MonitorInfo],
+    ) -> Result<()> {
         self.manual_trigger = true;
         self.enter(cfg, monitors)
     }
@@ -112,8 +114,22 @@ impl ScreensaverController {
                 m.scale_factor,
                 None,
             )?;
-            // Capture live desktop frame and blur it for smooth transition into OLED black
+            // Capture live desktop frame and Dual-Kawase blur it before showing the HWND
+            // for a seamless cinematic dissolve from desktop into pure OLED black.
             surf.refresh_backdrop_blur(3);
+            let panels = make_screensaver_panels(
+                surf.width as f32,
+                surf.height as f32,
+                m.scale_factor,
+                cfg,
+                [0.42, 0.73, 0.98, 0.92],
+                &MediaSnapshot::default(),
+                [0.0, 0.0],
+                0.0,
+                0.0,
+                0.0,
+            );
+            let _ = surf.render_frame(&panels, |_ctx, _w, _h| {});
             surf.show();
             self.surfaces.push(SaverSurface {
                 monitor: m.clone(),
@@ -192,43 +208,39 @@ impl ScreensaverController {
         }
 
         let dur = (cfg.screensaver.transition_duration_ms.max(250) as f32) / 1000.0;
-        let mut animating = false;
-        match self.state {
+        let animating = match self.state {
             ScreensaverState::FadingIn => {
-                self.progress = (self.progress + dt / dur).min(1.0);
-                animating = true;
+                self.progress = (self.progress + dt.max(0.0) / dur).min(1.0);
                 if self.progress >= 1.0 {
                     self.state = ScreensaverState::Active;
                 }
+                true
             }
             ScreensaverState::FadingOut => {
-                self.progress = (self.progress - dt / (dur * 0.55)).max(0.0);
-                animating = true;
+                self.progress = (self.progress - dt.max(0.0) / (dur * 0.58)).max(0.0);
                 if self.progress <= 0.0 {
                     self.state = ScreensaverState::Inactive;
                     self.surfaces.clear();
                     return Ok(false);
                 }
+                true
             }
-            ScreensaverState::Active => {
-                // Slow anti-burn-in pixel-shift updates cleanly on the 1Hz main-loop tick
-                // without spinning the GPU at 180Hz.
-                animating = false;
-            }
-            ScreensaverState::Inactive => {}
-        }
+            ScreensaverState::Active => true,
+            ScreensaverState::Inactive => false,
+        };
 
         let eased = ease_in_out_cubic(self.progress);
         let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
         let clock_str = format!("{:02}:{:02}", st.wHour, st.wMinute);
         let date_str = format_oled_date(&st);
+        let seconds_frac = (st.wSecond as f32 + st.wMilliseconds as f32 / 1000.0) / 60.0;
 
         for ss in &mut self.surfaces {
             let sw = ss.surface.width as f32;
             let sh = ss.surface.height as f32;
             let scale = ss.monitor.scale_factor;
             let orbit = if cfg.screensaver.oled_pixel_shift {
-                compute_oled_orbit(time_sec, (sw / scale) * 0.14, (sh / scale) * 0.12)
+                compute_oled_orbit(time_sec, (sw / scale) * 0.12, (sh / scale) * 0.09)
             } else {
                 [0.0, 0.0]
             };
@@ -242,6 +254,7 @@ impl ScreensaverController {
                 media,
                 orbit,
                 time_sec,
+                self.progress,
                 eased,
             );
             let dwrite = ss.surface.device.dwrite_factory.clone();
@@ -257,6 +270,8 @@ impl ScreensaverController {
                     accent,
                     media,
                     orbit,
+                    time_sec,
+                    seconds_frac,
                     eased,
                     &clock_str,
                     &date_str,
@@ -285,11 +300,17 @@ impl ScreensaverController {
     ) -> Result<Vec<u8>> {
         let w_px = (width_dip as f32 * scale_factor).round().max(16.0) as u32;
         let h_px = (height_dip as f32 * scale_factor).round().max(16.0) as u32;
-        let eased = ease_in_out_cubic(progress.clamp(0.0, 1.0));
+        let clamped_p = progress.clamp(0.0, 1.0);
+        let eased = ease_in_out_cubic(clamped_p);
         let orbit = if cfg.screensaver.oled_pixel_shift {
             compute_oled_orbit(time_sec, width_dip as f32 * 0.06, height_dip as f32 * 0.05)
         } else {
             [0.0, 0.0]
+        };
+        let seconds_frac = if time_sec > 0.05 {
+            (time_sec % 60.0) / 60.0
+        } else {
+            0.70
         };
         let panels = make_screensaver_panels(
             w_px as f32,
@@ -300,6 +321,7 @@ impl ScreensaverController {
             media,
             orbit,
             time_sec,
+            clamped_p,
             eased,
         );
         let dwrite = device.dwrite_factory.clone();
@@ -322,6 +344,8 @@ impl ScreensaverController {
                     accent,
                     media,
                     orbit,
+                    time_sec,
+                    seconds_frac,
                     eased,
                     clock_str,
                     date_str,
@@ -349,252 +373,10 @@ pub fn format_oled_date(st: &SYSTEMTIME) -> String {
     }
 }
 
-fn has_media_card(cfg: &MiniGlassConfig, media: &MediaSnapshot) -> bool {
-    cfg.screensaver.show_media && media.active && !media.title.is_empty()
-}
-
-fn card_size_dip(cfg: &MiniGlassConfig, media: &MediaSnapshot) -> (f32, f32) {
-    let show_clock = cfg.screensaver.show_clock;
-    let show_media = has_media_card(cfg, media);
-    match (show_clock, show_media) {
-        (true, true) => (376.0, 212.0),
-        (true, false) => (340.0, 134.0),
-        (false, true) => (360.0, 100.0),
-        (false, false) => (260.0, 88.0),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn make_screensaver_panels(
-    sw: f32,
-    sh: f32,
-    scale: f32,
-    cfg: &MiniGlassConfig,
-    accent: [f32; 4],
-    media: &MediaSnapshot,
-    orbit: [f32; 2],
-    time_sec: f32,
-    eased: f32,
-) -> [GlassUniforms; 2] {
-    let oled_tokens = ThemeTokens::from_preset(ThemeId::OledPure);
-    let bright = cfg.screensaver.max_brightness.clamp(0.15, 1.0);
-    let (cw, ch) = card_size_dip(cfg, media);
-    let card_w_px = cw * scale;
-    let card_h_px = ch * scale;
-    let cx_px = (sw - card_w_px) * 0.5 + orbit[0] * scale;
-    let cy_px = (sh - card_h_px) * 0.5 + orbit[1] * scale;
-
-    // Dissolve smoothly from the blurred live desktop into true #000000 OLED canvas.
-    // Zero accent/specular on the backdrop quad prevents edge glow on OLED panels.
-    let mut bg_dissolve = make_glass_uniforms_from_theme(
-        &oled_tokens,
-        [0.0; 4],
-        sw,
-        sh,
-        [0.0, 0.0, sw, sh],
-        0.0,
-        time_sec,
-        0.0,
-        [sw * 0.5, sh * 0.5],
-    );
-    bg_dissolve.tint_color = [0.0, 0.0, 0.0, eased];
-    bg_dissolve.specular_color = [0.0; 4];
-    bg_dissolve.refraction_strength = 0.0;
-    bg_dissolve.chromatic_strength = 0.0;
-    bg_dissolve.noise_dither = if eased >= 0.999 { 0.0 } else { 1.0 / 255.0 };
-    bg_dissolve.blur_mix = eased;
-
-    let mut glass = make_glass_uniforms_from_theme(
-        &oled_tokens,
-        [
-            accent[0] * bright,
-            accent[1] * bright,
-            accent[2] * bright,
-            0.36 * eased,
-        ],
-        sw,
-        sh,
-        [cx_px, cy_px, card_w_px, card_h_px],
-        26.0 * scale,
-        time_sec,
-        0.0,
-        [cx_px + card_w_px * 0.5, cy_px + card_h_px * 0.5],
-    );
-    glass.tint_color = [0.008, 0.010, 0.014, 0.92 * eased];
-    glass.specular_color = [
-        0.68 * bright,
-        0.74 * bright,
-        0.84 * bright,
-        0.13 * eased,
-    ];
-    glass.refraction_strength = 0.14 * (1.0 - eased * 0.75);
-    glass.chromatic_strength = 0.0;
-
-    [bg_dissolve, glass]
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_screensaver_d2d(
-    ctx: &ID2D1DeviceContext,
-    dwrite: &IDWriteFactory,
-    d2d_factory: &ID2D1Factory1,
-    dip_w: f32,
-    dip_h: f32,
-    cfg: &MiniGlassConfig,
-    accent: [f32; 4],
-    media: &MediaSnapshot,
-    orbit: [f32; 2],
-    eased: f32,
-    clock_str: &str,
-    date_str: &str,
-) {
-    let bright = cfg.screensaver.max_brightness.clamp(0.15, 1.0);
-    let (cw, ch) = card_size_dip(cfg, media);
-    let cx = (dip_w - cw) * 0.5 + orbit[0];
-    let cy = (dip_h - ch) * 0.5 + orbit[1];
-
-    // Low-luminance hairline outline around floating OLED Liquid Glass card
-    draw_glass_pill(
-        ctx,
-        [cx, cy, cw, ch],
-        26.0,
-        [0.0; 4],
-        [1.0, 1.0, 1.0, 0.11 * bright * eased],
-        0.9,
-    );
-
-    let show_clock = cfg.screensaver.show_clock;
-    let show_media = has_media_card(cfg, media);
-
-    if show_clock {
-        draw_text_centered(
-            ctx,
-            dwrite,
-            clock_str,
-            [cx, cy + 16.0, cw, 62.0],
-            54.0,
-            600,
-            [0.92 * bright, 0.94 * bright, 0.98 * bright, 0.94 * eased],
-        );
-        draw_text_centered(
-            ctx,
-            dwrite,
-            date_str,
-            [cx, cy + 82.0, cw, 22.0],
-            13.5,
-            500,
-            [
-                accent[0] * bright,
-                accent[1] * bright,
-                accent[2] * bright,
-                0.86 * eased,
-            ],
-        );
-    }
-
-    if show_media {
-        let media_y = if show_clock {
-            draw_hairline_h(
-                ctx,
-                cx + 28.0,
-                cy + 116.0,
-                cw - 56.0,
-                [1.0, 1.0, 1.0, 0.08 * bright * eased],
-            );
-            cy + 128.0
-        } else {
-            cy + 20.0
-        };
-        let card_x = cx + 22.0;
-        let card_w = cw - 44.0;
-        let card_h = 60.0;
-        draw_glass_pill(
-            ctx,
-            [card_x, media_y, card_w, card_h],
-            14.0,
-            [1.0, 1.0, 1.0, 0.032 * eased],
-            [1.0, 1.0, 1.0, 0.075 * bright * eased],
-            0.8,
-        );
-
-        let badge = [card_x + 11.0, media_y + 10.0, 32.0, 32.0];
-        draw_glass_pill(
-            ctx,
-            badge,
-            9.0,
-            [
-                accent[0] * bright,
-                accent[1] * bright,
-                accent[2] * bright,
-                0.18 * eased,
-            ],
-            [
-                accent[0] * bright,
-                accent[1] * bright,
-                accent[2] * bright,
-                0.28 * eased,
-            ],
-            0.8,
-        );
-        draw_music_icon(
-            ctx,
-            d2d_factory,
-            [badge[0] + 5.0, badge[1] + 5.0, 22.0, 22.0],
-            [
-                accent[0] * bright,
-                accent[1] * bright,
-                accent[2] * bright,
-                0.92 * eased,
-            ],
-        );
-
-        let text_x = badge[0] + badge[2] + 11.0;
-        let text_w = (card_x + card_w - 14.0 - text_x).max(40.0);
-        draw_text(
-            ctx,
-            dwrite,
-            &media.title,
-            [text_x, media_y + 9.0, text_w, 18.0],
-            12.5,
-            600,
-            [0.90 * bright, 0.93 * bright, 0.97 * bright, 0.92 * eased],
-            false,
-            false,
-        );
-        if !media.artist.is_empty() {
-            draw_text(
-                ctx,
-                dwrite,
-                &media.artist,
-                [text_x, media_y + 27.0, text_w, 16.0],
-                11.0,
-                400,
-                [0.64 * bright, 0.68 * bright, 0.75 * bright, 0.78 * eased],
-                false,
-                false,
-            );
-        }
-        if media.duration_sec > 0.5 {
-            let pct = (media.position_sec / media.duration_sec).clamp(0.0, 1.0) as f32;
-            draw_progress_bar(
-                ctx,
-                [card_x + 12.0, media_y + card_h - 6.5, card_w - 24.0, 2.5],
-                pct,
-                [1.0, 1.0, 1.0, 0.08 * bright * eased],
-                [
-                    accent[0] * bright,
-                    accent[1] * bright,
-                    accent[2] * bright,
-                    0.80 * eased,
-                ],
-            );
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use miniglass_core::config::ScreensaverStyle;
 
     #[test]
     fn oled_orbit_stays_bounded_and_moves_over_time() {
@@ -615,5 +397,66 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(format_oled_date(&st), "Tue, 01 Dec");
+    }
+
+    #[test]
+    fn oled_luminance_cap_enforces_max_brightness() {
+        let c = cap_oled_color([1.0, 0.8, 0.5], 0.4, 0.9);
+        assert!(c[0] <= 0.401 && c[1] <= 0.321 && c[2] <= 0.201);
+        assert!((c[3] - 0.9).abs() < 1e-4);
+    }
+
+    #[test]
+    fn all_screensaver_styles_render_oled_safe_snapshots() {
+        let dev = RenderDevice::new().expect("render device");
+        let media = MediaSnapshot {
+            active: true,
+            is_playing: true,
+            title: "Midnight City".into(),
+            artist: "M83".into(),
+            position_sec: 72.0,
+            duration_sec: 243.0,
+            ..Default::default()
+        };
+
+        for style in ScreensaverStyle::all() {
+            let mut cfg = MiniGlassConfig::default();
+            cfg.screensaver.style = style;
+            cfg.screensaver.max_brightness = 0.68;
+
+            let bgra = ScreensaverController::render_snapshot(
+                &dev,
+                640,
+                360,
+                1.0,
+                &cfg,
+                [0.38, 0.74, 1.0, 0.92],
+                &media,
+                12.5,
+                1.0,
+                "21:42",
+                "Tue, 01 Dec",
+                None,
+            )
+            .expect("render style snapshot");
+
+            assert_eq!(bgra.len(), 640 * 360 * 4);
+            let true_black_px = bgra
+                .chunks_exact(4)
+                .filter(|px| px[0] <= 2 && px[1] <= 2 && px[2] <= 2)
+                .count();
+            let total_px = 640 * 360;
+            assert!(
+                true_black_px * 100 / total_px >= 60,
+                "style {:?} must keep majority of screen true black for OLED safety (got {}%)",
+                style,
+                true_black_px * 100 / total_px
+            );
+            let lit_px = bgra
+                .chunks_exact(4)
+                .filter(|px| px[0] > 18 || px[1] > 18 || px[2] > 18)
+                .count();
+            assert!(lit_px > 100, "style {:?} should render visible elements", style);
+        }
     }
 }
