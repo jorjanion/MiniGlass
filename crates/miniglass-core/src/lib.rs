@@ -2,20 +2,32 @@ pub mod audio;
 pub mod autostart;
 pub mod config;
 pub mod fullscreen;
+pub mod icon_extract;
+pub mod lyrics;
 pub mod monitors;
 pub mod pinned_apps;
 pub mod smtc;
 pub mod taskbar;
 pub mod telemetry;
 pub mod theme;
+pub mod weather;
 
 pub use audio::{adjust_master_volume, get_master_volume, toggle_master_mute, AudioStatus};
 pub use config::{
-    AccentMode, DockMonitorConfig, DockPosition, DockVisibilityMode, LauncherConfig,
-    MiniGlassConfig, PinnedApp, ScreensaverConfig, ThemeId, UpdaterConfig, WallpaperConfig,
-    WallpaperTransition, WidgetInstanceConfig, WidgetKind, WidgetsConfig,
+    default_dock_widgets, AccentMode, CustomDockButton, DockAlarmItem, DockConfig,
+    DockMonitorConfig, DockPosition, DockVisibilityMode, DockWidgetConfig, DockWidgetKind,
+    DockZone, LauncherConfig, MiniGlassConfig, PinnedApp, ScreensaverConfig, ThemeId,
+    UpdaterConfig, WallpaperConfig, WallpaperTransition, WidgetInstanceConfig, WidgetKind,
+    WidgetsConfig,
 };
 pub use fullscreen::{is_fullscreen_or_busy, FullscreenState};
+pub use icon_extract::{
+    expand_env_vars, extract_clean_hicon, extract_clean_icon_bgra, extract_clean_icon_rgba,
+    extract_icon_from_resource, extract_shell_icon_no_overlay, hicon_to_bgra,
+    is_zero_byte_app_alias, parse_icon_location, resolve_executable_path, resolve_shortcut_lnk,
+    ExtractedIconHandle, IconBitmapData, ResolvedShortcut,
+};
+pub use lyrics::{active_lrc_line, parse_lrc, LyricLine, LyricsService, LyricsState, LyricsStatus};
 pub use monitors::{
     cursor_monitor, enable_per_monitor_dpi_v2, enumerate_monitors, MonitorInfo,
 };
@@ -28,3 +40,4 @@ pub use taskbar::{
 };
 pub use telemetry::{HardwareSnapshot, TelemetryCollector};
 pub use theme::{extract_adaptive_palette, AdaptivePalette, Rgba, ThemeTokens};
+pub use weather::{WeatherCondition, WeatherService, WeatherSnapshot};

@@ -14,5 +14,6 @@ tracing.workspace = true
 parking_lot.workspace = true
 once_cell.workspace = true
 libloading.workspace = true
+ureq.workspace = true
 windows.workspace = true
 windows-core.workspace = true

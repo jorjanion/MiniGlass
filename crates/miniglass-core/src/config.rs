@@ -60,6 +60,194 @@ pub enum DockVisibilityMode {
     AutoHide,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DockZone {
+    Left,
+    Center,
+    #[default]
+    Right,
+}
+
+impl DockZone {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Left => "Left Zone",
+            Self::Center => "Center Zone",
+            Self::Right => "Right Zone",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DockWidgetKind {
+    Launcher,
+    AppsStrip,
+    MediaLyrics,
+    Weather,
+    AlarmsTimers,
+    HardwareStats,
+    QuickControls,
+    Clock,
+    TraySettings,
+    CustomButton,
+}
+
+impl DockWidgetKind {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Launcher => "Launchpad Button",
+            Self::AppsStrip => "Pinned & Running Apps",
+            Self::MediaLyrics => "Media & Lyrics",
+            Self::Weather => "Weather",
+            Self::AlarmsTimers => "Alarms, Stopwatch & Timers",
+            Self::HardwareStats => "System Telemetry",
+            Self::QuickControls => "Volume Control",
+            Self::Clock => "Clock & Date",
+            Self::TraySettings => "Settings Button",
+            Self::CustomButton => "Custom Shortcut",
+        }
+    }
+
+    pub fn default_id(self) -> &'static str {
+        match self {
+            Self::Launcher => "launcher",
+            Self::AppsStrip => "apps_strip",
+            Self::MediaLyrics => "media_lyrics",
+            Self::Weather => "weather",
+            Self::AlarmsTimers => "alarms_timers",
+            Self::HardwareStats => "hardware_stats",
+            Self::QuickControls => "quick_controls",
+            Self::Clock => "clock",
+            Self::TraySettings => "tray_settings",
+            Self::CustomButton => "custom_button",
+        }
+    }
+
+    pub fn default_zone(self) -> DockZone {
+        match self {
+            Self::Launcher => DockZone::Left,
+            Self::AppsStrip => DockZone::Center,
+            _ => DockZone::Right,
+        }
+    }
+
+    pub fn toggleable_modules() -> [Self; 7] {
+        [
+            Self::MediaLyrics,
+            Self::Weather,
+            Self::AlarmsTimers,
+            Self::HardwareStats,
+            Self::QuickControls,
+            Self::Clock,
+            Self::TraySettings,
+        ]
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct CustomDockButton {
+    pub id: String,
+    pub label: String,
+    pub icon_path: String,
+    pub command: String,
+    pub args: String,
+    pub zone: DockZone,
+    pub visible: bool,
+}
+
+impl Default for CustomDockButton {
+    fn default() -> Self {
+        Self {
+            id: "custom-1".into(),
+            label: "Shortcut".into(),
+            icon_path: String::new(),
+            command: "explorer.exe".into(),
+            args: String::new(),
+            zone: DockZone::Right,
+            visible: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct DockWidgetConfig {
+    pub id: String,
+    pub kind: DockWidgetKind,
+    pub zone: DockZone,
+    pub visible: bool,
+    pub label: String,
+    pub command: String,
+    pub args: String,
+    pub icon_path: String,
+}
+
+impl Default for DockWidgetConfig {
+    fn default() -> Self {
+        Self {
+            id: "weather".into(),
+            kind: DockWidgetKind::Weather,
+            zone: DockZone::Right,
+            visible: true,
+            label: String::new(),
+            command: String::new(),
+            args: String::new(),
+            icon_path: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct DockAlarmItem {
+    pub id: String,
+    pub label: String,
+    pub hour: u8,
+    pub minute: u8,
+    pub enabled: bool,
+}
+
+impl Default for DockAlarmItem {
+    fn default() -> Self {
+        Self {
+            id: "alarm-1".into(),
+            label: "Alarm".into(),
+            hour: 9,
+            minute: 0,
+            enabled: false,
+        }
+    }
+}
+
+pub fn default_dock_widgets() -> Vec<DockWidgetConfig> {
+    [
+        DockWidgetKind::Launcher,
+        DockWidgetKind::AppsStrip,
+        DockWidgetKind::MediaLyrics,
+        DockWidgetKind::Weather,
+        DockWidgetKind::AlarmsTimers,
+        DockWidgetKind::HardwareStats,
+        DockWidgetKind::QuickControls,
+        DockWidgetKind::Clock,
+        DockWidgetKind::TraySettings,
+    ]
+    .into_iter()
+    .map(|kind| DockWidgetConfig {
+        id: kind.default_id().into(),
+        kind,
+        zone: kind.default_zone(),
+        visible: true,
+        label: String::new(),
+        command: String::new(),
+        args: String::new(),
+        icon_path: String::new(),
+    })
+    .collect()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct DockMonitorConfig {
@@ -76,6 +264,9 @@ pub struct DockMonitorConfig {
     pub show_quick_controls: bool,
     pub show_alarms_badge: bool,
     pub show_tray_button: bool,
+    pub show_weather: bool,
+    pub show_lyrics: bool,
+    pub widgets: Vec<DockWidgetConfig>,
 }
 
 impl Default for DockMonitorConfig {
@@ -94,6 +285,126 @@ impl Default for DockMonitorConfig {
             show_quick_controls: true,
             show_alarms_badge: true,
             show_tray_button: true,
+            show_weather: true,
+            show_lyrics: true,
+            widgets: default_dock_widgets(),
+        }
+    }
+}
+
+impl DockMonitorConfig {
+    pub fn legacy_flag_visible(&self, kind: DockWidgetKind) -> bool {
+        match kind {
+            DockWidgetKind::MediaLyrics => self.show_media_controls,
+            DockWidgetKind::Weather => self.show_weather,
+            DockWidgetKind::AlarmsTimers => self.show_alarms_badge,
+            DockWidgetKind::HardwareStats => self.show_hardware_stats,
+            DockWidgetKind::QuickControls => self.show_quick_controls,
+            DockWidgetKind::Clock => self.show_clock,
+            DockWidgetKind::TraySettings => self.show_tray_button,
+            DockWidgetKind::Launcher | DockWidgetKind::AppsStrip | DockWidgetKind::CustomButton => {
+                true
+            }
+        }
+    }
+
+    pub fn set_legacy_flag(&mut self, kind: DockWidgetKind, visible: bool) {
+        match kind {
+            DockWidgetKind::MediaLyrics => self.show_media_controls = visible,
+            DockWidgetKind::Weather => self.show_weather = visible,
+            DockWidgetKind::AlarmsTimers => self.show_alarms_badge = visible,
+            DockWidgetKind::HardwareStats => self.show_hardware_stats = visible,
+            DockWidgetKind::QuickControls => self.show_quick_controls = visible,
+            DockWidgetKind::Clock => self.show_clock = visible,
+            DockWidgetKind::TraySettings => self.show_tray_button = visible,
+            DockWidgetKind::Launcher | DockWidgetKind::AppsStrip | DockWidgetKind::CustomButton => {}
+        }
+    }
+
+    pub fn ensure_widgets_initialized(&mut self) {
+        if self.widgets.is_empty() {
+            self.widgets = default_dock_widgets();
+        }
+    }
+
+    pub fn effective_widgets(&self, custom_buttons: &[CustomDockButton]) -> Vec<DockWidgetConfig> {
+        let mut out = if self.widgets.is_empty() {
+            default_dock_widgets()
+        } else {
+            self.widgets.clone()
+        };
+        for w in &mut out {
+            if w.kind != DockWidgetKind::CustomButton {
+                w.visible = w.visible && self.legacy_flag_visible(w.kind);
+            }
+        }
+        for btn in custom_buttons {
+            if !out.iter().any(|w| w.id == btn.id) {
+                out.push(DockWidgetConfig {
+                    id: btn.id.clone(),
+                    kind: DockWidgetKind::CustomButton,
+                    zone: btn.zone,
+                    visible: btn.visible,
+                    label: btn.label.clone(),
+                    command: btn.command.clone(),
+                    args: btn.args.clone(),
+                    icon_path: btn.icon_path.clone(),
+                });
+            }
+        }
+        out
+    }
+
+    pub fn set_widget_visible(&mut self, widget_id: &str, kind: DockWidgetKind, visible: bool) {
+        self.ensure_widgets_initialized();
+        self.set_legacy_flag(kind, visible);
+        if let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) {
+            w.visible = visible;
+        } else if visible {
+            self.widgets.push(DockWidgetConfig {
+                id: widget_id.to_string(),
+                kind,
+                zone: kind.default_zone(),
+                visible: true,
+                label: String::new(),
+                command: String::new(),
+                args: String::new(),
+                icon_path: String::new(),
+            });
+        }
+    }
+
+    pub fn move_widget(&mut self, widget_id: &str, delta: isize) -> bool {
+        self.ensure_widgets_initialized();
+        let Some(pos) = self.widgets.iter().position(|w| w.id == widget_id) else {
+            return false;
+        };
+        let zone = self.widgets[pos].zone;
+        let same_zone_indices: Vec<usize> = self
+            .widgets
+            .iter()
+            .enumerate()
+            .filter_map(|(i, w)| if w.zone == zone && w.visible { Some(i) } else { None })
+            .collect();
+        let Some(zone_pos) = same_zone_indices.iter().position(|&i| i == pos) else {
+            return false;
+        };
+        let target_zone_pos = (zone_pos as isize + delta).clamp(0, (same_zone_indices.len() - 1) as isize) as usize;
+        if target_zone_pos == zone_pos {
+            return false;
+        }
+        let target_idx = same_zone_indices[target_zone_pos];
+        self.widgets.swap(pos, target_idx);
+        true
+    }
+
+    pub fn set_widget_zone(&mut self, widget_id: &str, zone: DockZone) -> bool {
+        self.ensure_widgets_initialized();
+        if let Some(w) = self.widgets.iter_mut().find(|w| w.id == widget_id) {
+            w.zone = zone;
+            true
+        } else {
+            false
         }
     }
 }
@@ -117,6 +428,11 @@ pub struct DockConfig {
     pub hover_magnification: f32,
     pub clock_24h: bool,
     pub clock_show_seconds: bool,
+    pub show_lyrics_in_dock: bool,
+    pub weather_city: String,
+    pub weather_fahrenheit: bool,
+    pub custom_buttons: Vec<CustomDockButton>,
+    pub alarms: Vec<DockAlarmItem>,
     pub pinned_apps: Vec<PinnedApp>,
     pub per_monitor: BTreeMap<String, DockMonitorConfig>,
     pub default_monitor: DockMonitorConfig,
@@ -130,6 +446,11 @@ impl Default for DockConfig {
             hover_magnification: 1.18,
             clock_24h: true,
             clock_show_seconds: false,
+            show_lyrics_in_dock: true,
+            weather_city: String::new(),
+            weather_fahrenheit: false,
+            custom_buttons: Vec::new(),
+            alarms: Vec::new(),
             pinned_apps: vec![
                 PinnedApp {
                     id: "explorer".into(),
@@ -165,6 +486,97 @@ impl DockConfig {
             .get(monitor_id)
             .cloned()
             .unwrap_or_else(|| self.default_monitor.clone())
+    }
+
+    pub fn config_for_monitor_mut(&mut self, monitor_id: &str) -> &mut DockMonitorConfig {
+        if self.per_monitor.contains_key(monitor_id) {
+            self.per_monitor
+                .get_mut(monitor_id)
+                .expect("checked contains_key")
+        } else {
+            &mut self.default_monitor
+        }
+    }
+
+    pub fn reorder_pinned_app(&mut self, from_index: usize, to_index: usize) -> bool {
+        if from_index >= self.pinned_apps.len()
+            || to_index >= self.pinned_apps.len()
+            || from_index == to_index
+        {
+            return false;
+        }
+        let item = self.pinned_apps.remove(from_index);
+        self.pinned_apps.insert(to_index, item);
+        true
+    }
+
+    pub fn move_pinned_app_by(&mut self, index: usize, delta: isize) -> bool {
+        if index >= self.pinned_apps.len() {
+            return false;
+        }
+        let target = (index as isize + delta).clamp(0, (self.pinned_apps.len() - 1) as isize) as usize;
+        self.reorder_pinned_app(index, target)
+    }
+
+    pub fn pin_app(&mut self, app: PinnedApp) -> bool {
+        let exec_low = app.exec_path.to_ascii_lowercase();
+        let args_low = app.args.to_ascii_lowercase();
+        if self
+            .pinned_apps
+            .iter()
+            .any(|p| p.exec_path.to_ascii_lowercase() == exec_low && p.args.to_ascii_lowercase() == args_low)
+        {
+            return false;
+        }
+        self.pinned_apps.push(app);
+        true
+    }
+
+    pub fn unpin_app_at(&mut self, index: usize) -> Option<PinnedApp> {
+        if index < self.pinned_apps.len() {
+            Some(self.pinned_apps.remove(index))
+        } else {
+            None
+        }
+    }
+
+    pub fn update_pinned_app(&mut self, index: usize, app: PinnedApp) -> bool {
+        if let Some(slot) = self.pinned_apps.get_mut(index) {
+            *slot = app;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn add_custom_button(&mut self, monitor_id: &str, mut btn: CustomDockButton) -> String {
+        if btn.id.is_empty() {
+            let mut n = self.custom_buttons.len() + 1;
+            loop {
+                let cand = format!("custom-{n}");
+                if !self.custom_buttons.iter().any(|b| b.id == cand) {
+                    btn.id = cand;
+                    break;
+                }
+                n += 1;
+            }
+        }
+        let id = btn.id.clone();
+        let w = DockWidgetConfig {
+            id: id.clone(),
+            kind: DockWidgetKind::CustomButton,
+            zone: btn.zone,
+            visible: btn.visible,
+            label: btn.label.clone(),
+            command: btn.command.clone(),
+            args: btn.args.clone(),
+            icon_path: btn.icon_path.clone(),
+        };
+        self.custom_buttons.push(btn);
+        let mcfg = self.config_for_monitor_mut(monitor_id);
+        mcfg.ensure_widgets_initialized();
+        mcfg.widgets.push(w);
+        id
     }
 }
 

@@ -1,19 +1,14 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use windows::core::{Interface, PCWSTR};
-use windows::Win32::Foundation::MAX_PATH;
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
-    STGM_READ,
-};
+use windows::core::PCWSTR;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_BINARY,
     REG_VALUE_TYPE,
 };
-use windows::Win32::UI::Shell::{IShellLinkW, ShellLink, SLGP_RAWPATH};
 
 use crate::config::PinnedApp;
+use crate::icon_extract::resolve_shortcut_lnk;
 
 const PINNED_TASKBAR_REL: &str = r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar";
 const TASKBAND_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband";
@@ -112,73 +107,18 @@ fn read_taskband_favorites_blob() -> Vec<u8> {
     }
 }
 
-fn wide_buf_to_string(buf: &[u16]) -> String {
-    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    String::from_utf16_lossy(&buf[..end]).trim().to_string()
-}
-
-fn expand_env_vars(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '%' {
-            let mut var = String::new();
-            let mut closed = false;
-            for next in chars.by_ref() {
-                if next == '%' {
-                    closed = true;
-                    break;
-                }
-                var.push(next);
-            }
-            if closed && !var.is_empty() {
-                if let Ok(val) = std::env::var(&var) {
-                    out.push_str(&val);
-                } else {
-                    out.push('%');
-                    out.push_str(&var);
-                    out.push('%');
-                }
-            } else {
-                out.push('%');
-                out.push_str(&var);
-            }
+fn resolve_lnk_target(lnk_path: &Path) -> Option<(String, String, String)> {
+    let resolved = resolve_shortcut_lnk(lnk_path)?;
+    let icon_spec = if !resolved.icon_location_path.is_empty() {
+        if resolved.icon_index != 0 {
+            format!("{},{}", resolved.icon_location_path, resolved.icon_index)
         } else {
-            out.push(c);
+            resolved.icon_location_path
         }
-    }
-    out
-}
-
-fn resolve_lnk_target(lnk_path: &Path) -> Option<(String, String, bool)> {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let link: IShellLinkW =
-            CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
-        let persist: IPersistFile = link.cast().ok()?;
-        let path_w: Vec<u16> = lnk_path
-            .to_string_lossy()
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        persist.Load(PCWSTR(path_w.as_ptr()), STGM_READ).ok()?;
-
-        let mut target_buf = [0u16; (MAX_PATH as usize) * 2];
-        let _ = link.GetPath(&mut target_buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32);
-        let target_raw = wide_buf_to_string(&target_buf);
-        let target = expand_env_vars(&target_raw);
-
-        let mut args_buf = [0u16; 1024];
-        let _ = link.GetArguments(&mut args_buf);
-        let args = wide_buf_to_string(&args_buf);
-
-        let mut icon_buf = [0u16; (MAX_PATH as usize) * 2];
-        let mut icon_idx = 0i32;
-        let _ = link.GetIconLocation(&mut icon_buf, &mut icon_idx);
-        let custom_icon = !wide_buf_to_string(&icon_buf).is_empty();
-
-        Some((target, args, custom_icon))
-    }
+    } else {
+        String::new()
+    };
+    Some((resolved.target_path, resolved.args, icon_spec))
 }
 
 fn slug_id(name: &str, seen_ids: &mut HashSet<String>) -> String {
@@ -261,7 +201,7 @@ fn import_pinned_from_dir(dir: &Path, favorites_blob: &[u8]) -> Vec<PinnedApp> {
         let resolved = resolve_lnk_target(&lnk);
 
         let (exec_path, args, icon_path) = match resolved {
-            Some((target, args, has_custom_icon)) => {
+            Some((target, args, icon_spec)) => {
                 let lower_name = stem.to_ascii_lowercase();
                 let lower_target = target.to_ascii_lowercase();
                 if lower_name == "file explorer"
@@ -271,14 +211,21 @@ fn import_pinned_from_dir(dir: &Path, favorites_blob: &[u8]) -> Vec<PinnedApp> {
                 {
                     ("explorer.exe".to_string(), String::new(), String::new())
                 } else if !target.is_empty() && Path::new(&target).exists() {
-                    let ipath = if has_custom_icon || !args.is_empty() {
+                    let ipath = if !icon_spec.is_empty() {
+                        icon_spec
+                    } else if !args.is_empty() {
                         lnk_str.clone()
                     } else {
                         String::new()
                     };
                     (target, args, ipath)
                 } else {
-                    (lnk_str.clone(), String::new(), lnk_str)
+                    let ipath = if !icon_spec.is_empty() {
+                        icon_spec
+                    } else {
+                        lnk_str.clone()
+                    };
+                    (lnk_str.clone(), String::new(), ipath)
                 }
             }
             None => (lnk_str.clone(), String::new(), lnk_str),
