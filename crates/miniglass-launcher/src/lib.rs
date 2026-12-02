@@ -6,9 +6,16 @@ pub mod win_hook;
 use anyhow::Result;
 use std::sync::Arc;
 use windows::core::PCWSTR;
-use windows::Win32::Graphics::Direct2D::{ID2D1DeviceContext, ID2D1Factory1};
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Direct2D::{
+    ID2D1DeviceContext, ID2D1Factory1, ID2D1RenderTarget, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+};
 use windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView;
-use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
+use windows::Win32::Graphics::DirectWrite::{
+    IDWriteFactory, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS,
+};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
@@ -26,13 +33,15 @@ use miniglass_core::{
     cursor_monitor, enumerate_monitors, HardwareSnapshot, MediaSnapshot, MiniGlassConfig,
     MonitorInfo, ThemeTokens,
 };
+use miniglass_render::d2d_helpers::create_text_format;
 use miniglass_render::surface::make_glass_uniforms_from_theme;
 use miniglass_render::{
-    draw_app_icon_fallback, draw_brand_mark, draw_external_icon, draw_folder_icon,
-    draw_gear_icon, draw_glass_pill, draw_music_icon, draw_progress_bar, draw_search_icon,
-    draw_telemetry_icon, draw_terminal_vector_icon, draw_text, draw_text_centered,
-    draw_timer_icon, draw_widget_icon, hairline_color, render_offscreen_glass_bgra, surface_fill,
-    CompositionSurface, GlassUniforms, RenderDevice, SpringValue, WindowPlacement,
+    d2d_color, draw_app_icon_fallback, draw_brand_mark, draw_close_icon, draw_external_icon,
+    draw_folder_icon, draw_gear_icon, draw_glass_pill, draw_music_icon, draw_progress_bar,
+    draw_search_icon, draw_telemetry_icon, draw_terminal_vector_icon, draw_text,
+    draw_text_centered, draw_timer_icon, draw_widget_icon, hairline_color,
+    render_offscreen_glass_bgra, surface_fill, CompositionSurface, GlassUniforms, RenderDevice,
+    SpringValue, WindowPlacement,
 };
 
 use crate::apps_index::{index_installed_apps, IndexedApp};
@@ -54,7 +63,105 @@ struct HitRect {
 enum ClickTarget {
     ResultIndex(usize),
     TileIndex(usize),
+    LaunchWidget(&'static str),
+    ClearQuery,
     BackgroundDismiss,
+}
+
+/// Shared DIP geometry so GPU glass panels and Direct2D overlays align cleanly at any DPI.
+struct LauncherLayout {
+    search_rect: [f32; 4],
+    drop_rect: [f32; 4],
+    visible_results: usize,
+    grid_x: f32,
+    grid_w: f32,
+    strip_y: f32,
+    card_w: f32,
+    card_h: f32,
+    card_gap: f32,
+    tiles_y: f32,
+    tile_w: f32,
+    tile_h: f32,
+    tile_gap: f32,
+    cols: usize,
+}
+
+impl LauncherLayout {
+    fn compute(
+        dip_w: f32,
+        dip_h: f32,
+        result_count: usize,
+        tile_count: usize,
+        cols: usize,
+    ) -> Self {
+        let cols = cols.max(3);
+        let search_w = (680.0f32).min(dip_w * 0.86);
+        let search_h = 56.0f32;
+        let search_x = (dip_w - search_w) * 0.5;
+
+        let grid_w = (cols as f32 * 138.0).min(dip_w * 0.88).max(search_w);
+        let grid_x = (dip_w - grid_w) * 0.5;
+
+        let min_tile_gap = 12.0;
+        let tile_w = ((grid_w - min_tile_gap * (cols.saturating_sub(1) as f32)) / cols as f32)
+            .clamp(84.0, 124.0);
+        let tile_h = 112.0;
+        let tile_gap = if cols > 1 {
+            (grid_w - cols as f32 * tile_w) / (cols - 1) as f32
+        } else {
+            0.0
+        };
+
+        let tile_rows = tile_count.max(1).div_ceil(cols).clamp(1, 3);
+        let strip_h = 98.0;
+        let strip_gap = 26.0;
+        let tiles_gap = 30.0;
+        let row_gap = 18.0;
+        let tiles_total_h =
+            tile_rows as f32 * tile_h + (tile_rows.saturating_sub(1)) as f32 * row_gap;
+        let footer_reserve = 50.0;
+
+        let nominal_h = search_h + strip_gap + strip_h + tiles_gap + tiles_total_h + footer_reserve;
+        let search_y = ((dip_h - nominal_h) * 0.36).clamp(dip_h * 0.11, dip_h * 0.21);
+
+        let drop_y = search_y + search_h + 10.0;
+        let max_drop_h = (dip_h - drop_y - 36.0).max(120.0);
+        let row_h = 54.0;
+        let res_gap = 4.0;
+        let pad = 10.0;
+        let max_rows =
+            (((max_drop_h - pad * 2.0 + res_gap) / (row_h + res_gap)).floor() as usize).max(1);
+        let visible_results = result_count.min(max_rows);
+        let drop_h = if visible_results > 0 {
+            pad * 2.0
+                + visible_results as f32 * row_h
+                + (visible_results.saturating_sub(1)) as f32 * res_gap
+        } else {
+            0.0
+        };
+
+        let card_gap = 14.0;
+        let card_w = (grid_w - card_gap * 2.0) / 3.0;
+        let strip_y = search_y + search_h + strip_gap;
+        let tiles_y = strip_y + strip_h + tiles_gap;
+
+        Self {
+            search_rect: [search_x, search_y, search_w, search_h],
+            drop_rect: [search_x, drop_y, search_w, drop_h],
+            visible_results,
+            grid_x,
+            grid_w,
+            strip_y,
+            card_w,
+            card_h: strip_h,
+            card_gap,
+            tiles_y,
+            tile_w,
+            tile_h,
+            tile_gap,
+            cols,
+        }
+    }
 }
 
 pub struct LauncherController {
@@ -243,11 +350,7 @@ impl LauncherController {
         let dy = y_px as f32 / scale;
 
         for h in self.hits.iter().rev() {
-            if dx >= h.rect[0]
-                && dx <= h.rect[0] + h.rect[2]
-                && dy >= h.rect[1]
-                && dy <= h.rect[1] + h.rect[3]
-            {
+            if point_in_rect(dx, dy, h.rect) {
                 match h.action {
                     ClickTarget::ResultIndex(i) => return self.execute_result(i, cfg),
                     ClickTarget::TileIndex(i) => {
@@ -256,6 +359,16 @@ impl LauncherController {
                             self.close();
                             return act;
                         }
+                    }
+                    ClickTarget::LaunchWidget(action) => {
+                        let act = self.execute_tile(action, "widget");
+                        self.close();
+                        return act;
+                    }
+                    ClickTarget::ClearQuery => {
+                        self.query.clear();
+                        self.refresh_results();
+                        return LauncherAction::None;
                     }
                     ClickTarget::BackgroundDismiss => {
                         self.close();
@@ -339,22 +452,23 @@ impl LauncherController {
 
         let sw = surf.width as f32;
         let sh = surf.height as f32;
+        let scale = mon.scale_factor.max(0.5);
         let alpha = self.open_spring.value.clamp(0.0, 1.0);
         let cursor_px = self.hover_pos_px.unwrap_or([sw * 0.5, sh * 0.3]);
-        let hover_dip = self
-            .hover_pos_px
-            .map(|[x, y]| [x / mon.scale_factor.max(0.5), y / mon.scale_factor.max(0.5)]);
+        let hover_dip = self.hover_pos_px.map(|[x, y]| [x / scale, y / scale]);
 
         let panels = make_launcher_glass_panels(
             tokens,
             accent,
             sw,
             sh,
-            mon.scale_factor,
+            scale,
             alpha,
             time_sec,
             cursor_px,
+            !self.query.is_empty(),
             self.results.len(),
+            cfg.launcher.tiles.len(),
             cfg.launcher.columns.max(3),
         );
 
@@ -422,8 +536,10 @@ impl LauncherController {
             scale_factor,
             1.0,
             0.0,
-            [width_px as f32 * 0.5, height_px as f32 * 0.25],
+            [width_px as f32 * 0.5, height_px as f32 * 0.22],
+            !sample_query.is_empty(),
             results.len(),
+            cfg.launcher.tiles.len(),
             cols,
         );
         let dwrite = device.dwrite_factory.clone();
@@ -470,9 +586,16 @@ fn make_launcher_glass_panels(
     alpha: f32,
     time_sec: f32,
     cursor_px: [f32; 2],
+    query_active: bool,
     result_count: usize,
+    tile_count: usize,
     cols: usize,
 ) -> Vec<GlassUniforms> {
+    let scale = scale_factor.max(0.5);
+    let dip_w = sw / scale;
+    let dip_h = sh / scale;
+    let layout = LauncherLayout::compute(dip_w, dip_h, result_count, tile_count, cols);
+
     let mut backdrop_glass = make_glass_uniforms_from_theme(
         tokens,
         accent,
@@ -485,20 +608,18 @@ fn make_launcher_glass_panels(
         cursor_px,
     );
     backdrop_glass.tint_color = if tokens.oled_pure {
-        [0.0, 0.0, 0.0, 0.72 * alpha]
+        [0.0, 0.0, 0.0, 0.76 * alpha]
     } else if tokens.dark {
-        [0.03, 0.05, 0.09, 0.44 * alpha]
+        [0.03, 0.05, 0.10, 0.48 * alpha]
     } else {
-        [0.92, 0.95, 0.99, 0.36 * alpha]
+        [0.92, 0.95, 0.99, 0.38 * alpha]
     };
     backdrop_glass.refraction_strength = 0.0;
     backdrop_glass.chromatic_strength = 0.0;
     backdrop_glass.specular_color = [0.0; 4];
 
-    let search_w_px = (680.0 * scale_factor).min(sw * 0.85);
-    let search_h_px = 58.0 * scale_factor;
-    let search_x_px = (sw - search_w_px) * 0.5;
-    let search_y_px = sh * 0.13;
+    let search_px = scale_rect(layout.search_rect, scale);
+    let search_hover = if query_active { 0.55 } else { 0.30 } * alpha;
 
     let mut panels = vec![
         backdrop_glass,
@@ -507,55 +628,43 @@ fn make_launcher_glass_panels(
             accent,
             sw,
             sh,
-            [search_x_px, search_y_px, search_w_px, search_h_px],
-            20.0 * scale_factor,
+            search_px,
+            (layout.search_rect[3] * 0.5) * scale,
             time_sec,
-            0.35 * alpha,
+            search_hover,
             cursor_px,
         ),
     ];
 
-    if result_count > 0 {
-        let drop_h_px = ((result_count as f32 * 50.0 + 12.0) * scale_factor).min(sh * 0.55);
+    if layout.visible_results > 0 {
         panels.push(make_glass_uniforms_from_theme(
             tokens,
             accent,
             sw,
             sh,
-            [
-                search_x_px,
-                search_y_px + search_h_px + 12.0 * scale_factor,
-                search_w_px,
-                drop_h_px,
-            ],
-            20.0 * scale_factor,
+            scale_rect(layout.drop_rect, scale),
+            22.0 * scale,
             time_sec,
-            0.2,
+            0.22 * alpha,
             cursor_px,
         ));
     } else {
-        // Real GPU Liquid Glass panels for the 3 Launchpad summary cards
-        let grid_w_px = ((cols as f32 * 136.0) * scale_factor).min(sw * 0.86);
-        let grid_x_px = (sw - grid_w_px) * 0.5;
-        let grid_y_px = search_y_px + 92.0 * scale_factor;
-        let gap_px = 14.0 * scale_factor;
-        let card_w_px = (grid_w_px - gap_px * 2.0) / 3.0;
-        let card_h_px = 88.0 * scale_factor;
         for idx in 0..3 {
+            let card_dip = [
+                layout.grid_x + idx as f32 * (layout.card_w + layout.card_gap),
+                layout.strip_y,
+                layout.card_w,
+                layout.card_h,
+            ];
             panels.push(make_glass_uniforms_from_theme(
                 tokens,
                 accent,
                 sw,
                 sh,
-                [
-                    grid_x_px + idx as f32 * (card_w_px + gap_px),
-                    grid_y_px,
-                    card_w_px,
-                    card_h_px,
-                ],
-                18.0 * scale_factor,
+                scale_rect(card_dip, scale),
+                18.0 * scale,
                 time_sec,
-                0.08 * alpha,
+                0.10 * alpha,
                 cursor_px,
             ));
         }
@@ -588,208 +697,1108 @@ fn draw_launcher_d2d(
         action: ClickTarget::BackgroundDismiss,
     });
 
-    let bar_w = (680.0f32).min(dip_w * 0.85);
-    let bar_x = (dip_w - bar_w) * 0.5;
-    let bar_y = dip_h * 0.13;
-
-    let text_pri = tokens.text_primary;
-    let text_sec = tokens.text_secondary;
-    let soft_fill = surface_fill(tokens, 0.08);
-    let hover_border = hairline_color(tokens, 0.16);
-
-    let search_label = if query.is_empty() {
-        "Search apps, math (=2+2), web (? query), or commands"
-    } else {
-        query
-    };
-    draw_search_icon(ctx, d2d_factory, [bar_x + 17.0, bar_y + 16.0, 24.0, 24.0], accent);
-    draw_text(
+    let layout = LauncherLayout::compute(dip_w, dip_h, results.len(), tiles.len(), cols);
+    draw_spotlight_search_bar(
         ctx,
         dwrite,
-        search_label,
-        [bar_x + 50.0, bar_y + 17.5, bar_w - 72.0, 26.0],
-        16.5,
-        if query.is_empty() { 400 } else { 500 },
-        if query.is_empty() { text_sec } else { text_pri },
-        false,
-        false,
+        d2d_factory,
+        layout.search_rect,
+        tokens,
+        accent,
+        query,
+        results.len(),
+        hover_dip,
+        hits,
     );
 
     if !results.is_empty() {
-        let mut ry = bar_y + 78.0;
-        for (i, res) in results.iter().enumerate() {
-            let row_r = [bar_x + 10.0, ry, bar_w - 20.0, 46.0];
-            let hovered = hover_dip.is_some_and(|[hx, hy]| {
-                hx >= row_r[0]
-                    && hx <= row_r[0] + row_r[2]
-                    && hy >= row_r[1]
-                    && hy <= row_r[1] + row_r[3]
-            });
-            if i == selected_idx || hovered {
-                draw_glass_pill(
-                    ctx,
-                    row_r,
-                    13.0,
-                    [accent[0], accent[1], accent[2], if i == selected_idx { 0.24 } else { 0.13 }],
-                    [0.0; 4],
-                    0.0,
-                );
-            }
+        draw_spotlight_results(
+            ctx,
+            dwrite,
+            d2d_factory,
+            &layout,
+            tokens,
+            accent,
+            results,
+            selected_idx,
+            hover_dip,
+            hits,
+        );
+    } else {
+        draw_context_strip(
+            ctx,
+            dwrite,
+            d2d_factory,
+            &layout,
+            tokens,
+            accent,
+            hw,
+            media,
+            hover_dip,
+            hits,
+        );
+        draw_launchpad_tiles(
+            ctx,
+            dwrite,
+            d2d_factory,
+            &layout,
+            tokens,
+            accent,
+            tiles,
+            hover_dip,
+            hits,
+        );
+
+        let max_row = tiles.len().saturating_sub(1) / layout.cols;
+        let grid_bottom =
+            layout.tiles_y + (max_row as f32 + 1.0) * layout.tile_h + max_row as f32 * 18.0;
+        let hint_col = [
+            tokens.text_secondary[0],
+            tokens.text_secondary[1],
+            tokens.text_secondary[2],
+            tokens.text_secondary[3] * 0.72,
+        ];
+        draw_text_centered(
+            ctx,
+            dwrite,
+            "Type anywhere to search apps, math (=), or web (?)   ·   Esc to close",
+            [layout.grid_x, (grid_bottom + 24.0).min(dip_h - 32.0), layout.grid_w, 22.0],
+            11.5,
+            400,
+            hint_col,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_spotlight_search_bar(
+    ctx: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    d2d_factory: &ID2D1Factory1,
+    rect: [f32; 4],
+    tokens: &ThemeTokens,
+    accent: [f32; 4],
+    query: &str,
+    result_count: usize,
+    hover_dip: Option<[f32; 2]>,
+    hits: &mut Vec<HitRect>,
+) {
+    let [bar_x, bar_y, bar_w, bar_h] = rect;
+    let pill_r = bar_h * 0.5;
+    let active = !query.is_empty();
+
+    // Subtle seamless accent focus glow when typing, quiet glass rim at rest
+    if active {
+        draw_glass_pill(
+            ctx,
+            [bar_x - 1.0, bar_y - 1.0, bar_w + 2.0, bar_h + 2.0],
+            pill_r + 1.0,
+            [0.0; 4],
+            [accent[0], accent[1], accent[2], if tokens.oled_pure { 0.10 } else { 0.14 }],
+            4.0,
+        );
+        draw_glass_pill(
+            ctx,
+            [bar_x + 0.5, bar_y + 0.5, bar_w - 1.0, bar_h - 1.0],
+            pill_r - 0.5,
+            [0.0; 4],
+            [accent[0], accent[1], accent[2], 0.52],
+            1.1,
+        );
+    } else {
+        draw_glass_pill(
+            ctx,
+            [bar_x + 0.5, bar_y + 0.5, bar_w - 1.0, bar_h - 1.0],
+            pill_r - 0.5,
+            [0.0; 4],
+            hairline_color(tokens, 0.18),
+            0.9,
+        );
+    }
+
+    let icon_sz = 22.0;
+    let icon_col = if active {
+        accent
+    } else {
+        [accent[0], accent[1], accent[2], 0.90]
+    };
+    draw_search_icon(
+        ctx,
+        d2d_factory,
+        [bar_x + 20.0, bar_y + (bar_h - icon_sz) * 0.5, icon_sz, icon_sz],
+        icon_col,
+    );
+
+    let text_x = bar_x + 52.0;
+    let right_reserve = if active { 132.0 } else { 150.0 };
+    let text_w = (bar_w - 52.0 - right_reserve).max(120.0);
+
+    if query.is_empty() {
+        draw_text_left_vcentered(
+            ctx,
+            dwrite,
+            "Search apps, math, web, or commands",
+            [text_x, bar_y, text_w, bar_h],
+            16.0,
+            400,
+            tokens.text_secondary,
+        );
+
+        // Sleek right-side quick mode hint pills
+        let pill_fill = surface_fill(tokens, 0.08);
+        let pill_border = hairline_color(tokens, 0.14);
+        let web_pill = [bar_x + bar_w - 68.0, bar_y + (bar_h - 24.0) * 0.5, 52.0, 24.0];
+        let math_pill = [web_pill[0] - 64.0, web_pill[1], 56.0, 24.0];
+        draw_glass_pill(ctx, math_pill, 12.0, pill_fill, pill_border, 0.7);
+        draw_text_centered(
+            ctx,
+            dwrite,
+            "= Math",
+            math_pill,
+            10.5,
+            500,
+            tokens.text_secondary,
+        );
+        draw_glass_pill(ctx, web_pill, 12.0, pill_fill, pill_border, 0.7);
+        draw_text_centered(
+            ctx,
+            dwrite,
+            "? Web",
+            web_pill,
+            10.5,
+            500,
+            tokens.text_secondary,
+        );
+    } else {
+        draw_text_left_vcentered(
+            ctx,
+            dwrite,
+            query,
+            [text_x, bar_y, text_w, bar_h],
+            16.5,
+            500,
+            tokens.text_primary,
+        );
+
+        let caret_x = text_x + measure_text_width(dwrite, query, 16.5, 500, text_w).min(text_w - 4.0) + 2.5;
+        let caret_h = 22.0;
+        draw_glass_pill(
+            ctx,
+            [caret_x, bar_y + (bar_h - caret_h) * 0.5, 2.0, caret_h],
+            1.0,
+            accent,
+            [0.0; 4],
+            0.0,
+        );
+
+        let clear_sz = 26.0;
+        let clear_r = [
+            bar_x + bar_w - clear_sz - 16.0,
+            bar_y + (bar_h - clear_sz) * 0.5,
+            clear_sz,
+            clear_sz,
+        ];
+        let clear_hovered = hover_dip.is_some_and(|[hx, hy]| point_in_rect(hx, hy, clear_r));
+        draw_glass_pill(
+            ctx,
+            clear_r,
+            clear_sz * 0.5,
+            surface_fill(tokens, if clear_hovered { 0.18 } else { 0.09 }),
+            hairline_color(tokens, if clear_hovered { 0.24 } else { 0.12 }),
+            0.75,
+        );
+        draw_close_icon(
+            ctx,
+            d2d_factory,
+            inset_rect(clear_r, 4.0),
+            tokens.text_secondary,
+        );
+        hits.push(HitRect {
+            rect: clear_r,
+            action: ClickTarget::ClearQuery,
+        });
+
+        let count_label = if result_count == 1 {
+            "1 match".to_string()
+        } else {
+            format!("{result_count} matches")
+        };
+        draw_text_right_vcentered(
+            ctx,
+            dwrite,
+            &count_label,
+            [clear_r[0] - 88.0, bar_y, 78.0, bar_h],
+            11.0,
+            500,
+            tokens.text_secondary,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_spotlight_results(
+    ctx: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    d2d_factory: &ID2D1Factory1,
+    layout: &LauncherLayout,
+    tokens: &ThemeTokens,
+    accent: [f32; 4],
+    results: &[SearchResult],
+    selected_idx: usize,
+    hover_dip: Option<[f32; 2]>,
+    hits: &mut Vec<HitRect>,
+) {
+    let [drop_x, drop_y, drop_w, drop_h] = layout.drop_rect;
+    draw_glass_pill(
+        ctx,
+        [drop_x + 0.5, drop_y + 0.5, drop_w - 1.0, drop_h - 1.0],
+        21.5,
+        [0.0; 4],
+        hairline_color(tokens, 0.14),
+        0.8,
+    );
+
+    let pad = 10.0;
+    let row_h = 54.0;
+    let row_gap = 4.0;
+
+    for (i, res) in results.iter().take(layout.visible_results).enumerate() {
+        let ry = drop_y + pad + i as f32 * (row_h + row_gap);
+        let row_r = [drop_x + pad, ry, drop_w - pad * 2.0, row_h];
+        let selected = i == selected_idx;
+        let hovered = hover_dip.is_some_and(|[hx, hy]| point_in_rect(hx, hy, row_r));
+
+        if selected {
+            let sel_alpha = if tokens.oled_pure {
+                0.18
+            } else if tokens.dark {
+                0.22
+            } else {
+                0.16
+            };
             draw_glass_pill(
                 ctx,
-                [row_r[0] + 10.0, row_r[1] + 12.0, 46.0, 22.0],
-                7.0,
-                soft_fill,
+                row_r,
+                13.0,
+                [accent[0], accent[1], accent[2], sel_alpha],
+                [accent[0], accent[1], accent[2], 0.42],
+                1.0,
+            );
+            draw_glass_pill(
+                ctx,
+                [row_r[0] + 4.0, row_r[1] + 16.0, 3.0, 22.0],
+                1.5,
+                accent,
                 [0.0; 4],
                 0.0,
+            );
+        } else if hovered {
+            draw_glass_pill(
+                ctx,
+                row_r,
+                13.0,
+                surface_fill(tokens, 0.09),
+                hairline_color(tokens, 0.14),
+                0.8,
+            );
+        }
+
+        // Crisp left vector icon squircle
+        let icon_r = [row_r[0] + 15.0, row_r[1] + 10.0, 34.0, 34.0];
+        draw_result_icon(ctx, d2d_factory, icon_r, &res.kind, tokens, accent);
+
+        // Right-side category pill + Enter shortcut keycap on active row
+        let show_enter = selected || hovered;
+        let enter_text = if matches!(res.kind, SearchResultKind::Calculator { .. }) {
+            "Enter · Copy"
+        } else {
+            "Enter"
+        };
+        let enter_w = if matches!(res.kind, SearchResultKind::Calculator { .. }) {
+            82.0
+        } else {
+            50.0
+        };
+        let right_pad = 12.0;
+        let badge_w = 46.0;
+        let badge_h = 22.0;
+
+        let badge_x = if show_enter {
+            let enter_r = [
+                row_r[0] + row_r[2] - right_pad - enter_w,
+                row_r[1] + (row_h - badge_h) * 0.5,
+                enter_w,
+                badge_h,
+            ];
+            draw_glass_pill(
+                ctx,
+                enter_r,
+                7.0,
+                surface_fill(tokens, if selected { 0.16 } else { 0.11 }),
+                hairline_color(tokens, if selected { 0.28 } else { 0.18 }),
+                0.9,
             );
             draw_text_centered(
                 ctx,
                 dwrite,
-                &res.badge,
-                [row_r[0] + 10.0, row_r[1] + 12.0, 46.0, 22.0],
-                10.0,
+                enter_text,
+                enter_r,
+                10.5,
                 600,
-                accent,
+                tokens.text_primary,
             );
-            draw_text(
-                ctx,
-                dwrite,
-                &res.title,
-                [row_r[0] + 66.0, row_r[1] + 6.0, row_r[2] - 78.0, 20.0],
-                14.0,
-                600,
-                text_pri,
-                false,
-                false,
-            );
-            draw_text(
-                ctx,
-                dwrite,
-                &res.subtitle,
-                [row_r[0] + 66.0, row_r[1] + 25.0, row_r[2] - 78.0, 16.0],
-                11.5,
-                400,
-                text_sec,
-                false,
-                false,
-            );
-            hits.push(HitRect {
-                rect: row_r,
-                action: ClickTarget::ResultIndex(i),
-            });
-            ry += 50.0;
+            enter_r[0] - badge_w - 8.0
+        } else {
+            row_r[0] + row_r[2] - right_pad - badge_w
+        };
+
+        let badge_r = [badge_x, row_r[1] + (row_h - badge_h) * 0.5, badge_w, badge_h];
+        let cat_col = result_category_color(&res.kind, accent);
+        let badge_text_col = if selected && tokens.dark {
+            [
+                (cat_col[0] * 0.35 + 0.65).min(1.0),
+                (cat_col[1] * 0.35 + 0.65).min(1.0),
+                (cat_col[2] * 0.35 + 0.65).min(1.0),
+                0.98,
+            ]
+        } else {
+            cat_col
+        };
+        draw_glass_pill(
+            ctx,
+            badge_r,
+            7.0,
+            [cat_col[0], cat_col[1], cat_col[2], if selected { 0.28 } else { 0.14 }],
+            [cat_col[0], cat_col[1], cat_col[2], if selected { 0.45 } else { 0.30 }],
+            0.8,
+        );
+        draw_text_centered(
+            ctx,
+            dwrite,
+            &res.badge,
+            badge_r,
+            9.5,
+            600,
+            badge_text_col,
+        );
+
+        let text_x = icon_r[0] + icon_r[2] + 13.0;
+        let text_w = (badge_r[0] - text_x - 14.0).max(80.0);
+        draw_text(
+            ctx,
+            dwrite,
+            &res.title,
+            [text_x, row_r[1] + 8.5, text_w, 20.0],
+            14.0,
+            600,
+            tokens.text_primary,
+            false,
+            false,
+        );
+        draw_text(
+            ctx,
+            dwrite,
+            &res.subtitle,
+            [text_x, row_r[1] + 28.5, text_w, 16.0],
+            11.5,
+            400,
+            tokens.text_secondary,
+            false,
+            false,
+        );
+
+        hits.push(HitRect {
+            rect: row_r,
+            action: ClickTarget::ResultIndex(i),
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_context_strip(
+    ctx: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    d2d_factory: &ID2D1Factory1,
+    layout: &LauncherLayout,
+    tokens: &ThemeTokens,
+    accent: [f32; 4],
+    hw: &HardwareSnapshot,
+    media: &MediaSnapshot,
+    hover_dip: Option<[f32; 2]>,
+    hits: &mut Vec<HitRect>,
+) {
+    let text_pri = tokens.text_primary;
+    let text_sec = tokens.text_secondary;
+    let card_w = layout.card_w;
+    let card_h = layout.card_h;
+    let track_col = surface_fill(tokens, 0.10);
+
+    // Card 1: Local Time & Date
+    let c1 = [layout.grid_x, layout.strip_y, card_w, card_h];
+    let c1_hover = hover_dip.is_some_and(|[hx, hy]| point_in_rect(hx, hy, c1));
+    if c1_hover {
+        draw_glass_pill(ctx, c1, 18.0, surface_fill(tokens, 0.06), hairline_color(tokens, 0.16), 0.8);
+    }
+    let (time_str, date_str) = local_time_and_date();
+    draw_text(
+        ctx,
+        dwrite,
+        "LOCAL TIME",
+        [c1[0] + 18.0, c1[1] + 13.0, card_w - 58.0, 14.0],
+        9.5,
+        600,
+        [text_sec[0], text_sec[1], text_sec[2], text_sec[3] * 0.82],
+        false,
+        false,
+    );
+    draw_timer_icon(
+        ctx,
+        d2d_factory,
+        [c1[0] + card_w - 34.0, c1[1] + 11.0, 18.0, 18.0],
+        [accent[0], accent[1], accent[2], 0.88],
+    );
+    draw_text(
+        ctx,
+        dwrite,
+        &time_str,
+        [c1[0] + 18.0, c1[1] + 29.0, card_w - 36.0, 36.0],
+        30.0,
+        600,
+        text_pri,
+        false,
+        false,
+    );
+    draw_text(
+        ctx,
+        dwrite,
+        &date_str,
+        [c1[0] + 18.0, c1[1] + 68.0, card_w - 36.0, 18.0],
+        12.0,
+        500,
+        text_sec,
+        false,
+        false,
+    );
+    hits.push(HitRect {
+        rect: c1,
+        action: ClickTarget::LaunchWidget("widget:clock_calendar"),
+    });
+
+    // Card 2: Now Playing SMTC Mini Card
+    let c2 = [layout.grid_x + card_w + layout.card_gap, layout.strip_y, card_w, card_h];
+    let c2_hover = hover_dip.is_some_and(|[hx, hy]| point_in_rect(hx, hy, c2));
+    if c2_hover {
+        draw_glass_pill(ctx, c2, 18.0, surface_fill(tokens, 0.06), hairline_color(tokens, 0.16), 0.8);
+    }
+    let art_r = [c2[0] + 16.0, c2[1] + 15.0, 46.0, 46.0];
+    draw_glass_pill(
+        ctx,
+        art_r,
+        12.0,
+        [accent[0] * 0.32 + 0.08, accent[1] * 0.32 + 0.10, accent[2] * 0.36 + 0.16, 0.72],
+        hairline_color(tokens, 0.22),
+        0.9,
+    );
+    draw_glass_pill(
+        ctx,
+        inset_rect(art_r, 4.0),
+        9.0,
+        [accent[0], accent[1], accent[2], 0.22],
+        [0.0; 4],
+        0.0,
+    );
+    draw_music_icon(
+        ctx,
+        d2d_factory,
+        inset_rect(art_r, 8.0),
+        [0.96, 0.98, 1.0, 0.94],
+    );
+
+    let meta_x = art_r[0] + art_r[2] + 12.0;
+    let meta_w = (c2[0] + card_w - 16.0 - meta_x).max(60.0);
+    let media_status = if media.active {
+        if media.is_playing {
+            "NOW PLAYING"
+        } else {
+            "PAUSED"
         }
     } else {
-        let grid_w = (cols as f32 * 136.0).min(dip_w * 0.86);
-        let grid_x = (dip_w - grid_w) * 0.5;
-        let grid_y = bar_y + 92.0;
+        "MEDIA READY"
+    };
+    if media.active && media.is_playing {
+        draw_glass_pill(
+            ctx,
+            [meta_x, c2[1] + 16.5, 6.0, 6.0],
+            3.0,
+            accent,
+            [0.0; 4],
+            0.0,
+        );
+    }
+    let status_x = if media.active && media.is_playing {
+        meta_x + 10.0
+    } else {
+        meta_x
+    };
+    draw_text(
+        ctx,
+        dwrite,
+        media_status,
+        [status_x, c2[1] + 13.0, meta_w - 56.0, 14.0],
+        9.5,
+        600,
+        [text_sec[0], text_sec[1], text_sec[2], text_sec[3] * 0.85],
+        false,
+        false,
+    );
+    if media.active && media.duration_sec > 0.5 {
+        let time_pair = format!(
+            "{} / {}",
+            format_mm_ss(media.position_sec),
+            format_mm_ss(media.duration_sec)
+        );
+        draw_text(
+            ctx,
+            dwrite,
+            &time_pair,
+            [meta_x, c2[1] + 13.0, meta_w, 14.0],
+            9.5,
+            500,
+            [text_sec[0], text_sec[1], text_sec[2], text_sec[3] * 0.80],
+            true,
+            false,
+        );
+    }
 
-        let card_w = (grid_w - 28.0) / 3.0;
-        let card_h = 88.0;
+    let m_title = if media.active && !media.title.is_empty() {
+        media.title.as_str()
+    } else {
+        "Nothing Playing"
+    };
+    let m_artist = if media.active && !media.artist.is_empty() {
+        media.artist.as_str()
+    } else {
+        "SMTC Ready"
+    };
+    draw_text(
+        ctx,
+        dwrite,
+        m_title,
+        [meta_x, c2[1] + 29.0, meta_w, 20.0],
+        13.5,
+        600,
+        text_pri,
+        false,
+        false,
+    );
+    draw_text(
+        ctx,
+        dwrite,
+        m_artist,
+        [meta_x, c2[1] + 49.0, meta_w, 16.0],
+        11.5,
+        400,
+        text_sec,
+        false,
+        false,
+    );
+    draw_progress_bar(
+        ctx,
+        [c2[0] + 16.0, c2[1] + 75.0, card_w - 32.0, 4.0],
+        media.progress(),
+        track_col,
+        accent,
+    );
+    hits.push(HitRect {
+        rect: c2,
+        action: ClickTarget::LaunchWidget("widget:media_player"),
+    });
 
-        // Card 1: Clock (GPU glass panel underneath)
-        let c1 = [grid_x, grid_y, card_w, card_h];
-        let time_str = local_time_hhmm();
-        draw_text(ctx, dwrite, &time_str, [c1[0] + 18.0, c1[1] + 16.0, card_w - 36.0, 36.0], 28.0, 600, text_pri, false, false);
-        draw_text(ctx, dwrite, "MiniGlass Launchpad", [c1[0] + 18.0, c1[1] + 54.0, card_w - 36.0, 18.0], 11.5, 400, text_sec, false, false);
+    // Card 3: System Telemetry Meters
+    let c3 = [
+        layout.grid_x + (card_w + layout.card_gap) * 2.0,
+        layout.strip_y,
+        card_w,
+        card_h,
+    ];
+    let c3_hover = hover_dip.is_some_and(|[hx, hy]| point_in_rect(hx, hy, c3));
+    if c3_hover {
+        draw_glass_pill(ctx, c3, 18.0, surface_fill(tokens, 0.06), hairline_color(tokens, 0.16), 0.8);
+    }
+    draw_text(
+        ctx,
+        dwrite,
+        "SYSTEM",
+        [c3[0] + 18.0, c3[1] + 13.0, card_w - 86.0, 14.0],
+        9.5,
+        600,
+        [text_sec[0], text_sec[1], text_sec[2], text_sec[3] * 0.82],
+        false,
+        false,
+    );
+    if let Some(temp) = hw.gpu_temp_c {
+        let temp_pill = [c3[0] + card_w - 60.0, c3[1] + 11.0, 44.0, 18.0];
+        draw_glass_pill(
+            ctx,
+            temp_pill,
+            9.0,
+            [accent[0], accent[1], accent[2], 0.16],
+            [accent[0], accent[1], accent[2], 0.30],
+            0.75,
+        );
+        draw_text_centered(
+            ctx,
+            dwrite,
+            &format!("{temp}°C"),
+            temp_pill,
+            10.0,
+            600,
+            accent,
+        );
+    } else {
+        draw_telemetry_icon(
+            ctx,
+            [c3[0] + card_w - 34.0, c3[1] + 11.0, 18.0, 18.0],
+            accent,
+        );
+    }
 
-        // Card 2: SMTC Media
-        let c2 = [grid_x + card_w + 14.0, grid_y, card_w, card_h];
-        let m_title = if media.active && !media.title.is_empty() {
-            media.title.as_str()
+    let (third_label, third_pct) = if let Some(gpu) = hw.gpu_percent {
+        ("GPU", gpu)
+    } else {
+        ("DISK", hw.disk_percent)
+    };
+    let rows = [
+        ("CPU", hw.cpu_percent, accent),
+        (
+            "RAM",
+            hw.ram_percent,
+            [
+                (accent[0] * 0.65 + 0.25).min(1.0),
+                (accent[1] * 0.85 + 0.12).min(1.0),
+                (accent[2] * 0.90 + 0.08).min(1.0),
+                0.92,
+            ],
+        ),
+        (
+            third_label,
+            third_pct,
+            [
+                (accent[0] * 0.40 + 0.20).min(1.0),
+                0.84,
+                0.76,
+                0.92,
+            ],
+        ),
+    ];
+
+    for (idx, (label, pct, bar_col)) in rows.iter().enumerate() {
+        let ry = c3[1] + 34.0 + idx as f32 * 19.0;
+        draw_text_left_vcentered(
+            ctx,
+            dwrite,
+            label,
+            [c3[0] + 18.0, ry, 34.0, 16.0],
+            10.5,
+            600,
+            text_sec,
+        );
+        let bar_x = c3[0] + 54.0;
+        let bar_w = (card_w - 54.0 - 54.0).max(40.0);
+        draw_progress_bar(
+            ctx,
+            [bar_x, ry + 6.0, bar_w, 4.0],
+            (pct / 100.0).clamp(0.0, 1.0),
+            track_col,
+            *bar_col,
+        );
+        draw_text_right_vcentered(
+            ctx,
+            dwrite,
+            &format!("{:>2.0}%", pct.clamp(0.0, 100.0)),
+            [c3[0] + card_w - 52.0, ry, 34.0, 16.0],
+            11.0,
+            600,
+            text_pri,
+        );
+    }
+    hits.push(HitRect {
+        rect: c3,
+        action: ClickTarget::LaunchWidget("widget:system_monitor"),
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_launchpad_tiles(
+    ctx: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    d2d_factory: &ID2D1Factory1,
+    layout: &LauncherLayout,
+    tokens: &ThemeTokens,
+    accent: [f32; 4],
+    tiles: &[miniglass_core::config::LaunchpadTile],
+    hover_dip: Option<[f32; 2]>,
+    hits: &mut Vec<HitRect>,
+) {
+    let icon_sz = 62.0f32;
+    let icon_radius = icon_sz * 0.24;
+
+    for (i, tile) in tiles.iter().enumerate() {
+        let row = i / layout.cols;
+        let col = i % layout.cols;
+        let tx = layout.grid_x + col as f32 * (layout.tile_w + layout.tile_gap);
+        let ty = layout.tiles_y + row as f32 * (layout.tile_h + 18.0);
+        let tr = [tx, ty, layout.tile_w, layout.tile_h];
+        let hovered = hover_dip.is_some_and(|[hx, hy]| point_in_rect(hx, hy, tr));
+
+        // Zero generic boxes at rest: borderless luminous glass hover lift only
+        if hovered {
+            let hover_fill = if tokens.oled_pure {
+                [accent[0], accent[1], accent[2], 0.12]
+            } else {
+                [
+                    surface_fill(tokens, 0.08)[0] * 0.5 + accent[0] * 0.5,
+                    surface_fill(tokens, 0.08)[1] * 0.5 + accent[1] * 0.5,
+                    surface_fill(tokens, 0.08)[2] * 0.5 + accent[2] * 0.5,
+                    0.16,
+                ]
+            };
+            draw_glass_pill(ctx, tr, 20.0, hover_fill, [0.0; 4], 0.0);
+        }
+
+        let lift = if hovered { -3.5 } else { 0.0 };
+        let icon_r = [
+            tx + (layout.tile_w - icon_sz) * 0.5,
+            ty + 10.0 + lift,
+            icon_sz,
+            icon_sz,
+        ];
+
+        draw_launchpad_tile_icon(
+            ctx,
+            d2d_factory,
+            icon_r,
+            icon_radius,
+            &tile.action,
+            &tile.tile_kind,
+            tokens,
+            accent,
+            hovered,
+        );
+
+        let label_col = if hovered {
+            tokens.text_primary
         } else {
-            "Nothing Playing"
+            [
+                tokens.text_primary[0],
+                tokens.text_primary[1],
+                tokens.text_primary[2],
+                tokens.text_primary[3] * 0.92,
+            ]
         };
-        let m_artist = if media.active && !media.artist.is_empty() {
-            media.artist.as_str()
-        } else {
-            "SMTC Ready"
-        };
-        draw_text(ctx, dwrite, m_title, [c2[0] + 18.0, c2[1] + 16.0, card_w - 36.0, 22.0], 14.0, 600, text_pri, false, false);
-        draw_text(ctx, dwrite, m_artist, [c2[0] + 18.0, c2[1] + 38.0, card_w - 36.0, 18.0], 11.5, 400, text_sec, false, false);
-        draw_progress_bar(ctx, [c2[0] + 18.0, c2[1] + 64.0, card_w - 36.0, 4.0], media.progress(), soft_fill, accent);
+        draw_text_centered(
+            ctx,
+            dwrite,
+            &tile.label,
+            [tx + 4.0, ty + 80.0 + lift, layout.tile_w - 8.0, 22.0],
+            13.0,
+            if hovered { 600 } else { 500 },
+            label_col,
+        );
+        hits.push(HitRect {
+            rect: tr,
+            action: ClickTarget::TileIndex(i),
+        });
+    }
+}
 
-        // Card 3: System Stats
-        let c3 = [grid_x + (card_w + 14.0) * 2.0, grid_y, card_w, card_h];
-        draw_text(ctx, dwrite, &format!("CPU {:>2.0}%  ·  RAM {:>2.0}%", hw.cpu_percent, hw.ram_percent), [c3[0] + 18.0, c3[1] + 18.0, card_w - 36.0, 22.0], 13.5, 600, text_pri, false, false);
-        let gpu_line = match (hw.gpu_percent, hw.gpu_temp_c) {
-            (Some(g), Some(t)) => format!("NVIDIA GPU {:>2.0}%  ·  {}°C", g, t),
-            _ => format!("RAM {:.1} / {:.1} GB", hw.ram_used_gb, hw.ram_total_gb),
-        };
-        draw_text(ctx, dwrite, &gpu_line, [c3[0] + 18.0, c3[1] + 44.0, card_w - 36.0, 20.0], 11.5, 400, text_sec, false, false);
+#[allow(clippy::too_many_arguments)]
+fn draw_launchpad_tile_icon(
+    ctx: &ID2D1DeviceContext,
+    d2d_factory: &ID2D1Factory1,
+    icon_r: [f32; 4],
+    radius: f32,
+    action: &str,
+    tile_kind: &str,
+    tokens: &ThemeTokens,
+    accent: [f32; 4],
+    hovered: bool,
+) {
+    if action.eq_ignore_ascii_case("wt.exe") {
+        draw_terminal_vector_icon(ctx, d2d_factory, icon_r, accent);
+        return;
+    }
 
-        // Launchpad Tiles (borderless at rest, crisp squircle icon + label)
-        let tiles_y = grid_y + card_h + 28.0;
-        let tile_w = 114.0;
-        let tile_h = 104.0;
-        let gap = ((grid_w - cols as f32 * tile_w) / (cols.saturating_sub(1).max(1) as f32)).max(12.0);
+    let tint_rgb = match action {
+        "widget:clock_calendar" => [0.24, 0.54, 0.94],
+        "widget:media_player" => [0.46, 0.44, 0.96],
+        "widget:system_monitor" => [0.18, 0.72, 0.78],
+        "miniglass://settings" => [accent[0], accent[1], accent[2]],
+        a if a.eq_ignore_ascii_case("explorer.exe") => [0.26, 0.64, 0.98],
+        _ => [accent[0], accent[1], accent[2]],
+    };
 
-        for (i, tile) in tiles.iter().enumerate() {
-            let row = i / cols;
-            let col = i % cols;
-            let tx = grid_x + col as f32 * (tile_w + gap);
-            let ty = tiles_y + row as f32 * (tile_h + 18.0);
-            let tr = [tx, ty, tile_w, tile_h];
-            let hovered = hover_dip.is_some_and(|[hx, hy]| {
-                hx >= tr[0] && hx <= tr[0] + tr[2] && hy >= tr[1] && hy <= tr[1] + tr[3]
-            });
+    let (squircle_fill, squircle_rim) = tile_squircle_colors(tokens, tint_rgb, hovered);
+    draw_glass_pill(ctx, icon_r, radius, squircle_fill, squircle_rim, 1.0);
 
-            draw_glass_pill(
-                ctx,
-                tr,
-                20.0,
-                if hovered {
-                    [accent[0], accent[1], accent[2], 0.18]
-                } else {
-                    surface_fill(tokens, 0.05)
-                },
-                if hovered { hover_border } else { [0.0; 4] },
-                if hovered { 1.0 } else { 0.0 },
-            );
+    // Subtle upper specular sheen inside icon squircle (gentle on OLED)
+    if !tokens.oled_pure {
+        draw_glass_pill(
+            ctx,
+            [
+                icon_r[0] + 4.0,
+                icon_r[1] + 2.5,
+                icon_r[2] - 8.0,
+                icon_r[3] * 0.42,
+            ],
+            radius * 0.65,
+            [1.0, 1.0, 1.0, if tokens.dark { 0.06 } else { 0.16 }],
+            [0.0; 4],
+            0.0,
+        );
+    }
 
-            let icon_r = [tx + 33.0, ty + 16.0, 48.0, 48.0];
-            draw_glass_pill(
-                ctx,
-                icon_r,
-                14.0,
-                [accent[0], accent[1], accent[2], 0.16],
-                [0.0; 4],
-                0.0,
-            );
-            match tile.action.as_str() {
-                "widget:clock_calendar" => draw_timer_icon(ctx, d2d_factory, icon_r, accent),
-                "widget:media_player" => draw_music_icon(ctx, d2d_factory, icon_r, accent),
-                "widget:system_monitor" => draw_telemetry_icon(ctx, icon_r, accent),
-                "miniglass://settings" => draw_brand_mark(ctx, icon_r, accent, tokens.specular),
-                a if a.eq_ignore_ascii_case("explorer.exe") => {
-                    draw_folder_icon(ctx, icon_r, accent);
-                }
-                a if a.eq_ignore_ascii_case("wt.exe") => {
-                    draw_terminal_vector_icon(ctx, d2d_factory, icon_r, accent);
-                }
-                _ => match tile.tile_kind.as_str() {
-                    "widget" => draw_widget_icon(ctx, icon_r, accent),
-                    "command" => draw_gear_icon(ctx, d2d_factory, icon_r, text_pri),
-                    "url" => draw_external_icon(ctx, d2d_factory, icon_r, accent),
-                    _ => draw_app_icon_fallback(ctx, icon_r, text_pri),
-                },
-            }
-            draw_text_centered(
-                ctx,
-                dwrite,
-                &tile.label,
-                [tx + 6.0, ty + 70.0, tile_w - 12.0, 24.0],
-                12.5,
-                500,
-                text_pri,
-            );
-            hits.push(HitRect {
-                rect: tr,
-                action: ClickTarget::TileIndex(i),
-            });
+    let glyph_col = if tokens.dark {
+        [
+            (accent[0] * 0.45 + 0.55).min(1.0),
+            (accent[1] * 0.45 + 0.55).min(1.0),
+            1.0,
+            0.96,
+        ]
+    } else {
+        accent
+    };
+
+    match action {
+        "widget:clock_calendar" => {
+            draw_timer_icon(ctx, d2d_factory, inset_rect(icon_r, 8.0), glyph_col);
+        }
+        "widget:media_player" => {
+            draw_music_icon(ctx, d2d_factory, inset_rect(icon_r, 9.0), glyph_col);
+        }
+        "widget:system_monitor" => {
+            draw_telemetry_icon(ctx, inset_rect(icon_r, 8.0), glyph_col);
+        }
+        "miniglass://settings" => {
+            draw_brand_mark(ctx, inset_rect(icon_r, 13.0), accent, tokens.specular);
+        }
+        a if a.eq_ignore_ascii_case("explorer.exe") => {
+            draw_folder_icon(ctx, inset_rect(icon_r, 7.0), glyph_col);
+        }
+        _ => match tile_kind {
+            "widget" => draw_widget_icon(ctx, inset_rect(icon_r, 9.0), glyph_col),
+            "command" => draw_gear_icon(ctx, d2d_factory, inset_rect(icon_r, 9.0), glyph_col),
+            "url" => draw_external_icon(ctx, d2d_factory, inset_rect(icon_r, 10.0), glyph_col),
+            _ => draw_app_icon_fallback(ctx, inset_rect(icon_r, 8.0), glyph_col),
+        },
+    }
+}
+
+fn draw_result_icon(
+    ctx: &ID2D1DeviceContext,
+    d2d_factory: &ID2D1Factory1,
+    icon_r: [f32; 4],
+    kind: &SearchResultKind,
+    tokens: &ThemeTokens,
+    accent: [f32; 4],
+) {
+    let tint = result_category_color(kind, accent);
+    let (fill, rim) = tile_squircle_colors(tokens, [tint[0], tint[1], tint[2]], false);
+
+    match kind {
+        SearchResultKind::App { exec_path } if exec_path.eq_ignore_ascii_case("wt.exe") => {
+            draw_terminal_vector_icon(ctx, d2d_factory, icon_r, accent);
+        }
+        SearchResultKind::App { exec_path } if exec_path.eq_ignore_ascii_case("explorer.exe") => {
+            draw_glass_pill(ctx, icon_r, 10.0, fill, rim, 0.85);
+            draw_folder_icon(ctx, inset_rect(icon_r, 4.0), tint);
+        }
+        SearchResultKind::App { .. } => {
+            draw_glass_pill(ctx, icon_r, 10.0, fill, rim, 0.85);
+            draw_app_icon_fallback(ctx, inset_rect(icon_r, 4.0), tint);
+        }
+        SearchResultKind::SystemCommand { command_id } if command_id == "settings" => {
+            draw_glass_pill(ctx, icon_r, 10.0, fill, rim, 0.85);
+            draw_brand_mark(ctx, inset_rect(icon_r, 7.0), accent, tokens.specular);
+        }
+        SearchResultKind::SystemCommand { .. } => {
+            draw_glass_pill(ctx, icon_r, 10.0, fill, rim, 0.85);
+            draw_gear_icon(ctx, d2d_factory, inset_rect(icon_r, 4.0), tint);
+        }
+        SearchResultKind::Calculator { .. } => {
+            draw_glass_pill(ctx, icon_r, 10.0, fill, rim, 0.85);
+            // Crisp vector '=' math glyph
+            let bw = icon_r[2] * 0.44;
+            let bx = icon_r[0] + (icon_r[2] - bw) * 0.5;
+            let cy = icon_r[1] + icon_r[3] * 0.5;
+            draw_glass_pill(ctx, [bx, cy - 4.2, bw, 2.5], 1.25, tint, [0.0; 4], 0.0);
+            draw_glass_pill(ctx, [bx, cy + 1.7, bw, 2.5], 1.25, tint, [0.0; 4], 0.0);
+        }
+        SearchResultKind::WebSearch { .. } => {
+            draw_glass_pill(ctx, icon_r, 10.0, fill, rim, 0.85);
+            draw_external_icon(ctx, d2d_factory, inset_rect(icon_r, 5.0), tint);
         }
     }
+}
+
+fn result_category_color(kind: &SearchResultKind, accent: [f32; 4]) -> [f32; 4] {
+    match kind {
+        SearchResultKind::Calculator { .. } => [0.30, 0.86, 0.68, 0.96],
+        SearchResultKind::SystemCommand { .. } => accent,
+        SearchResultKind::App { .. } => [0.46, 0.78, 1.0, 0.96],
+        SearchResultKind::WebSearch { .. } => [0.64, 0.72, 1.0, 0.96],
+    }
+}
+
+fn tile_squircle_colors(
+    tokens: &ThemeTokens,
+    tint_rgb: [f32; 3],
+    hovered: bool,
+) -> ([f32; 4], [f32; 4]) {
+    let boost = if hovered { 0.08 } else { 0.0 };
+    if tokens.oled_pure {
+        (
+            [
+                tint_rgb[0] * 0.24 + 0.03,
+                tint_rgb[1] * 0.24 + 0.03,
+                tint_rgb[2] * 0.24 + 0.05,
+                0.76 + boost,
+            ],
+            [1.0, 1.0, 1.0, if hovered { 0.22 } else { 0.12 }],
+        )
+    } else if tokens.dark {
+        (
+            [
+                tint_rgb[0] * 0.34 + 0.08,
+                tint_rgb[1] * 0.34 + 0.11,
+                tint_rgb[2] * 0.36 + 0.16,
+                0.68 + boost,
+            ],
+            [1.0, 1.0, 1.0, if hovered { 0.30 } else { 0.19 }],
+        )
+    } else {
+        (
+            [
+                tint_rgb[0] * 0.22 + 0.72,
+                tint_rgb[1] * 0.22 + 0.76,
+                tint_rgb[2] * 0.24 + 0.80,
+                0.82 + boost,
+            ],
+            [0.08, 0.12, 0.20, if hovered { 0.22 } else { 0.13 }],
+        )
+    }
+}
+
+fn draw_text_left_vcentered(
+    ctx: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    text: &str,
+    rect: [f32; 4],
+    size: f32,
+    weight: u16,
+    color: [f32; 4],
+) {
+    draw_text_vcentered_aligned(ctx, dwrite, text, rect, size, weight, color, false);
+}
+
+fn draw_text_right_vcentered(
+    ctx: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    text: &str,
+    rect: [f32; 4],
+    size: f32,
+    weight: u16,
+    color: [f32; 4],
+) {
+    draw_text_vcentered_aligned(ctx, dwrite, text, rect, size, weight, color, true);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_text_vcentered_aligned(
+    ctx: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    text: &str,
+    rect: [f32; 4],
+    size: f32,
+    weight: u16,
+    color: [f32; 4],
+    align_right: bool,
+) {
+    let Some(fmt) = create_text_format(dwrite, size, weight, false, false) else {
+        return;
+    };
+    unsafe {
+        let _ = fmt.SetTextAlignment(if align_right {
+            windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT_TRAILING
+        } else {
+            DWRITE_TEXT_ALIGNMENT_LEADING
+        });
+        let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        if let Ok(brush) = ctx.CreateSolidColorBrush(&d2d_color(color), None) {
+            let wide: Vec<u16> = text.encode_utf16().collect();
+            let drect = D2D_RECT_F {
+                left: rect[0],
+                top: rect[1],
+                right: rect[0] + rect[2],
+                bottom: rect[1] + rect[3],
+            };
+            let rt: &ID2D1RenderTarget = ctx;
+            rt.DrawText(
+                &wide,
+                &fmt,
+                &drect,
+                &brush,
+                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+}
+
+fn measure_text_width(
+    dwrite: &IDWriteFactory,
+    text: &str,
+    size: f32,
+    weight: u16,
+    max_width: f32,
+) -> f32 {
+    let Some(fmt) = create_text_format(dwrite, size, weight, false, false) else {
+        return 0.0;
+    };
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    unsafe {
+        let Ok(layout) = dwrite.CreateTextLayout(&wide, &fmt, max_width.max(10.0), 40.0) else {
+            return 0.0;
+        };
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        if layout.GetMetrics(&mut metrics).is_ok() {
+            metrics.widthIncludingTrailingWhitespace
+        } else {
+            0.0
+        }
+    }
+}
+
+fn inset_rect(r: [f32; 4], pad: f32) -> [f32; 4] {
+    [
+        r[0] + pad,
+        r[1] + pad,
+        (r[2] - pad * 2.0).max(2.0),
+        (r[3] - pad * 2.0).max(2.0),
+    ]
+}
+
+fn scale_rect(r: [f32; 4], scale: f32) -> [f32; 4] {
+    [r[0] * scale, r[1] * scale, r[2] * scale, r[3] * scale]
+}
+
+fn point_in_rect(x: f32, y: f32, r: [f32; 4]) -> bool {
+    x >= r[0] && x <= r[0] + r[2] && y >= r[1] && y <= r[1] + r[3]
+}
+
+fn format_mm_ss(sec: f64) -> String {
+    let total = sec.max(0.0).round() as u32;
+    format!("{}:{:02}", total / 60, total % 60)
 }
 
 fn force_foreground(hwnd: windows::Win32::Foundation::HWND) {
@@ -811,10 +1820,37 @@ fn force_foreground(hwnd: windows::Win32::Foundation::HWND) {
     }
 }
 
-fn local_time_hhmm() -> String {
+fn local_time_and_date() -> (String, String) {
     unsafe {
         let st = windows::Win32::System::SystemInformation::GetLocalTime();
-        format!("{:02}:{:02}", st.wHour, st.wMinute)
+        let time = format!("{:02}:{:02}", st.wHour, st.wMinute);
+        let weekday = match st.wDayOfWeek {
+            0 => "Sunday",
+            1 => "Monday",
+            2 => "Tuesday",
+            3 => "Wednesday",
+            4 => "Thursday",
+            5 => "Friday",
+            6 => "Saturday",
+            _ => "",
+        };
+        let month = match st.wMonth {
+            1 => "Jan",
+            2 => "Feb",
+            3 => "Mar",
+            4 => "Apr",
+            5 => "May",
+            6 => "Jun",
+            7 => "Jul",
+            8 => "Aug",
+            9 => "Sep",
+            10 => "Oct",
+            11 => "Nov",
+            12 => "Dec",
+            _ => "",
+        };
+        let date = format!("{weekday}, {month} {}", st.wDay);
+        (time, date)
     }
 }
 
@@ -849,5 +1885,91 @@ fn copy_to_clipboard(text: &str) {
             }
             let _ = CloseClipboard();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LauncherController, LauncherLayout};
+    use miniglass_core::{HardwareSnapshot, MediaSnapshot, MiniGlassConfig, ThemeTokens};
+    use miniglass_render::{
+        composite_premul_bgra_over_rgba, create_blurred_backdrop_srv,
+        create_realistic_desktop_backdrop, save_rgba_png, RenderDevice,
+    };
+    use std::path::Path;
+
+    #[test]
+    fn launcher_layout_stays_within_bounds_across_viewports() {
+        for (w, h, results, tiles, cols) in [
+            (1440.0, 900.0, 0, 6, 6),
+            (1440.0, 900.0, 8, 6, 6),
+            (1080.0, 1920.0, 0, 6, 6),
+            (1280.0, 720.0, 7, 12, 6),
+        ] {
+            let l = LauncherLayout::compute(w, h, results, tiles, cols);
+            assert!(l.search_rect[0] >= 0.0);
+            assert!(l.search_rect[0] + l.search_rect[2] <= w);
+            assert!(l.grid_x >= 0.0);
+            assert!(l.grid_x + l.grid_w <= w + 0.5);
+            if results > 0 {
+                assert!(l.visible_results > 0);
+                assert!(l.drop_rect[1] + l.drop_rect[3] <= h);
+            }
+        }
+    }
+
+    #[test]
+    fn launcher_snapshot_env() {
+        let Ok(out_dir) = std::env::var("MINIGLASS_LAUNCHER_SNAP_DIR") else {
+            return;
+        };
+        let out_dir = Path::new(&out_dir);
+        std::fs::create_dir_all(out_dir).expect("create out dir");
+        let device = RenderDevice::new().expect("render device");
+        let cfg = MiniGlassConfig::default();
+        let tokens = ThemeTokens::from_preset(cfg.theme);
+        let accent = tokens.default_accent;
+        let hw = HardwareSnapshot {
+            cpu_percent: 24.0,
+            ram_percent: 42.0,
+            ram_used_gb: 13.4,
+            ram_total_gb: 32.0,
+            gpu_percent: Some(38.0),
+            gpu_temp_c: Some(54),
+            gpu_name: Some("NVIDIA RTX".into()),
+            disk_percent: 12.0,
+            net_kb_per_sec: 148.0,
+        };
+        let media = MediaSnapshot {
+            active: true,
+            is_playing: true,
+            title: "Midnight Aurora".into(),
+            artist: "Solaris Collective".into(),
+            album: "Liquid Glass".into(),
+            position_sec: 68.0,
+            duration_sec: 162.0,
+            thumbnail_bytes: None,
+        };
+        let lw = 1440u32;
+        let lh = 900u32;
+        let bg = create_realistic_desktop_backdrop(lw, lh);
+        let srv = create_blurred_backdrop_srv(&device, &bg, lw, lh, 0, 0, lw, lh, 3).expect("srv");
+
+        let mut c1 = bg.clone();
+        let fg1 = LauncherController::render_snapshot(
+            &device, lw, lh, 1.0, &cfg, &tokens, accent, &hw, &media, "", Some(&srv),
+        )
+        .expect("render launcher");
+        composite_premul_bgra_over_rgba(&mut c1, lw, lh, &fg1, lw, lh, 0, 0);
+        save_rgba_png(&out_dir.join("launcher.png"), lw, lh, &c1).expect("save launcher.png");
+
+        let mut c2 = bg;
+        let fg2 = LauncherController::render_snapshot(
+            &device, lw, lh, 1.0, &cfg, &tokens, accent, &hw, &media, "settings", Some(&srv),
+        )
+        .expect("render launcher_search");
+        composite_premul_bgra_over_rgba(&mut c2, lw, lh, &fg2, lw, lh, 0, 0);
+        save_rgba_png(&out_dir.join("launcher_search.png"), lw, lh, &c2)
+            .expect("save launcher_search.png");
     }
 }

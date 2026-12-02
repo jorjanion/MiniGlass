@@ -30,7 +30,7 @@ pub fn build_spotlight_results(query: &str, apps: &[IndexedApp]) -> Vec<SearchRe
         let formatted = format_calc_result(val);
         results.push(SearchResult {
             title: format!("= {formatted}"),
-            subtitle: "Press Enter to copy result".into(),
+            subtitle: "Copy result to clipboard".into(),
             badge: "CALC".into(),
             kind: SearchResultKind::Calculator { value: formatted },
             score: 1000,
@@ -41,7 +41,7 @@ pub fn build_spotlight_results(query: &str, apps: &[IndexedApp]) -> Vec<SearchRe
     if let Some(web_q) = q.strip_prefix('?').map(str::trim).filter(|s| !s.is_empty()) {
         results.push(SearchResult {
             title: format!("Search web for \"{web_q}\""),
-            subtitle: "Opens default browser".into(),
+            subtitle: "Search in default browser".into(),
             badge: "WEB".into(),
             kind: SearchResultKind::WebSearch {
                 query: web_q.to_string(),
@@ -108,7 +108,7 @@ pub fn build_spotlight_results(query: &str, apps: &[IndexedApp]) -> Vec<SearchRe
     if !q.starts_with('?') {
         results.push(SearchResult {
             title: format!("Search web for \"{q}\""),
-            subtitle: "Open in default browser".into(),
+            subtitle: "Search in default browser".into(),
             badge: "WEB".into(),
             kind: SearchResultKind::WebSearch {
                 query: q.to_string(),
