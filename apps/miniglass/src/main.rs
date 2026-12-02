@@ -21,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, MB_ICONERROR, MB_OK, MSG, PM_REMOVE,
     QS_ALLINPUT, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
     WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_RBUTTONUP, WNDCLASSEXW,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
 };
 
 use miniglass_core::{
@@ -42,8 +42,10 @@ use miniglass_screensaver::ScreensaverController;
 use miniglass_updater::{
     apply_update_if_safe, check_latest_release, download_and_verify, UpdateOutcome,
 };
-use miniglass_wallpaper::WallpaperController;
-use miniglass_widgets::{centered_widget_origin_dip, next_unique_widget_id, WidgetsController};
+use miniglass_wallpaper::{ThemeSyncState, WallpaperController};
+use miniglass_widgets::{
+    centered_widget_origin_dip, next_unique_widget_id, WidgetEvent, WidgetsController,
+};
 
 use crate::settings_ui::{SettingsEvent, SettingsTab, SettingsWindow};
 use crate::tray::{TrayCommand, TrayIcon, WM_OPEN_SETTINGS, WM_TRAY_CALLBACK};
@@ -258,6 +260,7 @@ fn run_app() -> Result<()> {
     let init_accent = resolve_accent(&cfg, &init_tokens, &wallpaper);
     let mut theme_anim = ThemeAnimator::new(init_tokens, init_accent);
     let mut fullscreen_active = is_fullscreen_or_busy().is_fullscreen();
+    let mut last_wp_sync_state = wallpaper.sync_status();
     let mut needs_redraw = true;
     let mut running = true;
 
@@ -306,55 +309,77 @@ fn run_app() -> Result<()> {
                 } else if settings.owns_hwnd(hwnd_raw)
                     && matches!(
                         msg.message,
-                        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE | WM_CAPTURECHANGED
+                        WM_LBUTTONDOWN
+                            | WM_LBUTTONUP
+                            | WM_MOUSEMOVE
+                            | WM_MOUSEWHEEL
+                            | WM_CAPTURECHANGED
                     )
                 {
-                    match settings.handle_mouse(msg.message, lx, ly, &mut cfg, &monitors) {
-                        SettingsEvent::ConfigChanged => {
-                            apply_config_changes(
-                                &cfg,
-                                &cfg_path,
-                                &mut monitors,
-                                &mut last_hide_native,
-                                &hotkey_guard,
-                                &mut dock,
-                                &mut widgets,
-                                &mut wallpaper,
-                            );
-                        }
-                        SettingsEvent::RestoreTaskbarNow => {
-                            cfg.taskbar.hide_native = false;
-                            last_hide_native = false;
-                            restore_native_taskbar();
-                            let _ = cfg.save(&cfg_path);
-                        }
-                        SettingsEvent::RestoreAllDefaults => {
-                            cfg.restore_windows_defaults();
-                            last_hide_native = false;
-                            restore_native_taskbar();
-                            hotkey_guard.set_enabled(false, cfg.launcher.hotkey_mode);
-                            if dock.sync_monitors(&cfg, &monitors).unwrap_or(false) {
-                                monitors = enumerate_monitors();
+                    if msg.message == WM_MOUSEWHEEL {
+                        settings.handle_mouse_wheel(wheel);
+                    } else {
+                        match settings.handle_mouse(msg.message, lx, ly, &mut cfg, &monitors) {
+                            SettingsEvent::ConfigChanged => {
+                                apply_config_changes(
+                                    &cfg,
+                                    &cfg_path,
+                                    &mut monitors,
+                                    &mut last_hide_native,
+                                    &hotkey_guard,
+                                    &mut dock,
+                                    &mut widgets,
+                                    &mut wallpaper,
+                                );
                             }
-                            let _ = widgets.sync_widgets(&cfg, &monitors);
-                            let _ = wallpaper.sync_monitors(&cfg, &monitors);
-                            let _ = cfg.save(&cfg_path);
+                            SettingsEvent::RestoreTaskbarNow => {
+                                cfg.taskbar.hide_native = false;
+                                last_hide_native = false;
+                                restore_native_taskbar();
+                                let _ = cfg.save(&cfg_path);
+                            }
+                            SettingsEvent::RestoreAllDefaults => {
+                                cfg.restore_windows_defaults();
+                                last_hide_native = false;
+                                restore_native_taskbar();
+                                hotkey_guard.set_enabled(false, cfg.launcher.hotkey_mode);
+                                if dock.sync_monitors(&cfg, &monitors).unwrap_or(false) {
+                                    monitors = enumerate_monitors();
+                                }
+                                let _ = widgets.sync_widgets(&cfg, &monitors);
+                                let _ = wallpaper.sync_monitors(&cfg, &monitors);
+                                let _ = cfg.save(&cfg_path);
+                            }
+                            SettingsEvent::CheckUpdatesNow => {
+                                settings.status_banner = "Checking GitHub Releases...".into();
+                                spawn_update_check(cfg.updater.github_repo.clone(), upd_tx.clone());
+                            }
+                            SettingsEvent::PreviewScreensaver => {
+                                settings.close();
+                                let _ = screensaver.trigger_preview(&cfg, &monitors);
+                            }
+                            SettingsEvent::PrevWallpaper => {
+                                wallpaper.prev_wallpaper();
+                            }
+                            SettingsEvent::NextWallpaper => {
+                                wallpaper.next_wallpaper();
+                            }
+                            SettingsEvent::SyncOnlineWallpaperPack => {
+                                let pack_theme = match cfg.wallpaper.pack_mode {
+                                    miniglass_core::config::WallpaperPackMode::ThemePack(id) => id,
+                                    _ => cfg.theme,
+                                };
+                                wallpaper.sync_theme_pack(pack_theme);
+                                settings.status_banner = format!(
+                                    "Syncing {} online wallpaper pack...",
+                                    pack_theme.display_name()
+                                );
+                            }
+                            SettingsEvent::QuitApp => {
+                                running = false;
+                            }
+                            SettingsEvent::None => {}
                         }
-                        SettingsEvent::CheckUpdatesNow => {
-                            settings.status_banner = "Checking GitHub Releases...".into();
-                            spawn_update_check(cfg.updater.github_repo.clone(), upd_tx.clone());
-                        }
-                        SettingsEvent::PreviewScreensaver => {
-                            settings.close();
-                            let _ = screensaver.trigger_preview(&cfg, &monitors);
-                        }
-                        SettingsEvent::NextWallpaper => {
-                            wallpaper.next_wallpaper();
-                        }
-                        SettingsEvent::QuitApp => {
-                            running = false;
-                        }
-                        SettingsEvent::None => {}
                     }
                     needs_redraw = true;
                 } else if launcher.hwnd_raw() == Some(hwnd_raw) {
@@ -378,17 +403,27 @@ fn run_app() -> Result<()> {
                                 &cfg_path,
                                 &monitors,
                                 &mut settings,
+                                &mut dock,
                                 &mut widgets,
                                 &mut wallpaper,
                                 &mut screensaver,
                             );
                             needs_redraw = true;
                         }
+                        WM_MOUSEWHEEL => {
+                            launcher.handle_mouse_wheel(wheel);
+                            needs_redraw = true;
+                        }
+                        WM_TIMER => {
+                            if launcher.handle_timer(msg.wParam.0) {
+                                needs_redraw = true;
+                            }
+                        }
                         WM_MOUSEMOVE => {
                             let _ = launcher.handle_mouse(msg.message, lx, ly, &cfg);
                             needs_redraw = true;
                         }
-                        WM_LBUTTONUP => {
+                        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP => {
                             let act = launcher.handle_mouse(msg.message, lx, ly, &cfg);
                             handle_launcher_action(
                                 act,
@@ -396,6 +431,7 @@ fn run_app() -> Result<()> {
                                 &cfg_path,
                                 &monitors,
                                 &mut settings,
+                                &mut dock,
                                 &mut widgets,
                                 &mut wallpaper,
                                 &mut screensaver,
@@ -415,10 +451,30 @@ fn run_app() -> Result<()> {
                 } else if widgets.owns_hwnd(hwnd_raw)
                     && matches!(
                         msg.message,
-                        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE | WM_CAPTURECHANGED
+                        WM_LBUTTONDOWN
+                            | WM_LBUTTONUP
+                            | WM_MOUSEMOVE
+                            | WM_RBUTTONUP
+                            | WM_CAPTURECHANGED
                     )
                 {
-                    widgets.handle_mouse(hwnd_raw, msg.message, lx, ly, &mut cfg, &monitors);
+                    let widget_events = widgets.handle_mouse_with_events(
+                        hwnd_raw,
+                        msg.message,
+                        lx,
+                        ly,
+                        &mut cfg,
+                        &monitors,
+                    );
+                    handle_widget_events(
+                        widget_events,
+                        &mut cfg,
+                        &cfg_path,
+                        &monitors,
+                        &mut settings,
+                        &mut dock,
+                        &mut widgets,
+                    );
                     if widgets.config_dirty {
                         widgets.config_dirty = false;
                         let _ = cfg.save(&cfg_path);
@@ -444,17 +500,58 @@ fn run_app() -> Result<()> {
                 } else if dock.owns_hwnd(hwnd_raw)
                     && matches!(
                         msg.message,
-                        WM_LBUTTONUP | WM_RBUTTONUP | WM_MOUSEMOVE | WM_MOUSEWHEEL
+                        WM_LBUTTONDOWN
+                            | WM_LBUTTONUP
+                            | WM_RBUTTONUP
+                            | WM_MOUSEMOVE
+                            | WM_MOUSEWHEEL
+                            | WM_CAPTURECHANGED
                     )
                 {
                     let events = dock.handle_mouse_input(hwnd_raw, msg.message, lx, ly, wheel);
                     for ev in events {
+                        if miniglass_dock::apply_dock_event(&mut cfg, &ev) {
+                            if dock.sync_monitors(&cfg, &monitors).unwrap_or(false) {
+                                monitors = enumerate_monitors();
+                            }
+                            let _ = cfg.save(&cfg_path);
+                        }
                         match ev {
                             DockEvent::OpenLauncher(mon_id) => {
                                 let _ = launcher.toggle(&cfg, Some(&mon_id));
                             }
                             DockEvent::OpenSettings => {
                                 let _ = settings.open(&monitors);
+                            }
+                            DockEvent::EditPinnedApp { id, index } => {
+                                settings.focus_dock_pinned_app(index);
+                                settings.status_banner =
+                                    format!("Reorder or manage pinned app #{} ({id})", index + 1);
+                                let _ = settings.open_tab(SettingsTab::Dock, &monitors);
+                            }
+                            DockEvent::ConfigureDockWidget {
+                                monitor_id,
+                                widget_id,
+                                kind,
+                            } => {
+                                settings.select_monitor_by_id(&monitor_id, &monitors);
+                                settings.focus_dock_widget(&widget_id);
+                                settings.status_banner = format!(
+                                    "Configuring {} on {}",
+                                    kind.display_name(),
+                                    monitor_id
+                                );
+                                let _ = settings.open_tab(SettingsTab::Dock, &monitors);
+                            }
+                            DockEvent::AddCustomDockButton { monitor_id } => {
+                                settings.select_monitor_by_id(&monitor_id, &monitors);
+                                settings.status_banner = format!(
+                                    "Click '+ Add Custom Shortcut' to add a button for {monitor_id}"
+                                );
+                                let _ = settings.open_tab(SettingsTab::Dock, &monitors);
+                            }
+                            DockEvent::CloseAppWindow { .. } => {
+                                dock.refresh_running_windows();
                             }
                             DockEvent::OpenContextMenu
                                 if last_tray_menu_closed.elapsed() >= Duration::from_millis(180) =>
@@ -481,7 +578,23 @@ fn run_app() -> Result<()> {
                                 }
                                 last_tray_menu_closed = Instant::now();
                             }
-                            _ => {}
+                            DockEvent::OpenContextMenu
+                            | DockEvent::NextMedia
+                            | DockEvent::PrevMedia
+                            | DockEvent::PlayPauseMedia
+                            | DockEvent::VolumeChanged(_)
+                            | DockEvent::ReorderPinnedApp { .. }
+                            | DockEvent::MovePinnedAppLeft { .. }
+                            | DockEvent::MovePinnedAppRight { .. }
+                            | DockEvent::PinRunningApp { .. }
+                            | DockEvent::UnpinApp { .. }
+                            | DockEvent::MoveDockWidgetLeft { .. }
+                            | DockEvent::MoveDockWidgetRight { .. }
+                            | DockEvent::SetDockWidgetZone { .. }
+                            | DockEvent::HideDockWidget { .. }
+                            | DockEvent::AddDockWidget { .. }
+                            | DockEvent::UpdateDockAlarms { .. }
+                            | DockEvent::ToggleDesktopWidgetsEdit => {}
                         }
                     }
                     needs_redraw = true;
@@ -604,6 +717,31 @@ fn run_app() -> Result<()> {
             dock.refresh_audio();
             dock.refresh_running_windows();
             dock.active_alarm_label = widgets.active_timer_badge();
+            let wp_sync = wallpaper.sync_status();
+            if wp_sync != last_wp_sync_state {
+                last_wp_sync_state = wp_sync.clone();
+                match wp_sync {
+                    ThemeSyncState::Completed {
+                        theme,
+                        downloaded,
+                        total_in_pack,
+                    } => {
+                        settings.status_banner = format!(
+                            "{} pack ready ({} downloaded, {} total)",
+                            theme.display_name(),
+                            downloaded,
+                            total_in_pack
+                        );
+                    }
+                    ThemeSyncState::OfflineFallback { theme, .. } => {
+                        settings.status_banner = format!(
+                            "{} offline fallback: using starter wallpaper pack",
+                            theme.display_name()
+                        );
+                    }
+                    ThemeSyncState::Idle | ThemeSyncState::Syncing(_) => {}
+                }
+            }
             needs_redraw = true;
         }
 
@@ -628,6 +766,10 @@ fn run_app() -> Result<()> {
                     needs_redraw = true;
                 }
             }
+        }
+
+        if launcher.needs_redraw() {
+            needs_redraw = true;
         }
 
         let mut animating = false;
@@ -680,11 +822,11 @@ fn run_app() -> Result<()> {
             if settings.is_open() {
                 animating |= settings.render(&cfg, &monitors, &tokens, accent, elapsed, dt)?;
             }
-            needs_redraw = animating;
+            needs_redraw = animating || launcher.needs_redraw();
         }
 
         // Event-driven wait: ~0% CPU when idle, immediate wakeup on input or next frame
-        let wait_ms = if animating {
+        let wait_ms = if animating || launcher.needs_redraw() {
             1
         } else if dock.needs_cursor_poll(&cfg) {
             33
@@ -738,6 +880,7 @@ fn apply_tray_command(
         }
         TrayCommand::ToggleWidgetEdit => {
             cfg.widgets.edit_mode = !cfg.widgets.edit_mode;
+            let _ = dock.sync_monitors(cfg, monitors);
             let _ = cfg.save(cfg_path);
         }
         TrayCommand::NextWallpaper => {
@@ -1244,6 +1387,51 @@ fn apply_config_changes(
     let _ = cfg.save(cfg_path);
 }
 
+fn handle_widget_events(
+    events: Vec<WidgetEvent>,
+    cfg: &mut MiniGlassConfig,
+    cfg_path: &Path,
+    monitors: &[MonitorInfo],
+    settings: &mut SettingsWindow,
+    dock: &mut DockController,
+    widgets: &mut WidgetsController,
+) {
+    let mut dirty = false;
+    for ev in events {
+        match ev {
+            WidgetEvent::ConfigureWidget { widget_id, kind } => {
+                settings.focus_desktop_widget(&widget_id);
+                settings.status_banner = format!("Configuring {} widget", kind.display_name());
+                let _ = settings.open_tab(SettingsTab::Widgets, monitors);
+            }
+            WidgetEvent::ToggleEditMode { enabled } => {
+                cfg.widgets.edit_mode = enabled;
+                let _ = dock.sync_monitors(cfg, monitors);
+                dirty = true;
+            }
+            WidgetEvent::SetThemeOverride { widget_id, theme } => {
+                if let Some(inst) = cfg.widgets.instances.iter_mut().find(|i| i.id == widget_id) {
+                    inst.theme_override = theme;
+                }
+                dirty = true;
+            }
+            WidgetEvent::RemoveWidget { widget_id } => {
+                cfg.widgets.instances.retain(|i| i.id != widget_id);
+                let _ = widgets.sync_widgets(cfg, monitors);
+                dirty = true;
+            }
+            WidgetEvent::AddWidget { .. } => {
+                let _ = widgets.sync_widgets(cfg, monitors);
+                dirty = true;
+            }
+        }
+    }
+    if dirty {
+        widgets.config_dirty = false;
+        let _ = cfg.save(cfg_path);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_launcher_action(
     act: LauncherAction,
@@ -1251,6 +1439,7 @@ fn handle_launcher_action(
     cfg_path: &Path,
     monitors: &[MonitorInfo],
     settings: &mut SettingsWindow,
+    dock: &mut DockController,
     widgets: &mut WidgetsController,
     wallpaper: &mut WallpaperController,
     screensaver: &mut ScreensaverController,
@@ -1258,6 +1447,31 @@ fn handle_launcher_action(
     match act {
         LauncherAction::OpenSettings => {
             let _ = settings.open(monitors);
+        }
+        LauncherAction::OpenLauncherSettings => {
+            let _ = settings.open_tab(SettingsTab::Launcher, monitors);
+        }
+        LauncherAction::ConfigUpdated(new_cfg) => {
+            cfg.launcher = new_cfg;
+            let _ = cfg.save(cfg_path);
+        }
+        LauncherAction::EditTileRequest {
+            section_id,
+            tile_id,
+        } => {
+            settings.focus_launcher_target(Some(&section_id), Some(&tile_id));
+            settings.status_banner = format!("Edit Launchpad tile {tile_id}");
+            let _ = settings.open_tab(SettingsTab::Launcher, monitors);
+        }
+        LauncherAction::AddTileRequest { section_id } => {
+            settings.focus_launcher_target(Some(&section_id), None);
+            settings.status_banner = format!("Add Launchpad tile to section {section_id}");
+            let _ = settings.open_tab(SettingsTab::Launcher, monitors);
+        }
+        LauncherAction::RenameSectionRequest { section_id } => {
+            settings.focus_launcher_target(Some(&section_id), None);
+            settings.status_banner = format!("Manage Launchpad section {section_id}");
+            let _ = settings.open_tab(SettingsTab::Launcher, monitors);
         }
         LauncherAction::LaunchWidget(action) => {
             cfg.widgets.enabled = true;
@@ -1308,26 +1522,32 @@ fn handle_launcher_action(
             }
             "edit_widgets" => {
                 cfg.widgets.edit_mode = !cfg.widgets.edit_mode;
+                let _ = dock.sync_monitors(cfg, monitors);
                 let _ = cfg.save(cfg_path);
             }
+            "prev_wallpaper" => wallpaper.prev_wallpaper(),
             "next_wallpaper" => wallpaper.next_wallpaper(),
             "screensaver" => {
                 let _ = screensaver.trigger_preview(cfg, monitors);
             }
             "theme_liquid" => {
                 cfg.theme = ThemeId::LiquidGlass;
+                let _ = wallpaper.sync_monitors(cfg, monitors);
                 let _ = cfg.save(cfg_path);
             }
             "theme_matte" => {
                 cfg.theme = ThemeId::FrostedMatte;
+                let _ = wallpaper.sync_monitors(cfg, monitors);
                 let _ = cfg.save(cfg_path);
             }
             "theme_oled" => {
                 cfg.theme = ThemeId::OledPure;
+                let _ = wallpaper.sync_monitors(cfg, monitors);
                 let _ = cfg.save(cfg_path);
             }
             "theme_light" => {
                 cfg.theme = ThemeId::CrystalLight;
+                let _ = wallpaper.sync_monitors(cfg, monitors);
                 let _ = cfg.save(cfg_path);
             }
             "lock" => {
