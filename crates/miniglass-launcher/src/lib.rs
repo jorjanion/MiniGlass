@@ -4,14 +4,16 @@ pub mod search;
 pub mod win_hook;
 
 use anyhow::Result;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
-use windows::core::PCWSTR;
+use windows::core::{Interface, PCWSTR};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1DeviceContext, ID2D1Factory1, ID2D1RenderTarget, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_LAYER_OPTIONS1_NONE,
-    D2D1_LAYER_PARAMETERS1,
+    ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory1, ID2D1RenderTarget,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
 };
 use windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView;
 use windows::Win32::Graphics::DirectWrite::{
@@ -39,15 +41,15 @@ use miniglass_core::{
 use miniglass_render::d2d_helpers::create_text_format;
 use miniglass_render::surface::make_glass_uniforms_from_theme;
 use miniglass_render::{
-    d2d_color, draw_app_icon_fallback, draw_brand_mark, draw_close_icon, draw_external_icon,
-    draw_folder_icon, draw_gear_icon, draw_glass_pill, draw_music_icon, draw_progress_bar,
-    draw_search_icon, draw_telemetry_icon, draw_terminal_vector_icon, draw_text,
-    draw_text_centered, draw_timer_icon, draw_widget_icon, hairline_color,
+    create_bitmap_from_rgba, d2d_color, draw_app_icon_fallback, draw_brand_mark, draw_close_icon,
+    draw_external_icon, draw_folder_icon, draw_gear_icon, draw_glass_pill, draw_music_icon,
+    draw_progress_bar, draw_search_icon, draw_telemetry_icon, draw_terminal_vector_icon,
+    draw_text, draw_text_centered, draw_timer_icon, draw_widget_icon, hairline_color,
     render_offscreen_glass_bgra, surface_fill, CompositionSurface, GlassUniforms, RenderDevice,
     SpringValue, WindowPlacement,
 };
 
-use crate::apps_index::{index_installed_apps, IndexedApp};
+use crate::apps_index::{index_installed_apps, AppIconCache, IndexedApp};
 use crate::search::{build_spotlight_results, SearchResult, SearchResultKind};
 
 #[derive(Debug, Clone)]
@@ -188,6 +190,9 @@ pub struct LauncherController {
     results: Vec<SearchResult>,
     hits: Vec<HitRect>,
     hover_pos_px: Option<[f32; 2]>,
+    icon_rgba_cache: AppIconCache,
+    icon_bmp_cache: HashMap<String, Option<ID2D1Bitmap1>>,
+    icon_bmp_ctx_ptr: usize,
 }
 
 impl LauncherController {
@@ -211,6 +216,9 @@ impl LauncherController {
             results: Vec::new(),
             hits: Vec::new(),
             hover_pos_px: None,
+            icon_rgba_cache: AppIconCache::default(),
+            icon_bmp_cache: HashMap::new(),
+            icon_bmp_ctx_ptr: 0,
         }
     }
 
@@ -609,12 +617,19 @@ impl LauncherController {
 
         let dwrite = surf.device.dwrite_factory.clone();
         let d2d_factory = surf.device.d2d_factory.clone();
+        let ctx_ptr = surf.d2d_ctx.as_raw() as usize;
+        if ctx_ptr != self.icon_bmp_ctx_ptr {
+            self.icon_bmp_cache.clear();
+            self.icon_bmp_ctx_ptr = ctx_ptr;
+        }
         let query = self.query.clone();
         let results = self.results.clone();
         let selected_idx = self.selected_idx;
         let tiles = cfg.launcher.tiles.clone();
         let cols = cfg.launcher.columns.max(3);
         let hits = &mut self.hits;
+        let icon_rgba_cache = &mut self.icon_rgba_cache;
+        let icon_bmp_cache = &mut self.icon_bmp_cache;
         hits.clear();
 
         surf.render_frame(&panels, |ctx, dip_w, dip_h| {
@@ -641,6 +656,8 @@ impl LauncherController {
                 &tiles,
                 cols,
                 hover_dip,
+                icon_rgba_cache,
+                icon_bmp_cache,
                 hits,
             );
         })?;
@@ -700,6 +717,8 @@ impl LauncherController {
         let dwrite = device.dwrite_factory.clone();
         let d2d_factory = device.d2d_factory.clone();
         let mut hits = Vec::new();
+        let mut snap_rgba_cache = AppIconCache::default();
+        let mut snap_bmp_cache = HashMap::new();
         render_offscreen_glass_bgra(
             device,
             width_px,
@@ -731,6 +750,8 @@ impl LauncherController {
                     &cfg.launcher.tiles,
                     cols,
                     None,
+                    &mut snap_rgba_cache,
+                    &mut snap_bmp_cache,
                     &mut hits,
                 );
             },
@@ -907,6 +928,8 @@ fn draw_launcher_d2d(
     tiles: &[miniglass_core::config::LaunchpadTile],
     cols: usize,
     hover_dip: Option<[f32; 2]>,
+    icon_rgba_cache: &mut AppIconCache,
+    icon_bmp_cache: &mut HashMap<String, Option<ID2D1Bitmap1>>,
     hits: &mut Vec<HitRect>,
 ) {
     if alpha <= 0.005 {
@@ -1004,6 +1027,8 @@ fn draw_launcher_d2d(
             results,
             selected_idx,
             hover_dip,
+            icon_rgba_cache,
+            icon_bmp_cache,
             hits,
         );
         unsafe {
@@ -1055,6 +1080,8 @@ fn draw_launcher_d2d(
             accent,
             tiles,
             hover_dip,
+            icon_rgba_cache,
+            icon_bmp_cache,
             hits,
         );
 
@@ -1290,6 +1317,8 @@ fn draw_spotlight_results(
     results: &[SearchResult],
     selected_idx: usize,
     hover_dip: Option<[f32; 2]>,
+    icon_rgba_cache: &mut AppIconCache,
+    icon_bmp_cache: &mut HashMap<String, Option<ID2D1Bitmap1>>,
     hits: &mut Vec<HitRect>,
 ) {
     let [drop_x, drop_y, drop_w, drop_h] = layout.drop_rect;
@@ -1347,9 +1376,18 @@ fn draw_spotlight_results(
             );
         }
 
-        // Crisp left vector icon squircle
+        // Crisp left app icon (extracted without shortcut arrow) or vector squircle fallback
         let icon_r = [row_r[0] + 15.0, row_r[1] + 10.0, 34.0, 34.0];
-        draw_result_icon(ctx, d2d_factory, icon_r, &res.kind, tokens, accent);
+        draw_result_icon(
+            ctx,
+            d2d_factory,
+            icon_r,
+            &res.kind,
+            tokens,
+            accent,
+            icon_rgba_cache,
+            icon_bmp_cache,
+        );
 
         // Right-side category pill + Enter shortcut keycap on active row
         let show_enter = selected || hovered;
@@ -1782,6 +1820,8 @@ fn draw_launchpad_tiles(
     accent: [f32; 4],
     tiles: &[miniglass_core::config::LaunchpadTile],
     hover_dip: Option<[f32; 2]>,
+    icon_rgba_cache: &mut AppIconCache,
+    icon_bmp_cache: &mut HashMap<String, Option<ID2D1Bitmap1>>,
     hits: &mut Vec<HitRect>,
 ) {
     let icon_sz = 62.0f32;
@@ -1825,9 +1865,12 @@ fn draw_launchpad_tiles(
             icon_radius,
             &tile.action,
             &tile.tile_kind,
+            tile.icon_path.as_deref(),
             tokens,
             accent,
             hovered,
+            icon_rgba_cache,
+            icon_bmp_cache,
         );
 
         let label_col = if hovered {
@@ -1856,6 +1899,43 @@ fn draw_launchpad_tiles(
     }
 }
 
+fn draw_cached_bitmap_icon(
+    ctx: &ID2D1DeviceContext,
+    rect: [f32; 4],
+    target: &str,
+    preferred_size: i32,
+    rgba_cache: &mut AppIconCache,
+    bmp_cache: &mut HashMap<String, Option<ID2D1Bitmap1>>,
+) -> bool {
+    let key = format!("{}@{preferred_size}", target.trim());
+    if !bmp_cache.contains_key(&key) {
+        let bmp = rgba_cache
+            .get_or_extract(target, preferred_size)
+            .and_then(|icon| create_bitmap_from_rgba(ctx, icon.width, icon.height, &icon.rgba));
+        bmp_cache.insert(key.clone(), bmp);
+    }
+    if let Some(bmp) = bmp_cache.get(&key).and_then(|v| v.as_ref()) {
+        unsafe {
+            ctx.DrawBitmap(
+                bmp,
+                Some(&D2D_RECT_F {
+                    left: rect[0],
+                    top: rect[1],
+                    right: rect[0] + rect[2],
+                    bottom: rect[1] + rect[3],
+                }),
+                1.0,
+                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                None,
+                None,
+            );
+        }
+        true
+    } else {
+        false
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_launchpad_tile_icon(
     ctx: &ID2D1DeviceContext,
@@ -1864,10 +1944,39 @@ fn draw_launchpad_tile_icon(
     radius: f32,
     action: &str,
     tile_kind: &str,
+    icon_path: Option<&str>,
     tokens: &ThemeTokens,
     accent: [f32; 4],
     hovered: bool,
+    icon_rgba_cache: &mut AppIconCache,
+    icon_bmp_cache: &mut HashMap<String, Option<ID2D1Bitmap1>>,
 ) {
+    if let Some(custom_path) = icon_path.filter(|p| !p.trim().is_empty()) {
+        if draw_cached_bitmap_icon(
+            ctx,
+            inset_rect(icon_r, 3.0),
+            custom_path,
+            64,
+            icon_rgba_cache,
+            icon_bmp_cache,
+        ) {
+            return;
+        }
+    }
+
+    if matches!(tile_kind, "app" | "shortcut")
+        && draw_cached_bitmap_icon(
+            ctx,
+            inset_rect(icon_r, 3.0),
+            action,
+            64,
+            icon_rgba_cache,
+            icon_bmp_cache,
+        )
+    {
+        return;
+    }
+
     if action.eq_ignore_ascii_case("wt.exe") {
         draw_terminal_vector_icon(ctx, d2d_factory, icon_r, accent);
         return;
@@ -1938,6 +2047,7 @@ fn draw_launchpad_tile_icon(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_result_icon(
     ctx: &ID2D1DeviceContext,
     d2d_factory: &ID2D1Factory1,
@@ -1945,21 +2055,33 @@ fn draw_result_icon(
     kind: &SearchResultKind,
     tokens: &ThemeTokens,
     accent: [f32; 4],
+    icon_rgba_cache: &mut AppIconCache,
+    icon_bmp_cache: &mut HashMap<String, Option<ID2D1Bitmap1>>,
 ) {
     let tint = result_category_color(kind, accent);
     let (fill, rim) = tile_squircle_colors(tokens, [tint[0], tint[1], tint[2]], false);
 
     match kind {
-        SearchResultKind::App { exec_path } if exec_path.eq_ignore_ascii_case("wt.exe") => {
-            draw_terminal_vector_icon(ctx, d2d_factory, icon_r, accent);
-        }
-        SearchResultKind::App { exec_path } if exec_path.eq_ignore_ascii_case("explorer.exe") => {
-            draw_glass_pill(ctx, icon_r, 10.0, fill, rim, 0.85);
-            draw_folder_icon(ctx, inset_rect(icon_r, 4.0), tint);
-        }
-        SearchResultKind::App { .. } => {
-            draw_glass_pill(ctx, icon_r, 10.0, fill, rim, 0.85);
-            draw_app_icon_fallback(ctx, inset_rect(icon_r, 4.0), tint);
+        SearchResultKind::App { exec_path } => {
+            if draw_cached_bitmap_icon(
+                ctx,
+                inset_rect(icon_r, 1.0),
+                exec_path,
+                48,
+                icon_rgba_cache,
+                icon_bmp_cache,
+            ) {
+                return;
+            }
+            if exec_path.eq_ignore_ascii_case("wt.exe") {
+                draw_terminal_vector_icon(ctx, d2d_factory, icon_r, accent);
+            } else if exec_path.eq_ignore_ascii_case("explorer.exe") {
+                draw_glass_pill(ctx, icon_r, 10.0, fill, rim, 0.85);
+                draw_folder_icon(ctx, inset_rect(icon_r, 4.0), tint);
+            } else {
+                draw_glass_pill(ctx, icon_r, 10.0, fill, rim, 0.85);
+                draw_app_icon_fallback(ctx, inset_rect(icon_r, 4.0), tint);
+            }
         }
         SearchResultKind::SystemCommand { command_id } if command_id == "settings" => {
             draw_glass_pill(ctx, icon_r, 10.0, fill, rim, 0.85);
