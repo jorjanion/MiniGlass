@@ -19,14 +19,16 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
-    ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
+    ReleaseDC, SelectObject, SetStretchBltMode, StretchBlt, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    DIB_RGB_COLORS, HALFTONE, SRCCOPY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowDisplayAffinity, GetWindowLongPtrW,
-    IsWindowVisible, LoadCursorW, RegisterClassExW, SetWindowDisplayAffinity, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, CREATESTRUCTW, GWLP_USERDATA, HWND_BOTTOM, HWND_NOTOPMOST,
-    HWND_TOPMOST, IDC_ARROW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetSystemMetrics, GetWindowDisplayAffinity,
+    GetWindowLongPtrW, IsWindowVisible, LoadCursorW, RegisterClassExW, SetWindowDisplayAffinity,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, CREATESTRUCTW, GWLP_USERDATA, HWND_BOTTOM,
+    HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNA, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_DISPLAY_AFFINITY,
     WM_NCCREATE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
@@ -66,6 +68,14 @@ struct SurfaceCallbacks {
     on_msg: Option<WindowMsgCallback>,
 }
 
+struct CachedScreenBackdrop {
+    srv: ID3D11ShaderResourceView,
+    origin_x: i32,
+    origin_y: i32,
+    width: i32,
+    height: i32,
+}
+
 pub struct CompositionSurface {
     pub hwnd: HWND,
     pub device: Arc<RenderDevice>,
@@ -79,6 +89,8 @@ pub struct CompositionSurface {
     pub height: u32,
     pub dpi: f32,
     pub backdrop_srv: Option<ID3D11ShaderResourceView>,
+    live_backdrop: Option<CachedScreenBackdrop>,
+    live_win_pos: [i32; 2],
     _callbacks: Box<SurfaceCallbacks>,
 }
 
@@ -185,6 +197,8 @@ impl CompositionSurface {
                 height: h,
                 dpi,
                 backdrop_srv: None,
+                live_backdrop: None,
+                live_win_pos: [placement.x, placement.y],
                 _callbacks: callbacks,
             })
         }
@@ -427,6 +441,146 @@ impl CompositionSurface {
         }
     }
 
+    /// Captures and Dual-Kawase blurs the virtual desktop ONCE at drag start so
+    /// moving the window updates Liquid Glass refraction in real time at native refresh rate.
+    pub fn begin_live_drag_backdrop(&mut self, passes: u32) {
+        unsafe {
+            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            if vw <= 0 || vh <= 0 {
+                return;
+            }
+
+            let mut rect = RECT::default();
+            if windows::Win32::UI::WindowsAndMessaging::GetWindowRect(self.hwnd, &mut rect).is_ok()
+            {
+                self.live_win_pos = [rect.left, rect.top];
+            }
+
+            let was_visible = IsWindowVisible(self.hwnd).as_bool();
+            let mut restore_affinity: Option<WINDOW_DISPLAY_AFFINITY> = None;
+            if was_visible {
+                let mut prev_raw: u32 = 0;
+                let got_prev = GetWindowDisplayAffinity(self.hwnd, &mut prev_raw).is_ok();
+                let already_excluded = got_prev && prev_raw == WDA_EXCLUDEFROMCAPTURE.0;
+                if !already_excluded {
+                    if SetWindowDisplayAffinity(self.hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok() {
+                        restore_affinity = Some(if got_prev {
+                            WINDOW_DISPLAY_AFFINITY(prev_raw)
+                        } else {
+                            WDA_NONE
+                        });
+                        let _ = DwmFlush();
+                    } else {
+                        return;
+                    }
+                }
+            }
+
+            let cap_w = (vw / 2).clamp(64, 4096);
+            let cap_h = (vh / 2).clamp(64, 4096);
+            let screen_dc = GetDC(None);
+            if screen_dc.is_invalid() {
+                if let Some(prev) = restore_affinity {
+                    let _ = SetWindowDisplayAffinity(self.hwnd, prev);
+                }
+                return;
+            }
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            let bmp = CreateCompatibleBitmap(screen_dc, cap_w, cap_h);
+            let old = SelectObject(mem_dc, bmp);
+            let _ = SetStretchBltMode(mem_dc, HALFTONE);
+            let ok = StretchBlt(
+                mem_dc, 0, 0, cap_w, cap_h, screen_dc, vx, vy, vw, vh, SRCCOPY,
+            )
+            .as_bool();
+
+            let mut pixels = vec![0u8; (cap_w * cap_h * 4) as usize];
+            if ok {
+                let mut bi = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: cap_w,
+                        biHeight: -cap_h,
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB.0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let _ = GetDIBits(
+                    mem_dc,
+                    bmp,
+                    0,
+                    cap_h as u32,
+                    Some(pixels.as_mut_ptr() as *mut _),
+                    &mut bi,
+                    DIB_RGB_COLORS,
+                );
+                for px in pixels.as_chunks_mut::<4>().0 {
+                    px[3] = 255;
+                }
+            }
+            SelectObject(mem_dc, old);
+            let _ = DeleteObject(bmp);
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(None, screen_dc);
+
+            if let Some(prev) = restore_affinity {
+                let _ = SetWindowDisplayAffinity(self.hwnd, prev);
+            }
+
+            if ok {
+                let _guard = self.device.lock.lock();
+                if let Ok(raw_srv) = RenderDevice::create_srv_from_bgra(
+                    &self.device.d3d_device,
+                    cap_w as u32,
+                    cap_h as u32,
+                    &pixels,
+                ) {
+                    if let Ok(blurred) =
+                        self.device
+                            .blur_backdrop(&raw_srv, cap_w as u32, cap_h as u32, passes)
+                    {
+                        self.live_backdrop = Some(CachedScreenBackdrop {
+                            srv: blurred,
+                            origin_x: vx,
+                            origin_y: vy,
+                            width: vw,
+                            height: vh,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn update_live_drag_position(&mut self, x: i32, y: i32) {
+        self.live_win_pos = [x, y];
+    }
+
+    pub fn end_live_drag_backdrop(&mut self, passes: u32) {
+        self.refresh_backdrop_blur(passes);
+        self.live_backdrop = None;
+    }
+
+    pub fn clear_live_drag_backdrop(&mut self) {
+        self.live_backdrop = None;
+    }
+
+    fn compute_live_uv_rect(&self) -> Option<[f32; 4]> {
+        let lb = self.live_backdrop.as_ref()?;
+        Some([
+            (self.live_win_pos[0] - lb.origin_x) as f32 / lb.width.max(1) as f32,
+            (self.live_win_pos[1] - lb.origin_y) as f32 / lb.height.max(1) as f32,
+            self.width as f32 / lb.width.max(1) as f32,
+            self.height as f32 / lb.height.max(1) as f32,
+        ])
+    }
+
     pub fn render_frame<F>(&mut self, glass_panels: &[GlassUniforms], draw_d2d: F) -> Result<()>
     where
         F: FnOnce(&ID2D1DeviceContext, f32, f32),
@@ -434,6 +588,12 @@ impl CompositionSurface {
         let (Some(rtv), Some(target_bmp)) = (&self.rtv, &self.target_bitmap) else {
             return Ok(());
         };
+        let live_uv = self.compute_live_uv_rect();
+        let active_backdrop = self
+            .live_backdrop
+            .as_ref()
+            .map(|lb| &lb.srv)
+            .or(self.backdrop_srv.as_ref());
         let _guard = self.device.lock.lock();
         unsafe {
             self.device
@@ -441,12 +601,16 @@ impl CompositionSurface {
                 .ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 0.0]);
 
             for panel in glass_panels {
+                let mut adjusted = *panel;
+                if let Some(uv) = live_uv {
+                    adjusted.backdrop_uv_rect = uv;
+                }
                 self.device.draw_glass_panel(
                     rtv,
                     self.width,
                     self.height,
-                    self.backdrop_srv.as_ref(),
-                    panel,
+                    active_backdrop,
+                    &adjusted,
                 );
             }
 
@@ -532,6 +696,7 @@ pub fn make_glass_uniforms_from_theme(
         cursor_pos: cursor_px,
         blur_mix: 0.85,
         is_oled_pure: if tokens.oled_pure { 1.0 } else { 0.0 },
+        backdrop_uv_rect: [0.0, 0.0, 1.0, 1.0],
     }
 }
 
@@ -626,5 +791,49 @@ mod tests {
         assert_eq!(rect.top, 72);
         assert_eq!(rect.right - rect.left, 160);
         assert_eq!(rect.bottom - rect.top, 90);
+    }
+
+    #[test]
+    fn live_drag_backdrop_computes_subrect_uvs_and_clears_cleanly() {
+        let dev = RenderDevice::new().expect("render device");
+        let mut surf = CompositionSurface::new(
+            dev.clone(),
+            "MiniGlassTestSurfaceLiveDrag",
+            "TestLiveDrag",
+            WindowPlacement {
+                x: 100,
+                y: 80,
+                width: 400,
+                height: 200,
+                topmost: false,
+                click_through: false,
+                no_activate: true,
+            },
+            1.0,
+            None,
+        )
+        .expect("create surface");
+
+        let pixels = vec![128u8; 64 * 64 * 4];
+        let srv = unsafe { RenderDevice::create_srv_from_bgra(&dev.d3d_device, 64, 64, &pixels) }
+            .expect("create srv");
+        surf.live_backdrop = Some(CachedScreenBackdrop {
+            srv,
+            origin_x: -1080,
+            origin_y: 0,
+            width: 3000,
+            height: 1500,
+        });
+        surf.update_live_drag_position(420, 300);
+        let uv = surf.compute_live_uv_rect().expect("uv rect");
+        assert!((uv[0] - 0.5).abs() < 1e-4);
+        assert!((uv[1] - 0.2).abs() < 1e-4);
+        assert!((uv[2] - (400.0 / 3000.0)).abs() < 1e-4);
+        assert!((uv[3] - (200.0 / 1500.0)).abs() < 1e-4);
+
+        let uni = GlassUniforms::default();
+        surf.render_frame(&[uni], |_ctx, _w, _h| {}).expect("render live drag frame");
+        surf.clear_live_drag_backdrop();
+        assert!(surf.compute_live_uv_rect().is_none());
     }
 }

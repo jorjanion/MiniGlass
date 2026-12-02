@@ -35,6 +35,8 @@ pub struct GlassUniforms {
     pub cursor_pos: [f32; 2],
     pub blur_mix: f32,
     pub is_oled_pure: f32,
+
+    pub backdrop_uv_rect: [f32; 4],
 }
 
 impl Default for GlassUniforms {
@@ -55,6 +57,7 @@ impl Default for GlassUniforms {
             cursor_pos: [200.0, 50.0],
             blur_mix: 0.82,
             is_oled_pure: 0.0,
+            backdrop_uv_rect: [0.0, 0.0, 1.0, 1.0],
         }
     }
 }

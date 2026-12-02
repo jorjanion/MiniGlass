@@ -22,6 +22,8 @@ cbuffer GlassConstants : register(b0)
     float2 CursorPos;        // Cursor position in surface pixels for subtle spotlight
     float  BlurMix;          // 0..1 blend with backdrop sample
     float  IsOledPure;       // 1.0 when OLED Pure mode limits peak luminance
+
+    float4 BackdropUvRect;   // (uv_x, uv_y, uv_w, uv_h) for live sub-rect sampling
 };
 
 Texture2D    BackdropTex : register(t0);
@@ -92,10 +94,14 @@ float4 PSMain(VSOut input) : SV_TARGET
     float2 refractOffset = -norm * fresnel * RefractionStrength * 18.0 / max(Resolution, float2(1.0, 1.0));
     float2 chromaOffset = norm * fresnel * ChromaticStrength * 3.5 / max(Resolution, float2(1.0, 1.0));
 
+    float2 baseUv = BackdropUvRect.xy + input.UV * BackdropUvRect.zw;
+    float2 refractUv = refractOffset * BackdropUvRect.zw;
+    float2 chromaUv = chromaOffset * BackdropUvRect.zw;
+
     float3 bg;
-    bg.r = BackdropTex.Sample(LinearClamp, saturate(input.UV + refractOffset + chromaOffset)).r;
-    bg.g = BackdropTex.Sample(LinearClamp, saturate(input.UV + refractOffset)).g;
-    bg.b = BackdropTex.Sample(LinearClamp, saturate(input.UV + refractOffset - chromaOffset)).b;
+    bg.r = BackdropTex.Sample(LinearClamp, saturate(baseUv + refractUv + chromaUv)).r;
+    bg.g = BackdropTex.Sample(LinearClamp, saturate(baseUv + refractUv)).g;
+    bg.b = BackdropTex.Sample(LinearClamp, saturate(baseUv + refractUv - chromaUv)).b;
 
     // Combine backdrop blur with glass tint
     float3 glassBody = lerp(bg, TintColor.rgb, TintColor.a);

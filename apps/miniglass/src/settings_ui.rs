@@ -305,7 +305,8 @@ impl SettingsWindow {
             }
         }
         self.cursor_dip = None;
-        if let Some(s) = &self.surface {
+        if let Some(s) = &mut self.surface {
+            s.clear_live_drag_backdrop();
             s.hide();
         }
     }
@@ -341,7 +342,8 @@ impl SettingsWindow {
                 let mut pt = POINT::default();
                 unsafe {
                     let _ = GetCursorPos(&mut pt);
-                    if let Some(s) = &self.surface {
+                    if let Some(s) = &mut self.surface {
+                        s.begin_live_drag_backdrop(2);
                         SetCapture(s.hwnd);
                     }
                 }
@@ -358,8 +360,9 @@ impl SettingsWindow {
             let next_y = self.drag_start_win[1] + (pt.y - self.drag_start_cursor[1]);
             if next_x != self.win_pos[0] || next_y != self.win_pos[1] {
                 self.win_pos = [next_x, next_y];
-                if let Some(s) = &self.surface {
+                if let Some(s) = &mut self.surface {
                     s.set_position(self.win_pos[0], self.win_pos[1]);
+                    s.update_live_drag_position(self.win_pos[0], self.win_pos[1]);
                 }
             }
         } else if (msg == WM_LBUTTONUP || msg == WM_CAPTURECHANGED) && self.dragging {
@@ -372,9 +375,11 @@ impl SettingsWindow {
                     let _ = ReleaseCapture();
                 }
             }
-            if moved {
-                if let Some(s) = &mut self.surface {
-                    s.refresh_backdrop_blur(2);
+            if let Some(s) = &mut self.surface {
+                if moved {
+                    s.end_live_drag_backdrop(2);
+                } else {
+                    s.clear_live_drag_backdrop();
                 }
             }
         }

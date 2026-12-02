@@ -525,6 +525,9 @@ impl WidgetsController {
                         start_drag_or_resize = true;
                     }
                     if start_drag_or_resize {
+                        if win.dragging {
+                            win.surface.begin_live_drag_backdrop(2);
+                        }
                         let mut pt = POINT::default();
                         unsafe {
                             let _ = GetCursorPos(&mut pt);
@@ -567,6 +570,9 @@ impl WidgetsController {
                         let gw = (inst.width as f32 * scale).round() as i32;
                         let gh = (inst.height as f32 * scale).round() as i32;
                         let _ = win.surface.set_bounds(gx, gy, gw, gh, scale);
+                        if win.dragging {
+                            win.surface.update_live_drag_position(gx, gy);
+                        }
                         self.config_dirty = true;
                     }
                 }
@@ -624,7 +630,7 @@ impl WidgetsController {
                         let gw = (sw as f32 * cur_scale).round() as i32;
                         let gh = (sh as f32 * cur_scale).round() as i32;
                         let _ = win.surface.set_bounds(gx, gy, gw, gh, cur_scale);
-                        win.surface.refresh_backdrop_blur(2);
+                        win.surface.end_live_drag_backdrop(2);
                         self.config_dirty = true;
                     }
                 }
