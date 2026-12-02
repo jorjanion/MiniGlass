@@ -395,6 +395,8 @@ pub enum WallpaperTransition {
     LiquidRipple,
     InkContagion,
     RadialWipe,
+    GlassSlide,
+    IrisBlur,
 }
 
 impl WallpaperTransition {
@@ -404,35 +406,114 @@ impl WallpaperTransition {
             Self::LiquidRipple => 1,
             Self::InkContagion => 2,
             Self::RadialWipe => 3,
+            Self::GlassSlide => 4,
+            Self::IrisBlur => 5,
         }
     }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Fade => "Crossfade",
+            Self::LiquidRipple => "Liquid Ripple",
+            Self::InkContagion => "Ink Contagion",
+            Self::RadialWipe => "Radial Wipe",
+            Self::GlassSlide => "Glass Slide",
+            Self::IrisBlur => "Iris Blur",
+        }
+    }
+
+    pub fn all() -> [Self; 6] {
+        [
+            Self::Fade,
+            Self::LiquidRipple,
+            Self::InkContagion,
+            Self::RadialWipe,
+            Self::GlassSlide,
+            Self::IrisBlur,
+        ]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WallpaperPackMode {
+    #[default]
+    AutoMatchTheme,
+    ThemePack(ThemeId),
+    CustomFolder,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct WallpaperConfig {
     pub enabled: bool,
+    pub pack_mode: WallpaperPackMode,
     pub folder_path: String,
+    pub rotate_interval_seconds: u32,
     pub rotate_interval_minutes: u32,
     pub transition: WallpaperTransition,
     pub transition_duration_ms: u32,
     pub sync_across_monitors: bool,
     pub pause_in_fullscreen: bool,
     pub shuffle: bool,
+    pub online_sync_enabled: bool,
 }
 
 impl Default for WallpaperConfig {
     fn default() -> Self {
         Self {
             enabled: false, // Enabled once user picks a folder or turns on Wallpaper Manager
+            pack_mode: WallpaperPackMode::AutoMatchTheme,
             folder_path: String::new(),
+            rotate_interval_seconds: 1800,
             rotate_interval_minutes: 30,
             transition: WallpaperTransition::LiquidRipple,
             transition_duration_ms: 950,
             sync_across_monitors: true,
             pause_in_fullscreen: true,
             shuffle: true,
+            online_sync_enabled: false,
         }
+    }
+}
+
+impl WallpaperConfig {
+    /// Resolves the effective rotation interval in seconds while preserving
+    /// backward compatibility with legacy `rotate_interval_minutes` configs.
+    pub fn effective_rotate_interval_seconds(&self) -> u32 {
+        if self.rotate_interval_seconds == 0 {
+            self.rotate_interval_minutes.max(1) * 60
+        } else if self.rotate_interval_seconds == 1800
+            && self.rotate_interval_minutes != 30
+            && self.rotate_interval_minutes > 0
+        {
+            self.rotate_interval_minutes * 60
+        } else {
+            self.rotate_interval_seconds.max(5)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreensaverStyle {
+    #[default]
+    LiquidAurora,
+    CosmicOrbit,
+    BreathingHalo,
+}
+
+impl ScreensaverStyle {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::LiquidAurora => "Liquid Aurora",
+            Self::CosmicOrbit => "Cosmic Orbit",
+            Self::BreathingHalo => "Breathing Halo",
+        }
+    }
+
+    pub fn all() -> [Self; 3] {
+        [Self::LiquidAurora, Self::CosmicOrbit, Self::BreathingHalo]
     }
 }
 
@@ -440,10 +521,13 @@ impl Default for WallpaperConfig {
 #[serde(default)]
 pub struct ScreensaverConfig {
     pub enabled: bool,
+    pub style: ScreensaverStyle,
     pub idle_timeout_seconds: u32,
     pub transition_duration_ms: u32,
     pub max_brightness: f32,
     pub show_clock: bool,
+    pub show_date: bool,
+    pub show_seconds_arc: bool,
     pub show_media: bool,
     pub oled_pixel_shift: bool,
     pub block_on_fullscreen: bool,
@@ -455,10 +539,13 @@ impl Default for ScreensaverConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            style: ScreensaverStyle::LiquidAurora,
             idle_timeout_seconds: 300,
             transition_duration_ms: 1400,
             max_brightness: 0.72,
             show_clock: true,
+            show_date: true,
+            show_seconds_arc: true,
             show_media: true,
             oled_pixel_shift: true,
             block_on_fullscreen: true,

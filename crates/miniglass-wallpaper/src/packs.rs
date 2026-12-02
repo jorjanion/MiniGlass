@@ -1,0 +1,408 @@
+use anyhow::Result;
+use miniglass_core::config::WallpaperPackMode;
+use miniglass_core::{MiniGlassConfig, ThemeId};
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+#[derive(Debug, Clone, Copy)]
+pub struct BundledWallpaper {
+    pub filename: &'static str,
+    pub bytes: &'static [u8],
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct OnlineWallpaperSource {
+    pub filename: &'static str,
+    pub url: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThemeSyncState {
+    Idle,
+    Syncing(ThemeId),
+    Completed {
+        theme: ThemeId,
+        downloaded: usize,
+        total_in_pack: usize,
+    },
+    OfflineFallback {
+        theme: ThemeId,
+        reason: String,
+    },
+}
+
+const LIQUID_GLASS_PACK: &[BundledWallpaper] = &[
+    BundledWallpaper {
+        filename: "01_cobalt_caustics.jpg",
+        bytes: include_bytes!("../../../assets/wallpapers/liquid_glass/01_cobalt_caustics.jpg"),
+    },
+    BundledWallpaper {
+        filename: "02_ocean_refraction.jpg",
+        bytes: include_bytes!("../../../assets/wallpapers/liquid_glass/02_ocean_refraction.jpg"),
+    },
+    BundledWallpaper {
+        filename: "03_midnight_currents.jpg",
+        bytes: include_bytes!("../../../assets/wallpapers/liquid_glass/03_midnight_currents.jpg"),
+    },
+    BundledWallpaper {
+        filename: "04_azure_prism.jpg",
+        bytes: include_bytes!("../../../assets/wallpapers/liquid_glass/04_azure_prism.jpg"),
+    },
+];
+
+const FROSTED_MATTE_PACK: &[BundledWallpaper] = &[
+    BundledWallpaper {
+        filename: "01_slate_monolith.jpg",
+        bytes: include_bytes!("../../../assets/wallpapers/frosted_matte/01_slate_monolith.jpg"),
+    },
+    BundledWallpaper {
+        filename: "02_indigo_horizon.jpg",
+        bytes: include_bytes!("../../../assets/wallpapers/frosted_matte/02_indigo_horizon.jpg"),
+    },
+    BundledWallpaper {
+        filename: "03_architectural_folds.jpg",
+        bytes: include_bytes!("../../../assets/wallpapers/frosted_matte/03_architectural_folds.jpg"),
+    },
+    BundledWallpaper {
+        filename: "04_smoky_zenith.jpg",
+        bytes: include_bytes!("../../../assets/wallpapers/frosted_matte/04_smoky_zenith.jpg"),
+    },
+];
+
+const OLED_PURE_PACK: &[BundledWallpaper] = &[
+    BundledWallpaper {
+        filename: "01_obsidian_ribbon.jpg",
+        bytes: include_bytes!("../../../assets/wallpapers/oled_pure/01_obsidian_ribbon.jpg"),
+    },
+    BundledWallpaper {
+        filename: "02_eclipse_arc.jpg",
+        bytes: include_bytes!("../../../assets/wallpapers/oled_pure/02_eclipse_arc.jpg"),
+    },
+    BundledWallpaper {
+        filename: "03_nebula_vein.jpg",
+        bytes: include_bytes!("../../../assets/wallpapers/oled_pure/03_nebula_vein.jpg"),
+    },
+    BundledWallpaper {
+        filename: "04_void_caustic.jpg",
+        bytes: include_bytes!("../../../assets/wallpapers/oled_pure/04_void_caustic.jpg"),
+    },
+];
+
+const CRYSTAL_LIGHT_PACK: &[BundledWallpaper] = &[
+    BundledWallpaper {
+        filename: "01_porcelain_prism.jpg",
+        bytes: include_bytes!("../../../assets/wallpapers/crystal_light/01_porcelain_prism.jpg"),
+    },
+    BundledWallpaper {
+        filename: "02_sky_refraction.jpg",
+        bytes: include_bytes!("../../../assets/wallpapers/crystal_light/02_sky_refraction.jpg"),
+    },
+    BundledWallpaper {
+        filename: "03_pearl_geometry.jpg",
+        bytes: include_bytes!("../../../assets/wallpapers/crystal_light/03_pearl_geometry.jpg"),
+    },
+    BundledWallpaper {
+        filename: "04_glacier_veil.jpg",
+        bytes: include_bytes!("../../../assets/wallpapers/crystal_light/04_glacier_veil.jpg"),
+    },
+];
+
+const ONLINE_LIQUID_GLASS: &[OnlineWallpaperSource] = &[
+    OnlineWallpaperSource {
+        filename: "online_01_deep_cobalt_wave.jpg",
+        url: "https://images.unsplash.com/photo-1557682250-33bd709cbe85?auto=format&fit=crop&w=2560&q=85",
+    },
+    OnlineWallpaperSource {
+        filename: "online_02_azure_fluid.jpg",
+        url: "https://images.unsplash.com/photo-1579546929518-9e396f3cc809?auto=format&fit=crop&w=2560&q=85",
+    },
+];
+
+const ONLINE_FROSTED_MATTE: &[OnlineWallpaperSource] = &[
+    OnlineWallpaperSource {
+        filename: "online_01_slate_gradient.jpg",
+        url: "https://images.unsplash.com/photo-1557683316-973673baf926?auto=format&fit=crop&w=2560&q=85",
+    },
+    OnlineWallpaperSource {
+        filename: "online_02_charcoal_mist.jpg",
+        url: "https://images.unsplash.com/photo-1508739773434-c26b3d09e071?auto=format&fit=crop&w=2560&q=85",
+    },
+];
+
+const ONLINE_OLED_PURE: &[OnlineWallpaperSource] = &[
+    OnlineWallpaperSource {
+        filename: "online_01_dark_void_light.jpg",
+        url: "https://images.unsplash.com/photo-1534796636912-3b95b3ab5986?auto=format&fit=crop&w=2560&q=85",
+    },
+    OnlineWallpaperSource {
+        filename: "online_02_obsidian_streak.jpg",
+        url: "https://images.unsplash.com/photo-1475274047050-1d0c0975c63e?auto=format&fit=crop&w=2560&q=85",
+    },
+];
+
+const ONLINE_CRYSTAL_LIGHT: &[OnlineWallpaperSource] = &[
+    OnlineWallpaperSource {
+        filename: "online_01_pearl_sky.jpg",
+        url: "https://images.unsplash.com/photo-1507525428034-b723cf961d3e?auto=format&fit=crop&w=2560&q=85",
+    },
+    OnlineWallpaperSource {
+        filename: "online_02_frosted_frost.jpg",
+        url: "https://images.unsplash.com/photo-1519681393784-d120267933ba?auto=format&fit=crop&w=2560&q=85",
+    },
+];
+
+pub fn theme_slug(theme: ThemeId) -> &'static str {
+    match theme {
+        ThemeId::LiquidGlass => "liquid_glass",
+        ThemeId::FrostedMatte => "frosted_matte",
+        ThemeId::OledPure => "oled_pure",
+        ThemeId::CrystalLight => "crystal_light",
+    }
+}
+
+pub fn bundled_pack_for_theme(theme: ThemeId) -> &'static [BundledWallpaper] {
+    match theme {
+        ThemeId::LiquidGlass => LIQUID_GLASS_PACK,
+        ThemeId::FrostedMatte => FROSTED_MATTE_PACK,
+        ThemeId::OledPure => OLED_PURE_PACK,
+        ThemeId::CrystalLight => CRYSTAL_LIGHT_PACK,
+    }
+}
+
+fn online_sources_for_theme(theme: ThemeId) -> &'static [OnlineWallpaperSource] {
+    match theme {
+        ThemeId::LiquidGlass => ONLINE_LIQUID_GLASS,
+        ThemeId::FrostedMatte => ONLINE_FROSTED_MATTE,
+        ThemeId::OledPure => ONLINE_OLED_PURE,
+        ThemeId::CrystalLight => ONLINE_CRYSTAL_LIGHT,
+    }
+}
+
+pub fn packs_root_dir() -> PathBuf {
+    MiniGlassConfig::config_dir()
+        .join("wallpapers")
+        .join("packs")
+}
+
+pub fn theme_pack_dir(theme: ThemeId) -> PathBuf {
+    packs_root_dir().join(theme_slug(theme))
+}
+
+/// Ensures bundled starter wallpapers for `theme` are present inside `root/<theme>/`.
+/// Existing files with matching size are left untouched, and user-added files are preserved.
+pub fn ensure_theme_pack_installed_at(root: &Path, theme: ThemeId) -> Result<PathBuf> {
+    let dir = root.join(theme_slug(theme));
+    fs::create_dir_all(&dir)?;
+
+    let exe_pack = exe_relative_pack_dir(theme);
+    for item in bundled_pack_for_theme(theme) {
+        let dst = dir.join(item.filename);
+        let source_bytes: Option<Vec<u8>> = exe_pack
+            .as_ref()
+            .map(|p| p.join(item.filename))
+            .filter(|p| p.is_file())
+            .and_then(|p| fs::read(p).ok());
+
+        let expected_len = source_bytes
+            .as_ref()
+            .map_or(item.bytes.len() as u64, |b| b.len() as u64);
+
+        let needs_write = match fs::metadata(&dst) {
+            Ok(meta) => meta.len() != expected_len,
+            Err(_) => true,
+        };
+        if needs_write {
+            let tmp = dir.join(format!(".{}.tmp", item.filename));
+            let payload = source_bytes.as_deref().unwrap_or(item.bytes);
+            fs::write(&tmp, payload)?;
+            if dst.exists() {
+                let _ = fs::remove_file(&dst);
+            }
+            fs::rename(tmp, &dst)?;
+        }
+    }
+    Ok(dir)
+}
+
+fn exe_relative_pack_dir(theme: ThemeId) -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let exe_dir = exe.parent()?;
+    let candidate = exe_dir
+        .join("assets")
+        .join("wallpapers")
+        .join(theme_slug(theme));
+    if candidate.is_dir() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+/// Installs all 4 curated theme starter packs into `%APPDATA%\MiniGlass\wallpapers\packs\`
+/// once per process (fast idempotent check).
+pub fn ensure_starter_packs_installed() {
+    static INIT: OnceLock<()> = OnceLock::new();
+    INIT.get_or_init(|| {
+        let root = packs_root_dir();
+        for theme in ThemeId::all() {
+            if let Err(err) = ensure_theme_pack_installed_at(&root, theme) {
+                tracing::warn!("failed to install starter pack {:?}: {err:?}", theme);
+            }
+        }
+    });
+}
+
+/// Resolves the active folder path for `cfg.wallpaper.pack_mode`.
+pub fn resolve_pack_folder(cfg: &MiniGlassConfig) -> PathBuf {
+    ensure_starter_packs_installed();
+    match cfg.wallpaper.pack_mode {
+        WallpaperPackMode::AutoMatchTheme => theme_pack_dir(cfg.theme),
+        WallpaperPackMode::ThemePack(theme) => theme_pack_dir(theme),
+        WallpaperPackMode::CustomFolder => {
+            let trimmed = cfg.wallpaper.folder_path.trim();
+            if !trimmed.is_empty() && Path::new(trimmed).is_dir() {
+                PathBuf::from(trimmed)
+            } else {
+                theme_pack_dir(cfg.theme)
+            }
+        }
+    }
+}
+
+/// Spawns a non-blocking background thread to download curated free minimalist
+/// wallpapers for `theme` into `%APPDATA%\MiniGlass\wallpapers\packs\<theme>\`.
+/// Falls back cleanly to the bundled starter pack if offline or any transfer fails.
+pub fn spawn_online_theme_pack_sync(
+    theme: ThemeId,
+    state: Arc<Mutex<ThemeSyncState>>,
+    refresh_flag: Arc<std::sync::atomic::AtomicBool>,
+) {
+    let dest_root = packs_root_dir();
+    spawn_online_theme_pack_sync_to(theme, dest_root, state, refresh_flag);
+}
+
+pub(crate) fn spawn_online_theme_pack_sync_to(
+    theme: ThemeId,
+    dest_root: PathBuf,
+    state: Arc<Mutex<ThemeSyncState>>,
+    refresh_flag: Arc<std::sync::atomic::AtomicBool>,
+) {
+    {
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*guard, ThemeSyncState::Syncing(_)) {
+            return;
+        }
+        *guard = ThemeSyncState::Syncing(theme);
+    }
+
+    std::thread::spawn(move || {
+        let result = sync_theme_pack_blocking(theme, &dest_root);
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        match result {
+            Ok((downloaded, total)) => {
+                *guard = ThemeSyncState::Completed {
+                    theme,
+                    downloaded,
+                    total_in_pack: total,
+                };
+                if downloaded > 0 {
+                    refresh_flag.store(true, std::sync::atomic::Ordering::Release);
+                }
+            }
+            Err(err) => {
+                tracing::info!(
+                    "Online wallpaper pack sync fell back to bundled starter pack for {:?}: {err}",
+                    theme
+                );
+                *guard = ThemeSyncState::OfflineFallback {
+                    theme,
+                    reason: err.to_string(),
+                };
+            }
+        }
+    });
+}
+
+fn sync_theme_pack_blocking(theme: ThemeId, dest_root: &Path) -> Result<(usize, usize)> {
+    let dir = ensure_theme_pack_installed_at(dest_root, theme)?;
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(5))
+        .timeout_read(Duration::from_secs(8))
+        .build();
+
+    let mut downloaded = 0usize;
+    let mut last_err: Option<anyhow::Error> = None;
+    let sources = online_sources_for_theme(theme);
+
+    for src in sources {
+        let dst = dir.join(src.filename);
+        if dst.is_file() && fs::metadata(&dst).map(|m| m.len() > 8192).unwrap_or(false) {
+            continue;
+        }
+        match download_and_validate_image(&agent, src.url) {
+            Ok(bytes) => {
+                let tmp = dir.join(format!(".{}.tmp", src.filename));
+                fs::write(&tmp, &bytes)?;
+                if dst.exists() {
+                    let _ = fs::remove_file(&dst);
+                }
+                fs::rename(tmp, &dst)?;
+                downloaded += 1;
+            }
+            Err(err) => {
+                last_err = Some(err);
+            }
+        }
+    }
+
+    let total_in_pack = fs::read_dir(&dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|e| {
+                    e.path()
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| {
+                            matches!(
+                                ext.to_ascii_lowercase().as_str(),
+                                "png" | "jpg" | "jpeg" | "bmp" | "webp"
+                            )
+                        })
+                })
+                .count()
+        })
+        .unwrap_or(bundled_pack_for_theme(theme).len());
+
+    if downloaded == 0 {
+        if let Some(err) = last_err {
+            return Err(err);
+        }
+    }
+    Ok((downloaded, total_in_pack))
+}
+
+fn download_and_validate_image(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>> {
+    const MAX_BYTES: usize = 10 * 1024 * 1024;
+    let resp = agent
+        .get(url)
+        .set("User-Agent", "MiniGlass-WallpaperSync/0.1")
+        .call()?;
+
+    let mut bytes = Vec::with_capacity(256 * 1024);
+    resp.into_reader()
+        .take((MAX_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_BYTES {
+        anyhow::bail!("downloaded wallpaper exceeds 10MB limit");
+    }
+    if bytes.len() < 1024 {
+        anyhow::bail!("downloaded payload too small");
+    }
+    // Validate actual image format header before saving to disk
+    let _fmt = image::guess_format(&bytes)?;
+    Ok(bytes)
+}
