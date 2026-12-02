@@ -211,6 +211,9 @@ fn run_app() -> Result<()> {
     if dock.sync_monitors(&cfg, &monitors)? {
         monitors = enumerate_monitors();
     }
+    if cfg.taskbar.hide_native {
+        enforce_native_taskbars_hidden();
+    }
     dock.refresh_running_windows();
 
     let mut launcher = LauncherController::new(device.clone());
@@ -250,6 +253,7 @@ fn run_app() -> Result<()> {
     let mut last_1hz = Instant::now();
     let mut last_fullscreen_check = Instant::now();
     let mut last_tray_menu_closed = Instant::now() - Duration::from_secs(10);
+    let mut last_hide_native = cfg.taskbar.hide_native;
     let mut fullscreen_active = is_fullscreen_or_busy().is_fullscreen();
     let mut needs_redraw = true;
     let mut running = true;
@@ -308,6 +312,7 @@ fn run_app() -> Result<()> {
                                 &cfg,
                                 &cfg_path,
                                 &mut monitors,
+                                &mut last_hide_native,
                                 &hotkey_guard,
                                 &mut dock,
                                 &mut widgets,
@@ -316,11 +321,13 @@ fn run_app() -> Result<()> {
                         }
                         SettingsEvent::RestoreTaskbarNow => {
                             cfg.taskbar.hide_native = false;
+                            last_hide_native = false;
                             restore_native_taskbar();
                             let _ = cfg.save(&cfg_path);
                         }
                         SettingsEvent::RestoreAllDefaults => {
                             cfg.restore_windows_defaults();
+                            last_hide_native = false;
                             restore_native_taskbar();
                             hotkey_guard.set_enabled(false, cfg.launcher.hotkey_mode);
                             if dock.sync_monitors(&cfg, &monitors).unwrap_or(false) {
@@ -457,6 +464,7 @@ fn run_app() -> Result<()> {
                                         &mut cfg,
                                         &cfg_path,
                                         &mut monitors,
+                                        &mut last_hide_native,
                                         &hotkey_guard,
                                         &mut dock,
                                         &mut launcher,
@@ -517,6 +525,7 @@ fn run_app() -> Result<()> {
                                 &mut cfg,
                                 &cfg_path,
                                 &mut monitors,
+                                &mut last_hide_native,
                                 &hotkey_guard,
                                 &mut dock,
                                 &mut launcher,
@@ -594,7 +603,7 @@ fn run_app() -> Result<()> {
             needs_redraw = true;
         }
 
-        if needs_redraw || now - last_fullscreen_check >= Duration::from_millis(200) {
+        if now - last_fullscreen_check >= Duration::from_millis(200) {
             last_fullscreen_check = now;
             if cfg.taskbar.hide_native {
                 enforce_native_taskbars_hidden();
@@ -702,6 +711,7 @@ fn apply_tray_command(
     cfg: &mut MiniGlassConfig,
     cfg_path: &Path,
     monitors: &mut Vec<MonitorInfo>,
+    last_hide_native: &mut bool,
     hotkey_guard: &WinHotkeyGuard,
     dock: &mut DockController,
     launcher: &mut LauncherController,
@@ -731,15 +741,20 @@ fn apply_tray_command(
         }
         TrayCommand::RestoreTaskbar => {
             cfg.taskbar.hide_native = !cfg.taskbar.hide_native;
+            *last_hide_native = cfg.taskbar.hide_native;
             if cfg.taskbar.hide_native {
                 hide_native_taskbar();
             } else {
                 restore_native_taskbar();
             }
+            if dock.sync_monitors(cfg, monitors).unwrap_or(false) {
+                *monitors = enumerate_monitors();
+            }
             let _ = cfg.save(cfg_path);
         }
         TrayCommand::RestoreAllDefaults => {
             cfg.restore_windows_defaults();
+            *last_hide_native = false;
             restore_native_taskbar();
             hotkey_guard.set_enabled(false, cfg.launcher.hotkey_mode);
             if dock.sync_monitors(cfg, monitors).unwrap_or(false) {
@@ -1135,19 +1150,24 @@ fn get_cursor_screen() -> Option<[i32; 2]> {
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_config_changes(
     cfg: &MiniGlassConfig,
     cfg_path: &Path,
     monitors: &mut Vec<MonitorInfo>,
+    last_hide_native: &mut bool,
     hotkey_guard: &WinHotkeyGuard,
     dock: &mut DockController,
     widgets: &mut WidgetsController,
     wallpaper: &mut WallpaperController,
 ) {
-    if cfg.taskbar.hide_native {
-        hide_native_taskbar();
-    } else {
-        restore_native_taskbar();
+    if cfg.taskbar.hide_native != *last_hide_native {
+        *last_hide_native = cfg.taskbar.hide_native;
+        if cfg.taskbar.hide_native {
+            hide_native_taskbar();
+        } else {
+            restore_native_taskbar();
+        }
     }
     hotkey_guard.set_enabled(cfg.launcher.enabled, cfg.launcher.hotkey_mode);
     if dock.sync_monitors(cfg, monitors).unwrap_or(false) {

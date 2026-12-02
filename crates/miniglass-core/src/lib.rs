@@ -20,9 +20,9 @@ pub use monitors::{
 };
 pub use smtc::{query_smtc_snapshot, send_media_action, MediaAction, MediaSnapshot};
 pub use taskbar::{
-    enforce_native_taskbars_hidden, ensure_taskbar_recovered_on_startup, hide_native_taskbar,
-    is_native_taskbar_visible, restore_all_work_areas, restore_native_taskbar,
-    set_monitor_work_area,
+    apply_monitor_work_areas_async, enforce_native_taskbars_hidden,
+    ensure_taskbar_recovered_on_startup, hide_native_taskbar, is_native_taskbar_visible,
+    restore_all_work_areas, restore_native_taskbar, set_monitor_work_area,
 };
 pub use telemetry::{HardwareSnapshot, TelemetryCollector};
 pub use theme::{extract_adaptive_palette, AdaptivePalette, Rgba, ThemeTokens};

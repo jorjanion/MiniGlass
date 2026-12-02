@@ -21,10 +21,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use miniglass_core::{
-    adjust_master_volume, enforce_native_taskbars_hidden, get_master_volume,
-    restore_all_work_areas, send_media_action, set_monitor_work_area, toggle_master_mute,
-    AudioStatus, DockPosition, DockVisibilityMode, HardwareSnapshot, MediaAction, MediaSnapshot,
-    MiniGlassConfig, MonitorInfo, ThemeTokens,
+    adjust_master_volume, apply_monitor_work_areas_async, get_master_volume,
+    restore_all_work_areas, send_media_action, toggle_master_mute, AudioStatus, DockPosition,
+    DockVisibilityMode, HardwareSnapshot, MediaAction, MediaSnapshot, MiniGlassConfig, MonitorInfo,
+    ThemeTokens,
 };
 use miniglass_render::d2d_helpers::{create_text_format, d2d_color, draw_app_icon_fallback};
 use miniglass_render::surface::make_glass_uniforms_from_theme;
@@ -124,41 +124,37 @@ struct DockMonitorInstance {
     hits: Vec<DockHitZone>,
     icon_cache: HashMap<String, ID2D1Bitmap1>,
     hover_weights: HashMap<String, f32>,
-    last_work_reserved: bool,
-    last_reserved_rect: Option<[i32; 4]>,
     last_length_dip: f32,
     last_rect: Option<DockRect>,
     was_fullscreen_topmost: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WorkAreaTransition {
-    NoChange,
-    ApplyNow,
-    RestoreAndReapplyAll,
 }
 
 fn rect_to_arr(r: windows::Win32::Foundation::RECT) -> [i32; 4] {
     [r.left, r.top, r.right, r.bottom]
 }
 
-fn plan_work_area_transition(
-    was_reserved: bool,
-    prev_rect: Option<[i32; 4]>,
-    wants_reserve: bool,
-    next_rect: [i32; 4],
-) -> WorkAreaTransition {
-    match (was_reserved, wants_reserve) {
-        (false, false) => WorkAreaTransition::NoChange,
-        (false, true) => WorkAreaTransition::ApplyNow,
-        (true, false) => WorkAreaTransition::RestoreAndReapplyAll,
-        (true, true) => {
-            if prev_rect == Some(next_rect) {
-                WorkAreaTransition::NoChange
-            } else {
-                WorkAreaTransition::RestoreAndReapplyAll
-            }
-        }
+fn compute_desired_work_area(
+    monitor: &MonitorInfo,
+    cfg: &MiniGlassConfig,
+    mcfg: &miniglass_core::DockMonitorConfig,
+) -> Option<windows::Win32::Foundation::RECT> {
+    let is_vertical = matches!(mcfg.position, DockPosition::Left | DockPosition::Right);
+    if cfg.dock.enabled && mcfg.enabled && matches!(mcfg.visibility, DockVisibilityMode::ReserveWorkArea)
+    {
+        Some(compute_reserved_work_area(
+            monitor,
+            mcfg,
+            capsule_thick_dip(is_vertical),
+        ))
+    } else if cfg.taskbar.hide_native {
+        Some(windows::Win32::Foundation::RECT {
+            left: monitor.x,
+            top: monitor.y,
+            right: monitor.x + monitor.width,
+            bottom: monitor.y + monitor.height,
+        })
+    } else {
+        None
     }
 }
 
@@ -217,12 +213,14 @@ pub struct DockController {
     device: Arc<RenderDevice>,
     instances: Vec<DockMonitorInstance>,
     running_windows: Vec<RunningWindow>,
+    last_applied_work_area: HashMap<String, [i32; 4]>,
+    any_work_reserved: bool,
     pub active_alarm_label: Option<String>,
 }
 
 impl Drop for DockController {
     fn drop(&mut self) {
-        if self.instances.iter().any(|i| i.last_work_reserved) {
+        if self.any_work_reserved {
             restore_all_work_areas();
         }
     }
@@ -234,30 +232,53 @@ impl DockController {
             device,
             instances: Vec::new(),
             running_windows: Vec::new(),
+            last_applied_work_area: HashMap::new(),
+            any_work_reserved: false,
             active_alarm_label: None,
         }
     }
 
     pub fn sync_monitors(&mut self, cfg: &MiniGlassConfig, monitors: &[MonitorInfo]) -> Result<bool> {
-        if !cfg.dock.enabled {
-            let had_reserved = self.instances.iter().any(|i| i.last_work_reserved);
-            if had_reserved {
-                restore_all_work_areas();
+        self.last_applied_work_area
+            .retain(|id, _| monitors.iter().any(|m| &m.id == id));
+
+        let mut changed_rects = Vec::new();
+        let mut any_reserved_now = false;
+        for m in monitors {
+            let mcfg = cfg.dock.config_for_monitor(&m.id);
+            if cfg.dock.enabled
+                && mcfg.enabled
+                && matches!(mcfg.visibility, DockVisibilityMode::ReserveWorkArea)
+            {
+                any_reserved_now = true;
             }
+            if let Some(desired) = compute_desired_work_area(m, cfg, &mcfg) {
+                let desired_arr = rect_to_arr(desired);
+                let current_arr = [m.work_x, m.work_y, m.work_x + m.work_width, m.work_y + m.work_height];
+                let cached = self.last_applied_work_area.get(&m.id).copied();
+                if cached != Some(desired_arr) && current_arr != desired_arr {
+                    changed_rects.push(desired);
+                }
+                self.last_applied_work_area.insert(m.id.clone(), desired_arr);
+            } else {
+                self.last_applied_work_area.remove(&m.id);
+            }
+        }
+        self.any_work_reserved = any_reserved_now;
+
+        if !cfg.dock.enabled {
             self.instances.clear();
-            return Ok(had_reserved);
+            let changed = !changed_rects.is_empty();
+            if changed {
+                apply_monitor_work_areas_async(changed_rects, cfg.taskbar.hide_native);
+            }
+            return Ok(changed);
         }
 
-        let mut need_work_area_restore = false;
-        let mut pending_apply_ids: Vec<String> = Vec::new();
         self.instances.retain(|inst| {
-            let keep = monitors
+            monitors
                 .iter()
-                .any(|m| m.id == inst.monitor.id && cfg.dock.config_for_monitor(&m.id).enabled);
-            if !keep && inst.last_work_reserved {
-                need_work_area_restore = true;
-            }
-            keep
+                .any(|m| m.id == inst.monitor.id && cfg.dock.config_for_monitor(&m.id).enabled)
         });
 
         for m in monitors {
@@ -266,30 +287,12 @@ impl DockController {
                 continue;
             }
             let is_vertical = matches!(mcfg.position, DockPosition::Left | DockPosition::Right);
-            let cap_thick = capsule_thick_dip(is_vertical);
             let surf_thick = surface_thick_dip(is_vertical);
-            let wants_reserve = matches!(mcfg.visibility, DockVisibilityMode::ReserveWorkArea);
-            let reserved_rect = compute_reserved_work_area(m, &mcfg, cap_thick);
-            let reserved_arr = rect_to_arr(reserved_rect);
 
             if let Some(existing) = self.instances.iter_mut().find(|i| i.monitor.id == m.id) {
                 existing.monitor = m.clone();
                 if !existing.was_fullscreen_topmost {
                     existing.surface.set_topmost(true);
-                }
-                match plan_work_area_transition(
-                    existing.last_work_reserved,
-                    existing.last_reserved_rect,
-                    wants_reserve,
-                    reserved_arr,
-                ) {
-                    WorkAreaTransition::NoChange => {}
-                    WorkAreaTransition::ApplyNow => {
-                        pending_apply_ids.push(m.id.clone());
-                    }
-                    WorkAreaTransition::RestoreAndReapplyAll => {
-                        need_work_area_restore = true;
-                    }
                 }
                 continue;
             }
@@ -316,10 +319,6 @@ impl DockController {
             surface.refresh_backdrop_blur(2);
             surface.show();
 
-            if wants_reserve {
-                pending_apply_ids.push(m.id.clone());
-            }
-
             self.instances.push(DockMonitorInstance {
                 monitor: m.clone(),
                 surface,
@@ -329,60 +328,15 @@ impl DockController {
                 hits: Vec::new(),
                 icon_cache: HashMap::new(),
                 hover_weights: HashMap::new(),
-                last_work_reserved: wants_reserve,
-                last_reserved_rect: if wants_reserve {
-                    Some(reserved_arr)
-                } else {
-                    None
-                },
                 last_length_dip: init_len,
                 last_rect: Some(rect),
                 was_fullscreen_topmost: false,
             });
         }
 
-        let mut changed_work_area = false;
-        if need_work_area_restore {
-            restore_all_work_areas();
-            changed_work_area = true;
-            for inst in &mut self.instances {
-                let mcfg = cfg.dock.config_for_monitor(&inst.monitor.id);
-                let is_vertical = matches!(mcfg.position, DockPosition::Left | DockPosition::Right);
-                if matches!(mcfg.visibility, DockVisibilityMode::ReserveWorkArea) {
-                    let r = compute_reserved_work_area(
-                        &inst.monitor,
-                        &mcfg,
-                        capsule_thick_dip(is_vertical),
-                    );
-                    set_monitor_work_area(r);
-                    inst.last_work_reserved = true;
-                    inst.last_reserved_rect = Some(rect_to_arr(r));
-                } else {
-                    inst.last_work_reserved = false;
-                    inst.last_reserved_rect = None;
-                }
-            }
-        } else {
-            for id in pending_apply_ids {
-                if let Some(inst) = self.instances.iter_mut().find(|i| i.monitor.id == id) {
-                    let mcfg = cfg.dock.config_for_monitor(&inst.monitor.id);
-                    let is_vertical =
-                        matches!(mcfg.position, DockPosition::Left | DockPosition::Right);
-                    let r = compute_reserved_work_area(
-                        &inst.monitor,
-                        &mcfg,
-                        capsule_thick_dip(is_vertical),
-                    );
-                    set_monitor_work_area(r);
-                    inst.last_work_reserved = true;
-                    inst.last_reserved_rect = Some(rect_to_arr(r));
-                    changed_work_area = true;
-                }
-            }
-        }
-
-        if changed_work_area && cfg.taskbar.hide_native {
-            enforce_native_taskbars_hidden();
+        let changed_work_area = !changed_rects.is_empty();
+        if changed_work_area {
+            apply_monitor_work_areas_async(changed_rects, cfg.taskbar.hide_native);
         }
 
         Ok(changed_work_area)
@@ -568,7 +522,6 @@ impl DockController {
             let scfg = surface_cfg(&mcfg);
             let is_vertical = matches!(mcfg.position, DockPosition::Left | DockPosition::Right);
             let surf_thick = surface_thick_dip(is_vertical);
-            let cap_thick = capsule_thick_dip(is_vertical);
 
             // Auto-hide cursor edge logic
             let base_rect = compute_dock_rect(
@@ -654,18 +607,6 @@ impl DockController {
                     inst.surface.refresh_backdrop_blur(2);
                 }
                 inst.last_rect = Some(rect);
-            }
-
-            if matches!(mcfg.visibility, DockVisibilityMode::ReserveWorkArea)
-                && !inst.last_work_reserved
-            {
-                let r = compute_reserved_work_area(&inst.monitor, &mcfg, cap_thick);
-                set_monitor_work_area(r);
-                if cfg.taskbar.hide_native {
-                    enforce_native_taskbars_hidden();
-                }
-                inst.last_work_reserved = true;
-                inst.last_reserved_rect = Some(rect_to_arr(r));
             }
 
             let sw = inst.surface.width as f32;
@@ -2355,30 +2296,36 @@ mod tests {
     }
 
     #[test]
-    fn work_area_transition_handles_all_cases() {
-        let r1 = [0, 0, 2560, 1346];
-        let r2 = [0, 94, 2560, 1440];
+    fn desired_work_area_expands_to_full_monitor_in_auto_hide_and_reserves_when_docked() {
+        let mon = sample_monitor();
+        let mut cfg = MiniGlassConfig::default();
+        assert!(cfg.taskbar.hide_native);
+        assert!(cfg.dock.enabled);
+        assert!(cfg.dock.default_monitor.enabled);
 
-        assert_eq!(
-            plan_work_area_transition(false, None, false, r1),
-            WorkAreaTransition::NoChange
-        );
-        assert_eq!(
-            plan_work_area_transition(false, None, true, r1),
-            WorkAreaTransition::ApplyNow
-        );
-        assert_eq!(
-            plan_work_area_transition(true, Some(r1), false, r1),
-            WorkAreaTransition::RestoreAndReapplyAll
-        );
-        assert_eq!(
-            plan_work_area_transition(true, Some(r1), true, r1),
-            WorkAreaTransition::NoChange
-        );
-        assert_eq!(
-            plan_work_area_transition(true, Some(r1), true, r2),
-            WorkAreaTransition::RestoreAndReapplyAll
-        );
+        // AutoHide with hidden native taskbar -> full monitor bounds (zero bottom gap on maximize)
+        cfg.dock.default_monitor.visibility = DockVisibilityMode::AutoHide;
+        let auto_rect = compute_desired_work_area(&mon, &cfg, &cfg.dock.default_monitor)
+            .expect("AutoHide with hide_native=true sets full work area");
+        assert_eq!(rect_to_arr(auto_rect), [mon.x, mon.y, mon.x + mon.width, mon.y + mon.height]);
+
+        // AlwaysOnTop with hidden native taskbar -> full monitor bounds
+        cfg.dock.default_monitor.visibility = DockVisibilityMode::AlwaysOnTop;
+        let float_rect = compute_desired_work_area(&mon, &cfg, &cfg.dock.default_monitor)
+            .expect("AlwaysOnTop with hide_native=true sets full work area");
+        assert_eq!(rect_to_arr(float_rect), [mon.x, mon.y, mon.x + mon.width, mon.y + mon.height]);
+
+        // ReserveWorkArea -> shrunk bottom work area matching edge margin
+        cfg.dock.default_monitor.visibility = DockVisibilityMode::ReserveWorkArea;
+        let res_rect = compute_desired_work_area(&mon, &cfg, &cfg.dock.default_monitor)
+            .expect("ReserveWorkArea reserves dock strip");
+        assert!(res_rect.bottom < mon.y + mon.height);
+        assert_eq!(res_rect.top, mon.y);
+
+        // AutoHide with native taskbar restored -> returns None so Windows manages work area
+        cfg.taskbar.hide_native = false;
+        cfg.dock.default_monitor.visibility = DockVisibilityMode::AutoHide;
+        assert!(compute_desired_work_area(&mon, &cfg, &cfg.dock.default_monitor).is_none());
     }
 
     #[test]
