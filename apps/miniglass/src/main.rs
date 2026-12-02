@@ -6,7 +6,7 @@ mod tray;
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -18,10 +18,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetCursorPos,
     GetWindowLongPtrW, MessageBoxW, MsgWaitForMultipleObjects, PeekMessageW, PostMessageW,
     PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetWindowLongPtrW,
-    TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, MB_ICONERROR, MB_OK, MSG, PM_REMOVE,
-    QS_ALLINPUT, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
+    SystemParametersInfoW, TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, MB_ICONERROR, MB_OK,
+    MSG, PM_REMOVE, QS_ALLINPUT, SPI_GETDESKWALLPAPER, SPI_SETDESKWALLPAPER,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
+    WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW,
 };
 
 use miniglass_core::{
@@ -61,6 +63,7 @@ enum HostEvent {
     TrayClick(u32),
     OpenSettings,
     DisplayChanged,
+    WallpaperChanged,
     TaskbarCreated,
 }
 
@@ -262,6 +265,8 @@ fn run_app() -> Result<()> {
     let mut fullscreen_report: FullscreenReport = query_fullscreen_report();
     let mut last_wp_sync_state = wallpaper.sync_status();
     let mut last_smtc_rev = smtc_snapshot_revision();
+    let mut pending_backdrop_refreshes: Vec<Instant> = Vec::new();
+    let mut last_native_wp_sig = native_wallpaper_signature();
     let mut needs_redraw = true;
     let mut running = true;
 
@@ -638,7 +643,11 @@ fn run_app() -> Result<()> {
                     if cfg.taskbar.hide_native {
                         enforce_native_taskbars_hidden();
                     }
+                    schedule_backdrop_refresh(&mut pending_backdrop_refreshes, Instant::now(), false);
                     needs_redraw = true;
+                }
+                HostEvent::WallpaperChanged => {
+                    schedule_backdrop_refresh(&mut pending_backdrop_refreshes, Instant::now(), true);
                 }
                 HostEvent::TrayClick(event) => {
                     tracing::info!("Tray callback event=0x{:x}", event);
@@ -728,6 +737,11 @@ fn run_app() -> Result<()> {
             dock.refresh_audio();
             dock.refresh_running_windows();
             dock.active_alarm_label = widgets.active_timer_badge();
+            let wp_sig = native_wallpaper_signature();
+            if wp_sig != last_native_wp_sig {
+                last_native_wp_sig = wp_sig;
+                schedule_backdrop_refresh(&mut pending_backdrop_refreshes, now, true);
+            }
             let wp_sync = wallpaper.sync_status();
             if wp_sync != last_wp_sync_state {
                 last_wp_sync_state = wp_sync.clone();
@@ -789,6 +803,16 @@ fn run_app() -> Result<()> {
             needs_redraw = true;
         }
 
+        let mut due_backdrop_refresh = false;
+        if pending_backdrop_refreshes
+            .first()
+            .is_some_and(|&t| now >= t)
+        {
+            pending_backdrop_refreshes.retain(|&t| t > now);
+            due_backdrop_refresh = true;
+            needs_redraw = true;
+        }
+
         let mut animating = false;
         if needs_redraw {
             let target_tokens = ThemeTokens::from_preset(cfg.theme);
@@ -799,6 +823,14 @@ fn run_app() -> Result<()> {
             let cursor_pt = get_cursor_screen();
             let any_fullscreen = fullscreen_report.is_any_fullscreen();
             animating |= wallpaper.update_and_render(&cfg, dt, any_fullscreen)?;
+            if wallpaper.take_backdrop_invalidated() {
+                schedule_backdrop_refresh(&mut pending_backdrop_refreshes, now, false);
+            }
+            if due_backdrop_refresh {
+                dock.refresh_all_backdrops(&cfg);
+                widgets.refresh_all_backdrops();
+                settings.refresh_backdrop();
+            }
             animating |= dock.update_and_render(
                 &cfg,
                 &tokens,
@@ -844,13 +876,20 @@ fn run_app() -> Result<()> {
         }
 
         // Event-driven wait: ~0% CPU when idle, immediate wakeup on input or next frame
-        let wait_ms = if animating || launcher.needs_redraw() {
+        let mut wait_ms = if animating || launcher.needs_redraw() {
             1
         } else if dock.needs_cursor_poll(&cfg) {
             33
         } else {
             250
         };
+        if let Some(&next_t) = pending_backdrop_refreshes.first() {
+            let rem = next_t
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .clamp(1, u128::from(wait_ms)) as u32;
+            wait_ms = wait_ms.min(rem);
+        }
         unsafe {
             let _ = MsgWaitForMultipleObjects(None, false, wait_ms, QS_ALLINPUT);
         }
@@ -1685,6 +1724,11 @@ unsafe extern "system" fn host_wnd_proc(
         if msg == WM_DISPLAYCHANGE || msg == WM_DPICHANGED {
             let _ = st.tx.send(HostEvent::DisplayChanged);
         }
+        if (msg == WM_SETTINGCHANGE && wparam.0 == SPI_SETDESKWALLPAPER.0 as usize)
+            || msg == WM_THEMECHANGED
+        {
+            let _ = st.tx.send(HostEvent::WallpaperChanged);
+        }
         if msg == WM_TRAY_CALLBACK {
             let event = (lparam.0 & 0xFFFF) as u32;
             if matches!(
@@ -1702,4 +1746,101 @@ unsafe extern "system" fn host_wnd_proc(
         return LRESULT(0);
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NativeWallpaperSig {
+    path: String,
+    file_stamp: Option<(u64, u128)>,
+    transcoded_stamp: Option<(u64, u128)>,
+}
+
+fn file_stamp(path: &Path) -> Option<(u64, u128)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((meta.len(), modified))
+}
+
+fn native_wallpaper_signature() -> NativeWallpaperSig {
+    let mut buf = [0u16; 520];
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETDESKWALLPAPER,
+            buf.len() as u32,
+            Some(buf.as_mut_ptr() as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+    };
+    let path = if ok {
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..end])
+    } else {
+        String::new()
+    };
+    let file_stamp_val = if path.is_empty() {
+        None
+    } else {
+        file_stamp(Path::new(&path))
+    };
+    let transcoded_stamp = std::env::var_os("APPDATA").and_then(|appdata| {
+        let p = PathBuf::from(appdata).join(r"Microsoft\Windows\Themes\TranscodedWallpaper");
+        file_stamp(&p)
+    });
+    NativeWallpaperSig {
+        path,
+        file_stamp: file_stamp_val,
+        transcoded_stamp,
+    }
+}
+
+fn schedule_backdrop_refresh(
+    queue: &mut Vec<Instant>,
+    now: Instant,
+    with_fade_followup: bool,
+) {
+    let first = now + Duration::from_millis(120);
+    if !queue
+        .iter()
+        .any(|&t| t.saturating_duration_since(first) < Duration::from_millis(40)
+            && first.saturating_duration_since(t) < Duration::from_millis(40))
+    {
+        queue.push(first);
+    }
+    if with_fade_followup {
+        let second = now + Duration::from_millis(750);
+        if !queue
+            .iter()
+            .any(|&t| t.saturating_duration_since(second) < Duration::from_millis(80)
+                && second.saturating_duration_since(t) < Duration::from_millis(80))
+        {
+            queue.push(second);
+        }
+    }
+    queue.sort();
+    queue.truncate(2);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backdrop_refresh_schedule_deduplicates_and_keeps_fade_followup() {
+        let base = Instant::now();
+        let mut q = Vec::new();
+        schedule_backdrop_refresh(&mut q, base, true);
+        assert_eq!(q.len(), 2);
+        assert_eq!(q[0], base + Duration::from_millis(120));
+        assert_eq!(q[1], base + Duration::from_millis(750));
+
+        // Duplicate call within coalescing window keeps queue bounded cleanly.
+        schedule_backdrop_refresh(&mut q, base + Duration::from_millis(10), true);
+        assert_eq!(q.len(), 2);
+    }
 }

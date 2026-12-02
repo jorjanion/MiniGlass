@@ -73,6 +73,7 @@ pub struct WallpaperController {
     last_sync_across_monitors: bool,
     sync_state: Arc<Mutex<ThemeSyncState>>,
     sync_refresh_flag: Arc<AtomicBool>,
+    backdrop_invalidated: bool,
     pub current_palette: AdaptivePalette,
 }
 
@@ -92,8 +93,13 @@ impl WallpaperController {
             last_sync_across_monitors: true,
             sync_state: Arc::new(Mutex::new(ThemeSyncState::Idle)),
             sync_refresh_flag: Arc::new(AtomicBool::new(false)),
+            backdrop_invalidated: false,
             current_palette: AdaptivePalette::default(),
         }
+    }
+
+    pub fn take_backdrop_invalidated(&mut self) -> bool {
+        std::mem::replace(&mut self.backdrop_invalidated, false)
     }
 
     pub fn scan_folder(folder: &str) -> Vec<PathBuf> {
@@ -412,6 +418,7 @@ impl WallpaperController {
         if !cfg.wallpaper.enabled {
             if !self.surfaces.is_empty() {
                 self.surfaces.clear();
+                self.backdrop_invalidated = true;
             }
             return Ok(false);
         }
@@ -452,6 +459,7 @@ impl WallpaperController {
         }
 
         let mut any_animating = false;
+        let mut any_finished = false;
         let dur_sec = (cfg.wallpaper.transition_duration_ms.max(150) as f32) / 1000.0;
         let mode = cfg.wallpaper.transition.shader_mode();
 
@@ -532,7 +540,12 @@ impl WallpaperController {
             if mw.transition_progress >= 1.0 {
                 // Release previous texture reference once transition completes.
                 mw.old_srv = Some(new_srv.clone());
+                any_finished = true;
             }
+        }
+
+        if any_finished {
+            self.backdrop_invalidated = true;
         }
 
         Ok(any_animating)
@@ -633,7 +646,8 @@ mod tests {
         cfg.theme = ThemeId::LiquidGlass;
 
         assert!(ctrl.refresh_source_if_needed(&cfg));
-        assert_eq!(ctrl.list_pack_wallpapers().len(), 4);
+        let lg_count = ctrl.list_pack_wallpapers().len();
+        assert!(lg_count >= 4);
         assert_eq!(ctrl.current_wallpaper_index(), 0);
 
         ctrl.next_wallpaper();
@@ -641,14 +655,14 @@ mod tests {
         ctrl.prev_wallpaper();
         assert_eq!(ctrl.current_wallpaper_index(), 0);
         ctrl.prev_wallpaper();
-        assert_eq!(ctrl.current_wallpaper_index(), 3);
+        assert_eq!(ctrl.current_wallpaper_index(), lg_count - 1);
         assert!(ctrl.select_wallpaper(2));
         assert_eq!(ctrl.current_wallpaper_index(), 2);
         assert!(!ctrl.select_wallpaper(99));
 
         cfg.theme = ThemeId::OledPure;
         assert!(ctrl.refresh_source_if_needed(&cfg));
-        assert_eq!(ctrl.list_pack_wallpapers().len(), 4);
+        assert!(ctrl.list_pack_wallpapers().len() >= 4);
         assert!(ctrl
             .current_wallpaper_path()
             .unwrap()

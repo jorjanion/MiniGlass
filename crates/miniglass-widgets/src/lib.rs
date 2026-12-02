@@ -228,6 +228,15 @@ impl WidgetsController {
         std::mem::take(&mut self.pending_events)
     }
 
+    pub fn refresh_all_backdrops(&mut self) {
+        for w in self.windows.values_mut() {
+            if w.dragging || w.resizing {
+                continue;
+            }
+            w.surface.refresh_backdrop_blur(2);
+        }
+    }
+
     pub fn active_timer_badge(&self) -> Option<String> {
         for w in self.windows.values() {
             if w.timer.running {

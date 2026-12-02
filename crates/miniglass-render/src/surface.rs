@@ -352,6 +352,23 @@ impl CompositionSurface {
             }
             let w = (rect.right - rect.left).max(16);
             let h = (rect.bottom - rect.top).max(16);
+            self.refresh_backdrop_blur_rect(rect.left, rect.top, w, h, passes);
+        }
+    }
+
+    /// Captures and Dual-Kawase blurs an explicit virtual-screen rectangle behind this window.
+    /// Useful for auto-hidden surfaces whose visible resting rect differs from their current HWND rect.
+    pub fn refresh_backdrop_blur_rect(
+        &mut self,
+        screen_x: i32,
+        screen_y: i32,
+        width: i32,
+        height: i32,
+        passes: u32,
+    ) {
+        unsafe {
+            let w = width.max(16);
+            let h = height.max(16);
 
             // Exclude this window from screen capture without hiding or flashing the HWND.
             // Only fall back to keeping the cached backdrop if exclusion fails while visible.
@@ -387,7 +404,8 @@ impl CompositionSurface {
             let bmp = CreateCompatibleBitmap(screen_dc, w, h);
             let old = SelectObject(mem_dc, bmp);
 
-            let ok = BitBlt(mem_dc, 0, 0, w, h, screen_dc, rect.left, rect.top, SRCCOPY).is_ok();
+            let ok =
+                BitBlt(mem_dc, 0, 0, w, h, screen_dc, screen_x, screen_y, SRCCOPY).is_ok();
             let mut pixels = vec![0u8; (w * h * 4) as usize];
             if ok {
                 let mut bi = BITMAPINFO {

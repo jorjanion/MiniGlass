@@ -405,6 +405,16 @@ struct DockMonitorInstance {
     drag_state: Option<PinnedDragState>,
     cached_mcfg: DockMonitorConfig,
     last_pinned_slots: Vec<[f32; 4]>,
+    backdrop_dirty: bool,
+    last_backdrop_rect: [i32; 4],
+    last_backdrop_refresh: Instant,
+}
+
+fn rect_shifted_significantly(a: [i32; 4], b: [i32; 4]) -> bool {
+    (a[0] - b[0]).abs() > 8
+        || (a[1] - b[1]).abs() > 8
+        || (a[2] - b[2]).abs() > 8
+        || (a[3] - b[3]).abs() > 8
 }
 
 fn rect_to_arr(r: windows::Win32::Foundation::RECT) -> [i32; 4] {
@@ -653,6 +663,9 @@ impl DockController {
                 drag_state: None,
                 cached_mcfg: mcfg,
                 last_pinned_slots: Vec::new(),
+                backdrop_dirty: false,
+                last_backdrop_rect: [rect.x, rect.y, rect.width, rect.height],
+                last_backdrop_refresh: Instant::now(),
             });
         }
 
@@ -662,6 +675,43 @@ impl DockController {
         }
 
         Ok(changed_work_area)
+    }
+
+    pub fn refresh_all_backdrops(&mut self, cfg: &MiniGlassConfig) {
+        if !cfg.dock.enabled {
+            return;
+        }
+        for inst in &mut self.instances {
+            let mcfg = cfg.dock.config_for_monitor(&inst.monitor.id);
+            if !mcfg.enabled {
+                continue;
+            }
+            let is_vertical = matches!(mcfg.position, DockPosition::Left | DockPosition::Right);
+            let surf_thick = surface_thick_dip(is_vertical);
+            let scfg = surface_cfg(&mcfg);
+            let base_rect = compute_dock_rect(
+                &inst.monitor,
+                &scfg,
+                inst.last_length_dip,
+                surf_thick,
+                0.0,
+            );
+            inst.surface.refresh_backdrop_blur_rect(
+                base_rect.x,
+                base_rect.y,
+                base_rect.width,
+                base_rect.height,
+                2,
+            );
+            inst.last_backdrop_rect = [
+                base_rect.x,
+                base_rect.y,
+                base_rect.width,
+                base_rect.height,
+            ];
+            inst.last_backdrop_refresh = Instant::now();
+            inst.backdrop_dirty = inst.hide_spring.value > 0.05;
+        }
     }
 
     pub fn owns_hwnd(&self, hwnd_raw: isize) -> bool {
@@ -1351,6 +1401,7 @@ impl DockController {
                     if was_hidden {
                         inst.surface.set_topmost(true);
                         inst.is_topmost = true;
+                        inst.backdrop_dirty = true;
                     }
                     inst.leave_started_at = None;
                     inst.revealed_by_cursor = true;
@@ -1457,6 +1508,34 @@ impl DockController {
             // Skip GPU rendering when auto-hide has completely slid offscreen to avoid idle work.
             if inst.hide_spring.value >= 0.999 && inst.hide_spring.target > 0.5 && !bounds_animating {
                 continue;
+            }
+
+            let settled_visible = inst.hide_spring.value < 0.02
+                && !mon_fullscreen
+                && (inst.width_spring.value - target_rect.width as f32).abs() < 2.0;
+            if settled_visible {
+                let resting_arr = [
+                    base_rect.x,
+                    base_rect.y,
+                    base_rect.width,
+                    base_rect.height,
+                ];
+                let shifted = rect_shifted_significantly(resting_arr, inst.last_backdrop_rect);
+                if inst.backdrop_dirty
+                    || (shifted
+                        && inst.last_backdrop_refresh.elapsed() >= Duration::from_millis(350))
+                {
+                    inst.surface.refresh_backdrop_blur_rect(
+                        base_rect.x,
+                        base_rect.y,
+                        base_rect.width,
+                        base_rect.height,
+                        2,
+                    );
+                    inst.last_backdrop_rect = resting_arr;
+                    inst.last_backdrop_refresh = Instant::now();
+                    inst.backdrop_dirty = false;
+                }
             }
 
             let sw = inst.surface.width as f32;

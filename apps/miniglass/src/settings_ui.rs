@@ -200,6 +200,15 @@ impl SettingsWindow {
         self.is_open
     }
 
+    pub fn refresh_backdrop(&mut self) {
+        if !self.is_open || self.dragging {
+            return;
+        }
+        if let Some(surf) = &mut self.surface {
+            surf.refresh_backdrop_blur(2);
+        }
+    }
+
     pub fn owns_hwnd(&self, hwnd_raw: isize) -> bool {
         self.surface
             .as_ref()
