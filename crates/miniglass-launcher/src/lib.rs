@@ -1283,6 +1283,14 @@ fn apply_glass_opacity(u: &mut GlassUniforms, alpha: f32) {
     u.noise_dither *= a;
 }
 
+fn boost_launcher_panel_opacity(g: &mut GlassUniforms, tokens: &ThemeTokens, _alpha: f32) {
+    if !tokens.oled_pure {
+        let min_tint = if tokens.dark { 0.58 } else { 0.64 };
+        g.tint_color[3] = (g.tint_color[3] * 1.45).clamp(min_tint, 0.88);
+        g.blur_mix = g.blur_mix.max(0.90);
+    }
+}
+
 fn modal_rect_dip(dip_w: f32, dip_h: f32, modal: &LaunchpadModal) -> [f32; 4] {
     let w = (460.0f32).min(dip_w * 0.84);
     let h = match modal.mode {
@@ -1334,9 +1342,9 @@ fn make_launcher_glass_panels(
     backdrop_glass.tint_color = if tokens.oled_pure {
         [0.0, 0.0, 0.0, 0.76 * alpha]
     } else if tokens.dark {
-        [0.03, 0.05, 0.10, 0.48 * alpha]
+        [0.03, 0.05, 0.10, 0.64 * alpha]
     } else {
-        [0.92, 0.95, 0.99, 0.38 * alpha]
+        [0.92, 0.95, 0.99, 0.54 * alpha]
     };
     backdrop_glass.blur_mix *= alpha;
     backdrop_glass.refraction_strength = 0.0;
@@ -1360,6 +1368,7 @@ fn make_launcher_glass_panels(
         search_hover,
         cursor_px,
     );
+    boost_launcher_panel_opacity(&mut search_glass, tokens, alpha);
     apply_glass_opacity(&mut search_glass, alpha);
 
     let mut panels = vec![backdrop_glass, search_glass];
@@ -1384,6 +1393,7 @@ fn make_launcher_glass_panels(
             0.22 * alpha * res_t,
             cursor_px,
         );
+        boost_launcher_panel_opacity(&mut drop_glass, tokens, alpha * res_t);
         apply_glass_opacity(&mut drop_glass, alpha * res_t);
         panels.push(drop_glass);
     }
@@ -1421,6 +1431,7 @@ fn make_launcher_glass_panels(
                             0.10 * alpha * lp_t,
                             cursor_px,
                         );
+                        boost_launcher_panel_opacity(&mut card_glass, tokens, alpha * lp_t);
                         apply_glass_opacity(&mut card_glass, alpha * lp_t);
                         panels.push(card_glass);
                     }
@@ -1451,6 +1462,7 @@ fn make_launcher_glass_panels(
                             0.08 * alpha * lp_t,
                             cursor_px,
                         );
+                        boost_launcher_panel_opacity(&mut chip_glass, tokens, alpha * lp_t);
                         apply_glass_opacity(&mut chip_glass, alpha * lp_t);
                         panels.push(chip_glass);
                     }
@@ -1472,6 +1484,7 @@ fn make_launcher_glass_panels(
             0.30 * alpha,
             cursor_px,
         );
+        boost_launcher_panel_opacity(&mut m_glass, tokens, alpha);
         apply_glass_opacity(&mut m_glass, alpha);
         panels.push(m_glass);
     }
@@ -3782,5 +3795,43 @@ mod tests {
         composite_premul_bgra_over_rgba(&mut c2, lw, lh, &fg2, lw, lh, 0, 0);
         save_rgba_png(&out_dir.join("launcher_search.png"), lw, lh, &c2)
             .expect("save launcher_search.png");
+    }
+
+    #[test]
+    fn liquid_glass_panel_opacity_boost_preserves_oled_pure() {
+        use super::boost_launcher_panel_opacity;
+        use miniglass_render::surface::make_glass_uniforms_from_theme;
+
+        let lg_tokens = ThemeTokens::from_preset(miniglass_core::ThemeId::LiquidGlass);
+        let mut lg_glass = make_glass_uniforms_from_theme(
+            &lg_tokens,
+            lg_tokens.default_accent,
+            1440.0,
+            900.0,
+            [100.0, 100.0, 400.0, 60.0],
+            20.0,
+            0.0,
+            0.2,
+            [0.0, 0.0],
+        );
+        boost_launcher_panel_opacity(&mut lg_glass, &lg_tokens, 1.0);
+        assert!(lg_glass.tint_color[3] >= 0.58);
+        assert!(lg_glass.blur_mix >= 0.90);
+
+        let oled_tokens = ThemeTokens::from_preset(miniglass_core::ThemeId::OledPure);
+        let mut oled_glass = make_glass_uniforms_from_theme(
+            &oled_tokens,
+            oled_tokens.default_accent,
+            1440.0,
+            900.0,
+            [100.0, 100.0, 400.0, 60.0],
+            20.0,
+            0.0,
+            0.2,
+            [0.0, 0.0],
+        );
+        let orig_alpha = oled_glass.tint_color[3];
+        boost_launcher_panel_opacity(&mut oled_glass, &oled_tokens, 1.0);
+        assert_eq!(oled_glass.tint_color[3], orig_alpha);
     }
 }
