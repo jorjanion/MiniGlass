@@ -1003,36 +1003,27 @@ fn run_snapshot_mode(out_dir: &Path) -> Result<()> {
         save_rgba_png(&out_dir.join("launcher_search.png"), lw, lh, &c2)?;
     }
 
-    // 5. Settings Control Center
+    // 5. Settings Control Center (all 7 tabs + theme presets)
     {
         let sw_bg = 1120u32;
         let sh_bg = 740u32;
-        let mut canvas = create_realistic_desktop_backdrop(sw_bg, sh_bg);
+        let base_bg = create_realistic_desktop_backdrop(sw_bg, sh_bg);
         let win_w = 860u32;
         let win_h = 580u32;
         let wx = ((sw_bg - win_w) / 2) as i32;
         let wy = ((sh_bg - win_h) / 2) as i32;
-        let srv = create_blurred_backdrop_srv(&device, &canvas, sw_bg, sh_bg, wx, wy, win_w, win_h, 2)?;
-        let fg = SettingsWindow::render_snapshot(
-            &device,
-            win_w,
-            win_h,
-            1.0,
-            &cfg,
-            &sample_monitors,
-            &tokens,
-            accent,
-            SettingsTab::Modules,
-            Some(&srv),
-        )?;
-        composite_premul_bgra_over_rgba(&mut canvas, sw_bg, sh_bg, &fg, win_w, win_h, wx, wy);
-        save_rgba_png(&out_dir.join("settings.png"), sw_bg, sh_bg, &canvas)?;
+        let srv = create_blurred_backdrop_srv(&device, &base_bg, sw_bg, sh_bg, wx, wy, win_w, win_h, 2)?;
 
         for (tab, fname) in [
+            (SettingsTab::Modules, "settings.png"),
             (SettingsTab::Themes, "settings_themes.png"),
             (SettingsTab::Dock, "settings_dock.png"),
+            (SettingsTab::Launcher, "settings_launcher.png"),
+            (SettingsTab::Widgets, "settings_widgets.png"),
+            (SettingsTab::WallpaperOled, "settings_wallpaper.png"),
+            (SettingsTab::Updates, "settings_updates.png"),
         ] {
-            let mut c_tab = create_realistic_desktop_backdrop(sw_bg, sh_bg);
+            let mut c_tab = base_bg.clone();
             let fg_tab = SettingsWindow::render_snapshot(
                 &device,
                 win_w,
@@ -1048,6 +1039,56 @@ fn run_snapshot_mode(out_dir: &Path) -> Result<()> {
             composite_premul_bgra_over_rgba(&mut c_tab, sw_bg, sh_bg, &fg_tab, win_w, win_h, wx, wy);
             save_rgba_png(&out_dir.join(fname), sw_bg, sh_bg, &c_tab)?;
         }
+
+        for (theme_id, fname) in [
+            (ThemeId::FrostedMatte, "theme_frosted_matte.png"),
+            (ThemeId::OledPure, "theme_oled_pure.png"),
+            (ThemeId::CrystalLight, "theme_crystal_light.png"),
+        ] {
+            let mut t_cfg = cfg.clone();
+            t_cfg.theme = theme_id;
+            let t_tokens = ThemeTokens::from_preset(theme_id);
+            let t_accent = t_tokens.default_accent;
+            let mut c_theme = base_bg.clone();
+            let fg_theme = SettingsWindow::render_snapshot(
+                &device,
+                win_w,
+                win_h,
+                1.0,
+                &t_cfg,
+                &sample_monitors,
+                &t_tokens,
+                t_accent,
+                SettingsTab::Themes,
+                Some(&srv),
+            )?;
+            composite_premul_bgra_over_rgba(&mut c_theme, sw_bg, sh_bg, &fg_theme, win_w, win_h, wx, wy);
+            save_rgba_png(&out_dir.join(fname), sw_bg, sh_bg, &c_theme)?;
+        }
+    }
+
+    // 6. OLED Animated Screensaver
+    {
+        let ss_w = 1440u32;
+        let ss_h = 900u32;
+        let mut canvas = create_realistic_desktop_backdrop(ss_w, ss_h);
+        let srv = create_blurred_backdrop_srv(&device, &canvas, ss_w, ss_h, 0, 0, ss_w, ss_h, 3)?;
+        let fg = ScreensaverController::render_snapshot(
+            &device,
+            ss_w,
+            ss_h,
+            1.0,
+            &cfg,
+            accent,
+            &media,
+            0.0,
+            0.94,
+            "21:42",
+            "Tue, 01 Dec",
+            Some(&srv),
+        )?;
+        composite_premul_bgra_over_rgba(&mut canvas, ss_w, ss_h, &fg, ss_w, ss_h, 0, 0);
+        save_rgba_png(&out_dir.join("screensaver.png"), ss_w, ss_h, &canvas)?;
     }
 
     println!("Rendered snapshots to {}", out_dir.display());

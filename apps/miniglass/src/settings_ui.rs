@@ -2,7 +2,13 @@ use anyhow::Result;
 use std::sync::Arc;
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, POINT};
-use windows::Win32::Graphics::Direct2D::{ID2D1DeviceContext, ID2D1Factory1};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN, D2D_POINT_2F, D2D_RECT_F,
+};
+use windows::Win32::Graphics::Direct2D::{
+    ID2D1DeviceContext, ID2D1Factory1, ID2D1StrokeStyle1, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1_CAP_STYLE_ROUND, D2D1_ELLIPSE, D2D1_LINE_JOIN_ROUND, D2D1_STROKE_STYLE_PROPERTIES1,
+};
 use windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView;
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
@@ -19,10 +25,11 @@ use miniglass_core::{
 };
 use miniglass_render::surface::make_glass_uniforms_from_theme;
 use miniglass_render::{
-    draw_brand_mark, draw_checkbox_icon, draw_close_icon, draw_glass_pill, draw_hairline_h,
-    draw_hairline_v, draw_text, draw_text_centered, draw_toggle_switch, hairline_color,
-    render_offscreen_glass_bgra, surface_fill, CompositionSurface, GlassUniforms, RenderDevice,
-    UiTokens, WindowPlacement,
+    d2d_color, draw_brand_mark, draw_checkbox_icon, draw_close_icon, draw_glass_pill,
+    draw_hairline_h, draw_hairline_v, draw_music_icon, draw_search_icon, draw_telemetry_icon,
+    draw_text, draw_text_centered, draw_timer_icon, draw_toggle_switch, draw_widget_icon,
+    hairline_color, render_offscreen_glass_bgra, surface_fill, CompositionSurface, GlassUniforms,
+    RenderDevice, UiTokens, WindowPlacement,
 };
 use miniglass_widgets::{centered_widget_origin_dip, next_unique_widget_id};
 
@@ -71,6 +78,7 @@ enum HitBtn {
     CycleDockPos,
     CycleDockVisibility,
     ToggleMonitorDock,
+    ToggleDockClock24h,
     CycleHotkeyMode,
     ToggleCursorMonitor,
     ToggleWidgetEdit,
@@ -82,6 +90,9 @@ enum HitBtn {
     CycleTransition,
     PreviewScreensaver,
     TogglePixelShift,
+    CycleSaverTimeout,
+    CycleSaverBrightness,
+    ToggleDeferFullscreen,
     CheckUpdatesNow,
 }
 
@@ -364,6 +375,10 @@ impl SettingsWindow {
                 }
                 SettingsEvent::ConfigChanged
             }
+            HitBtn::ToggleDockClock24h => {
+                cfg.dock.clock_24h = !cfg.dock.clock_24h;
+                SettingsEvent::ConfigChanged
+            }
             HitBtn::CycleHotkeyMode => {
                 cfg.launcher.hotkey_mode = match cfg.launcher.hotkey_mode {
                     miniglass_core::config::LauncherHotkeyMode::WinKeySolo => {
@@ -447,6 +462,35 @@ impl SettingsWindow {
             HitBtn::PreviewScreensaver => SettingsEvent::PreviewScreensaver,
             HitBtn::TogglePixelShift => {
                 cfg.screensaver.oled_pixel_shift = !cfg.screensaver.oled_pixel_shift;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::CycleSaverTimeout => {
+                cfg.screensaver.idle_timeout_seconds = match cfg.screensaver.idle_timeout_seconds {
+                    60 => 180,
+                    180 => 300,
+                    300 => 600,
+                    600 => 900,
+                    _ => 60,
+                };
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::CycleSaverBrightness => {
+                let b = cfg.screensaver.max_brightness;
+                cfg.screensaver.max_brightness = if b < 0.45 {
+                    0.55
+                } else if b < 0.65 {
+                    0.72
+                } else if b < 0.80 {
+                    0.85
+                } else if b < 0.95 {
+                    1.0
+                } else {
+                    0.35
+                };
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::ToggleDeferFullscreen => {
+                cfg.updater.defer_in_fullscreen = !cfg.updater.defer_in_fullscreen;
                 SettingsEvent::ConfigChanged
             }
             HitBtn::CheckUpdatesNow => SettingsEvent::CheckUpdatesNow,
@@ -579,6 +623,299 @@ fn make_settings_glass_uniform(
     )
 }
 
+fn draw_section_label(
+    ctx: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    text: &str,
+    x: f32,
+    y: f32,
+    w: f32,
+    color: [f32; 4],
+) {
+    draw_text(ctx, dwrite, text, [x + 2.0, y, w - 4.0, 18.0], 11.5, 600, color, false, false);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_value_pill(
+    ctx: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    row: [f32; 4],
+    label: &str,
+    tokens: &ThemeTokens,
+    accent: [f32; 4],
+    accented: bool,
+) {
+    let min_w = (label.len() as f32 * 7.4 + 26.0).clamp(76.0, 244.0);
+    let ph = 26.0;
+    let pr = [row[0] + row[2] - min_w - 14.0, row[1] + (row[3] - ph) * 0.5, min_w, ph];
+    let fill = if accented {
+        [accent[0], accent[1], accent[2], if tokens.dark { 0.20 } else { 0.14 }]
+    } else {
+        surface_fill(tokens, 0.08)
+    };
+    let border = if accented {
+        [accent[0], accent[1], accent[2], 0.36]
+    } else {
+        hairline_color(tokens, 0.14)
+    };
+    let text_col = if accented && tokens.dark {
+        [
+            (accent[0] * 0.55 + 0.45).min(1.0),
+            (accent[1] * 0.55 + 0.45).min(1.0),
+            (accent[2] * 0.55 + 0.45).min(1.0),
+            0.96,
+        ]
+    } else if accented {
+        accent
+    } else {
+        tokens.text_primary
+    };
+    draw_glass_pill(ctx, pr, 8.0, fill, border, 0.8);
+    draw_text_centered(ctx, dwrite, label, pr, 11.8, 600, text_col);
+}
+
+fn create_round_stroke(d2d_factory: &ID2D1Factory1) -> Option<ID2D1StrokeStyle1> {
+    unsafe {
+        d2d_factory
+            .CreateStrokeStyle(
+                &D2D1_STROKE_STYLE_PROPERTIES1 {
+                    startCap: D2D1_CAP_STYLE_ROUND,
+                    endCap: D2D1_CAP_STYLE_ROUND,
+                    lineJoin: D2D1_LINE_JOIN_ROUND,
+                    ..Default::default()
+                },
+                None,
+            )
+            .ok()
+    }
+}
+
+fn draw_tab_icon(
+    ctx: &ID2D1DeviceContext,
+    d2d_factory: &ID2D1Factory1,
+    tab: SettingsTab,
+    rect: [f32; 4],
+    color: [f32; 4],
+) {
+    let cx = rect[0] + rect[2] * 0.5;
+    let cy = rect[1] + rect[3] * 0.5;
+    let s = rect[2].min(rect[3]);
+    match tab {
+        SettingsTab::Modules => {
+            // Two minimalist toggle tracks
+            let tw = s * 0.72;
+            let th = s * 0.28;
+            let x0 = cx - tw * 0.5;
+            draw_glass_pill(ctx, [x0, cy - th - 1.5, tw, th], th * 0.5, [0.0; 4], color, 1.3);
+            draw_glass_pill(ctx, [x0 + tw - th + 1.0, cy - th - 0.5, th - 2.0, th - 2.0], (th - 2.0) * 0.5, color, [0.0; 4], 0.0);
+            draw_glass_pill(ctx, [x0, cy + 1.5, tw, th], th * 0.5, [0.0; 4], color, 1.3);
+            draw_glass_pill(ctx, [x0 + 1.0, cy + 2.5, th - 2.0, th - 2.0], (th - 2.0) * 0.5, color, [0.0; 4], 0.0);
+        }
+        SettingsTab::Themes => {
+            // Overlapping glass circles
+            let r = s * 0.25;
+            unsafe {
+                if let Ok(brush) = ctx.CreateSolidColorBrush(&d2d_color(color), None) {
+                    ctx.DrawEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: cx - r * 0.48, y: cy + r * 0.25 },
+                            radiusX: r,
+                            radiusY: r,
+                        },
+                        &brush,
+                        1.4,
+                        None,
+                    );
+                    ctx.DrawEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: cx + r * 0.48, y: cy - r * 0.25 },
+                            radiusX: r,
+                            radiusY: r,
+                        },
+                        &brush,
+                        1.4,
+                        None,
+                    );
+                }
+            }
+        }
+        SettingsTab::Dock => {
+            draw_monitor_icon(ctx, rect, false, color);
+        }
+        SettingsTab::Launcher => {
+            draw_search_icon(ctx, d2d_factory, [rect[0] - 1.0, rect[1] - 1.0, rect[2] + 2.0, rect[3] + 2.0], color);
+        }
+        SettingsTab::Widgets => {
+            draw_widget_icon(ctx, [rect[0] - 2.0, rect[1] - 2.0, rect[2] + 4.0, rect[3] + 4.0], color);
+        }
+        SettingsTab::WallpaperOled => {
+            // Framed horizon / OLED glow
+            let w = s * 0.76;
+            let h = s * 0.58;
+            let x0 = cx - w * 0.5;
+            let y0 = cy - h * 0.5;
+            draw_glass_pill(ctx, [x0, y0, w, h], 3.0, [0.0; 4], color, 1.35);
+            draw_glass_pill(
+                ctx,
+                [x0 + w * 0.22, y0 + h * 0.26, 3.2, 3.2],
+                1.6,
+                color,
+                [0.0; 4],
+                0.0,
+            );
+            unsafe {
+                if let (Ok(brush), Some(stroke)) = (
+                    ctx.CreateSolidColorBrush(&d2d_color(color), None),
+                    create_round_stroke(d2d_factory),
+                ) {
+                    if let Ok(geom) = d2d_factory.CreatePathGeometry() {
+                        if let Ok(sink) = geom.Open() {
+                            sink.BeginFigure(
+                                D2D_POINT_2F { x: x0 + 2.0, y: y0 + h * 0.78 },
+                                D2D1_FIGURE_BEGIN_HOLLOW,
+                            );
+                            sink.AddLines(&[
+                                D2D_POINT_2F { x: x0 + w * 0.42, y: y0 + h * 0.48 },
+                                D2D_POINT_2F { x: x0 + w * 0.65, y: y0 + h * 0.68 },
+                                D2D_POINT_2F { x: x0 + w - 2.0, y: y0 + h * 0.46 },
+                            ]);
+                            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                            let _ = sink.Close();
+                            ctx.DrawGeometry(&geom, &brush, 1.3, &stroke);
+                        }
+                    }
+                }
+            }
+        }
+        SettingsTab::Updates => {
+            // Circular update ring + center arrow
+            let r = s * 0.34;
+            unsafe {
+                if let (Ok(brush), Some(stroke)) = (
+                    ctx.CreateSolidColorBrush(&d2d_color(color), None),
+                    create_round_stroke(d2d_factory),
+                ) {
+                    ctx.DrawEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: cx, y: cy },
+                            radiusX: r,
+                            radiusY: r,
+                        },
+                        &brush,
+                        1.35,
+                        &stroke,
+                    );
+                    ctx.DrawLine(
+                        D2D_POINT_2F { x: cx, y: cy - r * 0.45 },
+                        D2D_POINT_2F { x: cx, y: cy + r * 0.45 },
+                        &brush,
+                        1.4,
+                        &stroke,
+                    );
+                    ctx.DrawLine(
+                        D2D_POINT_2F { x: cx - r * 0.35, y: cy + r * 0.12 },
+                        D2D_POINT_2F { x: cx, y: cy + r * 0.48 },
+                        &brush,
+                        1.4,
+                        &stroke,
+                    );
+                    ctx.DrawLine(
+                        D2D_POINT_2F { x: cx + r * 0.35, y: cy + r * 0.12 },
+                        D2D_POINT_2F { x: cx, y: cy + r * 0.48 },
+                        &brush,
+                        1.4,
+                        &stroke,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn draw_monitor_icon(ctx: &ID2D1DeviceContext, rect: [f32; 4], portrait: bool, color: [f32; 4]) {
+    let s = rect[2].min(rect[3]);
+    let (w, h) = if portrait {
+        (s * 0.54, s * 0.76)
+    } else {
+        (s * 0.80, s * 0.56)
+    };
+    let cx = rect[0] + rect[2] * 0.5;
+    let cy = rect[1] + rect[3] * 0.5 - 1.0;
+    let x0 = cx - w * 0.5;
+    let y0 = cy - h * 0.5;
+    draw_glass_pill(ctx, [x0, y0, w, h], 2.5, [0.0; 4], color, 1.35);
+    // Mini dock pill inside bottom of monitor + stand base
+    draw_glass_pill(
+        ctx,
+        [cx - w * 0.28, y0 + h - 3.6, w * 0.56, 1.8],
+        0.9,
+        color,
+        [0.0; 4],
+        0.0,
+    );
+    draw_glass_pill(
+        ctx,
+        [cx - w * 0.22, y0 + h + 1.8, w * 0.44, 1.5],
+        0.75,
+        color,
+        [0.0; 4],
+        0.0,
+    );
+}
+
+fn draw_widget_kind_icon(
+    ctx: &ID2D1DeviceContext,
+    d2d_factory: &ID2D1Factory1,
+    kind: WidgetKind,
+    rect: [f32; 4],
+    color: [f32; 4],
+) {
+    match kind {
+        WidgetKind::MediaPlayer => draw_music_icon(ctx, d2d_factory, rect, color),
+        WidgetKind::ClockCalendar | WidgetKind::AlarmStopwatch => {
+            draw_timer_icon(ctx, d2d_factory, rect, color);
+        }
+        WidgetKind::SystemMonitor => draw_telemetry_icon(ctx, rect, color),
+        WidgetKind::TodoNotes => {
+            let x0 = rect[0] + rect[2] * 0.22;
+            let w = rect[2] * 0.56;
+            for row in 0..3 {
+                let y = rect[1] + rect[3] * (0.28 + row as f32 * 0.21);
+                draw_glass_pill(ctx, [x0, y, 3.0, 3.0], 1.5, color, [0.0; 4], 0.0);
+                draw_glass_pill(ctx, [x0 + 5.5, y + 0.5, w - 5.5, 2.0], 1.0, color, [0.0; 4], 0.0);
+            }
+        }
+        WidgetKind::Calculator => {
+            // Minimalist calculator bezel: top readout bar + 3x2 keypad dots
+            let w = rect[2] * 0.68;
+            let h = rect[3] * 0.80;
+            let x0 = rect[0] + (rect[2] - w) * 0.5;
+            let y0 = rect[1] + (rect[3] - h) * 0.5;
+            draw_glass_pill(ctx, [x0, y0, w, h], 3.0, [0.0; 4], color, 1.3);
+            draw_glass_pill(
+                ctx,
+                [x0 + 2.5, y0 + 2.5, w - 5.0, (h * 0.24).max(3.0)],
+                1.2,
+                color,
+                [0.0; 4],
+                0.0,
+            );
+            let cols = 3;
+            let rows = 2;
+            let dot = 2.4;
+            let gx = (w - 5.0 - cols as f32 * dot) / (cols - 1) as f32;
+            let gy = (h * 0.44 - rows as f32 * dot) / (rows - 1).max(1) as f32;
+            for r in 0..rows {
+                for c in 0..cols {
+                    let dx = x0 + 2.5 + c as f32 * (dot + gx);
+                    let dy = y0 + h * 0.44 + r as f32 * (dot + gy);
+                    draw_glass_pill(ctx, [dx, dy, dot, dot], dot * 0.5, color, [0.0; 4], 0.0);
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_settings_d2d(
     ctx: &ID2D1DeviceContext,
@@ -599,50 +936,85 @@ fn draw_settings_d2d(
     let pri = tokens.text_primary;
     let sec = tokens.text_secondary;
     let pad = UiTokens::SHADOW_PAD;
-    let soft_group = surface_fill(tokens, 0.048);
+    let soft_group = surface_fill(tokens, if tokens.dark { 0.048 } else { 0.055 });
+    let card_border = hairline_color(tokens, if tokens.oled_pure { 0.14 } else { 0.09 });
     let row_divider = hairline_color(tokens, 0.075);
     let rail_divider = hairline_color(tokens, 0.11);
 
-    // Subtle sidebar rail backdrop + vertical hairline separator
-    let sidebar_w = 210.0;
+    // Subtle sidebar rail backdrop clipped cleanly to the vertical hairline
+    let sidebar_w = 216.0;
+    unsafe {
+        ctx.PushAxisAlignedClip(
+            &D2D_RECT_F {
+                left: pad,
+                top: pad,
+                right: pad + sidebar_w,
+                bottom: dip_h - pad,
+            },
+            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+        );
+    }
     draw_glass_pill(
         ctx,
-        [pad, pad, sidebar_w, dip_h - pad * 2.0],
-        20.0,
-        if tokens.dark {
-            [0.0, 0.0, 0.0, 0.14]
+        [pad, pad, sidebar_w + 26.0, dip_h - pad * 2.0],
+        22.0,
+        if tokens.oled_pure {
+            [1.0, 1.0, 1.0, 0.025]
+        } else if tokens.dark {
+            [0.0, 0.0, 0.0, 0.16]
         } else {
-            [0.08, 0.12, 0.20, 0.04]
+            [0.08, 0.12, 0.20, 0.045]
         },
         [0.0; 4],
         0.0,
     );
-    draw_hairline_v(ctx, pad + sidebar_w, pad + 14.0, dip_h - pad * 2.0 - 28.0, rail_divider);
+    unsafe {
+        ctx.PopAxisAlignedClip();
+    }
+    draw_hairline_v(ctx, pad + sidebar_w, pad + 2.0, dip_h - pad * 2.0 - 4.0, rail_divider);
 
     // Brand mark + title in sidebar header
-    draw_brand_mark(ctx, [pad + 18.0, pad + 18.0, 22.0, 22.0], accent, tokens.specular);
+    draw_brand_mark(ctx, [pad + 18.0, pad + 18.0, 24.0, 24.0], accent, tokens.specular);
     draw_text(
         ctx,
         dwrite,
         "MiniGlass",
-        [pad + 48.0, pad + 17.0, 140.0, 24.0],
-        17.0,
+        [pad + 50.0, pad + 15.0, 144.0, 22.0],
+        16.5,
         600,
         pri,
         false,
         false,
     );
+    draw_text(
+        ctx,
+        dwrite,
+        "Control Center",
+        [pad + 50.0, pad + 35.0, 144.0, 16.0],
+        10.5,
+        500,
+        sec,
+        false,
+        false,
+    );
 
-    // Borderless close button in top-right
-    let close_r = [dip_w - pad - 40.0, pad + 14.0, 28.0, 28.0];
-    draw_glass_pill(ctx, close_r, 9.0, surface_fill(tokens, 0.08), [0.0; 4], 0.0);
+    // Close button in top-right
+    let close_r = [dip_w - pad - 40.0, pad + 16.0, 28.0, 28.0];
+    draw_glass_pill(
+        ctx,
+        close_r,
+        9.0,
+        surface_fill(tokens, 0.08),
+        hairline_color(tokens, 0.12),
+        0.75,
+    );
     draw_close_icon(ctx, d2d_factory, close_r, pri);
     hits.push(HitZone {
         rect: close_r,
         btn: HitBtn::Close,
     });
 
-    // Left Sidebar Tabs (borderless, active pill highlight only)
+    // Left Sidebar Tabs with monochrome vector icons
     let tabs = [
         (SettingsTab::Modules, "Modules & Safety"),
         (SettingsTab::Themes, "Themes & Glass"),
@@ -652,33 +1024,45 @@ fn draw_settings_d2d(
         (SettingsTab::WallpaperOled, "Wallpaper & OLED"),
         (SettingsTab::Updates, "Updates & About"),
     ];
-    let mut ty = pad + 58.0;
+    let mut ty = pad + 68.0;
     for (t, label) in tabs {
-        let r = [pad + 12.0, ty, sidebar_w - 24.0, 36.0];
+        let r = [pad + 12.0, ty, sidebar_w - 24.0, 38.0];
         let active = t == tab;
         if active {
             draw_glass_pill(
                 ctx,
                 r,
                 10.0,
-                [accent[0], accent[1], accent[2], 0.22],
-                [0.0; 4],
-                0.0,
+                [accent[0], accent[1], accent[2], if tokens.dark { 0.20 } else { 0.14 }],
+                [accent[0], accent[1], accent[2], 0.30],
+                0.75,
             );
             draw_glass_pill(
                 ctx,
-                [r[0] + 4.0, r[1] + 9.0, 3.0, 18.0],
+                [r[0] + 4.0, r[1] + 9.0, 3.0, 20.0],
                 1.5,
                 accent,
                 [0.0; 4],
                 0.0,
             );
         }
+        let icon_col = if active {
+            if tokens.dark { pri } else { accent }
+        } else {
+            sec
+        };
+        draw_tab_icon(
+            ctx,
+            d2d_factory,
+            t,
+            [r[0] + 13.0, r[1] + 10.0, 18.0, 18.0],
+            icon_col,
+        );
         draw_text(
             ctx,
             dwrite,
             label,
-            [r[0] + 14.0, r[1] + 9.5, r[2] - 20.0, 18.0],
+            [r[0] + 38.0, r[1] + 10.0, r[2] - 46.0, 18.0],
             12.8,
             if active { 600 } else { 500 },
             if active { pri } else { sec },
@@ -689,28 +1073,53 @@ fn draw_settings_d2d(
             rect: r,
             btn: HitBtn::Tab(t),
         });
-        ty += 42.0;
+        ty += 44.0;
     }
 
     // Content Area
     let cx = pad + sidebar_w + 24.0;
     let cw = dip_w - cx - pad - 22.0;
-    let mut cy = pad + 20.0;
+    let mut cy = pad + 18.0;
 
-    let tab_title = match tab {
-        SettingsTab::Modules => "Modules & Safety",
-        SettingsTab::Themes => "Themes & Glass",
-        SettingsTab::Dock => "Dock & Monitors",
-        SettingsTab::Launcher => "Launcher & Win Key",
-        SettingsTab::Widgets => "Widgets & Snap",
-        SettingsTab::WallpaperOled => "Wallpaper & OLED",
-        SettingsTab::Updates => "Updates & About",
+    let (tab_title, tab_sub) = match tab {
+        SettingsTab::Modules => (
+            "Modules & Safety",
+            "Toggle desktop surfaces independently with instant rollback",
+        ),
+        SettingsTab::Themes => (
+            "Themes & Glass",
+            "Choose a surface preset and adaptive or manual accent color",
+        ),
+        SettingsTab::Dock => (
+            "Dock & Monitors",
+            "Per-monitor edge placement, DPI awareness, and visibility behavior",
+        ),
+        SettingsTab::Launcher => (
+            "Launcher & Win Key",
+            "Instant Launchpad and Spotlight search with native shortcut safety",
+        ),
+        SettingsTab::Widgets => (
+            "Widgets & Snap",
+            "Floating glass desktop widgets with magnetic grid alignment",
+        ),
+        SettingsTab::WallpaperOled => (
+            "Wallpaper & OLED",
+            "Animated shader transitions and OLED burn-in protection",
+        ),
+        SettingsTab::Updates => (
+            "Updates & About",
+            "Version details, open-source license, and background update policy",
+        ),
     };
-    draw_text(ctx, dwrite, tab_title, [cx, cy, cw - 40.0, 26.0], 18.0, 600, pri, false, false);
-    cy += 40.0;
+    draw_text(ctx, dwrite, tab_title, [cx, cy, cw - 44.0, 24.0], 18.5, 600, pri, false, false);
+    draw_text(ctx, dwrite, tab_sub, [cx, cy + 25.0, cw - 44.0, 18.0], 11.8, 400, sec, false, false);
+    cy += 54.0;
 
     match tab {
         SettingsTab::Modules => {
+            draw_section_label(ctx, dwrite, "Active Desktop Surfaces", cx, cy, cw, sec);
+            cy += 22.0;
+
             let items = [
                 ("Hide Native Windows Taskbar", cfg.taskbar.hide_native, HitBtn::ToggleTaskbarHide),
                 ("Floating Multi-Monitor Dock", cfg.dock.enabled, HitBtn::ToggleDock),
@@ -718,11 +1127,10 @@ fn draw_settings_d2d(
                 ("Desktop Glass Widgets", cfg.widgets.enabled, HitBtn::ToggleWidgets),
                 ("Wallpaper Shader Manager", cfg.wallpaper.enabled, HitBtn::ToggleWallpaper),
                 ("OLED Animated Screensaver", cfg.screensaver.enabled, HitBtn::ToggleScreensaver),
-                ("Start MiniGlass with Windows", autostart, HitBtn::ToggleAutostart),
             ];
-            let row_h = 46.0;
+            let row_h = 43.0;
             let group_h = items.len() as f32 * row_h;
-            draw_glass_pill(ctx, [cx, cy, cw, group_h], 14.0, soft_group, [0.0; 4], 0.0);
+            draw_glass_pill(ctx, [cx, cy, cw, group_h], 14.0, soft_group, card_border, 0.75);
 
             for (idx, (lbl, on, act)) in items.iter().enumerate() {
                 let r = [cx, cy, cw, row_h];
@@ -730,14 +1138,14 @@ fn draw_settings_d2d(
                     ctx,
                     dwrite,
                     lbl,
-                    [r[0] + 16.0, r[1] + 14.0, cw - 96.0, 20.0],
+                    [r[0] + 16.0, r[1] + 12.5, cw - 92.0, 20.0],
                     13.0,
                     500,
                     pri,
                     false,
                     false,
                 );
-                let sw_rect = [r[0] + cw - 58.0, r[1] + 12.0, 42.0, 22.0];
+                let sw_rect = [r[0] + cw - 58.0, r[1] + 10.5, 42.0, 22.0];
                 draw_toggle_switch(ctx, sw_rect, *on, accent, tokens);
                 if idx + 1 < items.len() {
                     draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
@@ -749,13 +1157,62 @@ fn draw_settings_d2d(
                 cy += row_h;
             }
 
-            cy += 18.0;
+            cy += 16.0;
+            draw_section_label(ctx, dwrite, "Startup & Safety Recovery", cx, cy, cw, sec);
+            cy += 22.0;
+            let auto_r = [cx, cy, cw, 44.0];
+            draw_glass_pill(ctx, auto_r, 14.0, soft_group, card_border, 0.75);
+            draw_text(
+                ctx,
+                dwrite,
+                "Start MiniGlass with Windows",
+                [auto_r[0] + 16.0, auto_r[1] + 13.0, cw - 92.0, 20.0],
+                13.0,
+                500,
+                pri,
+                false,
+                false,
+            );
+            draw_toggle_switch(
+                ctx,
+                [auto_r[0] + cw - 58.0, auto_r[1] + 11.0, 42.0, 22.0],
+                autostart,
+                accent,
+                tokens,
+            );
+            hits.push(HitZone {
+                rect: auto_r,
+                btn: HitBtn::ToggleAutostart,
+            });
+            cy += 56.0;
+
             let b1 = [cx, cy, (cw - 20.0) * 0.36, 38.0];
             let b2 = [cx + b1[2] + 10.0, cy, (cw - 20.0) * 0.42, 38.0];
             let b3 = [b2[0] + b2[2] + 10.0, cy, (cw - 20.0) * 0.22, 38.0];
-            draw_glass_pill(ctx, b1, 10.0, [accent[0], accent[1], accent[2], 0.22], [0.0; 4], 0.0);
-            draw_glass_pill(ctx, b2, 10.0, [0.88, 0.28, 0.34, 0.22], [0.0; 4], 0.0);
-            draw_glass_pill(ctx, b3, 10.0, surface_fill(tokens, 0.09), [0.0; 4], 0.0);
+            draw_glass_pill(
+                ctx,
+                b1,
+                10.0,
+                [accent[0], accent[1], accent[2], if tokens.dark { 0.22 } else { 0.16 }],
+                [accent[0], accent[1], accent[2], 0.36],
+                0.8,
+            );
+            draw_glass_pill(
+                ctx,
+                b2,
+                10.0,
+                [0.88, 0.28, 0.34, if tokens.dark { 0.20 } else { 0.14 }],
+                [0.92, 0.34, 0.40, 0.36],
+                0.8,
+            );
+            draw_glass_pill(
+                ctx,
+                b3,
+                10.0,
+                surface_fill(tokens, 0.08),
+                card_border,
+                0.8,
+            );
             draw_text_centered(ctx, dwrite, "Restore Taskbar", b1, 12.5, 600, pri);
             draw_text_centered(ctx, dwrite, "Restore All Defaults", b2, 12.5, 600, pri);
             draw_text_centered(ctx, dwrite, "Quit", b3, 12.5, 600, pri);
@@ -764,32 +1221,95 @@ fn draw_settings_d2d(
             hits.push(HitZone { rect: b3, btn: HitBtn::QuitApp });
         }
         SettingsTab::Themes => {
-            draw_text(ctx, dwrite, "Visual Preset", [cx, cy, cw, 20.0], 12.5, 600, sec, false, false);
-            cy += 26.0;
+            draw_section_label(ctx, dwrite, "Visual Preset", cx, cy, cw, sec);
+            cy += 22.0;
             let all_themes = ThemeId::all();
-            let row_h = 46.0;
-            draw_glass_pill(ctx, [cx, cy, cw, all_themes.len() as f32 * row_h], 14.0, soft_group, [0.0; 4], 0.0);
+            let row_h = 54.0;
+            draw_glass_pill(
+                ctx,
+                [cx, cy, cw, all_themes.len() as f32 * row_h],
+                14.0,
+                soft_group,
+                card_border,
+                0.75,
+            );
 
             for (idx, id) in all_themes.iter().enumerate() {
                 let r = [cx, cy, cw, row_h];
                 let active = cfg.theme == *id;
                 if active {
-                    draw_glass_pill(ctx, [r[0] + 4.0, r[1] + 4.0, r[2] - 8.0, r[3] - 8.0], 10.0, [accent[0], accent[1], accent[2], 0.16], [0.0; 4], 0.0);
+                    draw_glass_pill(
+                        ctx,
+                        [r[0] + 4.0, r[1] + 4.0, r[2] - 8.0, r[3] - 8.0],
+                        10.0,
+                        [accent[0], accent[1], accent[2], if tokens.dark { 0.16 } else { 0.12 }],
+                        [accent[0], accent[1], accent[2], 0.24],
+                        0.75,
+                    );
                 }
                 let t_tok = ThemeTokens::from_preset(*id);
+                // Mini material swatch preview card + accent dot
+                let sw_box = [r[0] + 14.0, r[1] + 12.0, 38.0, 30.0];
+                let sw_fill = if t_tok.oled_pure {
+                    [0.01, 0.01, 0.01, 0.98]
+                } else if t_tok.dark {
+                    [t_tok.tint[0], t_tok.tint[1], t_tok.tint[2], 0.92]
+                } else {
+                    [0.92, 0.95, 0.99, 0.95]
+                };
                 draw_glass_pill(
                     ctx,
-                    [r[0] + 16.0, r[1] + 14.0, 18.0, 18.0],
-                    9.0,
-                    t_tok.default_accent,
-                    hairline_color(tokens, 0.28),
-                    0.8,
+                    sw_box,
+                    8.0,
+                    sw_fill,
+                    if t_tok.dark {
+                        [1.0, 1.0, 1.0, 0.22]
+                    } else {
+                        [0.10, 0.14, 0.22, 0.24]
+                    },
+                    0.9,
                 );
-                draw_text(ctx, dwrite, id.display_name(), [r[0] + 44.0, r[1] + 13.5, cw - 92.0, 20.0], 13.5, 600, pri, false, false);
+                draw_glass_pill(
+                    ctx,
+                    [sw_box[0] + 13.0, sw_box[1] + 9.0, 12.0, 12.0],
+                    6.0,
+                    t_tok.default_accent,
+                    [0.0; 4],
+                    0.0,
+                );
+
+                let desc = match id {
+                    ThemeId::LiquidGlass => "Refractive translucent glass with directional specular rim",
+                    ThemeId::FrostedMatte => "Soft diffused blur surface without chromatic refraction",
+                    ThemeId::OledPure => "True #000000 canvas with low-luminance anti-burn-in borders",
+                    ThemeId::CrystalLight => "Airy high-clarity light glass tuned for bright desktops",
+                };
+                draw_text(
+                    ctx,
+                    dwrite,
+                    id.display_name(),
+                    [r[0] + 64.0, r[1] + 9.5, cw - 110.0, 18.0],
+                    13.2,
+                    600,
+                    pri,
+                    false,
+                    false,
+                );
+                draw_text(
+                    ctx,
+                    dwrite,
+                    desc,
+                    [r[0] + 64.0, r[1] + 28.0, cw - 110.0, 16.0],
+                    11.2,
+                    400,
+                    sec,
+                    false,
+                    false,
+                );
                 draw_checkbox_icon(
                     ctx,
                     d2d_factory,
-                    [r[0] + cw - 34.0, r[1] + 14.0, 18.0, 18.0],
+                    [r[0] + cw - 34.0, r[1] + 18.0, 18.0, 18.0],
                     active,
                     accent,
                     hairline_color(tokens, 0.25),
@@ -800,34 +1320,37 @@ fn draw_settings_d2d(
                 hits.push(HitZone { rect: r, btn: HitBtn::SetTheme(*id) });
                 cy += row_h;
             }
-            cy += 20.0;
-            draw_text(ctx, dwrite, "Accent Source & Swatches", [cx, cy, cw, 20.0], 12.5, 600, sec, false, false);
-            cy += 26.0;
-            let m1 = [cx, cy, 196.0, 36.0];
-            let m2 = [cx + 206.0, cy, 166.0, 36.0];
+
+            cy += 18.0;
+            draw_section_label(ctx, dwrite, "Accent Color Source", cx, cy, cw, sec);
+            cy += 22.0;
+            let seg_w = (cw - 10.0) * 0.5;
+            let m1 = [cx, cy, seg_w, 36.0];
+            let m2 = [cx + seg_w + 10.0, cy, seg_w, 36.0];
+            let adapt_on = cfg.accent_mode == AccentMode::AdaptiveWallpaper;
             draw_glass_pill(
                 ctx,
                 m1,
                 10.0,
-                if cfg.accent_mode == AccentMode::AdaptiveWallpaper {
-                    [accent[0], accent[1], accent[2], 0.26]
+                if adapt_on {
+                    [accent[0], accent[1], accent[2], if tokens.dark { 0.24 } else { 0.16 }]
                 } else {
                     soft_group
                 },
-                [0.0; 4],
-                0.0,
+                if adapt_on { [accent[0], accent[1], accent[2], 0.36] } else { card_border },
+                0.8,
             );
             draw_glass_pill(
                 ctx,
                 m2,
                 10.0,
-                if cfg.accent_mode == AccentMode::Manual {
-                    [accent[0], accent[1], accent[2], 0.26]
+                if !adapt_on {
+                    [accent[0], accent[1], accent[2], if tokens.dark { 0.24 } else { 0.16 }]
                 } else {
                     soft_group
                 },
-                [0.0; 4],
-                0.0,
+                if !adapt_on { [accent[0], accent[1], accent[2], 0.36] } else { card_border },
+                0.8,
             );
             draw_text_centered(ctx, dwrite, "Adaptive Wallpaper", m1, 12.5, 600, pri);
             draw_text_centered(ctx, dwrite, "Manual Accent", m2, 12.5, 600, pri);
@@ -839,32 +1362,103 @@ fn draw_settings_d2d(
             for (i, hex) in swatches.iter().enumerate() {
                 let sr = [cx + i as f32 * 46.0, cy, 34.0, 34.0];
                 let rgba = miniglass_core::Rgba::from_hex(hex).unwrap().to_array();
-                let is_sel = cfg.accent_mode == AccentMode::Manual && cfg.manual_accent_hex.eq_ignore_ascii_case(hex);
+                let is_sel = cfg.accent_mode == AccentMode::Manual
+                    && cfg.manual_accent_hex.eq_ignore_ascii_case(hex);
                 draw_glass_pill(
                     ctx,
                     sr,
                     17.0,
                     rgba,
-                    if is_sel { pri } else { [0.0; 4] },
-                    if is_sel { 2.0 } else { 0.0 },
+                    if is_sel { pri } else { hairline_color(tokens, 0.18) },
+                    if is_sel { 2.2 } else { 0.8 },
                 );
+                if is_sel {
+                    draw_glass_pill(
+                        ctx,
+                        [sr[0] + 12.0, sr[1] + 12.0, 10.0, 10.0],
+                        5.0,
+                        [1.0, 1.0, 1.0, 0.94],
+                        [0.0; 4],
+                        0.0,
+                    );
+                }
                 hits.push(HitZone { rect: sr, btn: HitBtn::SetManualAccent((*hex).into()) });
             }
+            let badge_txt = if adapt_on {
+                "Source: Wallpaper Palette".to_string()
+            } else {
+                format!("Manual: {}", cfg.manual_accent_hex.to_uppercase())
+            };
+            let badge_r = [cx + cw - 196.0, cy + 3.0, 196.0, 28.0];
+            draw_glass_pill(ctx, badge_r, 9.0, soft_group, card_border, 0.75);
+            draw_text_centered(ctx, dwrite, &badge_txt, badge_r, 11.5, 600, sec);
         }
         SettingsTab::Dock => {
-            draw_text(ctx, dwrite, "Detected Monitors (Per-Monitor DPI & Refresh Rate)", [cx, cy, cw, 20.0], 12.5, 600, sec, false, false);
-            cy += 26.0;
+            draw_section_label(ctx, dwrite, "Detected Monitors", cx, cy, cw, sec);
+            cy += 22.0;
             if !monitors.is_empty() {
-                let row_h = 44.0;
-                draw_glass_pill(ctx, [cx, cy, cw, monitors.len() as f32 * row_h], 14.0, soft_group, [0.0; 4], 0.0);
+                let row_h = 42.0;
+                draw_glass_pill(
+                    ctx,
+                    [cx, cy, cw, monitors.len() as f32 * row_h],
+                    14.0,
+                    soft_group,
+                    card_border,
+                    0.75,
+                );
                 for (i, m) in monitors.iter().enumerate() {
                     let r = [cx, cy, cw, row_h];
                     let sel = i == sel_mon;
                     if sel {
-                        draw_glass_pill(ctx, [r[0] + 4.0, r[1] + 4.0, r[2] - 8.0, r[3] - 8.0], 10.0, [accent[0], accent[1], accent[2], 0.18], [0.0; 4], 0.0);
+                        draw_glass_pill(
+                            ctx,
+                            [r[0] + 4.0, r[1] + 4.0, r[2] - 8.0, r[3] - 8.0],
+                            10.0,
+                            [accent[0], accent[1], accent[2], if tokens.dark { 0.18 } else { 0.12 }],
+                            [accent[0], accent[1], accent[2], 0.28],
+                            0.75,
+                        );
                     }
-                    let desc = format!("{}  —  {}x{} @ {}Hz  ({:.0}%)", m.id, m.width, m.height, m.refresh_hz, m.scale_factor * 100.0);
-                    draw_text(ctx, dwrite, &desc, [r[0] + 16.0, r[1] + 13.0, cw - 32.0, 20.0], 13.0, if sel { 600 } else { 500 }, pri, false, false);
+                    draw_monitor_icon(
+                        ctx,
+                        [r[0] + 14.0, r[1] + 11.0, 20.0, 20.0],
+                        m.is_portrait,
+                        if sel { accent } else { sec },
+                    );
+                    let orient = if m.is_portrait { "Portrait" } else { "Landscape" };
+                    let desc = format!(
+                        "{}  —  {}x{} @ {}Hz  ({:.0}% · {})",
+                        m.id,
+                        m.width,
+                        m.height,
+                        m.refresh_hz,
+                        m.scale_factor * 100.0,
+                        orient,
+                    );
+                    let badge_reserve = if m.is_primary { 90.0 } else { 20.0 };
+                    draw_text(
+                        ctx,
+                        dwrite,
+                        &desc,
+                        [r[0] + 42.0, r[1] + 12.0, cw - 42.0 - badge_reserve, 20.0],
+                        12.8,
+                        if sel { 600 } else { 500 },
+                        pri,
+                        false,
+                        false,
+                    );
+                    if m.is_primary {
+                        let pr = [r[0] + cw - 78.0, r[1] + 10.0, 64.0, 22.0];
+                        draw_glass_pill(
+                            ctx,
+                            pr,
+                            7.0,
+                            [accent[0], accent[1], accent[2], if tokens.dark { 0.22 } else { 0.14 }],
+                            [accent[0], accent[1], accent[2], 0.34],
+                            0.75,
+                        );
+                        draw_text_centered(ctx, dwrite, "Primary", pr, 10.8, 600, pri);
+                    }
                     if i + 1 < monitors.len() {
                         draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
                     }
@@ -874,85 +1468,170 @@ fn draw_settings_d2d(
             }
             if let Some(m) = monitors.get(sel_mon) {
                 let mc = cfg.dock.config_for_monitor(&m.id);
-                cy += 18.0;
+                cy += 16.0;
+                draw_section_label(
+                    ctx,
+                    dwrite,
+                    &format!("Dock Configuration — {}", m.id),
+                    cx,
+                    cy,
+                    cw,
+                    sec,
+                );
+                cy += 22.0;
+
+                let pos_label = match mc.position {
+                    DockPosition::Bottom => "Bottom",
+                    DockPosition::Top => "Top",
+                    DockPosition::Left => "Left",
+                    DockPosition::Right => "Right",
+                };
                 let vis_label = match mc.visibility {
                     DockVisibilityMode::ReserveWorkArea => "Reserve Space (No Overlap)",
                     DockVisibilityMode::AlwaysOnTop => "Float Above Windows",
                     DockVisibilityMode::AutoHide => "Auto-Hide (OLED Safe)",
                 };
-                let rows = [
-                    (format!("Dock Enabled on {}", m.id), if mc.enabled { "Enabled".to_string() } else { "Disabled".to_string() }, HitBtn::ToggleMonitorDock),
-                    ("Dock Edge Position".into(), format!("{:?}", mc.position), HitBtn::CycleDockPos),
-                    ("Visibility Mode".into(), vis_label.into(), HitBtn::CycleDockVisibility),
-                ];
-                let row_h = 46.0;
-                draw_glass_pill(ctx, [cx, cy, cw, rows.len() as f32 * row_h], 14.0, soft_group, [0.0; 4], 0.0);
-                for (idx, (lbl, val, act)) in rows.into_iter().enumerate() {
-                    let r = [cx, cy, cw, row_h];
-                    draw_text(ctx, dwrite, &lbl, [r[0] + 16.0, r[1] + 14.0, cw * 0.44, 20.0], 13.0, 500, pri, false, false);
-                    draw_text(ctx, dwrite, &val, [r[0] + cw * 0.48, r[1] + 14.0, cw * 0.52 - 16.0, 20.0], 12.5, 600, accent, true, false);
-                    if idx < 2 {
-                        draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
-                    }
-                    hits.push(HitZone { rect: r, btn: act });
-                    cy += row_h;
-                }
+                let row_h = 44.0;
+                draw_glass_pill(ctx, [cx, cy, cw, row_h * 4.0], 14.0, soft_group, card_border, 0.75);
+
+                let r1 = [cx, cy, cw, row_h];
+                draw_text(ctx, dwrite, &format!("Dock Enabled on {}", m.id), [r1[0] + 16.0, r1[1] + 13.0, cw - 92.0, 20.0], 13.0, 500, pri, false, false);
+                draw_toggle_switch(ctx, [r1[0] + cw - 58.0, r1[1] + 11.0, 42.0, 22.0], mc.enabled, accent, tokens);
+                draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
+                hits.push(HitZone { rect: r1, btn: HitBtn::ToggleMonitorDock });
+                cy += row_h;
+
+                let r2 = [cx, cy, cw, row_h];
+                draw_text(ctx, dwrite, "Dock Edge Position", [r2[0] + 16.0, r2[1] + 13.0, cw * 0.48, 20.0], 13.0, 500, pri, false, false);
+                draw_value_pill(ctx, dwrite, r2, pos_label, tokens, accent, true);
+                draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
+                hits.push(HitZone { rect: r2, btn: HitBtn::CycleDockPos });
+                cy += row_h;
+
+                let r3 = [cx, cy, cw, row_h];
+                draw_text(ctx, dwrite, "Visibility Mode", [r3[0] + 16.0, r3[1] + 13.0, cw * 0.44, 20.0], 13.0, 500, pri, false, false);
+                draw_value_pill(ctx, dwrite, r3, vis_label, tokens, accent, true);
+                draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
+                hits.push(HitZone { rect: r3, btn: HitBtn::CycleDockVisibility });
+                cy += row_h;
+
+                let r4 = [cx, cy, cw, row_h];
+                draw_text(ctx, dwrite, "24-Hour Clock Format", [r4[0] + 16.0, r4[1] + 13.0, cw - 92.0, 20.0], 13.0, 500, pri, false, false);
+                draw_toggle_switch(ctx, [r4[0] + cw - 58.0, r4[1] + 11.0, 42.0, 22.0], cfg.dock.clock_24h, accent, tokens);
+                hits.push(HitZone { rect: r4, btn: HitBtn::ToggleDockClock24h });
             }
         }
         SettingsTab::Launcher => {
-            let row_h = 48.0;
-            draw_glass_pill(ctx, [cx, cy, cw, row_h * 2.0], 14.0, soft_group, [0.0; 4], 0.0);
+            draw_section_label(ctx, dwrite, "Activation & Display", cx, cy, cw, sec);
+            cy += 22.0;
+
+            let row_h = 46.0;
+            draw_glass_pill(ctx, [cx, cy, cw, row_h * 3.0], 14.0, soft_group, card_border, 0.75);
+
+            let hotkey_label = match cfg.launcher.hotkey_mode {
+                miniglass_core::config::LauncherHotkeyMode::WinKeySolo => "Win Key (Solo)",
+                miniglass_core::config::LauncherHotkeyMode::AltSpace => "Alt + Space",
+                miniglass_core::config::LauncherHotkeyMode::Both => "Win Key + Alt + Space",
+            };
             let r1 = [cx, cy, cw, row_h];
-            draw_text(ctx, dwrite, "Hotkey Mode", [r1[0] + 16.0, r1[1] + 15.0, cw * 0.5, 20.0], 13.5, 500, pri, false, false);
-            draw_text(ctx, dwrite, &format!("{:?}", cfg.launcher.hotkey_mode), [r1[0] + cw * 0.45, r1[1] + 15.0, cw * 0.55 - 16.0, 20.0], 13.0, 600, accent, true, false);
+            draw_text(ctx, dwrite, "Activation Hotkey", [r1[0] + 16.0, r1[1] + 14.0, cw * 0.46, 20.0], 13.0, 500, pri, false, false);
+            draw_value_pill(ctx, dwrite, r1, hotkey_label, tokens, accent, true);
             draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
             hits.push(HitZone { rect: r1, btn: HitBtn::CycleHotkeyMode });
             cy += row_h;
 
             let r2 = [cx, cy, cw, row_h];
-            draw_text(ctx, dwrite, "Open on Cursor Monitor", [r2[0] + 16.0, r2[1] + 15.0, cw - 96.0, 20.0], 13.5, 500, pri, false, false);
-            draw_toggle_switch(ctx, [r2[0] + cw - 58.0, r2[1] + 13.0, 42.0, 22.0], cfg.launcher.open_on_cursor_monitor, accent, tokens);
+            draw_text(ctx, dwrite, "Open on Cursor Monitor", [r2[0] + 16.0, r2[1] + 14.0, cw - 92.0, 20.0], 13.0, 500, pri, false, false);
+            draw_toggle_switch(ctx, [r2[0] + cw - 58.0, r2[1] + 12.0, 42.0, 22.0], cfg.launcher.open_on_cursor_monitor, accent, tokens);
+            draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
             hits.push(HitZone { rect: r2, btn: HitBtn::ToggleCursorMonitor });
+            cy += row_h;
+
+            let r3 = [cx, cy, cw, row_h];
+            draw_text(ctx, dwrite, "Launchpad Tile Grid", [r3[0] + 16.0, r3[1] + 14.0, cw * 0.50, 20.0], 13.0, 500, pri, false, false);
+            draw_value_pill(
+                ctx,
+                dwrite,
+                r3,
+                &format!("{} Columns x {} Rows", cfg.launcher.columns, cfg.launcher.rows),
+                tokens,
+                accent,
+                false,
+            );
             cy += row_h + 18.0;
 
+            draw_section_label(ctx, dwrite, "Windows Shortcut Pass-Through", cx, cy, cw, sec);
+            cy += 22.0;
+            let info_r = [cx, cy, cw, 114.0];
+            draw_glass_pill(ctx, info_r, 14.0, soft_group, card_border, 0.75);
             draw_text(
                 ctx,
                 dwrite,
-                "Solo Win key opens Launchpad & Spotlight. Combos like Win+E, Win+Shift+S, and Win+L pass directly to Windows.",
-                [cx, cy, cw, 48.0],
-                12.5,
+                "Only a standalone Win key press and release toggles Launchpad. System shortcuts pass straight through to Windows untouched:",
+                [info_r[0] + 16.0, info_r[1] + 14.0, cw - 32.0, 40.0],
+                12.2,
                 400,
                 sec,
                 false,
                 true,
             );
+
+            let keycaps = ["Win + E", "Win + R", "Win + Shift + S", "Win + L", "Win + Tab", "Win + 1..9"];
+            let mut kx = info_r[0] + 16.0;
+            let ky = info_r[1] + 68.0;
+            for cap in keycaps {
+                let kw = cap.len() as f32 * 6.8 + 18.0;
+                if kx + kw > info_r[0] + cw - 12.0 {
+                    break;
+                }
+                let kr = [kx, ky, kw, 26.0];
+                draw_glass_pill(ctx, kr, 7.0, surface_fill(tokens, 0.08), card_border, 0.75);
+                draw_text_centered(ctx, dwrite, cap, kr, 11.0, 600, pri);
+                kx += kw + 8.0;
+            }
         }
         SettingsTab::Widgets => {
-            let row_h = 46.0;
-            draw_glass_pill(ctx, [cx, cy, cw, row_h * 3.0], 14.0, soft_group, [0.0; 4], 0.0);
+            draw_section_label(ctx, dwrite, "Layout & Grid", cx, cy, cw, sec);
+            cy += 22.0;
+
+            let row_h = 44.0;
+            draw_glass_pill(ctx, [cx, cy, cw, row_h * 3.0], 14.0, soft_group, card_border, 0.75);
 
             let r1 = [cx, cy, cw, row_h];
-            draw_text(ctx, dwrite, "Edit Widgets Mode (Drag & Resize)", [r1[0] + 16.0, r1[1] + 14.0, cw - 96.0, 20.0], 13.0, 500, pri, false, false);
-            draw_toggle_switch(ctx, [r1[0] + cw - 58.0, r1[1] + 12.0, 42.0, 22.0], cfg.widgets.edit_mode, accent, tokens);
+            draw_text(ctx, dwrite, "Edit Widgets Mode (Drag & Resize)", [r1[0] + 16.0, r1[1] + 13.0, cw - 92.0, 20.0], 13.0, 500, pri, false, false);
+            draw_toggle_switch(ctx, [r1[0] + cw - 58.0, r1[1] + 11.0, 42.0, 22.0], cfg.widgets.edit_mode, accent, tokens);
             draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
             hits.push(HitZone { rect: r1, btn: HitBtn::ToggleWidgetEdit });
             cy += row_h;
 
             let r2 = [cx, cy, cw, row_h];
-            draw_text(ctx, dwrite, "Snap to Grid", [r2[0] + 16.0, r2[1] + 14.0, cw - 96.0, 20.0], 13.0, 500, pri, false, false);
-            draw_toggle_switch(ctx, [r2[0] + cw - 58.0, r2[1] + 12.0, 42.0, 22.0], cfg.widgets.snap_enabled, accent, tokens);
+            draw_text(ctx, dwrite, "Snap to Grid", [r2[0] + 16.0, r2[1] + 13.0, cw - 92.0, 20.0], 13.0, 500, pri, false, false);
+            draw_toggle_switch(ctx, [r2[0] + cw - 58.0, r2[1] + 11.0, 42.0, 22.0], cfg.widgets.snap_enabled, accent, tokens);
             draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
             hits.push(HitZone { rect: r2, btn: HitBtn::ToggleWidgetSnap });
             cy += row_h;
 
             let r3 = [cx, cy, cw, row_h];
-            draw_text(ctx, dwrite, "Grid Snap Size", [r3[0] + 16.0, r3[1] + 14.0, cw * 0.5, 20.0], 13.0, 500, pri, false, false);
-            draw_text(ctx, dwrite, &format!("{} px", cfg.widgets.grid_size), [r3[0] + cw * 0.5, r3[1] + 14.0, cw * 0.5 - 16.0, 20.0], 13.0, 600, accent, true, false);
+            draw_text(ctx, dwrite, "Grid Snap Size", [r3[0] + 16.0, r3[1] + 13.0, cw * 0.5, 20.0], 13.0, 500, pri, false, false);
+            draw_value_pill(ctx, dwrite, r3, &format!("{} px", cfg.widgets.grid_size), tokens, accent, true);
             hits.push(HitZone { rect: r3, btn: HitBtn::CycleGridSize });
-            cy += row_h + 20.0;
+            cy += row_h + 18.0;
 
-            draw_text(ctx, dwrite, "Add Widget to Desktop", [cx, cy, cw, 20.0], 12.5, 600, sec, false, false);
-            cy += 26.0;
+            draw_section_label(ctx, dwrite, "Add Widget to Desktop", cx, cy, cw * 0.6, sec);
+            let active_cnt = cfg.widgets.instances.iter().filter(|w| w.visible).count();
+            draw_text(
+                ctx,
+                dwrite,
+                &format!("{active_cnt} active"),
+                [cx + cw * 0.6, cy, cw * 0.4 - 4.0, 18.0],
+                11.5,
+                600,
+                accent,
+                true,
+                false,
+            );
+            cy += 22.0;
+
             let kinds = [
                 WidgetKind::MediaPlayer,
                 WidgetKind::ClockCalendar,
@@ -965,42 +1644,129 @@ fn draw_settings_d2d(
             for (i, k) in kinds.iter().enumerate() {
                 let col = i % 2;
                 let row = i / 2;
-                let r = [cx + col as f32 * (bw + 12.0), cy + row as f32 * 46.0, bw, 38.0];
-                draw_glass_pill(ctx, r, 10.0, [accent[0], accent[1], accent[2], 0.18], [0.0; 4], 0.0);
-                draw_text_centered(ctx, dwrite, &format!("+ {}", k.display_name()), r, 12.5, 500, pri);
+                let r = [cx + col as f32 * (bw + 12.0), cy + row as f32 * 58.0, bw, 48.0];
+                draw_glass_pill(ctx, r, 12.0, soft_group, card_border, 0.75);
+                let icon_box = [r[0] + 10.0, r[1] + 10.0, 28.0, 28.0];
+                draw_glass_pill(
+                    ctx,
+                    icon_box,
+                    8.0,
+                    [accent[0], accent[1], accent[2], if tokens.dark { 0.18 } else { 0.14 }],
+                    [accent[0], accent[1], accent[2], 0.28],
+                    0.75,
+                );
+                draw_widget_kind_icon(
+                    ctx,
+                    d2d_factory,
+                    *k,
+                    [icon_box[0] + 4.0, icon_box[1] + 4.0, 20.0, 20.0],
+                    if tokens.dark { pri } else { accent },
+                );
+                draw_text(
+                    ctx,
+                    dwrite,
+                    k.display_name(),
+                    [icon_box[0] + 38.0, r[1] + 15.0, r[2] - 102.0, 18.0],
+                    12.6,
+                    600,
+                    pri,
+                    false,
+                    false,
+                );
+                let add_pill = [r[0] + r[2] - 54.0, r[1] + 12.0, 44.0, 24.0];
+                draw_glass_pill(
+                    ctx,
+                    add_pill,
+                    7.0,
+                    [accent[0], accent[1], accent[2], if tokens.dark { 0.22 } else { 0.15 }],
+                    [accent[0], accent[1], accent[2], 0.32],
+                    0.75,
+                );
+                draw_text_centered(ctx, dwrite, "+ Add", add_pill, 11.2, 600, pri);
                 hits.push(HitZone { rect: r, btn: HitBtn::AddWidget(*k) });
             }
         }
         SettingsTab::WallpaperOled => {
+            draw_section_label(ctx, dwrite, "Wallpaper Manager", cx, cy, cw, sec);
+            cy += 22.0;
+
             let folder_lbl = if cfg.wallpaper.folder_path.is_empty() {
-                "Choose Folder…".into()
+                "Choose Folder...".to_string()
             } else {
                 cfg.wallpaper.folder_path.clone()
             };
-            let row_h = 46.0;
-            draw_glass_pill(ctx, [cx, cy, cw, row_h * 5.0], 14.0, soft_group, [0.0; 4], 0.0);
+            let trans_lbl = match cfg.wallpaper.transition {
+                WallpaperTransition::Fade => "Crossfade",
+                WallpaperTransition::LiquidRipple => "Liquid Ripple",
+                WallpaperTransition::InkContagion => "Ink Contagion",
+                WallpaperTransition::RadialWipe => "Radial Wipe",
+            };
+            let row_h = 44.0;
+            draw_glass_pill(ctx, [cx, cy, cw, row_h * 3.0], 14.0, soft_group, card_border, 0.75);
 
-            let rows = [
-                ("Wallpaper Folder", folder_lbl, false, None, HitBtn::PickWallpaperFolder),
-                ("Advance to Next Wallpaper", "Next".into(), false, None, HitBtn::NextWallpaper),
-                ("Shader Transition", format!("{:?}", cfg.wallpaper.transition), false, None, HitBtn::CycleTransition),
-                ("OLED Pixel-Shift Orbit", String::new(), true, Some(cfg.screensaver.oled_pixel_shift), HitBtn::TogglePixelShift),
-                ("OLED Animated Screensaver", "Preview".into(), false, None, HitBtn::PreviewScreensaver),
-            ];
-            for (idx, (lbl, val, is_toggle, toggle_val, act)) in rows.into_iter().enumerate() {
-                let r = [cx, cy, cw, row_h];
-                draw_text(ctx, dwrite, lbl, [r[0] + 16.0, r[1] + 14.0, cw * 0.45, 20.0], 13.0, 500, pri, false, false);
-                if is_toggle {
-                    draw_toggle_switch(ctx, [r[0] + cw - 58.0, r[1] + 12.0, 42.0, 22.0], toggle_val.unwrap_or(false), accent, tokens);
-                } else {
-                    draw_text(ctx, dwrite, &val, [r[0] + cw * 0.48, r[1] + 14.0, cw * 0.52 - 16.0, 20.0], 12.5, 600, accent, true, false);
-                }
-                if idx < 4 {
-                    draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
-                }
-                hits.push(HitZone { rect: r, btn: act });
-                cy += row_h;
-            }
+            let w1 = [cx, cy, cw, row_h];
+            draw_text(ctx, dwrite, "Wallpaper Folder", [w1[0] + 16.0, w1[1] + 13.0, cw * 0.42, 20.0], 13.0, 500, pri, false, false);
+            draw_value_pill(ctx, dwrite, w1, &folder_lbl, tokens, accent, cfg.wallpaper.folder_path.is_empty());
+            draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
+            hits.push(HitZone { rect: w1, btn: HitBtn::PickWallpaperFolder });
+            cy += row_h;
+
+            let w2 = [cx, cy, cw, row_h];
+            draw_text(ctx, dwrite, "Advance to Next Wallpaper", [w2[0] + 16.0, w2[1] + 13.0, cw * 0.56, 20.0], 13.0, 500, pri, false, false);
+            draw_value_pill(ctx, dwrite, w2, "Next Wallpaper", tokens, accent, true);
+            draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
+            hits.push(HitZone { rect: w2, btn: HitBtn::NextWallpaper });
+            cy += row_h;
+
+            let w3 = [cx, cy, cw, row_h];
+            draw_text(ctx, dwrite, "Shader Transition", [w3[0] + 16.0, w3[1] + 13.0, cw * 0.48, 20.0], 13.0, 500, pri, false, false);
+            draw_value_pill(ctx, dwrite, w3, trans_lbl, tokens, accent, true);
+            hits.push(HitZone { rect: w3, btn: HitBtn::CycleTransition });
+            cy += row_h + 16.0;
+
+            draw_section_label(ctx, dwrite, "OLED Screensaver & Burn-In Protection", cx, cy, cw, sec);
+            cy += 22.0;
+            draw_glass_pill(ctx, [cx, cy, cw, row_h * 4.0], 14.0, soft_group, card_border, 0.75);
+
+            let s1 = [cx, cy, cw, row_h];
+            draw_text(ctx, dwrite, "OLED Pixel-Shift Orbit", [s1[0] + 16.0, s1[1] + 13.0, cw - 92.0, 20.0], 13.0, 500, pri, false, false);
+            draw_toggle_switch(ctx, [s1[0] + cw - 58.0, s1[1] + 11.0, 42.0, 22.0], cfg.screensaver.oled_pixel_shift, accent, tokens);
+            draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
+            hits.push(HitZone { rect: s1, btn: HitBtn::TogglePixelShift });
+            cy += row_h;
+
+            let timeout_min = cfg.screensaver.idle_timeout_seconds / 60;
+            let timeout_lbl = if timeout_min >= 1 {
+                format!("{timeout_min} min")
+            } else {
+                format!("{} sec", cfg.screensaver.idle_timeout_seconds)
+            };
+            let s2 = [cx, cy, cw, row_h];
+            draw_text(ctx, dwrite, "Idle Activation Timeout", [s2[0] + 16.0, s2[1] + 13.0, cw * 0.56, 20.0], 13.0, 500, pri, false, false);
+            draw_value_pill(ctx, dwrite, s2, &timeout_lbl, tokens, accent, false);
+            draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
+            hits.push(HitZone { rect: s2, btn: HitBtn::CycleSaverTimeout });
+            cy += row_h;
+
+            let s3 = [cx, cy, cw, row_h];
+            draw_text(ctx, dwrite, "Peak OLED Luminance", [s3[0] + 16.0, s3[1] + 13.0, cw * 0.56, 20.0], 13.0, 500, pri, false, false);
+            draw_value_pill(
+                ctx,
+                dwrite,
+                s3,
+                &format!("{:.0}%", cfg.screensaver.max_brightness * 100.0),
+                tokens,
+                accent,
+                false,
+            );
+            draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
+            hits.push(HitZone { rect: s3, btn: HitBtn::CycleSaverBrightness });
+            cy += row_h;
+
+            let s4 = [cx, cy, cw, row_h];
+            draw_text(ctx, dwrite, "OLED Animated Screensaver", [s4[0] + 16.0, s4[1] + 13.0, cw * 0.56, 20.0], 13.0, 500, pri, false, false);
+            draw_value_pill(ctx, dwrite, s4, "Preview Now", tokens, accent, true);
+            hits.push(HitZone { rect: s4, btn: HitBtn::PreviewScreensaver });
         }
         SettingsTab::Updates => {
             let mode = if miniglass_updater::is_portable_mode() {
@@ -1008,26 +1774,100 @@ fn draw_settings_d2d(
             } else {
                 "Installed (MSI)"
             };
-            draw_text(ctx, dwrite, &format!("MiniGlass v{}  ({mode})", env!("CARGO_PKG_VERSION")), [cx, cy, cw, 24.0], 15.5, 600, pri, false, false);
-            cy += 28.0;
-            draw_text(ctx, dwrite, "License: GNU GPL-3.0  ·  github.com/jorjanion/MiniGlass", [cx, cy, cw, 20.0], 12.0, 400, sec, false, false);
-            cy += 34.0;
+            let hero_r = [cx, cy, cw, 86.0];
+            draw_glass_pill(ctx, hero_r, 14.0, soft_group, card_border, 0.75);
+            draw_brand_mark(
+                ctx,
+                [hero_r[0] + 18.0, hero_r[1] + 23.0, 40.0, 40.0],
+                accent,
+                tokens.specular,
+            );
+            draw_text(
+                ctx,
+                dwrite,
+                &format!("MiniGlass Desktop  v{}", env!("CARGO_PKG_VERSION")),
+                [hero_r[0] + 72.0, hero_r[1] + 18.0, cw - 92.0, 22.0],
+                15.5,
+                600,
+                pri,
+                false,
+                false,
+            );
+            draw_text(
+                ctx,
+                dwrite,
+                &format!("Distribution: {mode}  ·  License: GNU GPL-3.0"),
+                [hero_r[0] + 72.0, hero_r[1] + 42.0, cw - 92.0, 18.0],
+                12.0,
+                500,
+                sec,
+                false,
+                false,
+            );
+            draw_text(
+                ctx,
+                dwrite,
+                "Repository: github.com/jorjanion/MiniGlass",
+                [hero_r[0] + 72.0, hero_r[1] + 60.0, cw - 92.0, 16.0],
+                11.2,
+                400,
+                sec,
+                false,
+                false,
+            );
+            cy += 104.0;
 
-            let r1 = [cx, cy, cw, 48.0];
-            draw_glass_pill(ctx, r1, 14.0, soft_group, [0.0; 4], 0.0);
-            draw_text(ctx, dwrite, "Silent Auto-Update (Deferred in Games)", [r1[0] + 16.0, r1[1] + 15.0, cw - 96.0, 20.0], 13.0, 500, pri, false, false);
-            draw_toggle_switch(ctx, [r1[0] + cw - 58.0, r1[1] + 13.0, 42.0, 22.0], cfg.updater.enabled, accent, tokens);
+            draw_section_label(ctx, dwrite, "Background Updates", cx, cy, cw, sec);
+            cy += 22.0;
+
+            let row_h = 46.0;
+            draw_glass_pill(ctx, [cx, cy, cw, row_h * 2.0], 14.0, soft_group, card_border, 0.75);
+
+            let r1 = [cx, cy, cw, row_h];
+            draw_text(ctx, dwrite, "Silent Auto-Update", [r1[0] + 16.0, r1[1] + 14.0, cw - 92.0, 20.0], 13.0, 500, pri, false, false);
+            draw_toggle_switch(ctx, [r1[0] + cw - 58.0, r1[1] + 12.0, 42.0, 22.0], cfg.updater.enabled, accent, tokens);
+            draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
             hits.push(HitZone { rect: r1, btn: HitBtn::ToggleUpdater });
-            cy += 64.0;
+            cy += row_h;
 
-            let r2 = [cx, cy, 220.0, 38.0];
-            draw_glass_pill(ctx, r2, 10.0, [accent[0], accent[1], accent[2], 0.25], [0.0; 4], 0.0);
-            draw_text_centered(ctx, dwrite, "Check for Updates Now", r2, 13.0, 600, pri);
-            hits.push(HitZone { rect: r2, btn: HitBtn::CheckUpdatesNow });
+            let r2 = [cx, cy, cw, row_h];
+            draw_text(ctx, dwrite, "Defer Restarts in Fullscreen Games", [r2[0] + 16.0, r2[1] + 14.0, cw - 92.0, 20.0], 13.0, 500, pri, false, false);
+            draw_toggle_switch(ctx, [r2[0] + cw - 58.0, r2[1] + 12.0, 42.0, 22.0], cfg.updater.defer_in_fullscreen, accent, tokens);
+            hits.push(HitZone { rect: r2, btn: HitBtn::ToggleDeferFullscreen });
+            cy += row_h + 18.0;
+
+            let btn_r = [cx, cy, 212.0, 38.0];
+            draw_glass_pill(
+                ctx,
+                btn_r,
+                10.0,
+                [accent[0], accent[1], accent[2], if tokens.dark { 0.24 } else { 0.16 }],
+                [accent[0], accent[1], accent[2], 0.36],
+                0.8,
+            );
+            draw_text_centered(ctx, dwrite, "Check for Updates Now", btn_r, 12.8, 600, pri);
+            hits.push(HitZone { rect: btn_r, btn: HitBtn::CheckUpdatesNow });
+
+            let status_txt = if banner.is_empty() {
+                "Updates pause automatically while fullscreen apps run"
+            } else {
+                banner
+            };
+            draw_text(
+                ctx,
+                dwrite,
+                status_txt,
+                [btn_r[0] + btn_r[2] + 14.0, btn_r[1] + 10.0, cw - btn_r[2] - 14.0, 18.0],
+                11.8,
+                500,
+                sec,
+                false,
+                false,
+            );
         }
     }
 
-    if !banner.is_empty() {
+    if !banner.is_empty() && tab != SettingsTab::Updates {
         draw_text(ctx, dwrite, banner, [cx, dip_h - pad - 28.0, cw, 20.0], 12.0, 500, accent, false, false);
     }
 }
