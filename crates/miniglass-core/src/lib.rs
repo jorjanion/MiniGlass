@@ -10,6 +10,7 @@ pub mod smtc;
 pub mod taskbar;
 pub mod telemetry;
 pub mod theme;
+pub mod tray_apps;
 pub mod weather;
 
 pub use audio::{adjust_master_volume, get_master_volume, toggle_master_mute, AudioStatus};
@@ -42,4 +43,8 @@ pub use taskbar::{
 };
 pub use telemetry::{HardwareSnapshot, TelemetryCollector};
 pub use theme::{extract_adaptive_palette, AdaptivePalette, Rgba, ThemeTokens};
+pub use tray_apps::{
+    close_tray_app, enumerate_system_tray_apps, invoke_tray_app, open_native_tray_overflow,
+    SystemTrayApp,
+};
 pub use weather::{WeatherCondition, WeatherService, WeatherSnapshot};

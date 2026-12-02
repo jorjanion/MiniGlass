@@ -497,6 +497,16 @@ fn run_app() -> Result<()> {
                     }
                     needs_redraw = true;
                 } else if dock.owns_hwnd(hwnd_raw)
+                    && msg.message == WM_ACTIVATE
+                    && (msg.wParam.0 & 0xFFFF) == 0
+                {
+                    dock.handle_flyout_deactivate(hwnd_raw);
+                    needs_redraw = true;
+                } else if dock.owns_hwnd(hwnd_raw) && msg.message == WM_KEYDOWN {
+                    if dock.handle_flyout_key(hwnd_raw, msg.wParam.0 as u16) {
+                        needs_redraw = true;
+                    }
+                } else if dock.owns_hwnd(hwnd_raw)
                     && matches!(
                         msg.message,
                         WM_LBUTTONDOWN

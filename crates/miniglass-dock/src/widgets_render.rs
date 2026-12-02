@@ -244,6 +244,62 @@ pub fn draw_weather_pill_h(
     );
 }
 
+pub fn draw_tray_chevron_icon(
+    ctx: &ID2D1DeviceContext,
+    d2d_factory: &ID2D1Factory1,
+    rect: [f32; 4],
+    open: bool,
+    color: [f32; 4],
+) {
+    let cx = rect[0] + rect[2] * 0.5;
+    let cy = rect[1] + rect[3] * 0.5;
+    let half_w = rect[2] * 0.25;
+    let half_h = rect[3] * 0.14;
+    let (y_edge, y_tip) = if open {
+        (cy - half_h, cy + half_h)
+    } else {
+        (cy + half_h, cy - half_h)
+    };
+    unsafe {
+        let Ok(brush) = ctx.CreateSolidColorBrush(&d2d_color(color), None) else {
+            return;
+        };
+        let stroke: Option<windows::Win32::Graphics::Direct2D::ID2D1StrokeStyle> = d2d_factory
+            .CreateStrokeStyle(
+                &D2D1_STROKE_STYLE_PROPERTIES1 {
+                    startCap: D2D1_CAP_STYLE_ROUND,
+                    endCap: D2D1_CAP_STYLE_ROUND,
+                    lineJoin: D2D1_LINE_JOIN_ROUND,
+                    ..Default::default()
+                },
+                None,
+            )
+            .ok()
+            .map(Into::into);
+        let st_ref = stroke.as_ref();
+        ctx.DrawLine(
+            D2D_POINT_2F {
+                x: cx - half_w,
+                y: y_edge,
+            },
+            D2D_POINT_2F { x: cx, y: y_tip },
+            &brush,
+            1.7,
+            st_ref,
+        );
+        ctx.DrawLine(
+            D2D_POINT_2F { x: cx, y: y_tip },
+            D2D_POINT_2F {
+                x: cx + half_w,
+                y: y_edge,
+            },
+            &brush,
+            1.7,
+            st_ref,
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn draw_weather_pill_v(
     ctx: &ID2D1DeviceContext,

@@ -90,6 +90,7 @@ pub enum DockWidgetKind {
     HardwareStats,
     QuickControls,
     Clock,
+    TrayOverflow,
     TraySettings,
     CustomButton,
 }
@@ -105,6 +106,7 @@ impl DockWidgetKind {
             Self::HardwareStats => "System Telemetry",
             Self::QuickControls => "Volume Control",
             Self::Clock => "Clock & Date",
+            Self::TrayOverflow => "System Tray (^)",
             Self::TraySettings => "Settings Button",
             Self::CustomButton => "Custom Shortcut",
         }
@@ -120,6 +122,7 @@ impl DockWidgetKind {
             Self::HardwareStats => "hardware_stats",
             Self::QuickControls => "quick_controls",
             Self::Clock => "clock",
+            Self::TrayOverflow => "tray_overflow",
             Self::TraySettings => "tray_settings",
             Self::CustomButton => "custom_button",
         }
@@ -133,7 +136,7 @@ impl DockWidgetKind {
         }
     }
 
-    pub fn toggleable_modules() -> [Self; 7] {
+    pub fn toggleable_modules() -> [Self; 8] {
         [
             Self::MediaLyrics,
             Self::Weather,
@@ -141,6 +144,7 @@ impl DockWidgetKind {
             Self::HardwareStats,
             Self::QuickControls,
             Self::Clock,
+            Self::TrayOverflow,
             Self::TraySettings,
         ]
     }
@@ -232,6 +236,7 @@ pub fn default_dock_widgets() -> Vec<DockWidgetConfig> {
         DockWidgetKind::HardwareStats,
         DockWidgetKind::QuickControls,
         DockWidgetKind::Clock,
+        DockWidgetKind::TrayOverflow,
         DockWidgetKind::TraySettings,
     ]
     .into_iter()
@@ -264,6 +269,7 @@ pub struct DockMonitorConfig {
     pub show_quick_controls: bool,
     pub show_alarms_badge: bool,
     pub show_tray_button: bool,
+    pub show_tray_overflow: bool,
     pub show_weather: bool,
     pub show_lyrics: bool,
     pub widgets: Vec<DockWidgetConfig>,
@@ -285,6 +291,7 @@ impl Default for DockMonitorConfig {
             show_quick_controls: true,
             show_alarms_badge: true,
             show_tray_button: true,
+            show_tray_overflow: true,
             show_weather: true,
             show_lyrics: true,
             widgets: default_dock_widgets(),
@@ -301,6 +308,7 @@ impl DockMonitorConfig {
             DockWidgetKind::HardwareStats => self.show_hardware_stats,
             DockWidgetKind::QuickControls => self.show_quick_controls,
             DockWidgetKind::Clock => self.show_clock,
+            DockWidgetKind::TrayOverflow => self.show_tray_overflow,
             DockWidgetKind::TraySettings => self.show_tray_button,
             DockWidgetKind::Launcher | DockWidgetKind::AppsStrip | DockWidgetKind::CustomButton => {
                 true
@@ -316,6 +324,7 @@ impl DockMonitorConfig {
             DockWidgetKind::HardwareStats => self.show_hardware_stats = visible,
             DockWidgetKind::QuickControls => self.show_quick_controls = visible,
             DockWidgetKind::Clock => self.show_clock = visible,
+            DockWidgetKind::TrayOverflow => self.show_tray_overflow = visible,
             DockWidgetKind::TraySettings => self.show_tray_button = visible,
             DockWidgetKind::Launcher | DockWidgetKind::AppsStrip | DockWidgetKind::CustomButton => {}
         }
@@ -324,6 +333,29 @@ impl DockMonitorConfig {
     pub fn ensure_widgets_initialized(&mut self) {
         if self.widgets.is_empty() {
             self.widgets = default_dock_widgets();
+        } else if !self
+            .widgets
+            .iter()
+            .any(|w| w.kind == DockWidgetKind::TrayOverflow)
+        {
+            let pos = self
+                .widgets
+                .iter()
+                .position(|w| w.kind == DockWidgetKind::TraySettings)
+                .unwrap_or(self.widgets.len());
+            self.widgets.insert(
+                pos,
+                DockWidgetConfig {
+                    id: DockWidgetKind::TrayOverflow.default_id().into(),
+                    kind: DockWidgetKind::TrayOverflow,
+                    zone: DockWidgetKind::TrayOverflow.default_zone(),
+                    visible: self.show_tray_overflow,
+                    label: String::new(),
+                    command: String::new(),
+                    args: String::new(),
+                    icon_path: String::new(),
+                },
+            );
         }
     }
 
@@ -333,6 +365,25 @@ impl DockMonitorConfig {
         } else {
             self.widgets.clone()
         };
+        if !out.iter().any(|w| w.kind == DockWidgetKind::TrayOverflow) {
+            let pos = out
+                .iter()
+                .position(|w| w.kind == DockWidgetKind::TraySettings)
+                .unwrap_or(out.len());
+            out.insert(
+                pos,
+                DockWidgetConfig {
+                    id: DockWidgetKind::TrayOverflow.default_id().into(),
+                    kind: DockWidgetKind::TrayOverflow,
+                    zone: DockWidgetKind::TrayOverflow.default_zone(),
+                    visible: self.show_tray_overflow,
+                    label: String::new(),
+                    command: String::new(),
+                    args: String::new(),
+                    icon_path: String::new(),
+                },
+            );
+        }
         for w in &mut out {
             if w.kind != DockWidgetKind::CustomButton {
                 w.visible = w.visible && self.legacy_flag_visible(w.kind);

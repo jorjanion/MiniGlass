@@ -1,6 +1,7 @@
 pub mod context_menu;
 pub mod layout;
 pub mod timers_flyout;
+pub mod tray_flyout;
 pub mod widgets_render;
 pub mod windows_enum;
 
@@ -52,7 +53,8 @@ use crate::layout::{
     compute_dock_rect, compute_reserved_work_area, hover_magnification_factor, DockRect,
 };
 use crate::timers_flyout::DockTimerState;
-use crate::widgets_render::{draw_weather_pill_h, draw_weather_pill_v};
+use crate::tray_flyout::DockTrayFlyout;
+use crate::widgets_render::{draw_tray_chevron_icon, draw_weather_pill_h, draw_weather_pill_v};
 use crate::windows_enum::{
     activate_or_toggle_window, app_matches_window, close_window, enumerate_running_windows,
     extract_window_hicon, launch_app, RunningWindow,
@@ -354,6 +356,9 @@ enum HitAction {
     Clock {
         widget_id: String,
     },
+    TrayOverflow {
+        widget_id: String,
+    },
     Settings {
         widget_id: String,
     },
@@ -494,6 +499,7 @@ pub struct DockController {
     lyrics: LyricsService,
     weather: WeatherService,
     timers: DockTimerState,
+    tray_flyout: DockTrayFlyout,
     last_weather: WeatherSnapshot,
     last_lyrics: LyricsState,
     cached_dock_cfg: DockConfig,
@@ -521,6 +527,7 @@ impl DockController {
             lyrics: LyricsService::new(),
             weather: WeatherService::new(),
             timers: DockTimerState::default(),
+            tray_flyout: DockTrayFlyout::default(),
             last_weather: WeatherSnapshot::default(),
             last_lyrics: LyricsState::default(),
             cached_dock_cfg: DockConfig::default(),
@@ -566,6 +573,7 @@ impl DockController {
         if !cfg.dock.enabled {
             self.instances.clear();
             self.timers.close_flyout();
+            self.tray_flyout.close_flyout();
             let changed = !changed_rects.is_empty();
             if changed {
                 apply_monitor_work_areas_async(changed_rects, cfg.taskbar.hide_native);
@@ -658,6 +666,15 @@ impl DockController {
             .iter()
             .any(|inst| inst.surface.hwnd.0 as isize == hwnd_raw)
             || self.timers.owns_hwnd(hwnd_raw)
+            || self.tray_flyout.owns_hwnd(hwnd_raw)
+    }
+
+    pub fn handle_flyout_deactivate(&mut self, hwnd_raw: isize) {
+        self.tray_flyout.handle_deactivate(hwnd_raw);
+    }
+
+    pub fn handle_flyout_key(&mut self, hwnd_raw: isize, vk: u16) -> bool {
+        self.tray_flyout.handle_key(hwnd_raw, vk)
     }
 
     pub fn has_auto_hide(&self, cfg: &MiniGlassConfig) -> bool {
@@ -681,6 +698,7 @@ impl DockController {
         self.has_auto_hide(cfg)
             || self.has_active_hover()
             || self.timers.flyout_open
+            || self.tray_flyout.flyout_open
             || self
                 .instances
                 .iter()
@@ -783,9 +801,17 @@ impl DockController {
             }
             return out;
         }
+        if self.tray_flyout.owns_hwnd(hwnd_raw) {
+            let _ = self
+                .tray_flyout
+                .handle_mouse(hwnd_raw, msg, x_px, y_px, wheel_delta);
+            return out;
+        }
 
         let pinned_count = self.cached_dock_cfg.pinned_apps.len();
         let mut toggle_flyout_req: Option<(MonitorInfo, DockPosition, DockRect, f32, f32)> = None;
+        let mut toggle_tray_flyout_req: Option<(MonitorInfo, DockPosition, DockRect, f32, f32)> =
+            None;
 
         for inst in &mut self.instances {
             if inst.surface.hwnd.0 as isize != hwnd_raw {
@@ -944,6 +970,17 @@ impl DockController {
                             self.audio = st;
                             out.push(DockEvent::VolumeChanged(st));
                         }
+                        HitAction::TrayOverflow { .. } => {
+                            if let Some(rect) = inst.last_rect {
+                                toggle_tray_flyout_req = Some((
+                                    inst.monitor.clone(),
+                                    inst.cached_mcfg.position,
+                                    rect,
+                                    h.rect[0] + h.rect[2] * 0.5,
+                                    h.rect[1] + h.rect[3] * 0.5,
+                                ));
+                            }
+                        }
                         HitAction::Settings { .. } => {
                             out.push(DockEvent::OpenSettings);
                         }
@@ -1093,6 +1130,7 @@ impl DockController {
                         | HitAction::HardwareStats { .. }
                         | HitAction::VolumeMute { .. }
                         | HitAction::Clock { .. }
+                        | HitAction::TrayOverflow { .. }
                         | HitAction::Settings { .. }
                         | HitAction::CustomButton { .. }),
                     ) => {
@@ -1120,6 +1158,9 @@ impl DockController {
                             }
                             HitAction::Clock { widget_id } => {
                                 (widget_id.clone(), DockWidgetKind::Clock)
+                            }
+                            HitAction::TrayOverflow { widget_id } => {
+                                (widget_id.clone(), DockWidgetKind::TrayOverflow)
                             }
                             HitAction::Settings { widget_id } => {
                                 (widget_id.clone(), DockWidgetKind::TraySettings)
@@ -1159,8 +1200,15 @@ impl DockController {
         }
 
         if let Some((mon, pos, dock_rect, cx, cy)) = toggle_flyout_req {
+            self.tray_flyout.close_flyout();
             let _ = self
                 .timers
+                .toggle_flyout(&self.device, &mon, pos, dock_rect, cx, cy);
+        }
+        if let Some((mon, pos, dock_rect, cx, cy)) = toggle_tray_flyout_req {
+            self.timers.close_flyout();
+            let _ = self
+                .tray_flyout
                 .toggle_flyout(&self.device, &mon, pos, dock_rect, cx, cy);
         }
 
@@ -1212,6 +1260,9 @@ impl DockController {
 
         if self.timers.flyout_open {
             let _ = self.timers.render_flyout(tokens, accent, time_sec);
+        }
+        if self.tray_flyout.flyout_open {
+            let _ = self.tray_flyout.render_flyout(tokens, accent, time_sec);
         }
 
         for inst in &mut self.instances {
@@ -1405,6 +1456,14 @@ impl DockController {
             hits.clear();
             let icon_cache = &mut inst.icon_cache;
             let hover_weights = &mut inst.hover_weights;
+            hover_weights.insert(
+                "_tray_flyout_open".into(),
+                if self.tray_flyout.flyout_open {
+                    1.0
+                } else {
+                    0.0
+                },
+            );
             let drag_ref = inst.drag_state.as_ref();
             let last_pinned_slots = &mut inst.last_pinned_slots;
             last_pinned_slots.clear();
@@ -1674,6 +1733,7 @@ fn horizontal_widget_width_dip(
                 58.0
             }
         }
+        DockWidgetKind::TrayOverflow => 28.0,
         DockWidgetKind::TraySettings => 32.0,
         DockWidgetKind::CustomButton => {
             if w.label.trim().is_empty() {
@@ -1701,6 +1761,7 @@ fn vertical_widget_height_dip(w: &DockWidgetConfig, alarm_lbl: Option<&str>) -> 
         DockWidgetKind::HardwareStats => 32.0,
         DockWidgetKind::QuickControls => 34.0,
         DockWidgetKind::Clock => 31.0,
+        DockWidgetKind::TrayOverflow => 28.0,
         DockWidgetKind::TraySettings => 32.0,
         DockWidgetKind::CustomButton => 32.0,
     }
@@ -2228,6 +2289,52 @@ fn draw_widget_h(
             });
         }
         DockWidgetKind::AppsStrip => {}
+        DockWidgetKind::TrayOverflow => {
+            let open = hover_weights.get("_tray_flyout_open").copied().unwrap_or(0.0) > 0.5;
+            let h = step_hover(
+                hover_weights,
+                "tray_overflow",
+                pt_in_rect(cursor_dip, r),
+                dt,
+                any_animating,
+            );
+            if open || h > 0.01 {
+                let fill = if open {
+                    [accent[0], accent[1], accent[2], 0.22]
+                } else {
+                    [hover_bg[0], hover_bg[1], hover_bg[2], hover_bg[3] * h]
+                };
+                let border = if open {
+                    [accent[0], accent[1], accent[2], 0.42]
+                } else {
+                    [0.0; 4]
+                };
+                draw_glass_pill(ctx, r, 9.0, fill, border, if open { 0.8 } else { 0.0 });
+            }
+            let chev_col = if open {
+                accent
+            } else {
+                [
+                    text_sec[0] + (text_pri[0] - text_sec[0]) * (0.45 + 0.55 * h),
+                    text_sec[1] + (text_pri[1] - text_sec[1]) * (0.45 + 0.55 * h),
+                    text_sec[2] + (text_pri[2] - text_sec[2]) * (0.45 + 0.55 * h),
+                    0.92,
+                ]
+            };
+            draw_tray_chevron_icon(
+                ctx,
+                d2d_factory,
+                [r[0] + 4.0, center_y - 10.0, 20.0, 20.0],
+                open,
+                chev_col,
+            );
+            hits.push(DockHitZone {
+                rect: r,
+                kind: HitAction::TrayOverflow {
+                    widget_id: w.id.clone(),
+                },
+            });
+        }
         DockWidgetKind::TraySettings => {
             let h = step_hover(
                 hover_weights,
@@ -2803,6 +2910,53 @@ fn draw_widget_v(
             });
         }
         DockWidgetKind::AppsStrip => {}
+        DockWidgetKind::TrayOverflow => {
+            let open = hover_weights.get("_tray_flyout_open").copied().unwrap_or(0.0) > 0.5;
+            let btn = [center_x - 14.0, top, 28.0, 28.0];
+            let h = step_hover(
+                hover_weights,
+                "tray_overflow",
+                pt_in_rect(cursor_dip, btn),
+                dt,
+                any_animating,
+            );
+            if open || h > 0.01 {
+                let fill = if open {
+                    [accent[0], accent[1], accent[2], 0.22]
+                } else {
+                    [hover_bg[0], hover_bg[1], hover_bg[2], hover_bg[3] * h]
+                };
+                let border = if open {
+                    [accent[0], accent[1], accent[2], 0.42]
+                } else {
+                    [0.0; 4]
+                };
+                draw_glass_pill(ctx, btn, 9.0, fill, border, if open { 0.8 } else { 0.0 });
+            }
+            let chev_col = if open {
+                accent
+            } else {
+                [
+                    text_sec[0] + (text_pri[0] - text_sec[0]) * (0.45 + 0.55 * h),
+                    text_sec[1] + (text_pri[1] - text_sec[1]) * (0.45 + 0.55 * h),
+                    text_sec[2] + (text_pri[2] - text_sec[2]) * (0.45 + 0.55 * h),
+                    0.92,
+                ]
+            };
+            draw_tray_chevron_icon(
+                ctx,
+                d2d_factory,
+                [center_x - 10.0, top + 4.0, 20.0, 20.0],
+                open,
+                chev_col,
+            );
+            hits.push(DockHitZone {
+                rect: btn,
+                kind: HitAction::TrayOverflow {
+                    widget_id: w.id.clone(),
+                },
+            });
+        }
         DockWidgetKind::TraySettings => {
             let btn = [center_x - 16.0, top, 32.0, 32.0];
             let h = step_hover(
