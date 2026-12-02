@@ -5,11 +5,13 @@ pub mod win_hook;
 
 use anyhow::Result;
 use std::sync::Arc;
+use std::time::Instant;
 use windows::core::PCWSTR;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1DeviceContext, ID2D1Factory1, ID2D1RenderTarget, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+    ID2D1DeviceContext, ID2D1Factory1, ID2D1RenderTarget, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_LAYER_OPTIONS1_NONE,
+    D2D1_LAYER_PARAMETERS1,
 };
 use windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView;
 use windows::Win32::Graphics::DirectWrite::{
@@ -22,12 +24,13 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_BACK, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP,
+    SetActiveWindow, SetFocus, VK_BACK, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow,
-    WM_LBUTTONUP, WM_MOUSEMOVE,
+    AllowSetForegroundWindow, BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId,
+    KillTimer, SetForegroundWindow, SetTimer, ASFW_ANY, WM_LBUTTONUP, WM_MOUSEMOVE,
 };
+use windows::Foundation::Numerics::Matrix3x2;
 
 use miniglass_core::{
     cursor_monitor, enumerate_monitors, HardwareSnapshot, MediaSnapshot, MiniGlassConfig,
@@ -164,12 +167,21 @@ impl LauncherLayout {
     }
 }
 
+const CARET_BLINK_TIMER_ID: usize = 1;
+const CARET_BLINK_INTERVAL_MS: u32 = 530;
+
 pub struct LauncherController {
     device: Arc<RenderDevice>,
     surface: Option<CompositionSurface>,
     active_monitor: Option<MonitorInfo>,
     is_open: bool,
+    is_closing: bool,
     open_spring: SpringValue,
+    results_spring: SpringValue,
+    drop_h_spring: SpringValue,
+    search_focused: bool,
+    caret_blink_epoch: Instant,
+    last_caret_on: bool,
     query: String,
     selected_idx: usize,
     apps: Vec<IndexedApp>,
@@ -186,7 +198,13 @@ impl LauncherController {
             surface: None,
             active_monitor: None,
             is_open: false,
-            open_spring: SpringValue::with_params(0.0, 380.0, 30.0),
+            is_closing: false,
+            open_spring: SpringValue::with_params(0.0, 420.0, 32.0),
+            results_spring: SpringValue::with_params(0.0, 460.0, 34.0),
+            drop_h_spring: SpringValue::with_params(0.0, 440.0, 34.0),
+            search_focused: false,
+            caret_blink_epoch: Instant::now(),
+            last_caret_on: true,
             query: String::new(),
             selected_idx: 0,
             apps,
@@ -197,15 +215,53 @@ impl LauncherController {
     }
 
     pub fn is_open(&self) -> bool {
-        self.is_open
+        self.is_open && !self.is_closing
     }
 
     pub fn hwnd_raw(&self) -> Option<isize> {
         self.surface.as_ref().map(|s| s.hwnd.0 as isize)
     }
 
+    pub fn handle_timer(&mut self, timer_id: usize) -> bool {
+        self.is_open && !self.is_closing && timer_id == CARET_BLINK_TIMER_ID
+    }
+
+    pub fn needs_redraw(&self) -> bool {
+        if !self.is_open {
+            return false;
+        }
+        self.open_spring.is_active()
+            || self.results_spring.is_active()
+            || self.drop_h_spring.is_active()
+            || (!self.is_closing && self.caret_is_on() != self.last_caret_on)
+    }
+
+    fn caret_is_on(&self) -> bool {
+        self.search_focused
+            && !self.is_closing
+            && (self.caret_blink_epoch.elapsed().as_millis() / CARET_BLINK_INTERVAL_MS as u128)
+                .is_multiple_of(2)
+    }
+
+    fn reset_caret_blink(&mut self) {
+        self.caret_blink_epoch = Instant::now();
+        self.last_caret_on = true;
+        if let Some(surf) = &self.surface {
+            if self.is_open && !self.is_closing {
+                unsafe {
+                    let _ = SetTimer(
+                        surf.hwnd,
+                        CARET_BLINK_TIMER_ID,
+                        CARET_BLINK_INTERVAL_MS,
+                        None,
+                    );
+                }
+            }
+        }
+    }
+
     pub fn toggle(&mut self, cfg: &MiniGlassConfig, target_monitor_id: Option<&str>) -> Result<()> {
-        if self.is_open {
+        if self.is_open && !self.is_closing {
             self.close();
             return Ok(());
         }
@@ -233,16 +289,27 @@ impl LauncherController {
             return Ok(());
         };
 
-        self.query.clear();
-        self.selected_idx = 0;
-        self.results.clear();
+        let resuming_from_close = self.is_open && self.is_closing;
+        if !resuming_from_close {
+            self.query.clear();
+            self.selected_idx = 0;
+            self.results.clear();
+            self.open_spring.snap(0.0);
+            self.results_spring.snap(0.0);
+            self.drop_h_spring.snap(0.0);
+        }
         self.is_open = true;
+        self.is_closing = false;
         self.open_spring.set_target(1.0);
+        self.search_focused = true;
 
         if let Some(surf) = &mut self.surface {
             surf.set_bounds(mon.x, mon.y, mon.width, mon.height, mon.scale_factor)?;
             surf.set_topmost(true);
-            surf.refresh_backdrop_blur(3);
+            if !resuming_from_close {
+                let _ = surf.render_frame(&[], |_, _, _| {});
+                surf.refresh_backdrop_blur(3);
+            }
             surf.show();
             force_foreground(surf.hwnd);
         } else {
@@ -262,43 +329,68 @@ impl LauncherController {
                 mon.scale_factor,
                 None,
             )?;
+            let _ = surf.render_frame(&[], |_, _, _| {});
             surf.refresh_backdrop_blur(3);
             surf.show();
             force_foreground(surf.hwnd);
             self.surface = Some(surf);
         }
         self.active_monitor = Some(mon);
+        self.reset_caret_blink();
         Ok(())
     }
 
     pub fn close(&mut self) {
-        self.is_open = false;
+        if !self.is_open || self.is_closing {
+            return;
+        }
+        self.is_closing = true;
+        self.search_focused = false;
         self.open_spring.set_target(0.0);
+        if let Some(surf) = &self.surface {
+            unsafe {
+                let _ = KillTimer(surf.hwnd, CARET_BLINK_TIMER_ID);
+            }
+        }
+    }
+
+    fn finish_close(&mut self) {
+        self.is_open = false;
+        self.is_closing = false;
+        self.search_focused = false;
+        self.open_spring.snap(0.0);
+        self.results_spring.snap(0.0);
+        self.drop_h_spring.snap(0.0);
         self.query.clear();
         self.results.clear();
         if let Some(surf) = &self.surface {
+            unsafe {
+                let _ = KillTimer(surf.hwnd, CARET_BLINK_TIMER_ID);
+            }
             surf.hide();
         }
     }
 
     pub fn handle_char(&mut self, ch: char) {
-        if !self.is_open {
+        if !self.is_open || self.is_closing {
             return;
         }
         if !ch.is_control() {
             self.query.push(ch);
             self.refresh_results();
+            self.reset_caret_blink();
         }
     }
 
     pub fn handle_key(&mut self, vk: u16, cfg: &MiniGlassConfig) -> LauncherAction {
-        if !self.is_open {
+        if !self.is_open || self.is_closing {
             return LauncherAction::None;
         }
         if vk == VK_ESCAPE.0 {
             if !self.query.is_empty() {
                 self.query.clear();
                 self.refresh_results();
+                self.reset_caret_blink();
             } else {
                 self.close();
             }
@@ -307,14 +399,17 @@ impl LauncherController {
         if vk == VK_BACK.0 {
             self.query.pop();
             self.refresh_results();
+            self.reset_caret_blink();
             return LauncherAction::None;
         }
         if vk == VK_UP.0 && !self.results.is_empty() {
             self.selected_idx = self.selected_idx.saturating_sub(1);
+            self.reset_caret_blink();
             return LauncherAction::None;
         }
         if vk == VK_DOWN.0 && !self.results.is_empty() {
             self.selected_idx = (self.selected_idx + 1).min(self.results.len() - 1);
+            self.reset_caret_blink();
             return LauncherAction::None;
         }
         if vk == VK_RETURN.0 && !self.results.is_empty() {
@@ -331,7 +426,7 @@ impl LauncherController {
         y_px: i32,
         cfg: &MiniGlassConfig,
     ) -> LauncherAction {
-        if !self.is_open {
+        if !self.is_open || self.is_closing {
             return LauncherAction::None;
         }
         if msg == WM_MOUSEMOVE {
@@ -368,6 +463,7 @@ impl LauncherController {
                     ClickTarget::ClearQuery => {
                         self.query.clear();
                         self.refresh_results();
+                        self.reset_caret_blink();
                         return LauncherAction::None;
                     }
                     ClickTarget::BackgroundDismiss => {
@@ -384,6 +480,8 @@ impl LauncherController {
     fn refresh_results(&mut self) {
         self.results = build_spotlight_results(&self.query, &self.apps);
         self.selected_idx = 0;
+        self.results_spring
+            .set_target(if self.results.is_empty() { 0.0 } else { 1.0 });
     }
 
     fn execute_result(&mut self, idx: usize, cfg: &MiniGlassConfig) -> LauncherAction {
@@ -442,7 +540,18 @@ impl LauncherController {
         if !self.is_open {
             return Ok(false);
         }
-        let anim = self.open_spring.step(dt);
+        let open_anim = self.open_spring.step(dt);
+        let res_anim = self.results_spring.step(dt);
+
+        if self.is_closing && self.open_spring.value <= 0.008 && !open_anim {
+            self.finish_close();
+            return Ok(false);
+        }
+
+        let caret_on = self.caret_is_on();
+        self.last_caret_on = caret_on;
+        let search_focused = self.search_focused;
+
         let Some(surf) = &mut self.surface else {
             return Ok(false);
         };
@@ -453,7 +562,29 @@ impl LauncherController {
         let sw = surf.width as f32;
         let sh = surf.height as f32;
         let scale = mon.scale_factor.max(0.5);
-        let alpha = self.open_spring.value.clamp(0.0, 1.0);
+        let dip_w = sw / scale;
+        let dip_h = sh / scale;
+
+        let target_layout = LauncherLayout::compute(
+            dip_w,
+            dip_h,
+            self.results.len(),
+            cfg.launcher.tiles.len(),
+            cfg.launcher.columns.max(3),
+        );
+        self.drop_h_spring.set_target(target_layout.drop_rect[3]);
+        if self.results.is_empty() && self.drop_h_spring.value <= 1.0 {
+            self.drop_h_spring.snap(0.0);
+        }
+        let drop_anim = self.drop_h_spring.step(dt);
+
+        let open_val = self.open_spring.value;
+        let alpha = open_val.clamp(0.0, 1.0);
+        let panel_scale = 0.94 + 0.06 * open_val;
+        let panel_slide_y = (1.0 - open_val) * 18.0;
+        let res_t = self.results_spring.value.clamp(0.0, 1.0);
+        let anim_drop_h = self.drop_h_spring.value.max(0.0);
+
         let cursor_px = self.hover_pos_px.unwrap_or([sw * 0.5, sh * 0.3]);
         let hover_dip = self.hover_pos_px.map(|[x, y]| [x / scale, y / scale]);
 
@@ -464,9 +595,13 @@ impl LauncherController {
             sh,
             scale,
             alpha,
+            panel_scale,
+            panel_slide_y,
+            res_t,
+            anim_drop_h,
             time_sec,
             cursor_px,
-            !self.query.is_empty(),
+            search_focused || !self.query.is_empty(),
             self.results.len(),
             cfg.launcher.tiles.len(),
             cfg.launcher.columns.max(3),
@@ -489,11 +624,18 @@ impl LauncherController {
                 &d2d_factory,
                 dip_w,
                 dip_h,
+                alpha,
+                panel_scale,
+                panel_slide_y,
+                res_t,
+                anim_drop_h,
                 tokens,
                 accent,
                 hw,
                 media,
                 &query,
+                search_focused,
+                caret_on,
                 &results,
                 selected_idx,
                 &tiles,
@@ -503,7 +645,12 @@ impl LauncherController {
             );
         })?;
 
-        Ok(anim)
+        if self.is_closing && self.open_spring.value <= 0.008 {
+            self.finish_close();
+            return Ok(false);
+        }
+
+        Ok(open_anim || res_anim || drop_anim)
     }
 
     /// Renders a Launcher preview offscreen on the real GPU pipeline for `--render-snapshot`.
@@ -528,6 +675,10 @@ impl LauncherController {
             build_spotlight_results(sample_query, &apps)
         };
         let cols = cfg.launcher.columns.max(3);
+        let dip_w = width_px as f32 / scale_factor.max(0.5);
+        let dip_h = height_px as f32 / scale_factor.max(0.5);
+        let layout = LauncherLayout::compute(dip_w, dip_h, results.len(), cfg.launcher.tiles.len(), cols);
+        let res_t = if results.is_empty() { 0.0 } else { 1.0 };
         let panels = make_launcher_glass_panels(
             tokens,
             accent,
@@ -535,9 +686,13 @@ impl LauncherController {
             height_px as f32,
             scale_factor,
             1.0,
+            1.0,
+            0.0,
+            res_t,
+            layout.drop_rect[3],
             0.0,
             [width_px as f32 * 0.5, height_px as f32 * 0.22],
-            !sample_query.is_empty(),
+            true,
             results.len(),
             cfg.launcher.tiles.len(),
             cols,
@@ -559,11 +714,18 @@ impl LauncherController {
                     &d2d_factory,
                     dip_w,
                     dip_h,
+                    1.0,
+                    1.0,
+                    0.0,
+                    res_t,
+                    layout.drop_rect[3],
                     tokens,
                     accent,
                     hw,
                     media,
                     sample_query,
+                    true,
+                    true,
                     &results,
                     0,
                     &cfg.launcher.tiles,
@@ -576,6 +738,26 @@ impl LauncherController {
     }
 }
 
+fn transform_rect_around(r: [f32; 4], cx: f32, cy: f32, scale: f32, slide_y: f32) -> [f32; 4] {
+    [
+        cx + (r[0] - cx) * scale,
+        cy + (r[1] - cy) * scale + slide_y,
+        (r[2] * scale).max(2.0),
+        (r[3] * scale).max(2.0),
+    ]
+}
+
+fn apply_glass_opacity(u: &mut GlassUniforms, alpha: f32) {
+    let a = alpha.clamp(0.0, 1.0);
+    u.tint_color[3] *= a;
+    u.specular_color[3] *= a;
+    u.accent_color[3] *= a;
+    u.blur_mix *= a;
+    u.refraction_strength *= a;
+    u.chromatic_strength *= a;
+    u.noise_dither *= a;
+}
+
 #[allow(clippy::too_many_arguments)]
 fn make_launcher_glass_panels(
     tokens: &ThemeTokens,
@@ -584,6 +766,10 @@ fn make_launcher_glass_panels(
     sh: f32,
     scale_factor: f32,
     alpha: f32,
+    panel_scale: f32,
+    panel_slide_y: f32,
+    res_t: f32,
+    anim_drop_h: f32,
     time_sec: f32,
     cursor_px: [f32; 2],
     query_active: bool,
@@ -591,10 +777,15 @@ fn make_launcher_glass_panels(
     tile_count: usize,
     cols: usize,
 ) -> Vec<GlassUniforms> {
+    if alpha <= 0.005 {
+        return Vec::new();
+    }
     let scale = scale_factor.max(0.5);
     let dip_w = sw / scale;
     let dip_h = sh / scale;
     let layout = LauncherLayout::compute(dip_w, dip_h, result_count, tile_count, cols);
+    let origin_cx = dip_w * 0.5;
+    let origin_cy = dip_h * 0.36;
 
     let mut backdrop_glass = make_glass_uniforms_from_theme(
         tokens,
@@ -614,59 +805,78 @@ fn make_launcher_glass_panels(
     } else {
         [0.92, 0.95, 0.99, 0.38 * alpha]
     };
+    backdrop_glass.blur_mix *= alpha;
     backdrop_glass.refraction_strength = 0.0;
     backdrop_glass.chromatic_strength = 0.0;
     backdrop_glass.specular_color = [0.0; 4];
+    backdrop_glass.accent_color = [0.0; 4];
+    backdrop_glass.noise_dither *= alpha;
 
-    let search_px = scale_rect(layout.search_rect, scale);
-    let search_hover = if query_active { 0.55 } else { 0.30 } * alpha;
+    let search_dip = transform_rect_around(layout.search_rect, origin_cx, origin_cy, panel_scale, panel_slide_y);
+    let search_px = scale_rect(search_dip, scale);
+    let search_hover = if query_active { 0.45 } else { 0.24 } * alpha;
+    let mut search_glass = make_glass_uniforms_from_theme(
+        tokens,
+        accent,
+        sw,
+        sh,
+        search_px,
+        (search_dip[3] * 0.5) * scale,
+        time_sec,
+        search_hover,
+        cursor_px,
+    );
+    apply_glass_opacity(&mut search_glass, alpha);
 
-    let mut panels = vec![
-        backdrop_glass,
-        make_glass_uniforms_from_theme(
+    let mut panels = vec![backdrop_glass, search_glass];
+
+    if res_t > 0.02 && anim_drop_h > 4.0 {
+        let drop_raw = [
+            layout.drop_rect[0],
+            layout.drop_rect[1],
+            layout.drop_rect[2],
+            anim_drop_h,
+        ];
+        let drop_dip = transform_rect_around(drop_raw, origin_cx, origin_cy, panel_scale, panel_slide_y);
+        let mut drop_glass = make_glass_uniforms_from_theme(
             tokens,
             accent,
             sw,
             sh,
-            search_px,
-            (layout.search_rect[3] * 0.5) * scale,
+            scale_rect(drop_dip, scale),
+            22.0 * panel_scale * scale,
             time_sec,
-            search_hover,
+            0.22 * alpha * res_t,
             cursor_px,
-        ),
-    ];
+        );
+        apply_glass_opacity(&mut drop_glass, alpha * res_t);
+        panels.push(drop_glass);
+    }
 
-    if layout.visible_results > 0 {
-        panels.push(make_glass_uniforms_from_theme(
-            tokens,
-            accent,
-            sw,
-            sh,
-            scale_rect(layout.drop_rect, scale),
-            22.0 * scale,
-            time_sec,
-            0.22 * alpha,
-            cursor_px,
-        ));
-    } else {
+    let lp_t = 1.0 - res_t;
+    if lp_t > 0.02 {
         for idx in 0..3 {
-            let card_dip = [
+            let card_raw = [
                 layout.grid_x + idx as f32 * (layout.card_w + layout.card_gap),
                 layout.strip_y,
                 layout.card_w,
                 layout.card_h,
             ];
-            panels.push(make_glass_uniforms_from_theme(
+            let card_dip =
+                transform_rect_around(card_raw, origin_cx, origin_cy, panel_scale, panel_slide_y);
+            let mut card_glass = make_glass_uniforms_from_theme(
                 tokens,
                 accent,
                 sw,
                 sh,
                 scale_rect(card_dip, scale),
-                18.0 * scale,
+                18.0 * panel_scale * scale,
                 time_sec,
-                0.10 * alpha,
+                0.10 * alpha * lp_t,
                 cursor_px,
-            ));
+            );
+            apply_glass_opacity(&mut card_glass, alpha * lp_t);
+            panels.push(card_glass);
         }
     }
 
@@ -680,11 +890,18 @@ fn draw_launcher_d2d(
     d2d_factory: &ID2D1Factory1,
     dip_w: f32,
     dip_h: f32,
+    alpha: f32,
+    panel_scale: f32,
+    panel_slide_y: f32,
+    res_t: f32,
+    anim_drop_h: f32,
     tokens: &ThemeTokens,
     accent: [f32; 4],
     hw: &HardwareSnapshot,
     media: &MediaSnapshot,
     query: &str,
+    search_focused: bool,
+    caret_on: bool,
     results: &[SearchResult],
     selected_idx: usize,
     tiles: &[miniglass_core::config::LaunchpadTile],
@@ -692,10 +909,45 @@ fn draw_launcher_d2d(
     hover_dip: Option<[f32; 2]>,
     hits: &mut Vec<HitRect>,
 ) {
+    if alpha <= 0.005 {
+        return;
+    }
+
     hits.push(HitRect {
         rect: [0.0, 0.0, dip_w, dip_h],
         action: ClickTarget::BackgroundDismiss,
     });
+
+    let use_anim_layer = alpha < 0.998 || (panel_scale - 1.0).abs() > 0.0005 || panel_slide_y.abs() > 0.05;
+    unsafe {
+        if use_anim_layer {
+            let cx = dip_w * 0.5;
+            let cy = dip_h * 0.36;
+            let xform = Matrix3x2 {
+                M11: panel_scale,
+                M12: 0.0,
+                M21: 0.0,
+                M22: panel_scale,
+                M31: cx * (1.0 - panel_scale),
+                M32: cy * (1.0 - panel_scale) + panel_slide_y,
+            };
+            ctx.SetTransform(&xform);
+            let params = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: D2D_RECT_F {
+                    left: -10000.0,
+                    top: -10000.0,
+                    right: 10000.0,
+                    bottom: 10000.0,
+                },
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity: alpha.clamp(0.0, 1.0),
+                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                ..Default::default()
+            };
+            ctx.PushLayer(&params, None);
+        }
+    }
 
     let layout = LauncherLayout::compute(dip_w, dip_h, results.len(), tiles.len(), cols);
     draw_spotlight_search_bar(
@@ -706,17 +958,47 @@ fn draw_launcher_d2d(
         tokens,
         accent,
         query,
+        search_focused,
+        caret_on,
         results.len(),
         hover_dip,
         hits,
     );
 
-    if !results.is_empty() {
+    if !results.is_empty() && res_t > 0.01 {
+        let anim_layout = LauncherLayout {
+            drop_rect: [
+                layout.drop_rect[0],
+                layout.drop_rect[1],
+                layout.drop_rect[2],
+                anim_drop_h.max(layout.drop_rect[3].min(60.0)),
+            ],
+            ..layout
+        };
+        let fade_res = res_t < 0.995;
+        unsafe {
+            if fade_res {
+                let params = D2D1_LAYER_PARAMETERS1 {
+                    contentBounds: D2D_RECT_F {
+                        left: anim_layout.drop_rect[0] - 8.0,
+                        top: anim_layout.drop_rect[1] - 8.0,
+                        right: anim_layout.drop_rect[0] + anim_layout.drop_rect[2] + 8.0,
+                        bottom: anim_layout.drop_rect[1] + anim_layout.drop_rect[3] + 8.0,
+                    },
+                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                    maskTransform: Matrix3x2::identity(),
+                    opacity: res_t,
+                    layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                    ..Default::default()
+                };
+                ctx.PushLayer(&params, None);
+            }
+        }
         draw_spotlight_results(
             ctx,
             dwrite,
             d2d_factory,
-            &layout,
+            &anim_layout,
             tokens,
             accent,
             results,
@@ -724,7 +1006,34 @@ fn draw_launcher_d2d(
             hover_dip,
             hits,
         );
-    } else {
+        unsafe {
+            if fade_res {
+                ctx.PopLayer();
+            }
+        }
+    }
+
+    let lp_t = 1.0 - res_t;
+    if results.is_empty() && lp_t > 0.01 {
+        let fade_lp = lp_t < 0.995;
+        unsafe {
+            if fade_lp {
+                let params = D2D1_LAYER_PARAMETERS1 {
+                    contentBounds: D2D_RECT_F {
+                        left: -10000.0,
+                        top: -10000.0,
+                        right: 10000.0,
+                        bottom: 10000.0,
+                    },
+                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                    maskTransform: Matrix3x2::identity(),
+                    opacity: lp_t,
+                    layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                    ..Default::default()
+                };
+                ctx.PushLayer(&params, None);
+            }
+        }
         draw_context_strip(
             ctx,
             dwrite,
@@ -767,6 +1076,18 @@ fn draw_launcher_d2d(
             400,
             hint_col,
         );
+        unsafe {
+            if fade_lp {
+                ctx.PopLayer();
+            }
+        }
+    }
+
+    unsafe {
+        if use_anim_layer {
+            ctx.PopLayer();
+            ctx.SetTransform(&Matrix3x2::identity());
+        }
     }
 }
 
@@ -779,6 +1100,8 @@ fn draw_spotlight_search_bar(
     tokens: &ThemeTokens,
     accent: [f32; 4],
     query: &str,
+    search_focused: bool,
+    caret_on: bool,
     result_count: usize,
     hover_dip: Option<[f32; 2]>,
     hits: &mut Vec<HitRect>,
@@ -787,14 +1110,22 @@ fn draw_spotlight_search_bar(
     let pill_r = bar_h * 0.5;
     let active = !query.is_empty();
 
-    // Subtle seamless accent focus glow when typing, quiet glass rim at rest
-    if active {
+    // Crisp focus ring immediately on open + stronger glow when typing
+    if search_focused || active {
+        let glow_alpha = if active {
+            if tokens.oled_pure { 0.12 } else { 0.16 }
+        } else if tokens.oled_pure {
+            0.06
+        } else {
+            0.09
+        };
+        let rim_alpha = if active { 0.56 } else { 0.36 };
         draw_glass_pill(
             ctx,
             [bar_x - 1.0, bar_y - 1.0, bar_w + 2.0, bar_h + 2.0],
             pill_r + 1.0,
             [0.0; 4],
-            [accent[0], accent[1], accent[2], if tokens.oled_pure { 0.10 } else { 0.14 }],
+            [accent[0], accent[1], accent[2], glow_alpha],
             4.0,
         );
         draw_glass_pill(
@@ -802,7 +1133,7 @@ fn draw_spotlight_search_bar(
             [bar_x + 0.5, bar_y + 0.5, bar_w - 1.0, bar_h - 1.0],
             pill_r - 0.5,
             [0.0; 4],
-            [accent[0], accent[1], accent[2], 0.52],
+            [accent[0], accent[1], accent[2], rim_alpha],
             1.1,
         );
     } else {
@@ -817,7 +1148,7 @@ fn draw_spotlight_search_bar(
     }
 
     let icon_sz = 22.0;
-    let icon_col = if active {
+    let icon_col = if active || search_focused {
         accent
     } else {
         [accent[0], accent[1], accent[2], 0.90]
@@ -832,13 +1163,24 @@ fn draw_spotlight_search_bar(
     let text_x = bar_x + 52.0;
     let right_reserve = if active { 132.0 } else { 150.0 };
     let text_w = (bar_w - 52.0 - right_reserve).max(120.0);
+    let caret_h = 22.0;
 
     if query.is_empty() {
+        if caret_on {
+            draw_glass_pill(
+                ctx,
+                [text_x, bar_y + (bar_h - caret_h) * 0.5, 2.0, caret_h],
+                1.0,
+                accent,
+                [0.0; 4],
+                0.0,
+            );
+        }
         draw_text_left_vcentered(
             ctx,
             dwrite,
             "Search apps, math, web, or commands",
-            [text_x, bar_y, text_w, bar_h],
+            [text_x + 5.0, bar_y, (text_w - 5.0).max(80.0), bar_h],
             16.0,
             400,
             tokens.text_secondary,
@@ -880,16 +1222,18 @@ fn draw_spotlight_search_bar(
             tokens.text_primary,
         );
 
-        let caret_x = text_x + measure_text_width(dwrite, query, 16.5, 500, text_w).min(text_w - 4.0) + 2.5;
-        let caret_h = 22.0;
-        draw_glass_pill(
-            ctx,
-            [caret_x, bar_y + (bar_h - caret_h) * 0.5, 2.0, caret_h],
-            1.0,
-            accent,
-            [0.0; 4],
-            0.0,
-        );
+        if caret_on {
+            let caret_x =
+                text_x + measure_text_width(dwrite, query, 16.5, 500, text_w).min(text_w - 4.0) + 2.5;
+            draw_glass_pill(
+                ctx,
+                [caret_x, bar_y + (bar_h - caret_h) * 0.5, 2.0, caret_h],
+                1.0,
+                accent,
+                [0.0; 4],
+                0.0,
+            );
+        }
 
         let clear_sz = 26.0;
         let clear_r = [
@@ -1803,20 +2147,23 @@ fn format_mm_ss(sec: f64) -> String {
 
 fn force_foreground(hwnd: windows::Win32::Foundation::HWND) {
     unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
         let fg = GetForegroundWindow();
-        if !fg.0.is_null() && fg != hwnd {
-            let fg_tid = GetWindowThreadProcessId(fg, None);
-            let cur_tid = GetCurrentThreadId();
-            if fg_tid != 0 && fg_tid != cur_tid {
-                let _ = AttachThreadInput(cur_tid, fg_tid, true);
-                let _ = BringWindowToTop(hwnd);
-                let _ = SetForegroundWindow(hwnd);
-                let _ = AttachThreadInput(cur_tid, fg_tid, false);
-                return;
-            }
-        }
+        let cur_tid = GetCurrentThreadId();
+        let fg_tid = if !fg.0.is_null() && fg != hwnd {
+            GetWindowThreadProcessId(fg, None)
+        } else {
+            0
+        };
+        let attached =
+            fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
         let _ = BringWindowToTop(hwnd);
         let _ = SetForegroundWindow(hwnd);
+        let _ = SetActiveWindow(hwnd);
+        let _ = SetFocus(hwnd);
+        if attached {
+            let _ = AttachThreadInput(cur_tid, fg_tid, false);
+        }
     }
 }
 
@@ -1916,6 +2263,46 @@ mod tests {
                 assert!(l.drop_rect[1] + l.drop_rect[3] <= h);
             }
         }
+    }
+
+    #[test]
+    fn spotlight_animation_and_caret_blink_behave_smoothly() {
+        use super::{CARET_BLINK_INTERVAL_MS, make_launcher_glass_panels};
+        use std::time::{Duration, Instant};
+
+        let cfg = MiniGlassConfig::default();
+        let tokens = ThemeTokens::from_preset(cfg.theme);
+        let accent = tokens.default_accent;
+
+        // Zero alpha emits no glass panels
+        let empty = make_launcher_glass_panels(
+            &tokens, accent, 1440.0, 900.0, 1.0, 0.0, 0.94, 18.0, 0.0, 0.0, 0.0, [720.0, 450.0],
+            true, 0, 6, 6,
+        );
+        assert!(empty.is_empty());
+
+        // Mid-animation fades backdrop blur_mix and tint alpha cleanly
+        let mid = make_launcher_glass_panels(
+            &tokens, accent, 1440.0, 900.0, 1.0, 0.5, 0.97, 9.0, 0.0, 0.0, 0.0, [720.0, 450.0],
+            true, 0, 6, 6,
+        );
+        let full = make_launcher_glass_panels(
+            &tokens, accent, 1440.0, 900.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, [720.0, 450.0],
+            true, 0, 6, 6,
+        );
+        assert!(mid[0].blur_mix < full[0].blur_mix);
+        assert!(mid[1].tint_color[3] < full[1].tint_color[3]);
+        assert!(mid[1].panel_size[0] < full[1].panel_size[0]);
+
+        // Caret blink phase toggles at 530ms and resets solid
+        let epoch = Instant::now() - Duration::from_millis(CARET_BLINK_INTERVAL_MS as u64 + 20);
+        let phase_off =
+            (epoch.elapsed().as_millis() / CARET_BLINK_INTERVAL_MS as u128).is_multiple_of(2);
+        assert!(!phase_off);
+        let reset_epoch = Instant::now();
+        let phase_on =
+            (reset_epoch.elapsed().as_millis() / CARET_BLINK_INTERVAL_MS as u128).is_multiple_of(2);
+        assert!(phase_on);
     }
 
     #[test]
