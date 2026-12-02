@@ -2,8 +2,9 @@ pub mod layout;
 pub mod windows_enum;
 
 use anyhow::Result;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory1, ID2D1RenderTarget, D2D1_CAP_STYLE_ROUND,
@@ -14,7 +15,7 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView;
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_TRAILING,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP,
@@ -46,6 +47,7 @@ use crate::windows_enum::{
 const SHADOW_PAD_DIP: f32 = 10.0;
 const CAPSULE_THICK_DIP_H: f32 = 52.0;
 const CAPSULE_THICK_DIP_V: f32 = 54.0;
+const AUTO_HIDE_LEAVE_DELAY_MS: u64 = 260;
 
 fn capsule_thick_dip(is_vertical: bool) -> f32 {
     if is_vertical {
@@ -106,7 +108,11 @@ struct DockHitZone {
 #[derive(Debug, Clone)]
 enum HitAction {
     Launcher,
-    PinnedApp { exec: String, args: String },
+    PinnedApp {
+        exec: String,
+        args: String,
+        running_hwnd: Option<isize>,
+    },
     RunningWin { hwnd: isize },
     MediaPrev,
     MediaPlayPause,
@@ -120,6 +126,13 @@ struct DockMonitorInstance {
     surface: CompositionSurface,
     hide_spring: SpringValue,
     hover_spring: SpringValue,
+    pos_x_spring: SpringValue,
+    pos_y_spring: SpringValue,
+    width_spring: SpringValue,
+    height_spring: SpringValue,
+    needs_backdrop_refresh: bool,
+    leave_started_at: Option<Instant>,
+    revealed_by_cursor: bool,
     cursor_local: Option<[f32; 2]>,
     hits: Vec<DockHitZone>,
     icon_cache: HashMap<String, ID2D1Bitmap1>,
@@ -213,6 +226,7 @@ pub struct DockController {
     device: Arc<RenderDevice>,
     instances: Vec<DockMonitorInstance>,
     running_windows: Vec<RunningWindow>,
+    audio: AudioStatus,
     last_applied_work_area: HashMap<String, [i32; 4]>,
     any_work_reserved: bool,
     pub active_alarm_label: Option<String>,
@@ -232,10 +246,15 @@ impl DockController {
             device,
             instances: Vec::new(),
             running_windows: Vec::new(),
+            audio: get_master_volume(),
             last_applied_work_area: HashMap::new(),
             any_work_reserved: false,
             active_alarm_label: None,
         }
+    }
+
+    pub fn refresh_audio(&mut self) {
+        self.audio = get_master_volume();
     }
 
     pub fn sync_monitors(&mut self, cfg: &MiniGlassConfig, monitors: &[MonitorInfo]) -> Result<bool> {
@@ -324,6 +343,13 @@ impl DockController {
                 surface,
                 hide_spring: SpringValue::with_params(0.0, 260.0, 26.0),
                 hover_spring: SpringValue::new(0.0),
+                pos_x_spring: SpringValue::with_params(rect.x as f32, 280.0, 30.0),
+                pos_y_spring: SpringValue::with_params(rect.y as f32, 280.0, 30.0),
+                width_spring: SpringValue::with_params(rect.width as f32, 280.0, 30.0),
+                height_spring: SpringValue::with_params(rect.height as f32, 280.0, 30.0),
+                needs_backdrop_refresh: false,
+                leave_started_at: None,
+                revealed_by_cursor: false,
                 cursor_local: None,
                 hits: Vec::new(),
                 icon_cache: HashMap::new(),
@@ -365,7 +391,10 @@ impl DockController {
     pub fn needs_cursor_poll(&self, cfg: &MiniGlassConfig) -> bool {
         self.has_auto_hide(cfg)
             || self.has_active_hover()
-            || self.instances.iter().any(|inst| inst.hide_spring.target > 0.5)
+            || self
+                .instances
+                .iter()
+                .any(|inst| inst.hide_spring.target > 0.5 || inst.leave_started_at.is_some())
     }
 
     pub fn poll_cursor_state_changed(
@@ -398,10 +427,24 @@ impl DockController {
                     fullscreen_active,
                     was_hiding,
                 );
-                if should_hide != was_hiding {
+                if fullscreen_active || !inst.revealed_by_cursor {
+                    if should_hide != was_hiding {
+                        return true;
+                    }
+                } else if should_hide != was_hiding {
+                    if !should_hide {
+                        return true;
+                    }
+                    if inst
+                        .leave_started_at
+                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(AUTO_HIDE_LEAVE_DELAY_MS))
+                    {
+                        return true;
+                    }
+                } else if inst.leave_started_at.is_some() && !should_hide {
                     return true;
                 }
-            } else if was_hiding {
+            } else if was_hiding || inst.leave_started_at.is_some() {
                 return true;
             }
             if inst.hover_spring.target > 0.5 {
@@ -417,6 +460,19 @@ impl DockController {
 
     pub fn refresh_running_windows(&mut self) {
         self.running_windows = enumerate_running_windows();
+        let active_keys: HashSet<String> = self
+            .running_windows
+            .iter()
+            .map(|w| format!("hwnd:{}", w.hwnd_raw))
+            .collect();
+        for inst in &mut self.instances {
+            inst.icon_cache
+                .retain(|k, _| !k.starts_with("hwnd:") || active_keys.contains(k));
+            inst.hover_weights.retain(|k, _| {
+                let raw_key = k.strip_prefix("sc:").unwrap_or(k.as_str());
+                !raw_key.starts_with("hwnd:") || active_keys.contains(raw_key)
+            });
+        }
     }
 
     pub fn handle_mouse_input(
@@ -435,6 +491,7 @@ impl DockController {
             if msg == WM_MOUSEWHEEL {
                 let delta = (wheel_delta as f32 / 120.0) * 4.0;
                 let st = adjust_master_volume(delta);
+                self.audio = st;
                 out.push(DockEvent::VolumeChanged(st));
                 continue;
             }
@@ -454,9 +511,15 @@ impl DockController {
                             HitAction::Launcher => {
                                 out.push(DockEvent::OpenLauncher(inst.monitor.id.clone()));
                             }
-                            HitAction::PinnedApp { exec, args } => {
+                            HitAction::PinnedApp {
+                                exec,
+                                args,
+                                running_hwnd,
+                            } => {
                                 if exec == "miniglass://settings" {
                                     out.push(DockEvent::OpenSettings);
+                                } else if let Some(hwnd) = running_hwnd {
+                                    activate_or_toggle_window(*hwnd);
                                 } else {
                                     launch_app(exec, args);
                                 }
@@ -478,6 +541,7 @@ impl DockController {
                             }
                             HitAction::VolumeMute => {
                                 let st = toggle_master_mute();
+                                self.audio = st;
                                 out.push(DockEvent::VolumeChanged(st));
                             }
                             HitAction::Settings => {
@@ -491,6 +555,7 @@ impl DockController {
                 out.push(DockEvent::OpenContextMenu);
             } else if msg == WM_MOUSEMOVE {
                 inst.hide_spring.set_target(0.0);
+                inst.leave_started_at = None;
             }
         }
         out
@@ -514,7 +579,7 @@ impl DockController {
         }
 
         let mut any_animating = false;
-        let audio = get_master_volume();
+        let audio = self.audio;
         let now_str = current_clock_strings(cfg.dock.clock_24h, cfg.dock.clock_show_seconds);
 
         for inst in &mut self.instances {
@@ -523,7 +588,7 @@ impl DockController {
             let is_vertical = matches!(mcfg.position, DockPosition::Left | DockPosition::Right);
             let surf_thick = surface_thick_dip(is_vertical);
 
-            // Auto-hide cursor edge logic
+            // Auto-hide cursor edge logic with subtle leave grace delay
             let base_rect = compute_dock_rect(
                 &inst.monitor,
                 &scfg,
@@ -541,15 +606,46 @@ impl DockController {
                     fullscreen_active,
                     was_hidden,
                 );
-                if should_hide {
-                    inst.hide_spring.set_target(1.0);
-                    inst.cursor_local = None;
-                    inst.hover_spring.set_target(0.0);
+                if fullscreen_active {
+                    inst.leave_started_at = None;
+                    inst.revealed_by_cursor = false;
+                    if should_hide {
+                        inst.hide_spring.set_target(1.0);
+                        inst.cursor_local = None;
+                        inst.hover_spring.set_target(0.0);
+                    } else {
+                        inst.hide_spring.set_target(0.0);
+                        update_cursor_hover(inst, base_rect, cursor_screen);
+                    }
+                } else if should_hide {
+                    if was_hidden || !inst.revealed_by_cursor {
+                        inst.leave_started_at = None;
+                        inst.revealed_by_cursor = false;
+                        inst.hide_spring.set_target(1.0);
+                        inst.cursor_local = None;
+                        inst.hover_spring.set_target(0.0);
+                    } else {
+                        let started = inst.leave_started_at.get_or_insert_with(Instant::now);
+                        if started.elapsed() >= Duration::from_millis(AUTO_HIDE_LEAVE_DELAY_MS) {
+                            inst.leave_started_at = None;
+                            inst.revealed_by_cursor = false;
+                            inst.hide_spring.set_target(1.0);
+                            inst.cursor_local = None;
+                            inst.hover_spring.set_target(0.0);
+                        } else {
+                            inst.hide_spring.set_target(0.0);
+                            update_cursor_hover(inst, base_rect, cursor_screen);
+                        }
+                    }
                 } else {
+                    inst.leave_started_at = None;
+                    inst.revealed_by_cursor = true;
                     inst.hide_spring.set_target(0.0);
                     update_cursor_hover(inst, base_rect, cursor_screen);
                 }
             } else {
+                inst.leave_started_at = None;
+                inst.revealed_by_cursor = false;
                 inst.hide_spring.set_target(0.0);
                 update_cursor_hover(inst, base_rect, cursor_screen);
             }
@@ -585,17 +681,34 @@ impl DockController {
             );
             inst.last_length_dip = len_dip;
 
-            let rect = compute_dock_rect(
+            let target_rect = compute_dock_rect(
                 &inst.monitor,
                 &scfg,
                 len_dip,
                 surf_thick,
                 inst.hide_spring.value,
             );
+            inst.pos_x_spring.set_target(target_rect.x as f32);
+            inst.pos_y_spring.set_target(target_rect.y as f32);
+            inst.width_spring.set_target(target_rect.width as f32);
+            inst.height_spring.set_target(target_rect.height as f32);
+
+            let mut bounds_animating = false;
+            bounds_animating |= inst.pos_x_spring.step(dt);
+            bounds_animating |= inst.pos_y_spring.step(dt);
+            bounds_animating |= inst.width_spring.step(dt);
+            bounds_animating |= inst.height_spring.step(dt);
+            if bounds_animating {
+                any_animating = true;
+            }
+
+            let rect = DockRect {
+                x: inst.pos_x_spring.value.round() as i32,
+                y: inst.pos_y_spring.value.round() as i32,
+                width: (inst.width_spring.value.round() as i32).max(32),
+                height: (inst.height_spring.value.round() as i32).max(32),
+            };
             if inst.last_rect != Some(rect) {
-                let size_changed = inst
-                    .last_rect
-                    .is_some_and(|prev| prev.width != rect.width || prev.height != rect.height);
                 inst.surface.set_bounds(
                     rect.x,
                     rect.y,
@@ -603,10 +716,11 @@ impl DockController {
                     rect.height,
                     inst.monitor.scale_factor,
                 )?;
-                if size_changed {
-                    inst.surface.refresh_backdrop_blur(2);
-                }
+                inst.needs_backdrop_refresh = true;
                 inst.last_rect = Some(rect);
+            } else if !bounds_animating && inst.needs_backdrop_refresh && inst.hide_spring.value < 0.05 {
+                inst.surface.refresh_backdrop_blur(2);
+                inst.needs_backdrop_refresh = false;
             }
 
             let sw = inst.surface.width as f32;
@@ -928,6 +1042,24 @@ fn make_dock_glass_uniform(
         hover,
         cursor_px,
     )
+}
+
+fn measure_text_width(dwrite: &IDWriteFactory, text: &str, size: f32, weight: u16) -> f32 {
+    let Some(fmt) = create_text_format(dwrite, size, weight, false, false) else {
+        return text.len() as f32 * size * 0.58;
+    };
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    unsafe {
+        let Ok(layout) = dwrite.CreateTextLayout(&wide, &fmt, 400.0, 40.0) else {
+            return text.len() as f32 * size * 0.58;
+        };
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        if layout.GetMetrics(&mut metrics).is_ok() {
+            metrics.widthIncludingTrailingWhitespace
+        } else {
+            text.len() as f32 * size * 0.58
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1317,16 +1449,20 @@ fn draw_dock_d2d(
     any_animating: &mut bool,
 ) {
     let is_vertical = matches!(position, DockPosition::Left | DockPosition::Right);
-    let text_pri = tokens.text_primary;
-    let text_sec = tokens.text_secondary;
-    let div_col = hairline_color(tokens, 0.17);
-    let hover_bg = surface_fill(tokens, 0.14);
-    let slot_step = 42.0f32;
     let pad = SHADOW_PAD_DIP;
     let cap_x = pad;
     let cap_y = pad;
     let cap_w = (dip_w - pad * 2.0).max(20.0);
     let cap_h = (dip_h - pad * 2.0).max(20.0);
+    // Avoid drawing clipped contents during transient horizontal<->vertical morph frames
+    if (is_vertical && cap_w > cap_h) || (!is_vertical && cap_h > cap_w) {
+        return;
+    }
+    let text_pri = tokens.text_primary;
+    let text_sec = tokens.text_secondary;
+    let div_col = hairline_color(tokens, 0.17);
+    let hover_bg = surface_fill(tokens, 0.14);
+    let slot_step = 42.0f32;
     let cap_bounds = [cap_x, cap_y, cap_w, cap_h];
 
     if is_vertical {
@@ -1513,13 +1649,13 @@ fn draw_dock_d2d(
             let row1 = [cap_x + 7.0, bottom, cap_w - 14.0, 15.0];
             let row2 = [cap_x + 7.0, bottom + 16.0, cap_w - 14.0, 15.0];
 
-            draw_text_vcenter(ctx, dwrite, "CPU", row1, 8.2, 500, text_sec, false);
+            draw_text_vcenter(ctx, dwrite, "CPU", row1, 8.8, 500, text_sec, false);
             draw_text_vcenter(
                 ctx,
                 dwrite,
                 &format!("{:.0}%", hw.cpu_percent),
                 row1,
-                9.5,
+                8.8,
                 600,
                 text_pri,
                 true,
@@ -1540,8 +1676,8 @@ fn draw_dock_d2d(
                     [0.52, 0.80, 0.98, 0.92],
                 ),
             };
-            draw_text_vcenter(ctx, dwrite, lbl2, row2, 8.2, 500, col2, false);
-            draw_text_vcenter(ctx, dwrite, &val2, row2, 9.5, 600, text_pri, true);
+            draw_text_vcenter(ctx, dwrite, lbl2, row2, 8.8, 500, col2, false);
+            draw_text_vcenter(ctx, dwrite, &val2, row2, 8.8, 600, text_pri, true);
             has_bottom = true;
         }
 
@@ -1698,6 +1834,7 @@ fn draw_dock_d2d(
                 kind: HitAction::PinnedApp {
                     exec: app.exec_path.clone(),
                     args: app.args.clone(),
+                    running_hwnd: matched_win.map(|w| w.hwnd_raw),
                 },
             });
             cur += slot_step;
@@ -1850,9 +1987,9 @@ fn draw_dock_d2d(
     if mcfg.show_alarms_badge {
         if let Some(lbl) = alarm_lbl {
             if has_right {
-                right -= 8.0;
+                right -= 8.5;
                 draw_hairline_v(ctx, right, center_y - 11.0, 22.0, div_col);
-                right -= 9.0;
+                right -= 8.5;
             }
             right -= 66.0;
             let r = [right, center_y - 12.5, 66.0, 25.0];
@@ -1886,9 +2023,9 @@ fn draw_dock_d2d(
 
     if mcfg.show_quick_controls {
         if has_right {
-            right -= 8.0;
+            right -= 8.5;
             draw_hairline_v(ctx, right, center_y - 11.0, 22.0, div_col);
-            right -= 9.0;
+            right -= 8.5;
         }
         right -= 60.0;
         let r = [right, center_y - 15.0, 60.0, 30.0];
@@ -1909,23 +2046,28 @@ fn draw_dock_d2d(
                 0.0,
             );
         }
-        draw_speaker_icon(
-            ctx,
-            d2d_factory,
-            [r[0] + 5.0, center_y - 8.5, 17.0, 17.0],
-            text_pri,
-            audio.muted,
-        );
         let lbl = if audio.muted {
             "Mute".to_string()
         } else {
             format!("{}%", audio.volume_percent.round() as i32)
         };
+        let lbl_w = measure_text_width(dwrite, &lbl, 10.5, 500);
+        let icon_w = 16.0;
+        let gap = 4.5;
+        let group_w = icon_w + gap + lbl_w;
+        let start_x = r[0] + (r[2] - group_w).max(4.0) * 0.5;
+        draw_speaker_icon(
+            ctx,
+            d2d_factory,
+            [start_x, center_y - 8.0, icon_w, 16.0],
+            text_pri,
+            audio.muted,
+        );
         draw_text_vcenter(
             ctx,
             dwrite,
             &lbl,
-            [r[0] + 24.0, r[1], 34.0, r[3]],
+            [start_x + icon_w + gap, r[1], (lbl_w + 4.0).min(r[2] - icon_w - gap), r[3]],
             10.5,
             500,
             text_pri,
@@ -1940,34 +2082,14 @@ fn draw_dock_d2d(
 
     if mcfg.show_hardware_stats && right - cur > 170.0 {
         if has_right {
-            right -= 8.0;
+            right -= 8.5;
             draw_hairline_v(ctx, right, center_y - 11.0, 22.0, div_col);
-            right -= 9.0;
+            right -= 8.5;
         }
         right -= 138.0;
         let r = [right, center_y - 15.0, 138.0, 30.0];
-        draw_status_dot(ctx, r[0] + 4.0, center_y, 5.5, accent);
-        draw_text_vcenter(
-            ctx,
-            dwrite,
-            "CPU",
-            [r[0] + 11.0, r[1], 24.0, r[3]],
-            10.0,
-            500,
-            text_sec,
-            false,
-        );
-        draw_text_vcenter(
-            ctx,
-            dwrite,
-            &format!("{:.0}%", hw.cpu_percent),
-            [r[0] + 35.0, r[1], 30.0, r[3]],
-            10.5,
-            600,
-            text_pri,
-            false,
-        );
-
+        let font_sz = 10.5;
+        let cpu_val = format!("{:.0}%", hw.cpu_percent);
         let (dot_col, lbl2, val2) = match (hw.gpu_percent, hw.gpu_temp_c) {
             (_, Some(t)) => {
                 let c = if t >= 78 {
@@ -1983,23 +2105,75 @@ fn draw_dock_d2d(
                 format!("{:.0}%", hw.ram_percent),
             ),
         };
-        draw_status_dot(ctx, r[0] + 72.0, center_y, 5.5, dot_col);
+
+        let dot_d = 5.5;
+        let dot_gap = 5.0;
+        let kv_gap = 4.0;
+        let cluster_gap = 12.0;
+
+        let w_cpu_lbl = measure_text_width(dwrite, "CPU", font_sz, 500);
+        let w_cpu_val = measure_text_width(dwrite, &cpu_val, font_sz, 600);
+        let w_gpu_lbl = measure_text_width(dwrite, lbl2, font_sz, 500);
+        let w_gpu_val = measure_text_width(dwrite, &val2, font_sz, 600);
+
+        let total_w = dot_d
+            + dot_gap
+            + w_cpu_lbl
+            + kv_gap
+            + w_cpu_val
+            + cluster_gap
+            + dot_d
+            + dot_gap
+            + w_gpu_lbl
+            + kv_gap
+            + w_gpu_val;
+        let mut sx = r[0] + (r[2] - total_w) * 0.5;
+        let dot_y = center_y + 0.5;
+
+        draw_status_dot(ctx, sx + dot_d * 0.5, dot_y, dot_d, accent);
+        sx += dot_d + dot_gap;
         draw_text_vcenter(
             ctx,
             dwrite,
-            lbl2,
-            [r[0] + 79.0, r[1], 24.0, r[3]],
-            10.0,
+            "CPU",
+            [sx, r[1], w_cpu_lbl + 2.0, r[3]],
+            font_sz,
             500,
             text_sec,
             false,
         );
+        sx += w_cpu_lbl + kv_gap;
+        draw_text_vcenter(
+            ctx,
+            dwrite,
+            &cpu_val,
+            [sx, r[1], w_cpu_val + 2.0, r[3]],
+            font_sz,
+            600,
+            text_pri,
+            false,
+        );
+        sx += w_cpu_val + cluster_gap;
+
+        draw_status_dot(ctx, sx + dot_d * 0.5, dot_y, dot_d, dot_col);
+        sx += dot_d + dot_gap;
+        draw_text_vcenter(
+            ctx,
+            dwrite,
+            lbl2,
+            [sx, r[1], w_gpu_lbl + 2.0, r[3]],
+            font_sz,
+            500,
+            text_sec,
+            false,
+        );
+        sx += w_gpu_lbl + kv_gap;
         draw_text_vcenter(
             ctx,
             dwrite,
             &val2,
-            [r[0] + 104.0, r[1], 34.0, r[3]],
-            10.5,
+            [sx, r[1], w_gpu_val + 2.0, r[3]],
+            font_sz,
             600,
             text_pri,
             false,
@@ -2009,9 +2183,9 @@ fn draw_dock_d2d(
 
     if mcfg.show_media_controls && right - cur > 100.0 {
         if has_right {
-            right -= 8.0;
+            right -= 8.5;
             draw_hairline_v(ctx, right, center_y - 11.0, 22.0, div_col);
-            right -= 9.0;
+            right -= 8.5;
         }
         let block_w = horizontal_media_width_dip(media);
         right -= block_w;
@@ -2128,9 +2302,9 @@ fn draw_dock_d2d(
     }
 
     let apps_limit = if has_right {
-        right -= 10.0;
+        right -= 8.5;
         draw_hairline_v(ctx, right, center_y - 11.0, 22.0, div_col);
-        right - 6.0
+        right - 8.5
     } else {
         cap_x + cap_w - 10.0
     };
@@ -2180,6 +2354,7 @@ fn draw_dock_d2d(
             kind: HitAction::PinnedApp {
                 exec: app.exec_path.clone(),
                 args: app.args.clone(),
+                running_hwnd: matched_win.map(|w| w.hwnd_raw),
             },
         });
         cur += slot_step;

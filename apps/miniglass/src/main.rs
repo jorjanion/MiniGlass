@@ -254,6 +254,9 @@ fn run_app() -> Result<()> {
     let mut last_fullscreen_check = Instant::now();
     let mut last_tray_menu_closed = Instant::now() - Duration::from_secs(10);
     let mut last_hide_native = cfg.taskbar.hide_native;
+    let init_tokens = ThemeTokens::from_preset(cfg.theme);
+    let init_accent = resolve_accent(&cfg, &init_tokens, &wallpaper);
+    let mut theme_anim = ThemeAnimator::new(init_tokens, init_accent);
     let mut fullscreen_active = is_fullscreen_or_busy().is_fullscreen();
     let mut needs_redraw = true;
     let mut running = true;
@@ -598,6 +601,7 @@ fn run_app() -> Result<()> {
             }
             hw = telemetry.sample();
             media = query_smtc_snapshot(cfg.widgets.enabled);
+            dock.refresh_audio();
             dock.refresh_running_windows();
             dock.active_alarm_label = widgets.active_timer_badge();
             needs_redraw = true;
@@ -628,8 +632,11 @@ fn run_app() -> Result<()> {
 
         let mut animating = false;
         if needs_redraw {
-            let tokens = ThemeTokens::from_preset(cfg.theme);
-            let accent = resolve_accent(&cfg, &tokens, &wallpaper);
+            let target_tokens = ThemeTokens::from_preset(cfg.theme);
+            let target_accent = resolve_accent(&cfg, &target_tokens, &wallpaper);
+            animating |= theme_anim.step(&target_tokens, target_accent, dt);
+            let tokens = theme_anim.tokens.clone();
+            let accent = theme_anim.accent;
             let cursor_pt = get_cursor_screen();
             animating |= wallpaper.update_and_render(&cfg, dt, fullscreen_active)?;
             animating |= dock.update_and_render(
@@ -1119,6 +1126,62 @@ fn crop_rgba(src: &[u8], src_w: u32, x: u32, y: u32, w: u32, h: u32) -> Vec<u8> 
         out[d_off..d_off + bytes].copy_from_slice(&src[s_off..s_off + bytes]);
     }
     out
+}
+
+fn lerp_f32(cur: &mut f32, target: f32, rate: f32) -> bool {
+    let diff = (target - *cur).abs();
+    if diff > 0.002 {
+        *cur += (target - *cur) * rate;
+        if (target - *cur).abs() <= 0.002 {
+            *cur = target;
+            false
+        } else {
+            true
+        }
+    } else {
+        *cur = target;
+        false
+    }
+}
+
+fn lerp_rgba(cur: &mut [f32; 4], target: [f32; 4], rate: f32) -> bool {
+    let mut anim = false;
+    for i in 0..4 {
+        anim |= lerp_f32(&mut cur[i], target[i], rate);
+    }
+    anim
+}
+
+struct ThemeAnimator {
+    tokens: ThemeTokens,
+    accent: [f32; 4],
+}
+
+impl ThemeAnimator {
+    fn new(tokens: ThemeTokens, accent: [f32; 4]) -> Self {
+        Self { tokens, accent }
+    }
+
+    fn step(&mut self, target: &ThemeTokens, target_accent: [f32; 4], dt: f32) -> bool {
+        let rate = 1.0 - (-14.0 * dt.clamp(0.001, 0.05)).exp();
+        let mut anim = false;
+        self.tokens.id = target.id.clone();
+        self.tokens.name = target.name.clone();
+        self.tokens.dark = target.dark;
+        self.tokens.oled_pure = target.oled_pure;
+        anim |= lerp_rgba(&mut self.tokens.tint, target.tint, rate);
+        anim |= lerp_rgba(&mut self.tokens.card_tint, target.card_tint, rate);
+        anim |= lerp_rgba(&mut self.tokens.specular, target.specular, rate);
+        anim |= lerp_rgba(&mut self.tokens.text_primary, target.text_primary, rate);
+        anim |= lerp_rgba(&mut self.tokens.text_secondary, target.text_secondary, rate);
+        anim |= lerp_rgba(&mut self.tokens.default_accent, target.default_accent, rate);
+        anim |= lerp_f32(&mut self.tokens.refraction_strength, target.refraction_strength, rate);
+        anim |= lerp_f32(&mut self.tokens.chromatic_strength, target.chromatic_strength, rate);
+        anim |= lerp_f32(&mut self.tokens.blur_radius, target.blur_radius, rate);
+        anim |= lerp_f32(&mut self.tokens.corner_radius, target.corner_radius, rate);
+        anim |= lerp_rgba(&mut self.accent, target_accent, rate);
+        anim
+    }
 }
 
 fn resolve_accent(
