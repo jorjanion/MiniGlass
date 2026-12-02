@@ -2,6 +2,7 @@ pub mod context_menu;
 pub mod layout;
 pub mod timers_flyout;
 pub mod tray_flyout;
+pub mod widget_popups;
 pub mod widgets_render;
 pub mod windows_enum;
 
@@ -29,11 +30,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use miniglass_core::{
     adjust_master_volume, apply_monitor_work_areas_async, current_work_area_for_monitor,
     extract_aumid_from_exec_path, extract_store_app_icon_bgra, get_master_volume,
-    restore_all_work_areas, send_media_action, toggle_master_mute, AudioStatus, DockAlarmItem,
+    restore_all_work_areas, send_media_action, AudioStatus, DockAlarmItem,
     DockConfig, DockMonitorConfig, DockPosition, DockVisibilityMode, DockWidgetConfig,
     DockWidgetKind, DockZone, FullscreenReport, HardwareSnapshot, LyricsService, LyricsState,
     MediaAction, MediaSnapshot, MiniGlassConfig, MonitorInfo, PinnedApp, ThemeTokens,
-    WeatherService, WeatherSnapshot,
+    WeatherService, WeatherSnapshot, WorldClockEntry,
 };
 use miniglass_render::d2d_helpers::{
     create_text_format, d2d_color, draw_app_icon_fallback, draw_external_icon,
@@ -56,6 +57,7 @@ use crate::layout::{
 };
 use crate::timers_flyout::DockTimerState;
 use crate::tray_flyout::DockTrayFlyout;
+use crate::widget_popups::{DockWidgetPopup, PopupOutcome, PopupRenderContext, WidgetPopupKind};
 use crate::widgets_render::{
     draw_rounded_album_art, draw_tray_chevron_icon, draw_weather_pill_h, draw_weather_pill_v,
 };
@@ -207,6 +209,10 @@ pub enum DockEvent {
     UpdateDockAlarms {
         alarms: Vec<DockAlarmItem>,
     },
+    ToggleClockSeconds,
+    UpdateWorldClocks {
+        world_clocks: Vec<WorldClockEntry>,
+    },
     ToggleDesktopWidgetsEdit,
 }
 
@@ -304,6 +310,14 @@ pub fn apply_dock_event(cfg: &mut MiniGlassConfig, event: &DockEvent) -> bool {
         }
         DockEvent::UpdateDockAlarms { alarms } => {
             cfg.dock.alarms = alarms.clone();
+            true
+        }
+        DockEvent::ToggleClockSeconds => {
+            cfg.dock.clock_show_seconds = !cfg.dock.clock_show_seconds;
+            true
+        }
+        DockEvent::UpdateWorldClocks { world_clocks } => {
+            cfg.dock.world_clocks = world_clocks.clone();
             true
         }
         DockEvent::ToggleDesktopWidgetsEdit => {
@@ -517,6 +531,7 @@ pub struct DockController {
     weather: WeatherService,
     timers: DockTimerState,
     tray_flyout: DockTrayFlyout,
+    widget_popup: DockWidgetPopup,
     last_weather: WeatherSnapshot,
     last_lyrics: LyricsState,
     cached_dock_cfg: DockConfig,
@@ -545,6 +560,7 @@ impl DockController {
             weather: WeatherService::new(),
             timers: DockTimerState::default(),
             tray_flyout: DockTrayFlyout::default(),
+            widget_popup: DockWidgetPopup::default(),
             last_weather: WeatherSnapshot::default(),
             last_lyrics: LyricsState::default(),
             cached_dock_cfg: DockConfig::default(),
@@ -724,6 +740,7 @@ impl DockController {
         self.timers
             .active_monitor_id()
             .or_else(|| self.tray_flyout.active_monitor_id())
+            .or_else(|| self.widget_popup.active_monitor_id())
     }
 
     pub fn has_active_popup(&self) -> bool {
@@ -736,15 +753,19 @@ impl DockController {
             .any(|inst| inst.surface.hwnd.0 as isize == hwnd_raw)
             || self.timers.owns_hwnd(hwnd_raw)
             || self.tray_flyout.owns_hwnd(hwnd_raw)
+            || self.widget_popup.owns_hwnd(hwnd_raw)
     }
 
     pub fn handle_flyout_deactivate(&mut self, hwnd_raw: isize) {
         self.tray_flyout.handle_deactivate(hwnd_raw);
         self.timers.handle_deactivate(hwnd_raw);
+        self.widget_popup.handle_deactivate(hwnd_raw);
     }
 
     pub fn handle_flyout_key(&mut self, hwnd_raw: isize, vk: u16) -> bool {
-        self.tray_flyout.handle_key(hwnd_raw, vk) || self.timers.handle_key(hwnd_raw, vk)
+        self.tray_flyout.handle_key(hwnd_raw, vk)
+            || self.timers.handle_key(hwnd_raw, vk)
+            || self.widget_popup.handle_key(hwnd_raw, vk)
     }
 
     pub fn has_auto_hide(&self, cfg: &MiniGlassConfig) -> bool {
@@ -769,6 +790,7 @@ impl DockController {
             || self.has_active_hover()
             || self.timers.is_visible()
             || self.tray_flyout.is_visible()
+            || self.widget_popup.is_visible()
             || self
                 .instances
                 .iter()
@@ -883,11 +905,57 @@ impl DockController {
                 .handle_mouse(hwnd_raw, msg, x_px, y_px, wheel_delta);
             return out;
         }
+        if self.widget_popup.owns_hwnd(hwnd_raw) {
+            match self.widget_popup.handle_mouse(
+                hwnd_raw,
+                msg,
+                x_px,
+                y_px,
+                wheel_delta,
+                &self.cached_dock_cfg,
+            ) {
+                PopupOutcome::None => {}
+                PopupOutcome::VolumeChanged(st) => {
+                    self.audio = st;
+                    out.push(DockEvent::VolumeChanged(st));
+                }
+                PopupOutcome::ToggleClockSeconds => {
+                    out.push(DockEvent::ToggleClockSeconds);
+                }
+                PopupOutcome::UpdateWorldClocks(world_clocks) => {
+                    out.push(DockEvent::UpdateWorldClocks { world_clocks });
+                }
+                PopupOutcome::RefreshWeather => {
+                    self.weather.force_refresh(
+                        &self.cached_dock_cfg.weather_city,
+                        self.cached_dock_cfg.weather_fahrenheit,
+                    );
+                }
+                PopupOutcome::MediaAction(MediaAction::Next) => {
+                    out.push(DockEvent::NextMedia);
+                }
+                PopupOutcome::MediaAction(MediaAction::Previous) => {
+                    out.push(DockEvent::PrevMedia);
+                }
+                PopupOutcome::MediaAction(MediaAction::PlayPause) => {
+                    out.push(DockEvent::PlayPauseMedia);
+                }
+            }
+            return out;
+        }
 
         let pinned_count = self.cached_dock_cfg.pinned_apps.len();
         let mut toggle_flyout_req: Option<(MonitorInfo, DockPosition, DockRect, f32, f32)> = None;
         let mut toggle_tray_flyout_req: Option<(MonitorInfo, DockPosition, DockRect, f32, f32)> =
             None;
+        let mut toggle_widget_popup_req: Option<(
+            WidgetPopupKind,
+            MonitorInfo,
+            DockPosition,
+            DockRect,
+            f32,
+            f32,
+        )> = None;
 
         for inst in &mut self.instances {
             if inst.surface.hwnd.0 as isize != hwnd_raw {
@@ -1022,12 +1090,33 @@ impl DockController {
                             send_media_action(MediaAction::Next);
                             out.push(DockEvent::NextMedia);
                         }
-                        HitAction::MediaWidgetZone { .. } => {}
+                        HitAction::MediaWidgetZone { .. } => {
+                            if let Some(rect) = inst.last_rect {
+                                toggle_widget_popup_req = Some((
+                                    WidgetPopupKind::Media,
+                                    inst.monitor.clone(),
+                                    inst.cached_mcfg.position,
+                                    rect,
+                                    h.rect[0] + h.rect[2] * 0.5,
+                                    h.rect[1] + h.rect[3] * 0.5,
+                                ));
+                            }
+                        }
                         HitAction::Weather { .. } => {
                             self.weather.force_refresh(
                                 &self.cached_dock_cfg.weather_city,
                                 self.cached_dock_cfg.weather_fahrenheit,
                             );
+                            if let Some(rect) = inst.last_rect {
+                                toggle_widget_popup_req = Some((
+                                    WidgetPopupKind::Weather,
+                                    inst.monitor.clone(),
+                                    inst.cached_mcfg.position,
+                                    rect,
+                                    h.rect[0] + h.rect[2] * 0.5,
+                                    h.rect[1] + h.rect[3] * 0.5,
+                                ));
+                            }
                         }
                         HitAction::AlarmsTimers { .. } => {
                             if let Some(rect) = inst.last_rect {
@@ -1040,11 +1129,41 @@ impl DockController {
                                 ));
                             }
                         }
-                        HitAction::HardwareStats { .. } | HitAction::Clock { .. } => {}
+                        HitAction::HardwareStats { .. } => {
+                            if let Some(rect) = inst.last_rect {
+                                toggle_widget_popup_req = Some((
+                                    WidgetPopupKind::System,
+                                    inst.monitor.clone(),
+                                    inst.cached_mcfg.position,
+                                    rect,
+                                    h.rect[0] + h.rect[2] * 0.5,
+                                    h.rect[1] + h.rect[3] * 0.5,
+                                ));
+                            }
+                        }
+                        HitAction::Clock { .. } => {
+                            if let Some(rect) = inst.last_rect {
+                                toggle_widget_popup_req = Some((
+                                    WidgetPopupKind::Clock,
+                                    inst.monitor.clone(),
+                                    inst.cached_mcfg.position,
+                                    rect,
+                                    h.rect[0] + h.rect[2] * 0.5,
+                                    h.rect[1] + h.rect[3] * 0.5,
+                                ));
+                            }
+                        }
                         HitAction::VolumeMute { .. } => {
-                            let st = toggle_master_mute();
-                            self.audio = st;
-                            out.push(DockEvent::VolumeChanged(st));
+                            if let Some(rect) = inst.last_rect {
+                                toggle_widget_popup_req = Some((
+                                    WidgetPopupKind::Volume,
+                                    inst.monitor.clone(),
+                                    inst.cached_mcfg.position,
+                                    rect,
+                                    h.rect[0] + h.rect[2] * 0.5,
+                                    h.rect[1] + h.rect[3] * 0.5,
+                                ));
+                            }
                         }
                         HitAction::TrayOverflow { .. } => {
                             if let Some(rect) = inst.last_rect {
@@ -1300,15 +1419,24 @@ impl DockController {
 
         if let Some((mon, pos, dock_rect, cx, cy)) = toggle_flyout_req {
             self.tray_flyout.close_immediately();
+            self.widget_popup.close_immediately();
             let _ = self
                 .timers
                 .toggle_flyout(&self.device, &mon, pos, dock_rect, cx, cy);
         }
         if let Some((mon, pos, dock_rect, cx, cy)) = toggle_tray_flyout_req {
             self.timers.close_immediately();
+            self.widget_popup.close_immediately();
             let _ = self
                 .tray_flyout
                 .toggle_flyout(&self.device, &mon, pos, dock_rect, cx, cy);
+        }
+        if let Some((kind, mon, pos, dock_rect, cx, cy)) = toggle_widget_popup_req {
+            self.timers.close_immediately();
+            self.tray_flyout.close_immediately();
+            let _ = self
+                .widget_popup
+                .toggle_popup(&self.device, kind, &mon, pos, dock_rect, cx, cy);
         }
 
         out
@@ -1339,7 +1467,9 @@ impl DockController {
         self.last_weather = self
             .weather
             .poll(&cfg.dock.weather_city, cfg.dock.weather_fahrenheit);
-        self.last_lyrics = if cfg.dock.show_lyrics_in_dock && media.active && !media.title.is_empty()
+        self.last_lyrics = if (cfg.dock.show_lyrics_in_dock || self.widget_popup.is_visible())
+            && media.active
+            && !media.title.is_empty()
         {
             self.lyrics.request_or_get(
                 &media.title,
@@ -1362,6 +1492,20 @@ impl DockController {
         }
         if self.tray_flyout.is_visible() {
             any_animating |= self.tray_flyout.render_flyout(tokens, accent, time_sec, dt)?;
+        }
+        if self.widget_popup.is_visible() {
+            any_animating |= self.widget_popup.render_popup(&PopupRenderContext {
+                cfg,
+                tokens,
+                accent,
+                hw,
+                media,
+                lyrics: &self.last_lyrics,
+                weather: &self.last_weather,
+                audio,
+                time_sec,
+                dt,
+            })?;
         }
 
         let popup_mon = self.active_popup_monitor_id().map(str::to_string);

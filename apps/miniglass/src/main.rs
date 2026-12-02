@@ -609,6 +609,8 @@ fn run_app() -> Result<()> {
                             | DockEvent::HideDockWidget { .. }
                             | DockEvent::AddDockWidget { .. }
                             | DockEvent::UpdateDockAlarms { .. }
+                            | DockEvent::ToggleClockSeconds
+                            | DockEvent::UpdateWorldClocks { .. }
                             | DockEvent::ToggleDesktopWidgetsEdit => {}
                         }
                     }
