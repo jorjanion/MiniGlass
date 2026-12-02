@@ -1,7 +1,14 @@
+use parking_lot::Mutex;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{mpsc, OnceLock};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
+use windows::Win32::UI::Shell::{
+    SHAppBarMessage, ABM_GETSTATE, ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetWindowRect, IsWindowVisible, SetWindowPos, ShowWindow,
     SystemParametersInfoW, HWND_BOTTOM, HWND_TOPMOST, SPIF_SENDCHANGE, SPI_SETWORKAREA,
@@ -18,6 +25,62 @@ struct WorkAreaBatch {
 }
 
 static WORKAREA_TX: OnceLock<mpsc::Sender<WorkAreaBatch>> = OnceLock::new();
+static ORIGINAL_APPBAR_STATE: Mutex<Option<u32>> = Mutex::new(None);
+
+fn rects_equal(a: RECT, b: RECT) -> bool {
+    a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom
+}
+
+fn current_work_area_for_target(target: RECT) -> Option<RECT> {
+    unsafe {
+        let hmon = MonitorFromRect(&target, MONITOR_DEFAULTTONEAREST);
+        if hmon.is_invalid() {
+            return None;
+        }
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            Some(mi.rcWork)
+        } else {
+            None
+        }
+    }
+}
+
+fn filter_changed_work_areas(rects: &[RECT]) -> Vec<RECT> {
+    rects
+        .iter()
+        .copied()
+        .filter(|target| {
+            current_work_area_for_target(*target)
+                .map(|cur| !rects_equal(cur, *target))
+                .unwrap_or(true)
+        })
+        .collect()
+}
+
+fn apply_work_areas_deduped(rects: &[RECT]) -> usize {
+    let changed = filter_changed_work_areas(rects);
+    let len = changed.len();
+    for (idx, mut r) in changed.into_iter().enumerate() {
+        let flags = if idx + 1 == len {
+            SPIF_SENDCHANGE
+        } else {
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)
+        };
+        unsafe {
+            let _ = SystemParametersInfoW(
+                SPI_SETWORKAREA,
+                0,
+                Some(&mut r as *mut RECT as *mut std::ffi::c_void),
+                flags,
+            );
+        }
+    }
+    len
+}
 
 fn work_area_sender() -> &'static mpsc::Sender<WorkAreaBatch> {
     WORKAREA_TX.get_or_init(|| {
@@ -29,23 +92,8 @@ fn work_area_sender() -> &'static mpsc::Sender<WorkAreaBatch> {
                     while let Ok(newer) = rx.try_recv() {
                         batch = newer;
                     }
-                    let len = batch.rects.len();
-                    for (idx, mut r) in batch.rects.into_iter().enumerate() {
-                        let flags = if idx + 1 == len {
-                            SPIF_SENDCHANGE
-                        } else {
-                            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)
-                        };
-                        unsafe {
-                            let _ = SystemParametersInfoW(
-                                SPI_SETWORKAREA,
-                                0,
-                                Some(&mut r as *mut RECT as *mut std::ffi::c_void),
-                                flags,
-                            );
-                        }
-                    }
-                    if batch.rehide_taskbar {
+                    let updated = apply_work_areas_deduped(&batch.rects);
+                    if batch.rehide_taskbar && (updated > 0 || is_native_taskbar_visible()) {
                         enforce_native_taskbars_hidden();
                     }
                 }
@@ -69,47 +117,119 @@ fn state_marker_path() -> PathBuf {
     MiniGlassConfig::config_dir().join("taskbar_hidden.state")
 }
 
+fn parse_saved_appbar_state(raw: &str) -> Option<u32> {
+    for line in raw.lines() {
+        if let Some(rest) = line.trim().strip_prefix("prev_appbar_state=") {
+            if let Ok(val) = rest.trim().parse::<u32>() {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+fn read_saved_appbar_state() -> Option<u32> {
+    let raw = fs::read_to_string(state_marker_path()).ok()?;
+    parse_saved_appbar_state(&raw)
+}
+
+fn write_state_marker(prev_appbar_state: Option<u32>) {
+    let marker = state_marker_path();
+    if let Some(parent) = marker.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let mut content = String::from("hidden=1\n");
+    if let Some(state) = prev_appbar_state {
+        content.push_str(&format!("prev_appbar_state={state}\n"));
+    }
+    let _ = fs::write(&marker, content);
+}
+
 unsafe extern "system" fn collect_taskbar_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let mut class_buf = [0u16; 64];
     let len = GetClassNameW(hwnd, &mut class_buf);
     if len > 0 {
         let name = String::from_utf16_lossy(&class_buf[..len as usize]);
         if name == "Shell_TrayWnd" || name == "Shell_SecondaryTrayWnd" {
-            let list = &mut *(lparam.0 as *mut Vec<HWND>);
-            list.push(hwnd);
+            let list = &mut *(lparam.0 as *mut Vec<(HWND, bool)>);
+            list.push((hwnd, name == "Shell_TrayWnd"));
         }
     }
     BOOL(1)
 }
 
-fn find_all_taskbar_hwnds() -> Vec<HWND> {
+fn find_all_taskbars() -> Vec<(HWND, bool)> {
     let mut hwnds = Vec::new();
-    let ptr = &mut hwnds as *mut Vec<HWND> as isize;
+    let ptr = &mut hwnds as *mut Vec<(HWND, bool)> as isize;
     unsafe {
         let _ = EnumWindows(Some(collect_taskbar_proc), LPARAM(ptr));
     }
     hwnds
 }
 
-pub fn is_native_taskbar_visible() -> bool {
-    find_all_taskbar_hwnds()
+fn find_primary_taskbar_hwnd() -> Option<HWND> {
+    find_all_taskbars()
         .into_iter()
-        .any(|hwnd| unsafe { IsWindowVisible(hwnd).as_bool() })
+        .find_map(|(hwnd, is_primary)| if is_primary { Some(hwnd) } else { None })
+}
+
+fn get_appbar_state(hwnd: HWND) -> u32 {
+    let mut abd = APPBARDATA {
+        cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+        hWnd: hwnd,
+        ..Default::default()
+    };
+    unsafe { SHAppBarMessage(ABM_GETSTATE, &mut abd) as u32 }
+}
+
+fn set_appbar_state(hwnd: HWND, state: u32) {
+    let mut abd = APPBARDATA {
+        cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+        hWnd: hwnd,
+        lParam: LPARAM(state as isize),
+        ..Default::default()
+    };
+    unsafe {
+        let _ = SHAppBarMessage(ABM_SETSTATE, &mut abd);
+    }
+}
+
+pub fn is_native_taskbar_visible() -> bool {
+    find_all_taskbars()
+        .into_iter()
+        .any(|(hwnd, _)| unsafe { IsWindowVisible(hwnd).as_bool() })
 }
 
 pub fn hide_native_taskbar() {
-    let hwnds = find_all_taskbar_hwnds();
+    let hwnds = find_all_taskbars();
     if hwnds.is_empty() {
         return;
     }
-    let marker = state_marker_path();
-    if let Some(parent) = marker.parent() {
-        let _ = fs::create_dir_all(parent);
+
+    let primary = hwnds
+        .iter()
+        .find_map(|(hwnd, is_primary)| if *is_primary { Some(*hwnd) } else { None });
+
+    let saved_orig = {
+        let mut guard = ORIGINAL_APPBAR_STATE.lock();
+        if guard.is_none() {
+            let recovered = read_saved_appbar_state().or_else(|| primary.map(get_appbar_state));
+            *guard = recovered;
+        }
+        *guard
+    };
+
+    write_state_marker(saved_orig);
+
+    if let Some(primary_hwnd) = primary {
+        let cur_state = get_appbar_state(primary_hwnd);
+        if (cur_state & ABS_AUTOHIDE) == 0 {
+            set_appbar_state(primary_hwnd, cur_state | ABS_AUTOHIDE);
+        }
     }
-    let _ = fs::write(&marker, "hidden=1\n");
 
     unsafe {
-        for hwnd in hwnds {
+        for (hwnd, _) in hwnds {
             let _ = ShowWindow(hwnd, SW_HIDE);
             let _ = SetWindowPos(
                 hwnd,
@@ -125,9 +245,17 @@ pub fn hide_native_taskbar() {
 }
 
 /// Re-hides any primary or secondary Windows taskbar that Explorer re-showed
-/// after display/work-area updates (e.g. `Shell_SecondaryTrayWnd` on vertical monitors).
+/// after display/work-area updates (e.g. `Shell_SecondaryTrayWnd` on vertical monitors)
+/// and ensures Explorer keeps `ABS_AUTOHIDE` while hidden so maximized windows reach the screen edge.
 pub fn enforce_native_taskbars_hidden() {
-    for hwnd in find_all_taskbar_hwnds() {
+    let hwnds = find_all_taskbars();
+    for (hwnd, is_primary) in hwnds {
+        if is_primary {
+            let cur_state = get_appbar_state(hwnd);
+            if (cur_state & ABS_AUTOHIDE) == 0 {
+                set_appbar_state(hwnd, cur_state | ABS_AUTOHIDE);
+            }
+        }
         unsafe {
             if IsWindowVisible(hwnd).as_bool() {
                 let _ = ShowWindow(hwnd, SW_HIDE);
@@ -146,10 +274,23 @@ pub fn enforce_native_taskbars_hidden() {
 }
 
 pub fn restore_native_taskbar() {
-    let hwnds = find_all_taskbar_hwnds();
+    let saved_orig = ORIGINAL_APPBAR_STATE
+        .lock()
+        .take()
+        .or_else(read_saved_appbar_state);
+
+    if let Some(primary_hwnd) = find_primary_taskbar_hwnd() {
+        let cur_state = get_appbar_state(primary_hwnd);
+        let target_state = saved_orig.unwrap_or(cur_state & !ABS_AUTOHIDE);
+        if cur_state != target_state {
+            set_appbar_state(primary_hwnd, target_state);
+        }
+    }
+
+    let hwnds = find_all_taskbars();
     let mut taskbar_rects = Vec::new();
     unsafe {
-        for hwnd in hwnds {
+        for (hwnd, _) in hwnds {
             let _ = SetWindowPos(
                 hwnd,
                 HWND_TOPMOST,
@@ -198,65 +339,88 @@ fn subtract_taskbar_from_monitor(m: &MonitorInfo, tb: &RECT, work: &mut RECT) {
 
 fn restore_work_areas_for_taskbars(taskbar_rects: &[RECT]) {
     let monitors = enumerate_monitors();
-    let len = monitors.len();
-    for (idx, m) in monitors.into_iter().enumerate() {
-        let mut r = RECT {
-            left: m.x,
-            top: m.y,
-            right: m.x + m.width,
-            bottom: m.y + m.height,
-        };
-        for tb in taskbar_rects {
-            subtract_taskbar_from_monitor(&m, tb, &mut r);
-        }
-        let flags = if idx + 1 == len {
-            SPIF_SENDCHANGE
-        } else {
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)
-        };
-        unsafe {
-            let _ = SystemParametersInfoW(
-                SPI_SETWORKAREA,
-                0,
-                Some(&mut r as *mut RECT as *mut std::ffi::c_void),
-                flags,
-            );
-        }
-    }
+    let targets: Vec<RECT> = monitors
+        .into_iter()
+        .map(|m| {
+            let mut r = RECT {
+                left: m.x,
+                top: m.y,
+                right: m.x + m.width,
+                bottom: m.y + m.height,
+            };
+            for tb in taskbar_rects {
+                subtract_taskbar_from_monitor(&m, tb, &mut r);
+            }
+            r
+        })
+        .collect();
+    let _ = apply_work_areas_deduped(&targets);
 }
 
 /// Called on startup so if a prior process crashed while hiding the taskbar,
 /// we recover gracefully before deciding whether to hide again.
 pub fn ensure_taskbar_recovered_on_startup(should_be_hidden: bool) {
     let marker = state_marker_path();
-    if marker.exists() && !should_be_hidden {
-        restore_native_taskbar();
+    if marker.exists() {
+        if let Some(prev) = read_saved_appbar_state() {
+            let mut guard = ORIGINAL_APPBAR_STATE.lock();
+            if guard.is_none() {
+                *guard = Some(prev);
+            }
+        }
+        if !should_be_hidden {
+            restore_native_taskbar();
+        }
     }
 }
 
-/// Sets the desktop work area for a monitor (used when Dock is in ReserveWorkArea mode).
+/// Sets the desktop work area for a monitor (used when Dock is in ReserveWorkArea mode),
+/// skipping `SPI_SETWORKAREA` if the monitor's current `rcWork` already matches.
 pub fn set_monitor_work_area(rect: RECT) {
-    unsafe {
-        let mut r = rect;
-        let _ = SystemParametersInfoW(
-            SPI_SETWORKAREA,
-            0,
-            Some(&mut r as *mut RECT as *mut std::ffi::c_void),
-            SPIF_SENDCHANGE,
-        );
-    }
+    let _ = apply_work_areas_deduped(&[rect]);
 }
 
-/// Restores work areas across all monitors back to full monitor bounds (minus native taskbar if visible).
+/// Restores work areas across all monitors back to full monitor bounds (deduplicated).
 pub fn restore_all_work_areas() {
     let monitors = enumerate_monitors();
-    for m in monitors {
-        let r = RECT {
+    let targets: Vec<RECT> = monitors
+        .into_iter()
+        .map(|m| RECT {
             left: m.x,
             top: m.y,
             right: m.x + m.width,
             bottom: m.y + m.height,
+        })
+        .collect();
+    let _ = apply_work_areas_deduped(&targets);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_appbar_state_round_trips_from_marker_text() {
+        let text = "hidden=1\nprev_appbar_state=2\n";
+        assert_eq!(parse_saved_appbar_state(text), Some(2));
+        assert_eq!(parse_saved_appbar_state("hidden=1\n"), None);
+    }
+
+    #[test]
+    fn rects_equal_compares_all_edges() {
+        let a = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
         };
-        set_monitor_work_area(r);
+        let b = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1032,
+        };
+        assert!(rects_equal(a, a));
+        assert!(!rects_equal(a, b));
     }
 }
