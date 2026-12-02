@@ -1,19 +1,22 @@
 use std::path::Path;
-use windows::core::{Interface, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, MAX_PATH, WPARAM};
+use windows::core::{s, w, Interface, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, MAX_PATH, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, SelectObject, BITMAP,
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
 };
 use windows::Win32::Storage::FileSystem::SearchPathW;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
     STGM_READ,
 };
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
 use windows::Win32::UI::Shell::{
-    ExtractIconExW, IShellLinkW, SHGetFileInfoW, SHGetImageList, ShellLink, SHFILEINFOW,
-    SHGFI_LARGEICON, SHGFI_SYSICONINDEX, SHIL_EXTRALARGE, SHIL_JUMBO, SLGP_RAWPATH,
+    ExtractIconExW, IShellItemImageFactory, IShellLinkW, SHCreateItemFromParsingName,
+    SHGetFileInfoW, SHGetImageList, ShellLink, SHFILEINFOW, SHGFI_LARGEICON, SHGFI_SYSICONINDEX,
+    SHIL_EXTRALARGE, SHIL_JUMBO, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SLGP_RAWPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, GetClassLongPtrW, GetIconInfo, PrivateExtractIconsW, SendMessageTimeoutW,
@@ -109,6 +112,140 @@ pub fn parse_icon_location(spec: &str) -> (&str, i32) {
         }
     }
     (trimmed, 0)
+}
+
+/// Extracts the Package/Application User Model ID from a `shell:AppsFolder\<AUMID>` exec path.
+pub fn extract_aumid_from_exec_path(exec_path: &str) -> Option<&str> {
+    let trimmed = exec_path.trim().trim_matches('"');
+    let prefix = "shell:appsfolder\\";
+    if trimmed.len() > prefix.len()
+        && trimmed[..prefix.len()].eq_ignore_ascii_case(prefix)
+    {
+        let rest = trimmed[prefix.len()..].trim();
+        if !rest.is_empty() {
+            return Some(rest);
+        }
+    }
+    None
+}
+
+/// Queries the Windows Package / Application User Model ID (`AUMID`) for a running process.
+/// Returns `None` for non-packaged Win32 processes.
+pub fn query_process_aumid(pid: u32) -> Option<String> {
+    if pid <= 4 {
+        return None;
+    }
+    type GetAumidFn = unsafe extern "system" fn(HANDLE, *mut u32, PWSTR) -> u32;
+    unsafe {
+        let k32 = GetModuleHandleW(w!("kernel32.dll")).ok()?;
+        let proc_addr = GetProcAddress(k32, s!("GetApplicationUserModelId"))?;
+        let get_aumid: GetAumidFn = std::mem::transmute(proc_addr);
+
+        let proc_h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut len = 256u32;
+        let mut buf = vec![0u16; len as usize];
+        let mut rc = get_aumid(proc_h, &mut len, PWSTR(buf.as_mut_ptr()));
+        if rc == 122 && len > 0 && len <= 1024 {
+            buf.resize(len as usize, 0);
+            rc = get_aumid(proc_h, &mut len, PWSTR(buf.as_mut_ptr()));
+        }
+        let _ = CloseHandle(proc_h);
+        if rc != 0 {
+            return None;
+        }
+        let s = wide_buf_to_string(&buf);
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
+    }
+}
+
+/// Converts an `HBITMAP` (such as from `IShellItemImageFactory::GetImage`) into straight 32bpp BGRA.
+pub fn hbitmap_to_bgra(hbm: HBITMAP) -> Option<IconBitmapData> {
+    if hbm.is_invalid() {
+        return None;
+    }
+    unsafe {
+        let mut bmp = BITMAP::default();
+        let got = GetObjectW(
+            hbm,
+            std::mem::size_of::<BITMAP>() as i32,
+            Some(&mut bmp as *mut BITMAP as *mut _),
+        );
+        if got <= 0 || bmp.bmWidth <= 0 || bmp.bmHeight <= 0 {
+            return None;
+        }
+        let w = bmp.bmWidth as u32;
+        let h = bmp.bmHeight as u32;
+        let hdc = CreateCompatibleDC(None);
+        let old = SelectObject(hdc, hbm);
+        let mut bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: -(h as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        let lines = GetDIBits(
+            hdc,
+            hbm,
+            0,
+            h,
+            Some(bgra.as_mut_ptr() as *mut _),
+            &mut bi,
+            DIB_RGB_COLORS,
+        );
+        SelectObject(hdc, old);
+        let _ = DeleteDC(hdc);
+        if lines == 0 {
+            return None;
+        }
+        if !bgra.as_chunks::<4>().0.iter().any(|px| px[3] != 0) {
+            for px in bgra.as_chunks_mut::<4>().0 {
+                px[3] = 255;
+            }
+        }
+        Some(IconBitmapData {
+            width: w,
+            height: h,
+            bgra,
+        })
+    }
+}
+
+/// Extracts a Microsoft Store / UWP app icon directly via `shell:AppsFolder\<AUMID>`
+/// using `IShellItemImageFactory` without touching restricted `WindowsApps` exe binaries.
+pub fn extract_store_app_icon_bgra(aumid: &str, size_px: u32) -> Option<IconBitmapData> {
+    let trimmed = aumid.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsing_name = format!("shell:AppsFolder\\{trimmed}");
+    let wide: Vec<u16> = parsing_name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let sz = size_px.clamp(16, 256) as i32;
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let factory: IShellItemImageFactory =
+            SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None).ok()?;
+        let hbm = factory
+            .GetImage(SIZE { cx: sz, cy: sz }, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)
+            .or_else(|_| factory.GetImage(SIZE { cx: sz, cy: sz }, SIIGBF_BIGGERSIZEOK))
+            .ok()?;
+        let data = hbitmap_to_bgra(hbm);
+        let _ = DeleteObject(hbm);
+        data
+    }
 }
 
 pub fn resolve_shortcut_lnk(lnk_path: &Path) -> Option<ResolvedShortcut> {
@@ -324,6 +461,8 @@ fn extract_from_spec_clean(spec: &str, size_px: u32) -> Option<ExtractedIconHand
 
 /// Extracts a clean `HICON` for a running window, `.lnk` shortcut, `.ico`/`.dll`/`.exe` resource,
 /// or executable name with zero shortcut arrow overlay.
+/// Local/in-kernel sources are checked before any cross-process `WM_GETICON` message so
+/// WinUI3/UWP or hung windows never stall the UI thread.
 pub fn extract_clean_hicon(
     hwnd_raw: isize,
     exec_path: &str,
@@ -331,33 +470,6 @@ pub fn extract_clean_hicon(
     size_px: u32,
 ) -> Option<ExtractedIconHandle> {
     unsafe {
-        if hwnd_raw != 0 {
-            let hwnd = HWND(hwnd_raw as *mut _);
-            let mut res = 0usize;
-            let _ = SendMessageTimeoutW(
-                hwnd,
-                WM_GETICON,
-                WPARAM(ICON_BIG as usize),
-                LPARAM(0),
-                SMTO_ABORTIFHUNG,
-                40,
-                Some(&mut res),
-            );
-            if res != 0 {
-                return Some(ExtractedIconHandle {
-                    hicon: HICON(res as *mut _),
-                    owned: false,
-                });
-            }
-            let ch = GetClassLongPtrW(hwnd, GCLP_HICON);
-            if ch != 0 {
-                return Some(ExtractedIconHandle {
-                    hicon: HICON(ch as *mut _),
-                    owned: false,
-                });
-            }
-        }
-
         if !icon_path.is_empty() {
             if let Some(ext) = extract_from_spec_clean(icon_path, size_px) {
                 return Some(ext);
@@ -381,14 +493,29 @@ pub fn extract_clean_hicon(
 
         if hwnd_raw != 0 {
             let hwnd = HWND(hwnd_raw as *mut _);
+            let ch = GetClassLongPtrW(hwnd, GCLP_HICON);
+            if ch != 0 {
+                return Some(ExtractedIconHandle {
+                    hicon: HICON(ch as *mut _),
+                    owned: false,
+                });
+            }
+            let chs = GetClassLongPtrW(hwnd, GCLP_HICONSM);
+            if chs != 0 {
+                return Some(ExtractedIconHandle {
+                    hicon: HICON(chs as *mut _),
+                    owned: false,
+                });
+            }
+
             let mut res = 0usize;
             let _ = SendMessageTimeoutW(
                 hwnd,
                 WM_GETICON,
-                WPARAM(ICON_SMALL2 as usize),
+                WPARAM(ICON_BIG as usize),
                 LPARAM(0),
                 SMTO_ABORTIFHUNG,
-                40,
+                12,
                 Some(&mut res),
             );
             if res != 0 {
@@ -397,10 +524,20 @@ pub fn extract_clean_hicon(
                     owned: false,
                 });
             }
-            let chs = GetClassLongPtrW(hwnd, GCLP_HICONSM);
-            if chs != 0 {
+
+            let mut res_sm = 0usize;
+            let _ = SendMessageTimeoutW(
+                hwnd,
+                WM_GETICON,
+                WPARAM(ICON_SMALL2 as usize),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                12,
+                Some(&mut res_sm),
+            );
+            if res_sm != 0 {
                 return Some(ExtractedIconHandle {
-                    hicon: HICON(chs as *mut _),
+                    hicon: HICON(res_sm as *mut _),
                     owned: false,
                 });
             }
@@ -560,5 +697,21 @@ mod tests {
             assert!(bmp.width >= 32 && bmp.height >= 32);
             assert_eq!(bmp.bgra.len(), (bmp.width * bmp.height * 4) as usize);
         }
+    }
+
+    #[test]
+    fn extract_aumid_from_exec_path_and_non_packaged_process_work() {
+        assert_eq!(
+            extract_aumid_from_exec_path(
+                "shell:AppsFolder\\5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App"
+            ),
+            Some("5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App")
+        );
+        assert_eq!(
+            extract_aumid_from_exec_path("SHELL:AppsFolder\\MyApp!Id"),
+            Some("MyApp!Id")
+        );
+        assert_eq!(extract_aumid_from_exec_path(r"C:\Windows\explorer.exe"), None);
+        assert_eq!(query_process_aumid(std::process::id()), None);
     }
 }

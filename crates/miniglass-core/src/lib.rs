@@ -25,9 +25,10 @@ pub use fullscreen::{
     is_fullscreen_or_busy, query_fullscreen_report, FullscreenReport, FullscreenState,
 };
 pub use icon_extract::{
-    expand_env_vars, extract_clean_hicon, extract_clean_icon_bgra, extract_clean_icon_rgba,
-    extract_icon_from_resource, extract_shell_icon_no_overlay, hicon_to_bgra,
-    is_zero_byte_app_alias, parse_icon_location, resolve_executable_path, resolve_shortcut_lnk,
+    expand_env_vars, extract_aumid_from_exec_path, extract_clean_hicon, extract_clean_icon_bgra,
+    extract_clean_icon_rgba, extract_icon_from_resource, extract_shell_icon_no_overlay,
+    extract_store_app_icon_bgra, hbitmap_to_bgra, hicon_to_bgra, is_zero_byte_app_alias,
+    parse_icon_location, query_process_aumid, resolve_executable_path, resolve_shortcut_lnk,
     ExtractedIconHandle, IconBitmapData, ResolvedShortcut,
 };
 pub use lyrics::{active_lrc_line, parse_lrc, LyricLine, LyricsService, LyricsState, LyricsStatus};

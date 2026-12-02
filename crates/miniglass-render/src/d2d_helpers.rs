@@ -395,6 +395,50 @@ pub fn create_bitmap_from_hicon(ctx: &ID2D1DeviceContext, hicon: HICON) -> Optio
     }
 }
 
+/// Creates a premultiplied-alpha D2D bitmap from straight 32bpp BGRA pixel data.
+pub fn create_bitmap_from_bgra(
+    ctx: &ID2D1DeviceContext,
+    width: u32,
+    height: u32,
+    bgra_straight: &[u8],
+) -> Option<ID2D1Bitmap1> {
+    if width == 0 || height == 0 || bgra_straight.len() < (width * height * 4) as usize {
+        return None;
+    }
+    let mut premul = vec![0u8; (width * height * 4) as usize];
+    for (src, dst) in bgra_straight
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(premul.as_chunks_mut::<4>().0.iter_mut())
+    {
+        let a = src[3] as f32 / 255.0;
+        dst[0] = (src[0] as f32 * a) as u8;
+        dst[1] = (src[1] as f32 * a) as u8;
+        dst[2] = (src[2] as f32 * a) as u8;
+        dst[3] = src[3];
+    }
+    let props = D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+        bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+        ..Default::default()
+    };
+    unsafe {
+        ctx.CreateBitmap(
+            windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U { width, height },
+            Some(premul.as_ptr() as *const _),
+            width * 4,
+            &props,
+        )
+        .ok()
+    }
+}
+
 /// Decodes the best-matching PNG image entry from a `.ico` buffer into a D2D bitmap.
 pub fn create_bitmap_from_ico_bytes(
     ctx: &ID2D1DeviceContext,

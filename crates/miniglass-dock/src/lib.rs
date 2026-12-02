@@ -28,10 +28,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use miniglass_core::{
     adjust_master_volume, apply_monitor_work_areas_async, current_work_area_for_monitor,
-    get_master_volume, restore_all_work_areas, send_media_action, toggle_master_mute, AudioStatus,
-    DockAlarmItem, DockConfig, DockMonitorConfig, DockPosition, DockVisibilityMode,
-    DockWidgetConfig, DockWidgetKind, DockZone, FullscreenReport, HardwareSnapshot, LyricsService,
-    LyricsState, MediaAction, MediaSnapshot, MiniGlassConfig, MonitorInfo, PinnedApp, ThemeTokens,
+    extract_aumid_from_exec_path, extract_store_app_icon_bgra, get_master_volume,
+    restore_all_work_areas, send_media_action, toggle_master_mute, AudioStatus, DockAlarmItem,
+    DockConfig, DockMonitorConfig, DockPosition, DockVisibilityMode, DockWidgetConfig,
+    DockWidgetKind, DockZone, FullscreenReport, HardwareSnapshot, LyricsService, LyricsState,
+    MediaAction, MediaSnapshot, MiniGlassConfig, MonitorInfo, PinnedApp, ThemeTokens,
     WeatherService, WeatherSnapshot,
 };
 use miniglass_render::d2d_helpers::{
@@ -39,10 +40,11 @@ use miniglass_render::d2d_helpers::{
 };
 use miniglass_render::surface::make_glass_uniforms_from_theme;
 use miniglass_render::{
-    create_bitmap_from_hicon, draw_gear_icon, draw_glass_pill, draw_hairline_h, draw_hairline_v,
-    draw_media_glyph, draw_speaker_icon, draw_text, draw_text_centered, draw_timer_icon,
-    draw_win11_logo, hairline_color, render_offscreen_glass_bgra, surface_fill, CompositionSurface,
-    GlassUniforms, MediaGlyph, RenderDevice, SpringValue, WindowPlacement,
+    create_bitmap_from_bgra, create_bitmap_from_hicon, draw_gear_icon, draw_glass_pill,
+    draw_hairline_h, draw_hairline_v, draw_media_glyph, draw_speaker_icon, draw_text,
+    draw_text_centered, draw_timer_icon, draw_win11_logo, hairline_color,
+    render_offscreen_glass_bgra, surface_fill, CompositionSurface, GlassUniforms, MediaGlyph,
+    RenderDevice, SpringValue, WindowPlacement,
 };
 
 use crate::context_menu::{
@@ -334,6 +336,7 @@ enum HitAction {
         hwnd: isize,
         title: String,
         exe_path: String,
+        aumid: Option<String>,
     },
     MediaPrev,
     MediaPlayPause,
@@ -393,7 +396,7 @@ struct DockMonitorInstance {
     revealed_by_cursor: bool,
     cursor_local: Option<[f32; 2]>,
     hits: Vec<DockHitZone>,
-    icon_cache: HashMap<String, ID2D1Bitmap1>,
+    icon_cache: HashMap<String, Option<ID2D1Bitmap1>>,
     hover_weights: HashMap<String, f32>,
     last_length_dip: f32,
     last_rect: Option<DockRect>,
@@ -1078,13 +1081,36 @@ impl DockController {
                         hwnd: rh,
                         title,
                         exe_path,
+                        aumid,
                     }) => {
-                        let app_name = std::path::Path::new(&exe_path)
+                        let base_stem = std::path::Path::new(&exe_path)
                             .file_stem()
                             .and_then(|s| s.to_str())
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or(&title)
+                            .unwrap_or("")
+                            .trim()
                             .to_string();
+                        let clean_title = title
+                            .split(" - ")
+                            .next()
+                            .unwrap_or(&title)
+                            .trim()
+                            .to_string();
+                        let is_generic_host = base_stem.is_empty()
+                            || base_stem.eq_ignore_ascii_case("ApplicationFrameHost")
+                            || base_stem.eq_ignore_ascii_case("WWAHost")
+                            || base_stem.to_ascii_lowercase().ends_with(".root");
+                        let app_name = if (aumid.is_some() || is_generic_host) && !clean_title.is_empty()
+                        {
+                            clean_title
+                        } else if !base_stem.is_empty() {
+                            base_stem
+                        } else {
+                            title.clone()
+                        };
+                        let pin_exec = aumid
+                            .as_deref()
+                            .map(|id| format!("shell:AppsFolder\\{id}"))
+                            .unwrap_or_else(|| exe_path.clone());
                         let win_meta = self.running_windows.iter().find(|w| w.hwnd_raw == rh);
                         let target = AppMenuTarget {
                             is_pinned: false,
@@ -1092,7 +1118,7 @@ impl DockController {
                             pinned_count,
                             id: String::new(),
                             name: app_name.clone(),
-                            exec_path: exe_path.clone(),
+                            exec_path: pin_exec.clone(),
                             args: String::new(),
                             icon_path: String::new(),
                             running_hwnd: Some(rh),
@@ -1107,7 +1133,7 @@ impl DockController {
                                 DockContextChoice::PinApp => {
                                     out.push(DockEvent::PinRunningApp {
                                         name: app_name,
-                                        exec_path: exe_path,
+                                        exec_path: pin_exec,
                                         args: String::new(),
                                         icon_path: String::new(),
                                     });
@@ -1364,7 +1390,7 @@ impl DockController {
                         !cfg.dock
                             .pinned_apps
                             .iter()
-                            .any(|p| app_matches_window(p, &w.exe_path))
+                            .any(|p| app_matches_window(p, &w.exe_path, w.aumid.as_deref()))
                     })
                     .take(8)
                     .collect()
@@ -2060,10 +2086,11 @@ fn draw_app_icon(
     cache_key: &str,
     exec_path: &str,
     icon_path: &str,
+    aumid: Option<&str>,
     hwnd_raw: isize,
     icon_rect: [f32; 4],
     accent: [f32; 4],
-    icon_cache: &mut HashMap<String, ID2D1Bitmap1>,
+    icon_cache: &mut HashMap<String, Option<ID2D1Bitmap1>>,
 ) {
     if exec_path == "miniglass://settings" {
         draw_miniglass_lens_icon(ctx, icon_rect, accent);
@@ -2071,14 +2098,19 @@ fn draw_app_icon(
     }
 
     if !icon_cache.contains_key(cache_key) {
-        if let Some(ext) = extract_window_hicon(hwnd_raw, exec_path, icon_path) {
-            if let Some(bmp) = create_bitmap_from_hicon(ctx, ext.hicon) {
-                icon_cache.insert(cache_key.to_string(), bmp);
-            }
+        let effective_aumid = aumid.or_else(|| extract_aumid_from_exec_path(exec_path));
+        let mut resolved = effective_aumid
+            .and_then(|id| extract_store_app_icon_bgra(id, 64))
+            .and_then(|data| create_bitmap_from_bgra(ctx, data.width, data.height, &data.bgra));
+        if resolved.is_none() {
+            resolved = extract_window_hicon(hwnd_raw, exec_path, icon_path)
+                .and_then(|ext| create_bitmap_from_hicon(ctx, ext.hicon));
         }
+        // Always cache even negative lookups (`None`) so Store/protected apps never re-query every frame.
+        icon_cache.insert(cache_key.to_string(), resolved);
     }
 
-    if let Some(bmp) = icon_cache.get(cache_key) {
+    if let Some(Some(bmp)) = icon_cache.get(cache_key) {
         unsafe {
             ctx.DrawBitmap(
                 bmp,
@@ -2116,6 +2148,7 @@ fn draw_app_slot(
     cache_key: &str,
     exec_path: &str,
     icon_path: &str,
+    aumid: Option<&str>,
     hwnd_raw: isize,
     is_running: bool,
     is_foreground: bool,
@@ -2123,7 +2156,7 @@ fn draw_app_slot(
     accent: [f32; 4],
     text_sec: [f32; 4],
     hover_bg: [f32; 4],
-    icon_cache: &mut HashMap<String, ID2D1Bitmap1>,
+    icon_cache: &mut HashMap<String, Option<ID2D1Bitmap1>>,
     hover_weights: &mut HashMap<String, f32>,
     any_animating: &mut bool,
 ) {
@@ -2189,6 +2222,7 @@ fn draw_app_slot(
         cache_key,
         exec_path,
         icon_path,
+        aumid,
         hwnd_raw,
         icon_rect,
         accent,
@@ -2255,7 +2289,7 @@ fn draw_widget_h(
     cursor_dip: Option<[f32; 2]>,
     dt: f32,
     hits: &mut Vec<DockHitZone>,
-    icon_cache: &mut HashMap<String, ID2D1Bitmap1>,
+    icon_cache: &mut HashMap<String, Option<ID2D1Bitmap1>>,
     hover_weights: &mut HashMap<String, f32>,
     any_animating: &mut bool,
 ) {
@@ -2820,6 +2854,7 @@ fn draw_widget_h(
                     &ckey,
                     &w.command,
                     &w.icon_path,
+                    None,
                     0,
                     icon_r,
                     accent,
@@ -2873,7 +2908,7 @@ fn draw_widget_v(
     cursor_dip: Option<[f32; 2]>,
     dt: f32,
     hits: &mut Vec<DockHitZone>,
-    icon_cache: &mut HashMap<String, ID2D1Bitmap1>,
+    icon_cache: &mut HashMap<String, Option<ID2D1Bitmap1>>,
     hover_weights: &mut HashMap<String, f32>,
     any_animating: &mut bool,
 ) {
@@ -3301,6 +3336,7 @@ fn draw_widget_v(
                     &ckey,
                     &w.command,
                     &w.icon_path,
+                    None,
                     0,
                     icon_r,
                     accent,
@@ -3342,7 +3378,7 @@ fn draw_apps_strip(
     drag_state: Option<&PinnedDragState>,
     last_pinned_slots: &mut Vec<[f32; 4]>,
     hits: &mut Vec<DockHitZone>,
-    icon_cache: &mut HashMap<String, ID2D1Bitmap1>,
+    icon_cache: &mut HashMap<String, Option<ID2D1Bitmap1>>,
     hover_weights: &mut HashMap<String, f32>,
     any_animating: &mut bool,
 ) -> f32 {
@@ -3407,11 +3443,16 @@ fn draw_apps_strip(
             [base_slot[0] + offset, base_slot[1], base_slot[2], base_slot[3]]
         };
 
-        let matched_win = all_running.iter().find(|w| app_matches_window(app, &w.exe_path));
+        let matched_win = all_running
+            .iter()
+            .find(|w| app_matches_window(app, &w.exe_path, w.aumid.as_deref()));
         let win_hwnd = matched_win.map(|w| w.hwnd_raw).unwrap_or(0);
         let win_exe = matched_win
             .map(|w| w.exe_path.as_str())
             .unwrap_or(&app.exec_path);
+        let win_aumid = matched_win
+            .and_then(|w| w.aumid.as_deref())
+            .or_else(|| extract_aumid_from_exec_path(&app.exec_path));
         let cache_key = format!("pin:{}:{}:{}", app.exec_path, app.args, app.icon_path);
 
         draw_app_slot(
@@ -3428,6 +3469,7 @@ fn draw_apps_strip(
             &cache_key,
             win_exe,
             &app.icon_path,
+            win_aumid,
             win_hwnd,
             matched_win.is_some(),
             matched_win.is_some_and(|w| w.is_foreground),
@@ -3482,6 +3524,7 @@ fn draw_apps_strip(
                 &cache_key,
                 &w.exe_path,
                 "",
+                w.aumid.as_deref(),
                 w.hwnd_raw,
                 true,
                 w.is_foreground,
@@ -3499,6 +3542,7 @@ fn draw_apps_strip(
                     hwnd: w.hwnd_raw,
                     title: w.title.clone(),
                     exe_path: w.exe_path.clone(),
+                    aumid: w.aumid.clone(),
                 },
             });
             cur += slot_step;
@@ -3529,6 +3573,7 @@ fn draw_apps_strip(
             &cache_key,
             &app.exec_path,
             &app.icon_path,
+            extract_aumid_from_exec_path(&app.exec_path),
             0,
             false,
             false,
@@ -3574,7 +3619,7 @@ fn draw_dock_d2d(
     drag_state: Option<&PinnedDragState>,
     last_pinned_slots: &mut Vec<[f32; 4]>,
     hits: &mut Vec<DockHitZone>,
-    icon_cache: &mut HashMap<String, ID2D1Bitmap1>,
+    icon_cache: &mut HashMap<String, Option<ID2D1Bitmap1>>,
     hover_weights: &mut HashMap<String, f32>,
     any_animating: &mut bool,
 ) {

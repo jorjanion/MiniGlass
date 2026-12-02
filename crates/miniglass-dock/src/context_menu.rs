@@ -1,10 +1,14 @@
 use miniglass_core::{DockMonitorConfig, DockWidgetConfig, DockWidgetKind, DockZone};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, PostMessageW, SetForegroundWindow,
     TrackPopupMenu, HMENU, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, WM_NULL,
+    MF_UNCHECKED, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN,
+    WM_NULL,
 };
 
 #[derive(Debug, Clone)]
@@ -104,13 +108,31 @@ unsafe fn build_add_widget_submenu(mcfg: &DockMonitorConfig) -> Option<HMENU> {
     Some(sub)
 }
 
+unsafe fn cursor_in_upper_half(pt: POINT) -> bool {
+    let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+        let mid_y = (mi.rcMonitor.top + mi.rcMonitor.bottom) / 2;
+        return pt.y < mid_y;
+    }
+    false
+}
+
 unsafe fn track_menu(hwnd: HWND, menu: HMENU) -> u32 {
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
+    let valign = if cursor_in_upper_half(pt) {
+        TPM_TOPALIGN
+    } else {
+        TPM_BOTTOMALIGN
+    };
     let _ = SetForegroundWindow(hwnd);
     let cmd = TrackPopupMenu(
         menu,
-        TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN,
+        TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | valign,
         pt.x,
         pt.y,
         0,

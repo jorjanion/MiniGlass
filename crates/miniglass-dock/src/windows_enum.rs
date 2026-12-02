@@ -1,15 +1,17 @@
-use miniglass_core::{extract_clean_hicon, ExtractedIconHandle};
-use windows::core::PCWSTR;
+use miniglass_core::{
+    extract_aumid_from_exec_path, extract_clean_hicon, query_process_aumid, ExtractedIconHandle,
+};
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongPtrW,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    PostMessageW, SetForegroundWindow, ShowWindow, GWL_EXSTYLE, GW_OWNER, SW_MINIMIZE, SW_RESTORE,
-    WM_CLOSE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    EnumChildWindows, EnumWindows, GetClassNameW, GetForegroundWindow, GetWindow,
+    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, PostMessageW, SetForegroundWindow, ShowWindow, GWL_EXSTYLE, GW_OWNER,
+    SW_MINIMIZE, SW_RESTORE, WM_CLOSE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 
 #[derive(Debug, Clone)]
@@ -17,6 +19,7 @@ pub struct RunningWindow {
     pub hwnd_raw: isize,
     pub title: String,
     pub exe_path: String,
+    pub aumid: Option<String>,
     pub is_foreground: bool,
     pub is_minimized: bool,
 }
@@ -89,12 +92,13 @@ unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         return BOOL(1);
     }
 
-    let exe_path = query_hwnd_exe(hwnd).unwrap_or_default();
+    let (exe_path, aumid) = query_hwnd_exe_and_aumid(hwnd);
 
     list.push(RunningWindow {
         hwnd_raw: hwnd.0 as isize,
         title,
         exe_path,
+        aumid,
         is_foreground: false,
         is_minimized: IsIconic(hwnd).as_bool(),
     });
@@ -102,9 +106,7 @@ unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     BOOL(1)
 }
 
-unsafe fn query_hwnd_exe(hwnd: HWND) -> Option<String> {
-    let mut pid = 0u32;
-    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+unsafe fn query_pid_exe(pid: u32) -> Option<String> {
     if pid == 0 {
         return None;
     }
@@ -126,14 +128,81 @@ unsafe fn query_hwnd_exe(hwnd: HWND) -> Option<String> {
     }
 }
 
+unsafe fn find_hosted_uwp_child_pid(parent: HWND, host_pid: u32) -> Option<u32> {
+    struct State {
+        host_pid: u32,
+        child_pid: Option<u32>,
+    }
+    unsafe extern "system" fn child_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let st = &mut *(lparam.0 as *mut State);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != 0 && pid != st.host_pid {
+            st.child_pid = Some(pid);
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    let mut st = State {
+        host_pid,
+        child_pid: None,
+    };
+    let _ = EnumChildWindows(parent, Some(child_proc), LPARAM(&mut st as *mut State as isize));
+    st.child_pid
+}
+
+unsafe fn query_hwnd_exe_and_aumid(hwnd: HWND) -> (String, Option<String>) {
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if pid == 0 {
+        return (String::new(), None);
+    }
+    let exe = query_pid_exe(pid).unwrap_or_default();
+    if exe.to_ascii_lowercase().ends_with("applicationframehost.exe") {
+        if let Some(child_pid) = find_hosted_uwp_child_pid(hwnd, pid) {
+            let child_exe = query_pid_exe(child_pid).unwrap_or_else(|| exe.clone());
+            let child_aumid = query_process_aumid(child_pid);
+            return (child_exe, child_aumid);
+        }
+    }
+    let aumid = query_process_aumid(pid);
+    (exe, aumid)
+}
+
 pub type ExtractedIcon = ExtractedIconHandle;
 
-pub fn app_matches_window(pinned: &miniglass_core::PinnedApp, window_exe: &str) -> bool {
-    if pinned.exec_path.is_empty() || window_exe.is_empty() {
+pub fn app_matches_window(
+    pinned: &miniglass_core::PinnedApp,
+    window_exe: &str,
+    window_aumid: Option<&str>,
+) -> bool {
+    if pinned.exec_path.is_empty() {
+        return false;
+    }
+    if let (Some(pin_aumid), Some(win_aumid)) = (
+        extract_aumid_from_exec_path(&pinned.exec_path),
+        window_aumid,
+    ) {
+        if pin_aumid.eq_ignore_ascii_case(win_aumid) {
+            return true;
+        }
+    }
+    if window_exe.is_empty() {
         return false;
     }
     let p = pinned.exec_path.to_ascii_lowercase();
     let w = window_exe.to_ascii_lowercase();
+    if let (Some(win_aumid), Some(pkg_family)) = (
+        window_aumid,
+        extract_windowsapps_package_prefix(&p),
+    ) {
+        if win_aumid
+            .to_ascii_lowercase()
+            .starts_with(&format!("{pkg_family}!"))
+        {
+            return true;
+        }
+    }
     if w.contains(&p) || p == w {
         return true;
     }
@@ -181,6 +250,19 @@ pub fn app_matches_window(pinned: &miniglass_core::PinnedApp, window_exe: &str) 
     false
 }
 
+fn extract_windowsapps_package_prefix(lower_path: &str) -> Option<String> {
+    let marker = "\\windowsapps\\";
+    let start = lower_path.find(marker)? + marker.len();
+    let rest = &lower_path[start..];
+    let folder = rest.split('\\').next()?;
+    let (pkg_name, after_first_us) = folder.split_once('_')?;
+    let publisher_id = after_first_us.rsplit('_').next()?;
+    if pkg_name.is_empty() || publisher_id.is_empty() {
+        return None;
+    }
+    Some(format!("{pkg_name}_{publisher_id}"))
+}
+
 pub fn extract_window_hicon(hwnd_raw: isize, exe_path: &str, icon_path: &str) -> Option<ExtractedIcon> {
     extract_clean_hicon(hwnd_raw, exe_path, icon_path, 64)
 }
@@ -217,6 +299,17 @@ pub fn launch_app(exec_path: &str, args: &str) {
     let args_w: Vec<u16> = args.encode_utf16().chain(std::iter::once(0)).collect();
     let verb: Vec<u16> = "open\0".encode_utf16().collect();
     unsafe {
+        if extract_aumid_from_exec_path(exec_path).is_some() {
+            let _ = windows::Win32::UI::Shell::ShellExecuteW(
+                None,
+                PCWSTR(verb.as_ptr()),
+                w!("explorer.exe"),
+                PCWSTR(exec_w.as_ptr()),
+                PCWSTR::null(),
+                windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+            );
+            return;
+        }
         let _ = windows::Win32::UI::Shell::ShellExecuteW(
             None,
             PCWSTR(verb.as_ptr()),
@@ -238,7 +331,7 @@ mod tests {
     use miniglass_core::PinnedApp;
 
     #[test]
-    fn app_matches_window_supports_paths_basenames_terminal_and_squirrel() {
+    fn app_matches_window_supports_paths_basenames_terminal_squirrel_and_store_aumid() {
         let explorer = PinnedApp {
             id: "explorer".into(),
             name: "File Explorer".into(),
@@ -246,7 +339,11 @@ mod tests {
             args: String::new(),
             icon_path: String::new(),
         };
-        assert!(app_matches_window(&explorer, r"C:\Windows\explorer.exe"));
+        assert!(app_matches_window(
+            &explorer,
+            r"C:\Windows\explorer.exe",
+            None
+        ));
 
         let terminal = PinnedApp {
             id: "wt".into(),
@@ -257,7 +354,8 @@ mod tests {
         };
         assert!(app_matches_window(
             &terminal,
-            r"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal_1.0\WindowsTerminal.exe"
+            r"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal_1.0\WindowsTerminal.exe",
+            Some("Microsoft.WindowsTerminal_8wekyb3d8bbwe!App")
         ));
 
         let discord = PinnedApp {
@@ -269,11 +367,31 @@ mod tests {
         };
         assert!(app_matches_window(
             &discord,
-            r"C:\Users\u\AppData\Local\Discord\app-1.0\Discord.exe"
+            r"C:\Users\u\AppData\Local\Discord\app-1.0\Discord.exe",
+            None
         ));
         assert!(!app_matches_window(
             &discord,
-            r"C:\Users\u\AppData\Local\Slack\Update.exe"
+            r"C:\Users\u\AppData\Local\Slack\Update.exe",
+            None
+        ));
+
+        let whatsapp = PinnedApp {
+            id: "whatsapp".into(),
+            name: "WhatsApp".into(),
+            exec_path: r"shell:AppsFolder\5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App".into(),
+            args: String::new(),
+            icon_path: String::new(),
+        };
+        assert!(app_matches_window(
+            &whatsapp,
+            r"C:\Program Files\WindowsApps\5319275A.WhatsAppDesktop_2.25.0_x64__cv1g1gvanyjgm\WhatsApp.Root.exe",
+            Some("5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App")
+        ));
+        assert!(!app_matches_window(
+            &whatsapp,
+            r"C:\Windows\System32\notepad.exe",
+            None
         ));
     }
 }

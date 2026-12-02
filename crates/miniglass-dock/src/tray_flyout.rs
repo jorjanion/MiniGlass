@@ -15,14 +15,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use miniglass_core::{
-    close_tray_app, enumerate_system_tray_apps, extract_clean_hicon, invoke_tray_app,
-    open_native_tray_overflow, DockPosition, MonitorInfo, SystemTrayApp, ThemeTokens,
+    close_tray_app, enumerate_system_tray_apps, extract_clean_hicon, extract_store_app_icon_bgra,
+    invoke_tray_app, open_native_tray_overflow, query_process_aumid, DockPosition, MonitorInfo,
+    SystemTrayApp, ThemeTokens,
 };
 use miniglass_render::d2d_helpers::draw_app_icon_fallback;
 use miniglass_render::surface::make_glass_uniforms_from_theme;
 use miniglass_render::{
-    create_bitmap_from_hicon, draw_glass_pill, draw_hairline_h, draw_text, draw_text_centered,
-    hairline_color, surface_fill, CompositionSurface, RenderDevice, WindowPlacement,
+    create_bitmap_from_bgra, create_bitmap_from_hicon, draw_glass_pill, draw_hairline_h,
+    draw_text, draw_text_centered, hairline_color, surface_fill, CompositionSurface,
+    RenderDevice, WindowPlacement,
 };
 
 use crate::layout::DockRect;
@@ -52,7 +54,7 @@ pub struct DockTrayFlyout {
     monitor: Option<MonitorInfo>,
     anchor_screen: [i32; 2],
     apps: Vec<SystemTrayApp>,
-    icon_cache: HashMap<String, ID2D1Bitmap1>,
+    icon_cache: HashMap<String, Option<ID2D1Bitmap1>>,
     hits: Vec<TrayHit>,
     cursor_local: Option<[f32; 2]>,
     scroll_y: f32,
@@ -426,7 +428,7 @@ fn draw_tray_flyout_d2d(
     tokens: &ThemeTokens,
     accent: [f32; 4],
     apps: &[SystemTrayApp],
-    icon_cache: &mut HashMap<String, ID2D1Bitmap1>,
+    icon_cache: &mut HashMap<String, Option<ID2D1Bitmap1>>,
     cursor: Option<[f32; 2]>,
     scroll_y: f32,
     list_view_h: f32,
@@ -539,13 +541,16 @@ fn draw_tray_flyout_d2d(
         let icon_rect = [row_r[0] + 8.0, row_r[1] + 6.0, 20.0, 20.0];
         let cache_key = app.exe_path.to_ascii_lowercase();
         if !icon_cache.contains_key(&cache_key) {
-            if let Some(ext) = extract_clean_hicon(0, &app.exe_path, "", 32) {
-                if let Some(bmp) = create_bitmap_from_hicon(ctx, ext.hicon) {
-                    icon_cache.insert(cache_key.clone(), bmp);
-                }
+            let mut resolved_bmp = query_process_aumid(app.pid)
+                .and_then(|aumid| extract_store_app_icon_bgra(&aumid, 48))
+                .and_then(|data| create_bitmap_from_bgra(ctx, data.width, data.height, &data.bgra));
+            if resolved_bmp.is_none() {
+                resolved_bmp = extract_clean_hicon(0, &app.exe_path, "", 32)
+                    .and_then(|ext| create_bitmap_from_hicon(ctx, ext.hicon));
             }
+            icon_cache.insert(cache_key.clone(), resolved_bmp);
         }
-        if let Some(bmp) = icon_cache.get(&cache_key) {
+        if let Some(Some(bmp)) = icon_cache.get(&cache_key) {
             let dest = windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
                 left: icon_rect[0],
                 top: icon_rect[1],
