@@ -355,7 +355,6 @@ fn run_app() -> Result<()> {
                                 spawn_update_check(cfg.updater.github_repo.clone(), upd_tx.clone());
                             }
                             SettingsEvent::PreviewScreensaver => {
-                                settings.close();
                                 let _ = screensaver.trigger_preview(&cfg, &monitors);
                             }
                             SettingsEvent::PrevWallpaper => {
