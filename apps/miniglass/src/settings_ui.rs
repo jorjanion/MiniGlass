@@ -89,6 +89,7 @@ enum HitBtn {
     CycleDockVisibility,
     ToggleMonitorDock,
     ToggleDockClock24h,
+    ToggleDockClockSeconds,
     ToggleDockLyrics,
     ToggleWeatherFahrenheit,
     ImportPinnedApps,
@@ -546,6 +547,10 @@ impl SettingsWindow {
             }
             HitBtn::ToggleDockClock24h => {
                 cfg.dock.clock_24h = !cfg.dock.clock_24h;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::ToggleDockClockSeconds => {
+                cfg.dock.clock_show_seconds = !cfg.dock.clock_show_seconds;
                 SettingsEvent::ConfigChanged
             }
             HitBtn::ToggleDockLyrics => {
@@ -2504,7 +2509,7 @@ fn draw_settings_d2d(
             };
 
             let row_h = 40.0;
-            draw_glass_pill(ctx, [cx, cy, cw, row_h * 7.0], 14.0, soft_group, card_border, 0.75);
+            draw_glass_pill(ctx, [cx, cy, cw, row_h * 8.0], 14.0, soft_group, card_border, 0.75);
 
             let r1 = [cx, cy, cw, row_h];
             draw_text(ctx, dwrite, &enable_lbl, [r1[0] + 16.0, r1[1] + 11.0, cw - 92.0, 20.0], 13.0, 500, pri, false, false);
@@ -2534,6 +2539,14 @@ fn draw_settings_d2d(
             draw_toggle_switch_animated(ctx, [r4[0] + cw - 58.0, r4[1] + 9.0, 42.0, 22.0], clk_prog, accent, tokens);
             draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
             push_clipped_hit(hits, r4, HitBtn::ToggleDockClock24h, vp.top, vp.bottom);
+            cy += row_h;
+
+            let r4b = [cx, cy, cw, row_h];
+            draw_text(ctx, dwrite, "Show Seconds in Dock Clock", [r4b[0] + 16.0, r4b[1] + 11.0, cw - 92.0, 20.0], 13.0, 500, pri, false, false);
+            let sec_prog = step_toggle(toggle_anim, "dock_clock_seconds", cfg.dock.clock_show_seconds, dt, any_anim);
+            draw_toggle_switch_animated(ctx, [r4b[0] + cw - 58.0, r4b[1] + 9.0, 42.0, 22.0], sec_prog, accent, tokens);
+            draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
+            push_clipped_hit(hits, r4b, HitBtn::ToggleDockClockSeconds, vp.top, vp.bottom);
             cy += row_h;
 
             let r5 = [cx, cy, cw, row_h];

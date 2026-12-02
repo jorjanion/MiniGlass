@@ -28,6 +28,9 @@ use miniglass_render::{
 };
 
 use crate::layout::DockRect;
+use crate::widgets_render::{
+    compute_flyout_placement, pop_opacity_layer, push_opacity_layer, FlyoutTransition,
+};
 
 const FLYOUT_W_DIP: f32 = 308.0;
 const FLYOUT_H_DIP: f32 = 336.0;
@@ -60,6 +63,7 @@ pub struct DockTrayFlyout {
     scroll_y: f32,
     max_scroll_y: f32,
     menu_open: bool,
+    transition: FlyoutTransition,
 }
 
 impl Default for DockTrayFlyout {
@@ -77,6 +81,7 @@ impl Default for DockTrayFlyout {
             scroll_y: 0.0,
             max_scroll_y: 0.0,
             menu_open: false,
+            transition: FlyoutTransition::default(),
         }
     }
 }
@@ -88,8 +93,32 @@ impl DockTrayFlyout {
             .is_some_and(|s| s.hwnd.0 as isize == hwnd_raw)
     }
 
+    pub fn is_visible(&self) -> bool {
+        self.flyout_open || self.transition.closing
+    }
+
+    pub fn active_monitor_id(&self) -> Option<&str> {
+        if self.is_visible() && !self.flyout_monitor_id.is_empty() {
+            Some(self.flyout_monitor_id.as_str())
+        } else {
+            None
+        }
+    }
+
     pub fn close_flyout(&mut self) {
+        if self.flyout_open && self.surface.is_some() {
+            self.transition.start_close();
+            self.hits.clear();
+            self.cursor_local = None;
+            self.menu_open = false;
+        } else {
+            self.close_immediately();
+        }
+    }
+
+    pub fn close_immediately(&mut self) {
         self.flyout_open = false;
+        self.transition.closing = false;
         self.surface = None;
         self.hits.clear();
         self.icon_cache.clear();
@@ -129,38 +158,35 @@ impl DockTrayFlyout {
         pill_center_x_dip: f32,
         pill_center_y_dip: f32,
     ) -> Result<()> {
-        if self.flyout_open && self.flyout_monitor_id == monitor.id {
+        if self.flyout_open && !self.transition.closing && self.flyout_monitor_id == monitor.id {
             self.close_flyout();
             return Ok(());
         }
 
         let scale = monitor.scale_factor.max(0.5);
-        let surf_w = ((FLYOUT_W_DIP + FLYOUT_PAD_DIP * 2.0) * scale).round() as i32;
-        let surf_h = ((FLYOUT_H_DIP + FLYOUT_PAD_DIP * 2.0) * scale).round() as i32;
-
         let anchor_gx = dock_rect.x + (pill_center_x_dip * scale).round() as i32;
         let anchor_gy = dock_rect.y + (pill_center_y_dip * scale).round() as i32;
-        let gap = (8.0 * scale).round() as i32;
-
-        let (raw_x, raw_y) = match position {
-            DockPosition::Bottom => (anchor_gx - surf_w / 2, dock_rect.y - surf_h + gap),
-            DockPosition::Top => (anchor_gx - surf_w / 2, dock_rect.y + dock_rect.height - gap),
-            DockPosition::Left => (dock_rect.x + dock_rect.width - gap, anchor_gy - surf_h / 2),
-            DockPosition::Right => (dock_rect.x - surf_w + gap, anchor_gy - surf_h / 2),
-        };
-
-        let x = raw_x.clamp(monitor.x + 8, (monitor.x + monitor.width - surf_w - 8).max(monitor.x));
-        let y = raw_y.clamp(monitor.y + 8, (monitor.y + monitor.height - surf_h - 8).max(monitor.y));
+        let pl = compute_flyout_placement(
+            monitor,
+            position,
+            dock_rect,
+            pill_center_x_dip,
+            pill_center_y_dip,
+            FLYOUT_W_DIP,
+            FLYOUT_H_DIP,
+            FLYOUT_PAD_DIP,
+        );
+        self.transition.start_open(&pl);
 
         let mut surface = CompositionSurface::new(
             device.clone(),
             "MiniGlassDockTrayFlyout",
             "MiniGlass System Tray",
             WindowPlacement {
-                x,
-                y,
-                width: surf_w,
-                height: surf_h,
+                x: self.transition.last_pos[0],
+                y: self.transition.last_pos[1],
+                width: pl.width,
+                height: pl.height,
                 topmost: true,
                 click_through: false,
                 no_activate: false,
@@ -168,7 +194,7 @@ impl DockTrayFlyout {
             monitor.scale_factor,
             None,
         )?;
-        surface.refresh_backdrop_blur(2);
+        surface.refresh_backdrop_blur_rect(pl.x, pl.y, pl.width, pl.height, 2);
         surface.show();
         unsafe {
             let _ = SetForegroundWindow(surface.hwnd);
@@ -286,12 +312,13 @@ impl DockTrayFlyout {
         tokens: &ThemeTokens,
         accent: [f32; 4],
         time_sec: f32,
-    ) -> Result<()> {
+        dt: f32,
+    ) -> Result<bool> {
         if !self.flyout_open {
-            return Ok(());
+            return Ok(false);
         }
         let Some(surf) = self.surface.as_mut() else {
-            return Ok(());
+            return Ok(false);
         };
         let scale = self
             .monitor
@@ -321,6 +348,13 @@ impl DockTrayFlyout {
         glass.tint_color[3] = glass.tint_color[3].max(if tokens.oled_pure { 0.94 } else { 0.84 });
         glass.blur_mix = 0.95;
 
+        let (animating, fade, finished_closing) =
+            self.transition.step_and_apply(surf, scale, dt, &mut glass);
+        if finished_closing {
+            self.close_immediately();
+            return Ok(false);
+        }
+
         let dwrite = surf.device.dwrite_factory.clone();
         let apps = &self.apps;
         let icon_cache = &mut self.icon_cache;
@@ -335,6 +369,7 @@ impl DockTrayFlyout {
         let scroll_y = self.scroll_y;
 
         surf.render_frame(&[glass], |ctx, _dip_w, _dip_h| {
+            let pushed = push_opacity_layer(ctx, fade);
             draw_tray_flyout_d2d(
                 ctx,
                 &dwrite,
@@ -347,7 +382,9 @@ impl DockTrayFlyout {
                 list_view_h,
                 hits,
             );
-        })
+            pop_opacity_layer(ctx, pushed);
+        })?;
+        Ok(animating)
     }
 }
 

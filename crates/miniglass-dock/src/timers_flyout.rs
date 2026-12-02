@@ -2,7 +2,7 @@ use anyhow::Result;
 use std::sync::Arc;
 use windows::Win32::Graphics::Direct2D::ID2D1DeviceContext;
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
-use windows::Win32::UI::WindowsAndMessaging::{WM_LBUTTONUP, WM_MOUSEMOVE};
+use windows::Win32::UI::WindowsAndMessaging::{SetForegroundWindow, WM_LBUTTONUP, WM_MOUSEMOVE};
 
 use miniglass_core::{DockAlarmItem, DockPosition, MonitorInfo, ThemeTokens};
 use miniglass_render::surface::make_glass_uniforms_from_theme;
@@ -12,6 +12,9 @@ use miniglass_render::{
 };
 
 use crate::layout::DockRect;
+use crate::widgets_render::{
+    compute_flyout_placement, pop_opacity_layer, push_opacity_layer, FlyoutTransition,
+};
 
 const FLYOUT_W_DIP: f32 = 286.0;
 const FLYOUT_H_DIP: f32 = 256.0;
@@ -58,6 +61,7 @@ pub struct DockTimerState {
     hits: Vec<FlyoutHit>,
     cursor_local: Option<[f32; 2]>,
     last_alarm_minute_checked: Option<(u16, u16)>,
+    transition: FlyoutTransition,
 }
 
 impl Default for DockTimerState {
@@ -78,6 +82,7 @@ impl Default for DockTimerState {
             hits: Vec::new(),
             cursor_local: None,
             last_alarm_minute_checked: None,
+            transition: FlyoutTransition::default(),
         }
     }
 }
@@ -95,11 +100,48 @@ impl DockTimerState {
             .is_some_and(|s| s.hwnd.0 as isize == hwnd_raw)
     }
 
+    pub fn is_visible(&self) -> bool {
+        self.flyout_open || self.transition.closing
+    }
+
+    pub fn active_monitor_id(&self) -> Option<&str> {
+        if self.is_visible() && !self.flyout_monitor_id.is_empty() {
+            Some(self.flyout_monitor_id.as_str())
+        } else {
+            None
+        }
+    }
+
     pub fn close_flyout(&mut self) {
+        if self.flyout_open && self.surface.is_some() {
+            self.transition.start_close();
+            self.hits.clear();
+            self.cursor_local = None;
+        } else {
+            self.close_immediately();
+        }
+    }
+
+    pub fn close_immediately(&mut self) {
         self.flyout_open = false;
+        self.transition.closing = false;
         self.surface = None;
         self.hits.clear();
         self.cursor_local = None;
+    }
+
+    pub fn handle_deactivate(&mut self, hwnd_raw: isize) {
+        if self.owns_hwnd(hwnd_raw) {
+            self.close_flyout();
+        }
+    }
+
+    pub fn handle_key(&mut self, hwnd_raw: isize, vk: u16) -> bool {
+        if self.owns_hwnd(hwnd_raw) && vk == 0x1B {
+            self.close_flyout();
+            return true;
+        }
+        false
     }
 
     pub fn toggle_flyout(
@@ -111,47 +153,44 @@ impl DockTimerState {
         pill_center_x_dip: f32,
         pill_center_y_dip: f32,
     ) -> Result<()> {
-        if self.flyout_open && self.flyout_monitor_id == monitor.id {
+        if self.flyout_open && !self.transition.closing && self.flyout_monitor_id == monitor.id {
             self.close_flyout();
             return Ok(());
         }
 
-        let scale = monitor.scale_factor.max(0.5);
-        let surf_w = ((FLYOUT_W_DIP + FLYOUT_PAD_DIP * 2.0) * scale).round() as i32;
-        let surf_h = ((FLYOUT_H_DIP + FLYOUT_PAD_DIP * 2.0) * scale).round() as i32;
-
-        let anchor_gx = dock_rect.x + (pill_center_x_dip * scale).round() as i32;
-        let anchor_gy = dock_rect.y + (pill_center_y_dip * scale).round() as i32;
-        let gap = (8.0 * scale).round() as i32;
-
-        let (raw_x, raw_y) = match position {
-            DockPosition::Bottom => (anchor_gx - surf_w / 2, dock_rect.y - surf_h + gap),
-            DockPosition::Top => (anchor_gx - surf_w / 2, dock_rect.y + dock_rect.height - gap),
-            DockPosition::Left => (dock_rect.x + dock_rect.width - gap, anchor_gy - surf_h / 2),
-            DockPosition::Right => (dock_rect.x - surf_w + gap, anchor_gy - surf_h / 2),
-        };
-
-        let x = raw_x.clamp(monitor.x + 8, (monitor.x + monitor.width - surf_w - 8).max(monitor.x));
-        let y = raw_y.clamp(monitor.y + 8, (monitor.y + monitor.height - surf_h - 8).max(monitor.y));
+        let pl = compute_flyout_placement(
+            monitor,
+            position,
+            dock_rect,
+            pill_center_x_dip,
+            pill_center_y_dip,
+            FLYOUT_W_DIP,
+            FLYOUT_H_DIP,
+            FLYOUT_PAD_DIP,
+        );
+        self.transition.start_open(&pl);
 
         let mut surface = CompositionSurface::new(
             device.clone(),
             "MiniGlassDockFlyout",
             "MiniGlass Timers & Alarms",
             WindowPlacement {
-                x,
-                y,
-                width: surf_w,
-                height: surf_h,
+                x: self.transition.last_pos[0],
+                y: self.transition.last_pos[1],
+                width: pl.width,
+                height: pl.height,
                 topmost: true,
                 click_through: false,
-                no_activate: true,
+                no_activate: false,
             },
             monitor.scale_factor,
             None,
         )?;
-        surface.refresh_backdrop_blur(2);
+        surface.refresh_backdrop_blur_rect(pl.x, pl.y, pl.width, pl.height, 2);
         surface.show();
+        unsafe {
+            let _ = SetForegroundWindow(surface.hwnd);
+        }
 
         self.surface = Some(surface);
         self.monitor = Some(monitor.clone());
@@ -328,15 +367,16 @@ impl DockTimerState {
         tokens: &ThemeTokens,
         accent: [f32; 4],
         time_sec: f32,
-    ) -> Result<()> {
+        dt: f32,
+    ) -> Result<bool> {
         if !self.flyout_open {
-            return Ok(());
+            return Ok(false);
         }
         let Some(ref mut surface) = self.surface else {
-            return Ok(());
+            return Ok(false);
         };
         let Some(ref mon) = self.monitor else {
-            return Ok(());
+            return Ok(false);
         };
 
         let sw = surface.width as f32;
@@ -346,7 +386,7 @@ impl DockTimerState {
             .cursor_local
             .map(|[x, y]| [x * mon.scale_factor, y * mon.scale_factor])
             .unwrap_or([sw * 0.5, sh * 0.5]);
-        let glass = make_glass_uniforms_from_theme(
+        let mut glass = make_glass_uniforms_from_theme(
             tokens,
             accent,
             sw,
@@ -362,6 +402,13 @@ impl DockTimerState {
             if self.cursor_local.is_some() { 0.4 } else { 0.0 },
             cursor_px,
         );
+        let (animating, fade, finished_closing) =
+            self.transition
+                .step_and_apply(surface, mon.scale_factor, dt, &mut glass);
+        if finished_closing {
+            self.close_immediately();
+            return Ok(false);
+        }
 
         let dwrite = surface.device.dwrite_factory.clone();
         let active_tab = self.active_tab;
@@ -376,6 +423,7 @@ impl DockTimerState {
         hits.clear();
 
         surface.render_frame(&[glass], |ctx, dip_w, dip_h| {
+            let pushed = push_opacity_layer(ctx, fade);
             draw_flyout_d2d(
                 ctx,
                 &dwrite,
@@ -393,7 +441,9 @@ impl DockTimerState {
                 cursor,
                 hits,
             );
-        })
+            pop_opacity_layer(ctx, pushed);
+        })?;
+        Ok(animating)
     }
 }
 

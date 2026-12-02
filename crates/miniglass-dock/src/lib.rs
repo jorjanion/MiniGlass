@@ -40,9 +40,9 @@ use miniglass_render::d2d_helpers::{
 };
 use miniglass_render::surface::make_glass_uniforms_from_theme;
 use miniglass_render::{
-    create_bitmap_from_bgra, create_bitmap_from_hicon, draw_gear_icon, draw_glass_pill,
-    draw_hairline_h, draw_hairline_v, draw_media_glyph, draw_speaker_icon, draw_text,
-    draw_text_centered, draw_timer_icon, draw_win11_logo, hairline_color,
+    create_bitmap_from_bgra, create_bitmap_from_hicon, create_bitmap_from_rgba, draw_gear_icon,
+    draw_glass_pill, draw_hairline_h, draw_hairline_v, draw_media_glyph, draw_speaker_icon,
+    draw_text, draw_text_centered, draw_timer_icon, draw_win11_logo, hairline_color,
     render_offscreen_glass_bgra, surface_fill, CompositionSurface, GlassUniforms, MediaGlyph,
     RenderDevice, SpringValue, WindowPlacement,
 };
@@ -56,7 +56,9 @@ use crate::layout::{
 };
 use crate::timers_flyout::DockTimerState;
 use crate::tray_flyout::DockTrayFlyout;
-use crate::widgets_render::{draw_tray_chevron_icon, draw_weather_pill_h, draw_weather_pill_v};
+use crate::widgets_render::{
+    draw_rounded_album_art, draw_tray_chevron_icon, draw_weather_pill_h, draw_weather_pill_v,
+};
 use crate::windows_enum::{
     activate_or_toggle_window, app_matches_window, close_window, enumerate_running_windows,
     extract_window_hicon, launch_app, RunningWindow,
@@ -408,6 +410,8 @@ struct DockMonitorInstance {
     backdrop_dirty: bool,
     last_backdrop_rect: [i32; 4],
     last_backdrop_refresh: Instant,
+    album_art_bmp: Option<ID2D1Bitmap1>,
+    last_album_sig: String,
 }
 
 fn rect_shifted_significantly(a: [i32; 4], b: [i32; 4]) -> bool {
@@ -666,6 +670,8 @@ impl DockController {
                 backdrop_dirty: false,
                 last_backdrop_rect: [rect.x, rect.y, rect.width, rect.height],
                 last_backdrop_refresh: Instant::now(),
+                album_art_bmp: None,
+                last_album_sig: String::new(),
             });
         }
 
@@ -714,6 +720,16 @@ impl DockController {
         }
     }
 
+    pub fn active_popup_monitor_id(&self) -> Option<&str> {
+        self.timers
+            .active_monitor_id()
+            .or_else(|| self.tray_flyout.active_monitor_id())
+    }
+
+    pub fn has_active_popup(&self) -> bool {
+        self.active_popup_monitor_id().is_some()
+    }
+
     pub fn owns_hwnd(&self, hwnd_raw: isize) -> bool {
         self.instances
             .iter()
@@ -724,10 +740,11 @@ impl DockController {
 
     pub fn handle_flyout_deactivate(&mut self, hwnd_raw: isize) {
         self.tray_flyout.handle_deactivate(hwnd_raw);
+        self.timers.handle_deactivate(hwnd_raw);
     }
 
     pub fn handle_flyout_key(&mut self, hwnd_raw: isize, vk: u16) -> bool {
-        self.tray_flyout.handle_key(hwnd_raw, vk)
+        self.tray_flyout.handle_key(hwnd_raw, vk) || self.timers.handle_key(hwnd_raw, vk)
     }
 
     pub fn has_auto_hide(&self, cfg: &MiniGlassConfig) -> bool {
@@ -750,8 +767,8 @@ impl DockController {
     pub fn needs_cursor_poll(&self, cfg: &MiniGlassConfig) -> bool {
         self.has_auto_hide(cfg)
             || self.has_active_hover()
-            || self.timers.flyout_open
-            || self.tray_flyout.flyout_open
+            || self.timers.is_visible()
+            || self.tray_flyout.is_visible()
             || self
                 .instances
                 .iter()
@@ -767,6 +784,7 @@ impl DockController {
         if !cfg.dock.enabled {
             return false;
         }
+        let popup_mon = self.active_popup_monitor_id();
         for inst in &self.instances {
             let mcfg = cfg.dock.config_for_monitor(&inst.monitor.id);
             let scfg = surface_cfg(&mcfg);
@@ -780,15 +798,20 @@ impl DockController {
             );
             let mon_fullscreen = fullscreen.is_fullscreen_on_monitor(inst.monitor.hmonitor_raw);
             let was_hiding = inst.hide_spring.target > 0.5;
+            let popup_pinned = !mon_fullscreen && popup_mon == Some(inst.monitor.id.as_str());
             if matches!(mcfg.visibility, DockVisibilityMode::AutoHide) || mon_fullscreen {
-                let should_hide = compute_should_hide(
-                    &inst.monitor,
-                    &mcfg,
-                    base_rect,
-                    cursor_screen,
-                    mon_fullscreen,
-                    was_hiding,
-                );
+                let should_hide = if popup_pinned {
+                    false
+                } else {
+                    compute_should_hide(
+                        &inst.monitor,
+                        &mcfg,
+                        base_rect,
+                        cursor_screen,
+                        mon_fullscreen,
+                        was_hiding,
+                    )
+                };
                 if mon_fullscreen || !inst.revealed_by_cursor {
                     if should_hide != was_hiding {
                         return true;
@@ -1276,13 +1299,13 @@ impl DockController {
         }
 
         if let Some((mon, pos, dock_rect, cx, cy)) = toggle_flyout_req {
-            self.tray_flyout.close_flyout();
+            self.tray_flyout.close_immediately();
             let _ = self
                 .timers
                 .toggle_flyout(&self.device, &mon, pos, dock_rect, cx, cy);
         }
         if let Some((mon, pos, dock_rect, cx, cy)) = toggle_tray_flyout_req {
-            self.timers.close_flyout();
+            self.timers.close_immediately();
             let _ = self
                 .tray_flyout
                 .toggle_flyout(&self.device, &mon, pos, dock_rect, cx, cy);
@@ -1323,7 +1346,7 @@ impl DockController {
                 &media.artist,
                 &media.album,
                 media.duration_sec,
-                media.position_sec,
+                media.live_position_sec(),
             )
         } else {
             LyricsState::default()
@@ -1334,14 +1357,26 @@ impl DockController {
         let (timer_badge, timer_active) =
             self.timers.pill_badge(self.active_alarm_label.as_deref());
 
-        if self.timers.flyout_open {
-            let _ = self.timers.render_flyout(tokens, accent, time_sec);
+        if self.timers.is_visible() {
+            any_animating |= self.timers.render_flyout(tokens, accent, time_sec, dt)?;
         }
-        if self.tray_flyout.flyout_open {
-            let _ = self.tray_flyout.render_flyout(tokens, accent, time_sec);
+        if self.tray_flyout.is_visible() {
+            any_animating |= self.tray_flyout.render_flyout(tokens, accent, time_sec, dt)?;
         }
 
+        let popup_mon = self.active_popup_monitor_id().map(str::to_string);
+        let thumb_len = media.thumbnail_bytes.as_ref().map(|b| b.len()).unwrap_or(0);
+        let album_sig = format!("{}:{}:{}", media.title, media.artist, thumb_len);
+
         for inst in &mut self.instances {
+            if inst.last_album_sig != album_sig {
+                inst.last_album_sig = album_sig.clone();
+                inst.album_art_bmp = media.thumbnail_bytes.as_ref().and_then(|bytes| {
+                    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+                    let (aw, ah) = img.dimensions();
+                    create_bitmap_from_rgba(&inst.surface.d2d_ctx, aw, ah, img.as_raw())
+                });
+            }
             let mcfg = cfg.dock.config_for_monitor(&inst.monitor.id);
             inst.cached_mcfg = mcfg.clone();
             let scfg = surface_cfg(&mcfg);
@@ -1356,16 +1391,21 @@ impl DockController {
                 0.0,
             );
             let mon_fullscreen = fullscreen.is_fullscreen_on_monitor(inst.monitor.hmonitor_raw);
+            let popup_pinned = !mon_fullscreen && popup_mon.as_deref() == Some(inst.monitor.id.as_str());
             if matches!(mcfg.visibility, DockVisibilityMode::AutoHide) || mon_fullscreen {
                 let was_hidden = inst.hide_spring.target > 0.5;
-                let should_hide = compute_should_hide(
-                    &inst.monitor,
-                    &mcfg,
-                    base_rect,
-                    cursor_screen,
-                    mon_fullscreen,
-                    was_hidden,
-                );
+                let should_hide = if popup_pinned {
+                    false
+                } else {
+                    compute_should_hide(
+                        &inst.monitor,
+                        &mcfg,
+                        base_rect,
+                        cursor_screen,
+                        mon_fullscreen,
+                        was_hidden,
+                    )
+                };
                 if mon_fullscreen {
                     inst.leave_started_at = None;
                     inst.revealed_by_cursor = false;
@@ -1573,6 +1613,7 @@ impl DockController {
             let last_pinned_slots = &mut inst.last_pinned_slots;
             last_pinned_slots.clear();
             let weather_snap = &self.last_weather;
+            let album_bmp = inst.album_art_bmp.as_ref();
 
             inst.surface.render_frame(&[glass], |ctx, dip_w, dip_h| {
                 draw_dock_d2d(
@@ -1588,6 +1629,7 @@ impl DockController {
                     accent,
                     hw,
                     media,
+                    album_bmp,
                     active_lyric,
                     weather_snap,
                     &audio,
@@ -1696,6 +1738,7 @@ impl DockController {
                     hw,
                     media,
                     None,
+                    None,
                     &weather_snap,
                     audio,
                     &now_str,
@@ -1794,9 +1837,9 @@ fn push_context_choice_event(
 fn horizontal_media_width_dip(media: &MediaSnapshot, lyric: Option<&str>) -> f32 {
     if media.active && !media.title.is_empty() {
         if lyric.is_some() {
-            232.0
+            254.0
         } else {
-            200.0
+            222.0
         }
     } else {
         76.0
@@ -2359,6 +2402,7 @@ fn draw_widget_h(
     accent: [f32; 4],
     hw: &HardwareSnapshot,
     media: &MediaSnapshot,
+    album_bmp: Option<&ID2D1Bitmap1>,
     lyric: Option<&str>,
     weather: &WeatherSnapshot,
     audio: &AudioStatus,
@@ -2749,14 +2793,20 @@ fn draw_widget_h(
                 },
             });
             let ctrl_x = if media.active && !media.title.is_empty() {
-                draw_status_dot(
+                let art_sz = 22.0;
+                let art_r = [r[0] + 2.0, center_y - art_sz * 0.5, art_sz, art_sz];
+                draw_rounded_album_art(
                     ctx,
-                    r[0] + 4.0,
-                    center_y,
-                    5.5,
-                    if media.is_playing { accent } else { text_sec },
+                    d2d_factory,
+                    art_r,
+                    6.0,
+                    tokens,
+                    accent,
+                    album_bmp,
+                    media.is_playing,
                 );
-                let text_w = (r[2] - 88.0).max(76.0);
+                let txt_x = art_r[0] + art_sz + 7.0;
+                let text_w = (r[2] - 78.0 - (txt_x - r[0])).max(76.0);
                 let title = truncate_str(&media.title, if lyric.is_some() { 22 } else { 16 });
                 let sub = lyric
                     .filter(|l| !l.trim().is_empty())
@@ -2770,7 +2820,7 @@ fn draw_widget_h(
                         ctx,
                         dwrite,
                         &title,
-                        [r[0] + 12.0, r[1] + 1.0, text_w, 15.0],
+                        [txt_x, r[1] + 1.0, text_w, 15.0],
                         10.4,
                         600,
                         text_pri,
@@ -2781,7 +2831,7 @@ fn draw_widget_h(
                         ctx,
                         dwrite,
                         &sub_txt,
-                        [r[0] + 12.0, r[1] + 15.5, text_w, 14.0],
+                        [txt_x, r[1] + 15.5, text_w, 14.0],
                         9.2,
                         500,
                         sub_col,
@@ -2793,7 +2843,7 @@ fn draw_widget_h(
                         ctx,
                         dwrite,
                         &title,
-                        [r[0] + 12.0, r[1], text_w, r[3]],
+                        [txt_x, r[1], text_w, r[3]],
                         10.8,
                         500,
                         text_pri,
@@ -3683,6 +3733,7 @@ fn draw_dock_d2d(
     accent: [f32; 4],
     hw: &HardwareSnapshot,
     media: &MediaSnapshot,
+    album_bmp: Option<&ID2D1Bitmap1>,
     lyric: Option<&str>,
     weather: &WeatherSnapshot,
     audio: &AudioStatus,
@@ -3903,6 +3954,7 @@ fn draw_dock_d2d(
                 accent,
                 hw,
                 media,
+                album_bmp,
                 lyric,
                 weather,
                 audio,
@@ -3960,6 +4012,7 @@ fn draw_dock_d2d(
             accent,
             hw,
             media,
+            album_bmp,
             lyric,
             weather,
             audio,
@@ -4047,6 +4100,7 @@ fn draw_dock_d2d(
             accent,
             hw,
             media,
+            album_bmp,
             lyric,
             weather,
             audio,

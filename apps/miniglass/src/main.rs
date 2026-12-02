@@ -210,7 +210,7 @@ fn run_app() -> Result<()> {
 
     let mut telemetry = TelemetryCollector::new(cfg.enable_nvidia_nvml);
     let mut hw = telemetry.sample();
-    let mut media = query_smtc_snapshot(true);
+    let mut media = query_smtc_snapshot(cfg.widgets.enabled || cfg.dock.enabled);
 
     let mut dock = DockController::new(device.clone());
     if dock.sync_monitors(&cfg, &monitors)? {
@@ -732,7 +732,7 @@ fn run_app() -> Result<()> {
                 enforce_native_taskbars_hidden();
             }
             hw = telemetry.sample();
-            media = query_smtc_snapshot(cfg.widgets.enabled);
+            media = query_smtc_snapshot(cfg.widgets.enabled || cfg.dock.enabled);
             last_smtc_rev = smtc_snapshot_revision();
             dock.refresh_audio();
             dock.refresh_running_windows();
@@ -783,7 +783,12 @@ fn run_app() -> Result<()> {
             let smtc_rev = smtc_snapshot_revision();
             if smtc_rev != last_smtc_rev {
                 last_smtc_rev = smtc_rev;
-                media = query_smtc_snapshot(cfg.widgets.enabled);
+                media = query_smtc_snapshot(cfg.widgets.enabled || cfg.dock.enabled);
+                needs_redraw = true;
+            } else if media.active
+                && media.is_playing
+                && (cfg.dock.show_lyrics_in_dock || dock.has_active_popup())
+            {
                 needs_redraw = true;
             }
         }

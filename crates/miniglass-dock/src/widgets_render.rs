@@ -1,12 +1,322 @@
-use windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F;
+use windows::Foundation::Numerics::Matrix3x2;
+use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1DeviceContext, ID2D1Factory1, D2D1_CAP_STYLE_ROUND, D2D1_ELLIPSE, D2D1_LINE_JOIN_ROUND,
+    ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory1, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1_BITMAP_BRUSH_PROPERTIES1, D2D1_BRUSH_PROPERTIES, D2D1_CAP_STYLE_ROUND,
+    D2D1_COMBINE_MODE_EXCLUDE, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_INTERPOLATION_MODE_LINEAR,
+    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT,
     D2D1_STROKE_STYLE_PROPERTIES1,
 };
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
 
-use miniglass_core::{ThemeTokens, WeatherCondition, WeatherSnapshot};
-use miniglass_render::d2d_helpers::{d2d_color, draw_glass_pill, draw_text_centered};
+use miniglass_core::{DockPosition, MonitorInfo, ThemeTokens, WeatherCondition, WeatherSnapshot};
+use miniglass_render::d2d_helpers::{d2d_color, draw_glass_pill, draw_music_icon, draw_text_centered};
+use miniglass_render::{hairline_color, surface_fill, CompositionSurface, GlassUniforms, SpringValue};
+
+use crate::layout::DockRect;
+
+pub(crate) struct FlyoutPlacement {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub slide_offset_px: [f32; 2],
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_flyout_placement(
+    monitor: &MonitorInfo,
+    position: DockPosition,
+    dock_rect: DockRect,
+    anchor_x_dip: f32,
+    anchor_y_dip: f32,
+    w_dip: f32,
+    h_dip: f32,
+    pad_dip: f32,
+) -> FlyoutPlacement {
+    let scale = monitor.scale_factor.max(0.5);
+    let width = ((w_dip + pad_dip * 2.0) * scale).round() as i32;
+    let height = ((h_dip + pad_dip * 2.0) * scale).round() as i32;
+    let anchor_gx = dock_rect.x + (anchor_x_dip * scale).round() as i32;
+    let anchor_gy = dock_rect.y + (anchor_y_dip * scale).round() as i32;
+    let gap = (8.0 * scale).round() as i32;
+
+    let (raw_x, raw_y, slide_offset_px) = match position {
+        DockPosition::Bottom => (
+            anchor_gx - width / 2,
+            dock_rect.y - height + gap,
+            [0.0, 16.0 * scale],
+        ),
+        DockPosition::Top => (
+            anchor_gx - width / 2,
+            dock_rect.y + dock_rect.height - gap,
+            [0.0, -16.0 * scale],
+        ),
+        DockPosition::Left => (
+            dock_rect.x + dock_rect.width - gap,
+            anchor_gy - height / 2,
+            [-16.0 * scale, 0.0],
+        ),
+        DockPosition::Right => (
+            dock_rect.x - width + gap,
+            anchor_gy - height / 2,
+            [16.0 * scale, 0.0],
+        ),
+    };
+
+    let x = raw_x.clamp(monitor.x + 8, (monitor.x + monitor.width - width - 8).max(monitor.x));
+    let y = raw_y.clamp(monitor.y + 8, (monitor.y + monitor.height - height - 8).max(monitor.y));
+    FlyoutPlacement {
+        x,
+        y,
+        width,
+        height,
+        slide_offset_px,
+    }
+}
+
+pub(crate) struct FlyoutTransition {
+    pub open_spring: SpringValue,
+    pub closing: bool,
+    pub target_pos: [i32; 2],
+    pub last_pos: [i32; 2],
+    pub slide_offset_px: [f32; 2],
+    pub size_px: [i32; 2],
+}
+
+impl Default for FlyoutTransition {
+    fn default() -> Self {
+        Self {
+            open_spring: SpringValue::with_params(0.0, 320.0, 28.0),
+            closing: false,
+            target_pos: [0, 0],
+            last_pos: [0, 0],
+            slide_offset_px: [0.0, 0.0],
+            size_px: [0, 0],
+        }
+    }
+}
+
+impl FlyoutTransition {
+    pub fn start_open(&mut self, pl: &FlyoutPlacement) {
+        self.closing = false;
+        self.target_pos = [pl.x, pl.y];
+        self.slide_offset_px = pl.slide_offset_px;
+        self.size_px = [pl.width, pl.height];
+        self.last_pos = [
+            pl.x + pl.slide_offset_px[0].round() as i32,
+            pl.y + pl.slide_offset_px[1].round() as i32,
+        ];
+        self.open_spring = SpringValue::with_params(0.0, 320.0, 28.0);
+        self.open_spring.set_target(1.0);
+    }
+
+    pub fn start_close(&mut self) {
+        self.closing = true;
+        self.open_spring.set_target(0.0);
+    }
+
+    pub fn step_and_apply(
+        &mut self,
+        surf: &mut CompositionSurface,
+        scale: f32,
+        dt: f32,
+        glass: &mut GlassUniforms,
+    ) -> (bool, f32, bool) {
+        let mut anim = self.open_spring.step(dt);
+        let t = self.open_spring.value.clamp(0.0, 1.0);
+        let cur_x = (self.target_pos[0] as f32 + self.slide_offset_px[0] * (1.0 - t)).round() as i32;
+        let cur_y = (self.target_pos[1] as f32 + self.slide_offset_px[1] * (1.0 - t)).round() as i32;
+        if self.last_pos != [cur_x, cur_y] {
+            let _ = surf.set_bounds(cur_x, cur_y, self.size_px[0], self.size_px[1], scale);
+            self.last_pos = [cur_x, cur_y];
+        }
+
+        glass.tint_color[3] *= t;
+        glass.specular_color[3] *= t;
+        glass.accent_color[3] *= t;
+        glass.blur_mix *= t;
+        glass.refraction_strength *= t;
+        glass.chromatic_strength *= t;
+        glass.noise_dither *= t;
+
+        let finished_closing = self.closing && self.open_spring.value <= 0.03;
+        if self.closing && !finished_closing {
+            anim = true;
+        }
+        (anim, t, finished_closing)
+    }
+}
+
+pub(crate) fn push_opacity_layer(ctx: &ID2D1DeviceContext, alpha: f32) -> bool {
+    if alpha >= 0.995 {
+        return false;
+    }
+    unsafe {
+        let params = D2D1_LAYER_PARAMETERS1 {
+            contentBounds: D2D_RECT_F {
+                left: -4000.0,
+                top: -4000.0,
+                right: 4000.0,
+                bottom: 4000.0,
+            },
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: Matrix3x2::identity(),
+            opacity: alpha.clamp(0.0, 1.0),
+            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+            ..Default::default()
+        };
+        ctx.PushLayer(&params, None);
+    }
+    true
+}
+
+pub(crate) fn pop_opacity_layer(ctx: &ID2D1DeviceContext, pushed: bool) {
+    if pushed {
+        unsafe {
+            ctx.PopLayer();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_rounded_album_art(
+    ctx: &ID2D1DeviceContext,
+    d2d_factory: &ID2D1Factory1,
+    rect: [f32; 4],
+    radius: f32,
+    tokens: &ThemeTokens,
+    accent: [f32; 4],
+    album_bmp: Option<&ID2D1Bitmap1>,
+    is_playing: bool,
+) {
+    let rr = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: rect[0],
+            top: rect[1],
+            right: rect[0] + rect[2],
+            bottom: rect[1] + rect[3],
+        },
+        radiusX: radius,
+        radiusY: radius,
+    };
+
+    if let Some(bmp) = album_bmp {
+        let drawn_clipped = unsafe {
+            let sz = bmp.GetSize();
+            let props = D2D1_BITMAP_BRUSH_PROPERTIES1 {
+                extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
+            };
+            let sx = rect[2] / sz.width.max(1.0);
+            let sy = rect[3] / sz.height.max(1.0);
+            let brush_props = D2D1_BRUSH_PROPERTIES {
+                opacity: 1.0,
+                transform: Matrix3x2 {
+                    M11: sx,
+                    M12: 0.0,
+                    M21: 0.0,
+                    M22: sy,
+                    M31: rect[0],
+                    M32: rect[1],
+                },
+            };
+            if let Ok(brush) = ctx.CreateBitmapBrush(bmp, Some(&props), Some(&brush_props)) {
+                ctx.FillRoundedRectangle(&rr, &brush);
+                true
+            } else {
+                false
+            }
+        };
+        if !drawn_clipped {
+            unsafe {
+                ctx.DrawBitmap(
+                    bmp,
+                    Some(&rr.rect),
+                    1.0,
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    None,
+                    None,
+                );
+            }
+        }
+        draw_glass_pill(ctx, rect, radius, [0.0; 4], hairline_color(tokens, 0.18), 0.8);
+        return;
+    }
+
+    let bg = if is_playing {
+        [accent[0] * 0.45, accent[1] * 0.45, accent[2] * 0.55, 0.42]
+    } else {
+        surface_fill(tokens, 0.14)
+    };
+    draw_glass_pill(ctx, rect, radius, bg, hairline_color(tokens, 0.18), 0.8);
+    let note_pad = (rect[2].min(rect[3]) * 0.22).max(4.0);
+    draw_music_icon(
+        ctx,
+        d2d_factory,
+        [
+            rect[0] + note_pad,
+            rect[1] + note_pad,
+            (rect[2] - note_pad * 2.0).max(8.0),
+            (rect[3] - note_pad * 2.0).max(8.0),
+        ],
+        if is_playing {
+            tokens.text_primary
+        } else {
+            tokens.text_secondary
+        },
+    );
+}
+
+fn draw_crescent_moon(
+    ctx: &ID2D1DeviceContext,
+    d2d_factory: &ID2D1Factory1,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    color: [f32; 4],
+) {
+    unsafe {
+        let outer = D2D1_ELLIPSE {
+            point: D2D_POINT_2F { x: cx, y: cy },
+            radiusX: r,
+            radiusY: r,
+        };
+        let cutout = D2D1_ELLIPSE {
+            point: D2D_POINT_2F {
+                x: cx + r * 0.44,
+                y: cy - r * 0.30,
+            },
+            radiusX: r * 0.86,
+            radiusY: r * 0.86,
+        };
+        if let (Ok(g_outer), Ok(g_cutout), Ok(path), Ok(brush)) = (
+            d2d_factory.CreateEllipseGeometry(&outer),
+            d2d_factory.CreateEllipseGeometry(&cutout),
+            d2d_factory.CreatePathGeometry(),
+            ctx.CreateSolidColorBrush(&d2d_color(color), None),
+        ) {
+            if let Ok(sink) = path.Open() {
+                let res = g_outer.CombineWithGeometry(
+                    &g_cutout,
+                    D2D1_COMBINE_MODE_EXCLUDE,
+                    None,
+                    0.25,
+                    &sink,
+                );
+                let _ = sink.Close();
+                if res.is_ok() {
+                    ctx.FillGeometry(&path, &brush, None);
+                    return;
+                }
+            }
+        }
+        if let Ok(brush) = ctx.CreateSolidColorBrush(&d2d_color(color), None) {
+            ctx.FillEllipse(&outer, &brush);
+        }
+    }
+}
 
 pub fn draw_weather_icon(
     ctx: &ID2D1DeviceContext,
@@ -22,7 +332,9 @@ pub fn draw_weather_icon(
     let sz = rect[2].min(rect[3]);
 
     let sun_col = [1.0, 0.78, 0.28, 0.96];
-    let cloud_col = [text_pri[0], text_pri[1], text_pri[2], 0.88];
+    let moon_col = [0.88, 0.93, 1.0, 0.95];
+    let star_col = [0.95, 0.97, 1.0, 0.88];
+    let cloud_col = [text_pri[0], text_pri[1], text_pri[2], 0.90];
     let rain_col = [accent[0].max(0.38), accent[1].max(0.70), 1.0, 0.95];
 
     unsafe {
@@ -73,35 +385,75 @@ pub fn draw_weather_icon(
                         }
                     }
                 } else {
+                    draw_crescent_moon(ctx, d2d_factory, cx - sz * 0.04, cy + sz * 0.02, sz * 0.30, moon_col);
                     draw_glass_pill(
                         ctx,
-                        [cx - sz * 0.24, cy - sz * 0.24, sz * 0.48, sz * 0.48],
-                        sz * 0.24,
-                        [0.85, 0.90, 1.0, 0.85],
+                        [cx + sz * 0.20, cy - sz * 0.30, sz * 0.10, sz * 0.10],
+                        sz * 0.05,
+                        star_col,
+                        [0.0; 4],
+                        0.0,
+                    );
+                    draw_glass_pill(
+                        ctx,
+                        [cx + sz * 0.30, cy - sz * 0.08, sz * 0.07, sz * 0.07],
+                        sz * 0.035,
+                        star_col,
                         [0.0; 4],
                         0.0,
                     );
                 }
             }
             WeatherCondition::PartlyCloudy => {
-                if let Ok(b) = ctx.CreateSolidColorBrush(&d2d_color(sun_col), None) {
-                    let r = sz * 0.19;
-                    ctx.FillEllipse(
-                        &D2D1_ELLIPSE {
-                            point: D2D_POINT_2F {
-                                x: cx - sz * 0.14,
-                                y: cy - sz * 0.12,
+                if is_day {
+                    if let Ok(b) = ctx.CreateSolidColorBrush(&d2d_color(sun_col), None) {
+                        let r = sz * 0.19;
+                        ctx.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: D2D_POINT_2F {
+                                    x: cx - sz * 0.14,
+                                    y: cy - sz * 0.12,
+                                },
+                                radiusX: r,
+                                radiusY: r,
                             },
-                            radiusX: r,
-                            radiusY: r,
-                        },
-                        &b,
+                            &b,
+                        );
+                    }
+                } else {
+                    draw_crescent_moon(
+                        ctx,
+                        d2d_factory,
+                        cx - sz * 0.16,
+                        cy - sz * 0.15,
+                        sz * 0.21,
+                        moon_col,
+                    );
+                    draw_glass_pill(
+                        ctx,
+                        [cx + sz * 0.18, cy - sz * 0.32, sz * 0.08, sz * 0.08],
+                        sz * 0.04,
+                        star_col,
+                        [0.0; 4],
+                        0.0,
                     );
                 }
-                draw_cloud_shape(ctx, cx + sz * 0.05, cy + sz * 0.10, sz * 0.72, cloud_col);
+                draw_cloud_shape(ctx, cx + sz * 0.06, cy + sz * 0.12, sz * 0.72, cloud_col);
             }
             WeatherCondition::Cloudy | WeatherCondition::Fog => {
-                draw_cloud_shape(ctx, cx, cy, sz * 0.82, cloud_col);
+                if !is_day {
+                    draw_crescent_moon(
+                        ctx,
+                        d2d_factory,
+                        cx - sz * 0.18,
+                        cy - sz * 0.16,
+                        sz * 0.19,
+                        [moon_col[0], moon_col[1], moon_col[2], 0.78],
+                    );
+                    draw_cloud_shape(ctx, cx + sz * 0.04, cy + sz * 0.08, sz * 0.74, cloud_col);
+                } else {
+                    draw_cloud_shape(ctx, cx, cy, sz * 0.82, cloud_col);
+                }
             }
             WeatherCondition::Drizzle | WeatherCondition::Rain => {
                 draw_cloud_shape(ctx, cx, cy - sz * 0.12, sz * 0.76, cloud_col);
@@ -318,13 +670,12 @@ pub fn draw_weather_pill_v(
             tokens.text_primary[2],
             0.09 * hover_weight,
         ];
-        draw_glass_pill(ctx, rect, 9.0, fill, [0.0; 4], 0.0);
+        draw_glass_pill(ctx, rect, 10.0, fill, [0.0; 4], 0.0);
     }
-    let cx = rect[0] + rect[2] * 0.5;
     draw_weather_icon(
         ctx,
         d2d_factory,
-        [cx - 8.0, rect[1] + 1.0, 16.0, 15.0],
+        [rect[0] + (rect[2] - 16.0) * 0.5, rect[1], 16.0, 16.0],
         weather.condition,
         weather.is_day,
         accent,
@@ -336,7 +687,7 @@ pub fn draw_weather_pill_v(
         dwrite,
         &temp,
         [rect[0], rect[1] + 15.0, rect[2], 14.0],
-        9.8,
+        9.4,
         600,
         tokens.text_primary,
     );
