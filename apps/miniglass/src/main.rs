@@ -678,7 +678,7 @@ fn run_app() -> Result<()> {
                 fullscreen_active,
             )?;
             if settings.is_open() {
-                settings.render(&cfg, &monitors, &tokens, accent, elapsed)?;
+                animating |= settings.render(&cfg, &monitors, &tokens, accent, elapsed, dt)?;
             }
             needs_redraw = animating;
         }

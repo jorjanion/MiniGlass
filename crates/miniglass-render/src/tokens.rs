@@ -68,30 +68,43 @@ pub fn draw_toggle_switch(
     accent: [f32; 4],
     tokens: &ThemeTokens,
 ) {
+    draw_toggle_switch_animated(ctx, rect, if on { 1.0 } else { 0.0 }, accent, tokens);
+}
+
+/// Draws an animated pill toggle switch whose state interpolates smoothly (`0.0` = off, `1.0` = on).
+pub fn draw_toggle_switch_animated(
+    ctx: &ID2D1DeviceContext,
+    rect: [f32; 4],
+    progress: f32,
+    accent: [f32; 4],
+    tokens: &ThemeTokens,
+) {
+    let t = progress.clamp(0.0, 1.0);
     let h = rect[3].max(16.0);
     let w = rect[2].max(h * 1.65);
     let r = h * 0.5;
-    let track_fill = if on {
-        [accent[0], accent[1], accent[2], 0.88]
-    } else {
-        surface_fill(tokens, 0.14)
+    let off_fill = surface_fill(tokens, 0.14);
+    let off_border = hairline_color(tokens, 0.16);
+    let on_fill = [accent[0], accent[1], accent[2], 0.88];
+    let on_border = [accent[0], accent[1], accent[2], 0.95];
+
+    let lerp4 = |a: [f32; 4], b: [f32; 4]| -> [f32; 4] {
+        [
+            a[0] + (b[0] - a[0]) * t,
+            a[1] + (b[1] - a[1]) * t,
+            a[2] + (b[2] - a[2]) * t,
+            a[3] + (b[3] - a[3]) * t,
+        ]
     };
-    let track_border = if on {
-        [accent[0], accent[1], accent[2], 0.95]
-    } else {
-        hairline_color(tokens, 0.16)
-    };
+    let track_fill = lerp4(off_fill, on_fill);
+    let track_border = lerp4(off_border, on_border);
     draw_glass_pill(ctx, [rect[0], rect[1], w, h], r, track_fill, track_border, 0.8);
 
     let thumb_pad = 2.5;
     let thumb_d = (h - thumb_pad * 2.0).max(8.0);
-    let thumb_x = if on {
-        rect[0] + w - thumb_d - thumb_pad
-    } else {
-        rect[0] + thumb_pad
-    };
+    let thumb_x = rect[0] + thumb_pad + (w - thumb_d - thumb_pad * 2.0) * t;
     let thumb_y = rect[1] + thumb_pad;
-    let thumb_col = if on || tokens.dark {
+    let thumb_col = if t > 0.5 || tokens.dark {
         [0.98, 0.99, 1.0, 0.96]
     } else {
         [1.0, 1.0, 1.0, 0.98]

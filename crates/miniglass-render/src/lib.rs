@@ -23,5 +23,6 @@ pub use snapshot::{
 };
 pub use surface::{CompositionSurface, WindowPlacement};
 pub use tokens::{
-    draw_hairline_h, draw_hairline_v, draw_toggle_switch, hairline_color, surface_fill, UiTokens,
+    draw_hairline_h, draw_hairline_v, draw_toggle_switch, draw_toggle_switch_animated,
+    hairline_color, surface_fill, UiTokens,
 };

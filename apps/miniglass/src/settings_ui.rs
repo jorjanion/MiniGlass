@@ -1,4 +1,5 @@
 use anyhow::Result;
+use std::collections::HashMap;
 use std::sync::Arc;
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, POINT};
@@ -20,16 +21,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use miniglass_core::{
     autostart::{is_autostart_enabled, set_autostart},
-    cursor_monitor, AccentMode, DockPosition, DockVisibilityMode, MiniGlassConfig, MonitorInfo,
-    ThemeId, ThemeTokens, WallpaperTransition, WidgetInstanceConfig, WidgetKind,
+    cursor_monitor, import_windows_pinned_taskbar_apps, AccentMode, DockPosition,
+    DockVisibilityMode, MiniGlassConfig, MonitorInfo, ThemeId, ThemeTokens, WallpaperTransition,
+    WidgetInstanceConfig, WidgetKind,
 };
 use miniglass_render::surface::make_glass_uniforms_from_theme;
 use miniglass_render::{
     d2d_color, draw_brand_mark, draw_checkbox_icon, draw_close_icon, draw_glass_pill,
     draw_hairline_h, draw_hairline_v, draw_music_icon, draw_search_icon, draw_telemetry_icon,
-    draw_text, draw_text_centered, draw_timer_icon, draw_toggle_switch, draw_widget_icon,
-    hairline_color, render_offscreen_glass_bgra, surface_fill, CompositionSurface, GlassUniforms,
-    RenderDevice, UiTokens, WindowPlacement,
+    draw_text, draw_text_centered, draw_timer_icon, draw_toggle_switch_animated,
+    draw_widget_icon, hairline_color, render_offscreen_glass_bgra, surface_fill,
+    CompositionSurface, GlassUniforms, RenderDevice, UiTokens, WindowPlacement,
 };
 use miniglass_widgets::{centered_widget_origin_dip, next_unique_widget_id};
 
@@ -74,11 +76,13 @@ enum HitBtn {
     SetTheme(ThemeId),
     SetAccentMode(AccentMode),
     SetManualAccent(String),
+    SelectAllMonitors,
     SelectMonitor(usize),
     CycleDockPos,
     CycleDockVisibility,
     ToggleMonitorDock,
     ToggleDockClock24h,
+    ImportPinnedApps,
     CycleHotkeyMode,
     ToggleCursorMonitor,
     ToggleWidgetEdit,
@@ -106,13 +110,16 @@ pub struct SettingsWindow {
     surface: Option<CompositionSurface>,
     is_open: bool,
     tab: SettingsTab,
-    selected_monitor_idx: usize,
+    selected_monitor: Option<usize>,
     hits: Vec<HitZone>,
     dragging: bool,
     drag_start_cursor: [i32; 2],
     drag_start_win: [i32; 2],
     win_pos: [i32; 2],
     scale: f32,
+    cursor_dip: Option<[f32; 2]>,
+    autostart_enabled: bool,
+    toggle_anim: HashMap<&'static str, f32>,
     pub status_banner: String,
 }
 
@@ -123,13 +130,16 @@ impl SettingsWindow {
             surface: None,
             is_open: false,
             tab: SettingsTab::Modules,
-            selected_monitor_idx: 0,
+            selected_monitor: None,
             hits: Vec::new(),
             dragging: false,
             drag_start_cursor: [0, 0],
             drag_start_win: [120, 80],
             win_pos: [120, 80],
             scale: 1.0,
+            cursor_dip: None,
+            autostart_enabled: false,
+            toggle_anim: HashMap::new(),
             status_banner: String::new(),
         }
     }
@@ -188,12 +198,14 @@ impl SettingsWindow {
             }
             self.surface = Some(surf);
         }
+        self.autostart_enabled = is_autostart_enabled();
         self.is_open = true;
         Ok(())
     }
 
     pub fn close(&mut self) {
         self.is_open = false;
+        self.cursor_dip = None;
         if let Some(s) = &self.surface {
             s.hide();
         }
@@ -212,6 +224,9 @@ impl SettingsWindow {
         }
         let dip_x = x_px as f32 / self.scale.max(0.5);
         let dip_y = y_px as f32 / self.scale.max(0.5);
+        if matches!(msg, WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP) {
+            self.cursor_dip = Some([dip_x, dip_y]);
+        }
 
         if msg == WM_LBUTTONDOWN {
             for h in self.hits.iter().rev() {
@@ -303,9 +318,11 @@ impl SettingsWindow {
                 SettingsEvent::ConfigChanged
             }
             HitBtn::ToggleAutostart => {
-                let cur = is_autostart_enabled();
+                let cur = self.autostart_enabled;
                 if let Ok(exe) = std::env::current_exe() {
-                    let _ = set_autostart(!cur, &exe.to_string_lossy());
+                    if set_autostart(!cur, &exe.to_string_lossy()).is_ok() {
+                        self.autostart_enabled = !cur;
+                    }
                 }
                 SettingsEvent::None
             }
@@ -329,55 +346,97 @@ impl SettingsWindow {
                 cfg.manual_accent_hex = hex;
                 SettingsEvent::ConfigChanged
             }
+            HitBtn::SelectAllMonitors => {
+                self.selected_monitor = None;
+                SettingsEvent::None
+            }
             HitBtn::SelectMonitor(idx) => {
-                self.selected_monitor_idx = idx;
+                self.selected_monitor = Some(idx);
                 SettingsEvent::None
             }
             HitBtn::CycleDockPos => {
-                if let Some(m) = monitors.get(self.selected_monitor_idx) {
-                    let entry = cfg
-                        .dock
-                        .per_monitor
-                        .entry(m.id.clone())
-                        .or_insert_with(|| cfg.dock.default_monitor.clone());
-                    entry.position = match entry.position {
-                        DockPosition::Bottom => DockPosition::Left,
-                        DockPosition::Left => DockPosition::Top,
-                        DockPosition::Top => DockPosition::Right,
-                        DockPosition::Right => DockPosition::Bottom,
-                    };
+                if let Some(idx) = self.selected_monitor {
+                    if let Some(m) = monitors.get(idx) {
+                        let entry = cfg
+                            .dock
+                            .per_monitor
+                            .entry(m.id.clone())
+                            .or_insert_with(|| cfg.dock.default_monitor.clone());
+                        entry.position = next_dock_position(entry.position);
+                    }
+                } else {
+                    let cur = consensus_position(cfg, monitors).unwrap_or(cfg.dock.default_monitor.position);
+                    let next = next_dock_position(cur);
+                    cfg.dock.default_monitor.position = next;
+                    for v in cfg.dock.per_monitor.values_mut() {
+                        v.position = next;
+                    }
                 }
                 SettingsEvent::ConfigChanged
             }
             HitBtn::CycleDockVisibility => {
-                if let Some(m) = monitors.get(self.selected_monitor_idx) {
-                    let entry = cfg
-                        .dock
-                        .per_monitor
-                        .entry(m.id.clone())
-                        .or_insert_with(|| cfg.dock.default_monitor.clone());
-                    entry.visibility = match entry.visibility {
-                        DockVisibilityMode::AlwaysOnTop => DockVisibilityMode::ReserveWorkArea,
-                        DockVisibilityMode::ReserveWorkArea => DockVisibilityMode::AutoHide,
-                        DockVisibilityMode::AutoHide => DockVisibilityMode::AlwaysOnTop,
-                    };
+                if let Some(idx) = self.selected_monitor {
+                    if let Some(m) = monitors.get(idx) {
+                        let entry = cfg
+                            .dock
+                            .per_monitor
+                            .entry(m.id.clone())
+                            .or_insert_with(|| cfg.dock.default_monitor.clone());
+                        entry.visibility = next_dock_visibility(entry.visibility);
+                    }
+                } else {
+                    let cur = consensus_visibility(cfg, monitors)
+                        .unwrap_or(cfg.dock.default_monitor.visibility);
+                    let next = next_dock_visibility(cur);
+                    cfg.dock.default_monitor.visibility = next;
+                    for v in cfg.dock.per_monitor.values_mut() {
+                        v.visibility = next;
+                    }
                 }
                 SettingsEvent::ConfigChanged
             }
             HitBtn::ToggleMonitorDock => {
-                if let Some(m) = monitors.get(self.selected_monitor_idx) {
-                    let entry = cfg
-                        .dock
-                        .per_monitor
-                        .entry(m.id.clone())
-                        .or_insert_with(|| cfg.dock.default_monitor.clone());
-                    entry.enabled = !entry.enabled;
+                if let Some(idx) = self.selected_monitor {
+                    if let Some(m) = monitors.get(idx) {
+                        let entry = cfg
+                            .dock
+                            .per_monitor
+                            .entry(m.id.clone())
+                            .or_insert_with(|| cfg.dock.default_monitor.clone());
+                        entry.enabled = !entry.enabled;
+                    }
+                } else {
+                    let all_on = !monitors.is_empty()
+                        && monitors
+                            .iter()
+                            .all(|m| cfg.dock.config_for_monitor(&m.id).enabled);
+                    let next = if monitors.is_empty() {
+                        !cfg.dock.default_monitor.enabled
+                    } else {
+                        !all_on
+                    };
+                    cfg.dock.default_monitor.enabled = next;
+                    for v in cfg.dock.per_monitor.values_mut() {
+                        v.enabled = next;
+                    }
                 }
                 SettingsEvent::ConfigChanged
             }
             HitBtn::ToggleDockClock24h => {
                 cfg.dock.clock_24h = !cfg.dock.clock_24h;
                 SettingsEvent::ConfigChanged
+            }
+            HitBtn::ImportPinnedApps => {
+                let imported = import_windows_pinned_taskbar_apps();
+                if imported.is_empty() {
+                    self.status_banner = "No Windows taskbar shortcuts found to import".into();
+                    SettingsEvent::None
+                } else {
+                    let count = imported.len();
+                    cfg.dock.pinned_apps = imported;
+                    self.status_banner = format!("Imported {count} pinned Windows apps");
+                    SettingsEvent::ConfigChanged
+                }
             }
             HitBtn::CycleHotkeyMode => {
                 cfg.launcher.hotkey_mode = match cfg.launcher.hotkey_mode {
@@ -417,8 +476,9 @@ impl SettingsWindow {
             HitBtn::AddWidget(kind) => {
                 let (w, h) = kind.default_size();
                 let id = next_unique_widget_id(&cfg.widgets.instances);
-                let mon = monitors
-                    .get(self.selected_monitor_idx)
+                let mon = self
+                    .selected_monitor
+                    .and_then(|i| monitors.get(i))
                     .or_else(|| monitors.first());
                 let (mon_id, cx, cy) = if let Some(m) = mon {
                     let (x, y) = centered_widget_origin_dip(m, w, h, cfg.widgets.instances.len());
@@ -504,12 +564,13 @@ impl SettingsWindow {
         tokens: &ThemeTokens,
         accent: [f32; 4],
         time_sec: f32,
-    ) -> Result<()> {
+        dt: f32,
+    ) -> Result<bool> {
         if !self.is_open {
-            return Ok(());
+            return Ok(false);
         }
         let Some(surf) = &mut self.surface else {
-            return Ok(());
+            return Ok(false);
         };
         let sw = surf.width as f32;
         let sh = surf.height as f32;
@@ -518,11 +579,14 @@ impl SettingsWindow {
         let dwrite = surf.device.dwrite_factory.clone();
         let d2d_factory = surf.device.d2d_factory.clone();
         let tab = self.tab;
-        let sel_mon = self.selected_monitor_idx;
+        let sel_mon = self.selected_monitor;
         let banner = self.status_banner.clone();
-        let autostart = is_autostart_enabled();
+        let autostart = self.autostart_enabled;
+        let cursor_dip = self.cursor_dip;
+        let toggle_anim = &mut self.toggle_anim;
         let hits = &mut self.hits;
         hits.clear();
+        let mut any_anim = false;
 
         surf.render_frame(&[glass], |ctx, dip_w, dip_h| {
             draw_settings_d2d(
@@ -539,10 +603,14 @@ impl SettingsWindow {
                 sel_mon,
                 &banner,
                 autostart,
+                cursor_dip,
+                dt,
+                toggle_anim,
+                &mut any_anim,
                 hits,
             );
         })?;
-        Ok(())
+        Ok(any_anim)
     }
 
     /// Renders Settings Control Center offscreen on the real GPU pipeline for `--render-snapshot`.
@@ -572,6 +640,8 @@ impl SettingsWindow {
         let dwrite = device.dwrite_factory.clone();
         let d2d_factory = device.d2d_factory.clone();
         let mut hits = Vec::new();
+        let mut toggle_anim = HashMap::new();
+        let mut anim = false;
         render_offscreen_glass_bgra(
             device,
             w_px,
@@ -591,14 +661,92 @@ impl SettingsWindow {
                     tokens,
                     accent,
                     tab,
-                    0,
+                    None,
                     "",
                     false,
+                    None,
+                    0.0,
+                    &mut toggle_anim,
+                    &mut anim,
                     &mut hits,
                 );
             },
         )
     }
+}
+
+fn next_dock_position(pos: DockPosition) -> DockPosition {
+    match pos {
+        DockPosition::Bottom => DockPosition::Left,
+        DockPosition::Left => DockPosition::Top,
+        DockPosition::Top => DockPosition::Right,
+        DockPosition::Right => DockPosition::Bottom,
+    }
+}
+
+fn next_dock_visibility(vis: DockVisibilityMode) -> DockVisibilityMode {
+    match vis {
+        DockVisibilityMode::AlwaysOnTop => DockVisibilityMode::ReserveWorkArea,
+        DockVisibilityMode::ReserveWorkArea => DockVisibilityMode::AutoHide,
+        DockVisibilityMode::AutoHide => DockVisibilityMode::AlwaysOnTop,
+    }
+}
+
+fn consensus_position(cfg: &MiniGlassConfig, monitors: &[MonitorInfo]) -> Option<DockPosition> {
+    let first = monitors.first().map(|m| cfg.dock.config_for_monitor(&m.id).position)?;
+    if monitors
+        .iter()
+        .all(|m| cfg.dock.config_for_monitor(&m.id).position == first)
+    {
+        Some(first)
+    } else {
+        None
+    }
+}
+
+fn consensus_visibility(cfg: &MiniGlassConfig, monitors: &[MonitorInfo]) -> Option<DockVisibilityMode> {
+    let first = monitors
+        .first()
+        .map(|m| cfg.dock.config_for_monitor(&m.id).visibility)?;
+    if monitors
+        .iter()
+        .all(|m| cfg.dock.config_for_monitor(&m.id).visibility == first)
+    {
+        Some(first)
+    } else {
+        None
+    }
+}
+
+fn pt_in(pt: Option<[f32; 2]>, r: [f32; 4]) -> bool {
+    pt.is_some_and(|[x, y]| x >= r[0] && x <= r[0] + r[2] && y >= r[1] && y <= r[1] + r[3])
+}
+
+fn step_toggle(
+    map: &mut HashMap<&'static str, f32>,
+    key: &'static str,
+    on: bool,
+    dt: f32,
+    any_anim: &mut bool,
+) -> f32 {
+    let target = if on { 1.0 } else { 0.0 };
+    if dt <= 0.0 {
+        map.insert(key, target);
+        return target;
+    }
+    let val = map.entry(key).or_insert(target);
+    if (*val - target).abs() > 0.005 {
+        let rate = 1.0 - (-18.0 * dt.clamp(0.001, 0.05)).exp();
+        *val += (target - *val) * rate;
+        if (*val - target).abs() <= 0.005 {
+            *val = target;
+        } else {
+            *any_anim = true;
+        }
+    } else {
+        *val = target;
+    }
+    *val
 }
 
 fn make_settings_glass_uniform(
@@ -610,7 +758,7 @@ fn make_settings_glass_uniform(
     time_sec: f32,
 ) -> GlassUniforms {
     let pad = UiTokens::SHADOW_PAD * scale;
-    make_glass_uniforms_from_theme(
+    let mut uni = make_glass_uniforms_from_theme(
         tokens,
         accent,
         sw,
@@ -620,7 +768,17 @@ fn make_settings_glass_uniform(
         time_sec,
         0.10,
         [sw * 0.3, sh * 0.2],
-    )
+    );
+    // Higher backdrop opacity keeps Settings controls highly legible over busy windows/wallpapers.
+    if tokens.oled_pure {
+        uni.tint_color[3] = uni.tint_color[3].max(0.94);
+    } else if tokens.dark {
+        uni.tint_color[3] = uni.tint_color[3].max(0.84);
+    } else {
+        uni.tint_color[3] = uni.tint_color[3].max(0.86);
+    }
+    uni.blur_mix = 0.96;
+    uni
 }
 
 fn draw_section_label(
@@ -928,18 +1086,22 @@ fn draw_settings_d2d(
     tokens: &ThemeTokens,
     accent: [f32; 4],
     tab: SettingsTab,
-    sel_mon: usize,
+    sel_mon: Option<usize>,
     banner: &str,
     autostart: bool,
+    cursor_dip: Option<[f32; 2]>,
+    dt: f32,
+    toggle_anim: &mut HashMap<&'static str, f32>,
+    any_anim: &mut bool,
     hits: &mut Vec<HitZone>,
 ) {
     let pri = tokens.text_primary;
     let sec = tokens.text_secondary;
     let pad = UiTokens::SHADOW_PAD;
-    let soft_group = surface_fill(tokens, if tokens.dark { 0.048 } else { 0.055 });
-    let card_border = hairline_color(tokens, if tokens.oled_pure { 0.14 } else { 0.09 });
-    let row_divider = hairline_color(tokens, 0.075);
-    let rail_divider = hairline_color(tokens, 0.11);
+    let soft_group = surface_fill(tokens, if tokens.dark { 0.068 } else { 0.072 });
+    let card_border = hairline_color(tokens, if tokens.oled_pure { 0.16 } else { 0.12 });
+    let row_divider = hairline_color(tokens, 0.085);
+    let rail_divider = hairline_color(tokens, 0.12);
 
     // Subtle sidebar rail backdrop clipped cleanly to the vertical hairline
     let sidebar_w = 216.0;
@@ -1000,12 +1162,13 @@ fn draw_settings_d2d(
 
     // Close button in top-right
     let close_r = [dip_w - pad - 40.0, pad + 16.0, 28.0, 28.0];
+    let close_hov = pt_in(cursor_dip, close_r);
     draw_glass_pill(
         ctx,
         close_r,
         9.0,
-        surface_fill(tokens, 0.08),
-        hairline_color(tokens, 0.12),
+        surface_fill(tokens, if close_hov { 0.16 } else { 0.08 }),
+        hairline_color(tokens, if close_hov { 0.22 } else { 0.12 }),
         0.75,
     );
     draw_close_icon(ctx, d2d_factory, close_r, pri);
@@ -1028,13 +1191,14 @@ fn draw_settings_d2d(
     for (t, label) in tabs {
         let r = [pad + 12.0, ty, sidebar_w - 24.0, 38.0];
         let active = t == tab;
+        let hovered = !active && pt_in(cursor_dip, r);
         if active {
             draw_glass_pill(
                 ctx,
                 r,
                 10.0,
-                [accent[0], accent[1], accent[2], if tokens.dark { 0.20 } else { 0.14 }],
-                [accent[0], accent[1], accent[2], 0.30],
+                [accent[0], accent[1], accent[2], if tokens.dark { 0.22 } else { 0.16 }],
+                [accent[0], accent[1], accent[2], 0.34],
                 0.75,
             );
             draw_glass_pill(
@@ -1045,6 +1209,8 @@ fn draw_settings_d2d(
                 [0.0; 4],
                 0.0,
             );
+        } else if hovered {
+            draw_glass_pill(ctx, r, 10.0, surface_fill(tokens, 0.06), [0.0; 4], 0.0);
         }
         let icon_col = if active {
             if tokens.dark { pri } else { accent }
@@ -1121,19 +1287,29 @@ fn draw_settings_d2d(
             cy += 22.0;
 
             let items = [
-                ("Hide Native Windows Taskbar", cfg.taskbar.hide_native, HitBtn::ToggleTaskbarHide),
-                ("Floating Multi-Monitor Dock", cfg.dock.enabled, HitBtn::ToggleDock),
-                ("Fullscreen Launcher & Win-Key Hook", cfg.launcher.enabled, HitBtn::ToggleLauncher),
-                ("Desktop Glass Widgets", cfg.widgets.enabled, HitBtn::ToggleWidgets),
-                ("Wallpaper Shader Manager", cfg.wallpaper.enabled, HitBtn::ToggleWallpaper),
-                ("OLED Animated Screensaver", cfg.screensaver.enabled, HitBtn::ToggleScreensaver),
+                ("mod_taskbar", "Hide Native Windows Taskbar", cfg.taskbar.hide_native, HitBtn::ToggleTaskbarHide),
+                ("mod_dock", "Floating Multi-Monitor Dock", cfg.dock.enabled, HitBtn::ToggleDock),
+                ("mod_launcher", "Fullscreen Launcher & Win-Key Hook", cfg.launcher.enabled, HitBtn::ToggleLauncher),
+                ("mod_widgets", "Desktop Glass Widgets", cfg.widgets.enabled, HitBtn::ToggleWidgets),
+                ("mod_wallpaper", "Wallpaper Shader Manager", cfg.wallpaper.enabled, HitBtn::ToggleWallpaper),
+                ("mod_saver", "OLED Animated Screensaver", cfg.screensaver.enabled, HitBtn::ToggleScreensaver),
             ];
             let row_h = 43.0;
             let group_h = items.len() as f32 * row_h;
             draw_glass_pill(ctx, [cx, cy, cw, group_h], 14.0, soft_group, card_border, 0.75);
 
-            for (idx, (lbl, on, act)) in items.iter().enumerate() {
+            for (idx, (tkey, lbl, on, act)) in items.iter().enumerate() {
                 let r = [cx, cy, cw, row_h];
+                if pt_in(cursor_dip, r) {
+                    draw_glass_pill(
+                        ctx,
+                        [r[0] + 4.0, r[1] + 3.0, r[2] - 8.0, r[3] - 6.0],
+                        10.0,
+                        surface_fill(tokens, 0.045),
+                        [0.0; 4],
+                        0.0,
+                    );
+                }
                 draw_text(
                     ctx,
                     dwrite,
@@ -1146,7 +1322,8 @@ fn draw_settings_d2d(
                     false,
                 );
                 let sw_rect = [r[0] + cw - 58.0, r[1] + 10.5, 42.0, 22.0];
-                draw_toggle_switch(ctx, sw_rect, *on, accent, tokens);
+                let sw_prog = step_toggle(toggle_anim, tkey, *on, dt, any_anim);
+                draw_toggle_switch_animated(ctx, sw_rect, sw_prog, accent, tokens);
                 if idx + 1 < items.len() {
                     draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
                 }
@@ -1173,10 +1350,11 @@ fn draw_settings_d2d(
                 false,
                 false,
             );
-            draw_toggle_switch(
+            let auto_prog = step_toggle(toggle_anim, "mod_autostart", autostart, dt, any_anim);
+            draw_toggle_switch_animated(
                 ctx,
                 [auto_r[0] + cw - 58.0, auto_r[1] + 11.0, 42.0, 22.0],
-                autostart,
+                auto_prog,
                 accent,
                 tokens,
             );
@@ -1394,132 +1572,248 @@ fn draw_settings_d2d(
             draw_text_centered(ctx, dwrite, &badge_txt, badge_r, 11.5, 600, sec);
         }
         SettingsTab::Dock => {
-            draw_section_label(ctx, dwrite, "Detected Monitors", cx, cy, cw, sec);
+            draw_section_label(ctx, dwrite, "Display Target", cx, cy, cw, sec);
             cy += 22.0;
-            if !monitors.is_empty() {
-                let row_h = 42.0;
+            let row_m = 34.0;
+            let total_rows = 1 + monitors.len();
+            draw_glass_pill(
+                ctx,
+                [cx, cy, cw, total_rows as f32 * row_m],
+                14.0,
+                soft_group,
+                card_border,
+                0.75,
+            );
+
+            // Global "All Monitors" row
+            let all_r = [cx, cy, cw, row_m];
+            let all_sel = sel_mon.is_none();
+            if all_sel {
                 draw_glass_pill(
                     ctx,
-                    [cx, cy, cw, monitors.len() as f32 * row_h],
-                    14.0,
-                    soft_group,
-                    card_border,
+                    [all_r[0] + 4.0, all_r[1] + 3.0, all_r[2] - 8.0, all_r[3] - 6.0],
+                    9.0,
+                    [accent[0], accent[1], accent[2], if tokens.dark { 0.18 } else { 0.12 }],
+                    [accent[0], accent[1], accent[2], 0.28],
                     0.75,
                 );
-                for (i, m) in monitors.iter().enumerate() {
-                    let r = [cx, cy, cw, row_h];
-                    let sel = i == sel_mon;
-                    if sel {
-                        draw_glass_pill(
-                            ctx,
-                            [r[0] + 4.0, r[1] + 4.0, r[2] - 8.0, r[3] - 8.0],
-                            10.0,
-                            [accent[0], accent[1], accent[2], if tokens.dark { 0.18 } else { 0.12 }],
-                            [accent[0], accent[1], accent[2], 0.28],
-                            0.75,
-                        );
-                    }
-                    draw_monitor_icon(
-                        ctx,
-                        [r[0] + 14.0, r[1] + 11.0, 20.0, 20.0],
-                        m.is_portrait,
-                        if sel { accent } else { sec },
-                    );
-                    let orient = if m.is_portrait { "Portrait" } else { "Landscape" };
-                    let desc = format!(
-                        "{}  —  {}x{} @ {}Hz  ({:.0}% · {})",
-                        m.id,
-                        m.width,
-                        m.height,
-                        m.refresh_hz,
-                        m.scale_factor * 100.0,
-                        orient,
-                    );
-                    let badge_reserve = if m.is_primary { 90.0 } else { 20.0 };
-                    draw_text(
-                        ctx,
-                        dwrite,
-                        &desc,
-                        [r[0] + 42.0, r[1] + 12.0, cw - 42.0 - badge_reserve, 20.0],
-                        12.8,
-                        if sel { 600 } else { 500 },
-                        pri,
-                        false,
-                        false,
-                    );
-                    if m.is_primary {
-                        let pr = [r[0] + cw - 78.0, r[1] + 10.0, 64.0, 22.0];
-                        draw_glass_pill(
-                            ctx,
-                            pr,
-                            7.0,
-                            [accent[0], accent[1], accent[2], if tokens.dark { 0.22 } else { 0.14 }],
-                            [accent[0], accent[1], accent[2], 0.34],
-                            0.75,
-                        );
-                        draw_text_centered(ctx, dwrite, "Primary", pr, 10.8, 600, pri);
-                    }
-                    if i + 1 < monitors.len() {
-                        draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
-                    }
-                    hits.push(HitZone { rect: r, btn: HitBtn::SelectMonitor(i) });
-                    cy += row_h;
-                }
+            } else if pt_in(cursor_dip, all_r) {
+                draw_glass_pill(
+                    ctx,
+                    [all_r[0] + 4.0, all_r[1] + 3.0, all_r[2] - 8.0, all_r[3] - 6.0],
+                    9.0,
+                    surface_fill(tokens, 0.045),
+                    [0.0; 4],
+                    0.0,
+                );
             }
-            if let Some(m) = monitors.get(sel_mon) {
-                let mc = cfg.dock.config_for_monitor(&m.id);
-                cy += 16.0;
-                draw_section_label(
+            draw_widget_icon(
+                ctx,
+                [all_r[0] + 14.0, all_r[1] + 8.0, 18.0, 18.0],
+                if all_sel { accent } else { sec },
+            );
+            let all_desc = format!(
+                "All Monitors  —  Apply changes across {} displays",
+                monitors.len().max(1)
+            );
+            draw_text(
+                ctx,
+                dwrite,
+                &all_desc,
+                [all_r[0] + 42.0, all_r[1] + 8.0, cw - 126.0, 18.0],
+                12.5,
+                if all_sel { 600 } else { 500 },
+                pri,
+                false,
+                false,
+            );
+            let gp = [all_r[0] + cw - 78.0, all_r[1] + 6.0, 64.0, 22.0];
+            draw_glass_pill(
+                ctx,
+                gp,
+                7.0,
+                [accent[0], accent[1], accent[2], if tokens.dark { 0.20 } else { 0.14 }],
+                [accent[0], accent[1], accent[2], 0.32],
+                0.75,
+            );
+            draw_text_centered(ctx, dwrite, "Global", gp, 10.6, 600, pri);
+            if !monitors.is_empty() {
+                draw_hairline_h(ctx, cx + 16.0, cy + row_m, cw - 32.0, row_divider);
+            }
+            hits.push(HitZone {
+                rect: all_r,
+                btn: HitBtn::SelectAllMonitors,
+            });
+            cy += row_m;
+
+            for (i, m) in monitors.iter().enumerate() {
+                let r = [cx, cy, cw, row_m];
+                let sel = sel_mon == Some(i);
+                if sel {
+                    draw_glass_pill(
+                        ctx,
+                        [r[0] + 4.0, r[1] + 3.0, r[2] - 8.0, r[3] - 6.0],
+                        9.0,
+                        [accent[0], accent[1], accent[2], if tokens.dark { 0.18 } else { 0.12 }],
+                        [accent[0], accent[1], accent[2], 0.28],
+                        0.75,
+                    );
+                } else if pt_in(cursor_dip, r) {
+                    draw_glass_pill(
+                        ctx,
+                        [r[0] + 4.0, r[1] + 3.0, r[2] - 8.0, r[3] - 6.0],
+                        9.0,
+                        surface_fill(tokens, 0.045),
+                        [0.0; 4],
+                        0.0,
+                    );
+                }
+                draw_monitor_icon(
+                    ctx,
+                    [r[0] + 14.0, r[1] + 8.0, 18.0, 18.0],
+                    m.is_portrait,
+                    if sel { accent } else { sec },
+                );
+                let orient = if m.is_portrait { "Portrait" } else { "Landscape" };
+                let desc = format!(
+                    "{}  —  {}x{} @ {}Hz  ({:.0}% · {})",
+                    m.id,
+                    m.width,
+                    m.height,
+                    m.refresh_hz,
+                    m.scale_factor * 100.0,
+                    orient,
+                );
+                let badge_reserve = if m.is_primary { 90.0 } else { 20.0 };
+                draw_text(
                     ctx,
                     dwrite,
-                    &format!("Dock Configuration — {}", m.id),
-                    cx,
-                    cy,
-                    cw,
-                    sec,
+                    &desc,
+                    [r[0] + 42.0, r[1] + 8.0, cw - 42.0 - badge_reserve, 18.0],
+                    12.5,
+                    if sel { 600 } else { 500 },
+                    pri,
+                    false,
+                    false,
                 );
-                cy += 22.0;
-
-                let pos_label = match mc.position {
-                    DockPosition::Bottom => "Bottom",
-                    DockPosition::Top => "Top",
-                    DockPosition::Left => "Left",
-                    DockPosition::Right => "Right",
-                };
-                let vis_label = match mc.visibility {
-                    DockVisibilityMode::ReserveWorkArea => "Reserve Space (No Overlap)",
-                    DockVisibilityMode::AlwaysOnTop => "Float Above Windows",
-                    DockVisibilityMode::AutoHide => "Auto-Hide (OLED Safe)",
-                };
-                let row_h = 44.0;
-                draw_glass_pill(ctx, [cx, cy, cw, row_h * 4.0], 14.0, soft_group, card_border, 0.75);
-
-                let r1 = [cx, cy, cw, row_h];
-                draw_text(ctx, dwrite, &format!("Dock Enabled on {}", m.id), [r1[0] + 16.0, r1[1] + 13.0, cw - 92.0, 20.0], 13.0, 500, pri, false, false);
-                draw_toggle_switch(ctx, [r1[0] + cw - 58.0, r1[1] + 11.0, 42.0, 22.0], mc.enabled, accent, tokens);
-                draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
-                hits.push(HitZone { rect: r1, btn: HitBtn::ToggleMonitorDock });
-                cy += row_h;
-
-                let r2 = [cx, cy, cw, row_h];
-                draw_text(ctx, dwrite, "Dock Edge Position", [r2[0] + 16.0, r2[1] + 13.0, cw * 0.48, 20.0], 13.0, 500, pri, false, false);
-                draw_value_pill(ctx, dwrite, r2, pos_label, tokens, accent, true);
-                draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
-                hits.push(HitZone { rect: r2, btn: HitBtn::CycleDockPos });
-                cy += row_h;
-
-                let r3 = [cx, cy, cw, row_h];
-                draw_text(ctx, dwrite, "Visibility Mode", [r3[0] + 16.0, r3[1] + 13.0, cw * 0.44, 20.0], 13.0, 500, pri, false, false);
-                draw_value_pill(ctx, dwrite, r3, vis_label, tokens, accent, true);
-                draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
-                hits.push(HitZone { rect: r3, btn: HitBtn::CycleDockVisibility });
-                cy += row_h;
-
-                let r4 = [cx, cy, cw, row_h];
-                draw_text(ctx, dwrite, "24-Hour Clock Format", [r4[0] + 16.0, r4[1] + 13.0, cw - 92.0, 20.0], 13.0, 500, pri, false, false);
-                draw_toggle_switch(ctx, [r4[0] + cw - 58.0, r4[1] + 11.0, 42.0, 22.0], cfg.dock.clock_24h, accent, tokens);
-                hits.push(HitZone { rect: r4, btn: HitBtn::ToggleDockClock24h });
+                if m.is_primary {
+                    let pr = [r[0] + cw - 78.0, r[1] + 6.0, 64.0, 22.0];
+                    draw_glass_pill(
+                        ctx,
+                        pr,
+                        7.0,
+                        [accent[0], accent[1], accent[2], if tokens.dark { 0.22 } else { 0.14 }],
+                        [accent[0], accent[1], accent[2], 0.34],
+                        0.75,
+                    );
+                    draw_text_centered(ctx, dwrite, "Primary", pr, 10.6, 600, pri);
+                }
+                if i + 1 < monitors.len() {
+                    draw_hairline_h(ctx, cx + 16.0, cy + row_m, cw - 32.0, row_divider);
+                }
+                hits.push(HitZone {
+                    rect: r,
+                    btn: HitBtn::SelectMonitor(i),
+                });
+                cy += row_m;
             }
+
+            let target_title = if let Some(idx) = sel_mon {
+                monitors
+                    .get(idx)
+                    .map(|m| format!("Dock Configuration — {}", m.id))
+                    .unwrap_or_else(|| "Dock Configuration".into())
+            } else {
+                "Dock Configuration — All Monitors".into()
+            };
+            cy += 14.0;
+            draw_section_label(ctx, dwrite, &target_title, cx, cy, cw, sec);
+            cy += 22.0;
+
+            let (dock_on, pos_opt, vis_opt, enable_lbl) = if let Some(idx) = sel_mon {
+                if let Some(m) = monitors.get(idx) {
+                    let mc = cfg.dock.config_for_monitor(&m.id);
+                    (
+                        mc.enabled,
+                        Some(mc.position),
+                        Some(mc.visibility),
+                        format!("Dock Enabled on {}", m.id),
+                    )
+                } else {
+                    (
+                        cfg.dock.default_monitor.enabled,
+                        Some(cfg.dock.default_monitor.position),
+                        Some(cfg.dock.default_monitor.visibility),
+                        "Dock Enabled".into(),
+                    )
+                }
+            } else {
+                let all_on = if monitors.is_empty() {
+                    cfg.dock.default_monitor.enabled
+                } else {
+                    monitors
+                        .iter()
+                        .all(|m| cfg.dock.config_for_monitor(&m.id).enabled)
+                };
+                (
+                    all_on,
+                    consensus_position(cfg, monitors),
+                    consensus_visibility(cfg, monitors),
+                    "Dock Enabled (All Monitors)".into(),
+                )
+            };
+
+            let pos_label = match pos_opt {
+                Some(DockPosition::Bottom) => "Bottom",
+                Some(DockPosition::Top) => "Top",
+                Some(DockPosition::Left) => "Left",
+                Some(DockPosition::Right) => "Right",
+                None => "Mixed",
+            };
+            let vis_label = match vis_opt {
+                Some(DockVisibilityMode::ReserveWorkArea) => "Reserve Space (No Overlap)",
+                Some(DockVisibilityMode::AlwaysOnTop) => "Float Above Windows",
+                Some(DockVisibilityMode::AutoHide) => "Auto-Hide",
+                None => "Mixed",
+            };
+
+            let row_h = 40.0;
+            draw_glass_pill(ctx, [cx, cy, cw, row_h * 5.0], 14.0, soft_group, card_border, 0.75);
+
+            let r1 = [cx, cy, cw, row_h];
+            draw_text(ctx, dwrite, &enable_lbl, [r1[0] + 16.0, r1[1] + 11.0, cw - 92.0, 20.0], 13.0, 500, pri, false, false);
+            let mon_prog = step_toggle(toggle_anim, "dock_mon_enabled", dock_on, dt, any_anim);
+            draw_toggle_switch_animated(ctx, [r1[0] + cw - 58.0, r1[1] + 9.0, 42.0, 22.0], mon_prog, accent, tokens);
+            draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
+            hits.push(HitZone { rect: r1, btn: HitBtn::ToggleMonitorDock });
+            cy += row_h;
+
+            let r2 = [cx, cy, cw, row_h];
+            draw_text(ctx, dwrite, "Dock Edge Position", [r2[0] + 16.0, r2[1] + 11.0, cw * 0.48, 20.0], 13.0, 500, pri, false, false);
+            draw_value_pill(ctx, dwrite, r2, pos_label, tokens, accent, true);
+            draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
+            hits.push(HitZone { rect: r2, btn: HitBtn::CycleDockPos });
+            cy += row_h;
+
+            let r3 = [cx, cy, cw, row_h];
+            draw_text(ctx, dwrite, "Visibility Mode", [r3[0] + 16.0, r3[1] + 11.0, cw * 0.44, 20.0], 13.0, 500, pri, false, false);
+            draw_value_pill(ctx, dwrite, r3, vis_label, tokens, accent, true);
+            draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
+            hits.push(HitZone { rect: r3, btn: HitBtn::CycleDockVisibility });
+            cy += row_h;
+
+            let r4 = [cx, cy, cw, row_h];
+            draw_text(ctx, dwrite, "24-Hour Clock Format", [r4[0] + 16.0, r4[1] + 11.0, cw - 92.0, 20.0], 13.0, 500, pri, false, false);
+            let clk_prog = step_toggle(toggle_anim, "dock_clock_24h", cfg.dock.clock_24h, dt, any_anim);
+            draw_toggle_switch_animated(ctx, [r4[0] + cw - 58.0, r4[1] + 9.0, 42.0, 22.0], clk_prog, accent, tokens);
+            draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
+            hits.push(HitZone { rect: r4, btn: HitBtn::ToggleDockClock24h });
+            cy += row_h;
+
+            let r5 = [cx, cy, cw, row_h];
+            draw_text(ctx, dwrite, "Windows Taskbar Apps", [r5[0] + 16.0, r5[1] + 11.0, cw * 0.50, 20.0], 13.0, 500, pri, false, false);
+            draw_value_pill(ctx, dwrite, r5, "Import Pinned", tokens, accent, true);
+            hits.push(HitZone { rect: r5, btn: HitBtn::ImportPinnedApps });
         }
         SettingsTab::Launcher => {
             draw_section_label(ctx, dwrite, "Activation & Display", cx, cy, cw, sec);
@@ -1542,7 +1836,8 @@ fn draw_settings_d2d(
 
             let r2 = [cx, cy, cw, row_h];
             draw_text(ctx, dwrite, "Open on Cursor Monitor", [r2[0] + 16.0, r2[1] + 14.0, cw - 92.0, 20.0], 13.0, 500, pri, false, false);
-            draw_toggle_switch(ctx, [r2[0] + cw - 58.0, r2[1] + 12.0, 42.0, 22.0], cfg.launcher.open_on_cursor_monitor, accent, tokens);
+            let cur_mon_prog = step_toggle(toggle_anim, "launch_cursor_mon", cfg.launcher.open_on_cursor_monitor, dt, any_anim);
+            draw_toggle_switch_animated(ctx, [r2[0] + cw - 58.0, r2[1] + 12.0, 42.0, 22.0], cur_mon_prog, accent, tokens);
             draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
             hits.push(HitZone { rect: r2, btn: HitBtn::ToggleCursorMonitor });
             cy += row_h;
@@ -1599,14 +1894,16 @@ fn draw_settings_d2d(
 
             let r1 = [cx, cy, cw, row_h];
             draw_text(ctx, dwrite, "Edit Widgets Mode (Drag & Resize)", [r1[0] + 16.0, r1[1] + 13.0, cw - 92.0, 20.0], 13.0, 500, pri, false, false);
-            draw_toggle_switch(ctx, [r1[0] + cw - 58.0, r1[1] + 11.0, 42.0, 22.0], cfg.widgets.edit_mode, accent, tokens);
+            let w_edit_prog = step_toggle(toggle_anim, "w_edit", cfg.widgets.edit_mode, dt, any_anim);
+            draw_toggle_switch_animated(ctx, [r1[0] + cw - 58.0, r1[1] + 11.0, 42.0, 22.0], w_edit_prog, accent, tokens);
             draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
             hits.push(HitZone { rect: r1, btn: HitBtn::ToggleWidgetEdit });
             cy += row_h;
 
             let r2 = [cx, cy, cw, row_h];
             draw_text(ctx, dwrite, "Snap to Grid", [r2[0] + 16.0, r2[1] + 13.0, cw - 92.0, 20.0], 13.0, 500, pri, false, false);
-            draw_toggle_switch(ctx, [r2[0] + cw - 58.0, r2[1] + 11.0, 42.0, 22.0], cfg.widgets.snap_enabled, accent, tokens);
+            let w_snap_prog = step_toggle(toggle_anim, "w_snap", cfg.widgets.snap_enabled, dt, any_anim);
+            draw_toggle_switch_animated(ctx, [r2[0] + cw - 58.0, r2[1] + 11.0, 42.0, 22.0], w_snap_prog, accent, tokens);
             draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
             hits.push(HitZone { rect: r2, btn: HitBtn::ToggleWidgetSnap });
             cy += row_h;
@@ -1730,7 +2027,8 @@ fn draw_settings_d2d(
 
             let s1 = [cx, cy, cw, row_h];
             draw_text(ctx, dwrite, "OLED Pixel-Shift Orbit", [s1[0] + 16.0, s1[1] + 13.0, cw - 92.0, 20.0], 13.0, 500, pri, false, false);
-            draw_toggle_switch(ctx, [s1[0] + cw - 58.0, s1[1] + 11.0, 42.0, 22.0], cfg.screensaver.oled_pixel_shift, accent, tokens);
+            let ss_prog = step_toggle(toggle_anim, "ss_pixel_shift", cfg.screensaver.oled_pixel_shift, dt, any_anim);
+            draw_toggle_switch_animated(ctx, [s1[0] + cw - 58.0, s1[1] + 11.0, 42.0, 22.0], ss_prog, accent, tokens);
             draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
             hits.push(HitZone { rect: s1, btn: HitBtn::TogglePixelShift });
             cy += row_h;
@@ -1825,14 +2123,16 @@ fn draw_settings_d2d(
 
             let r1 = [cx, cy, cw, row_h];
             draw_text(ctx, dwrite, "Silent Auto-Update", [r1[0] + 16.0, r1[1] + 14.0, cw - 92.0, 20.0], 13.0, 500, pri, false, false);
-            draw_toggle_switch(ctx, [r1[0] + cw - 58.0, r1[1] + 12.0, 42.0, 22.0], cfg.updater.enabled, accent, tokens);
+            let upd_prog = step_toggle(toggle_anim, "upd_enabled", cfg.updater.enabled, dt, any_anim);
+            draw_toggle_switch_animated(ctx, [r1[0] + cw - 58.0, r1[1] + 12.0, 42.0, 22.0], upd_prog, accent, tokens);
             draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
             hits.push(HitZone { rect: r1, btn: HitBtn::ToggleUpdater });
             cy += row_h;
 
             let r2 = [cx, cy, cw, row_h];
             draw_text(ctx, dwrite, "Defer Restarts in Fullscreen Games", [r2[0] + 16.0, r2[1] + 14.0, cw - 92.0, 20.0], 13.0, 500, pri, false, false);
-            draw_toggle_switch(ctx, [r2[0] + cw - 58.0, r2[1] + 12.0, 42.0, 22.0], cfg.updater.defer_in_fullscreen, accent, tokens);
+            let def_prog = step_toggle(toggle_anim, "upd_defer", cfg.updater.defer_in_fullscreen, dt, any_anim);
+            draw_toggle_switch_animated(ctx, [r2[0] + cw - 58.0, r2[1] + 12.0, 42.0, 22.0], def_prog, accent, tokens);
             hits.push(HitZone { rect: r2, btn: HitBtn::ToggleDeferFullscreen });
             cy += row_h + 18.0;
 
