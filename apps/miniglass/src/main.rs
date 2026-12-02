@@ -27,9 +27,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use miniglass_core::{
     enable_per_monitor_dpi_v2, enforce_native_taskbars_hidden, ensure_taskbar_recovered_on_startup,
     enumerate_monitors, hide_native_taskbar, query_fullscreen_report, query_smtc_snapshot,
-    restore_native_taskbar, AccentMode, AudioStatus, DockPosition, FullscreenReport,
-    HardwareSnapshot, MediaSnapshot, MiniGlassConfig, MonitorInfo, Rgba, TelemetryCollector,
-    ThemeId, ThemeTokens, WidgetInstanceConfig, WidgetKind,
+    restore_native_taskbar, smtc_snapshot_revision, AccentMode, AudioStatus, DockPosition,
+    FullscreenReport, HardwareSnapshot, MediaSnapshot, MiniGlassConfig, MonitorInfo, Rgba,
+    TelemetryCollector, ThemeId, ThemeTokens, WidgetInstanceConfig, WidgetKind,
 };
 use miniglass_dock::{DockController, DockEvent};
 use miniglass_launcher::win_hook::WinHotkeyGuard;
@@ -261,6 +261,7 @@ fn run_app() -> Result<()> {
     let mut theme_anim = ThemeAnimator::new(init_tokens, init_accent);
     let mut fullscreen_report: FullscreenReport = query_fullscreen_report();
     let mut last_wp_sync_state = wallpaper.sync_status();
+    let mut last_smtc_rev = smtc_snapshot_revision();
     let mut needs_redraw = true;
     let mut running = true;
 
@@ -723,6 +724,7 @@ fn run_app() -> Result<()> {
             }
             hw = telemetry.sample();
             media = query_smtc_snapshot(cfg.widgets.enabled);
+            last_smtc_rev = smtc_snapshot_revision();
             dock.refresh_audio();
             dock.refresh_running_windows();
             dock.active_alarm_label = widgets.active_timer_badge();
@@ -762,6 +764,12 @@ fn run_app() -> Result<()> {
             let next_fullscreen = query_fullscreen_report();
             if next_fullscreen != fullscreen_report {
                 fullscreen_report = next_fullscreen;
+                needs_redraw = true;
+            }
+            let smtc_rev = smtc_snapshot_revision();
+            if smtc_rev != last_smtc_rev {
+                last_smtc_rev = smtc_rev;
+                media = query_smtc_snapshot(cfg.widgets.enabled);
                 needs_redraw = true;
             }
         }
