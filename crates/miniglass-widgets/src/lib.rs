@@ -1,3 +1,4 @@
+pub mod context_menu;
 pub mod snap;
 
 use anyhow::Result;
@@ -24,12 +25,12 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VK_BACK, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, SetForegroundWindow, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE,
+    WM_MOUSEMOVE, WM_RBUTTONUP,
 };
 
 use miniglass_core::{
     send_media_action, HardwareSnapshot, MediaAction, MediaSnapshot, MiniGlassConfig, MonitorInfo,
-    ThemeTokens, WidgetKind,
+    ThemeId, ThemeTokens, WidgetInstanceConfig, WidgetKind,
 };
 use miniglass_render::surface::make_glass_uniforms_from_theme;
 use miniglass_render::{
@@ -39,7 +40,30 @@ use miniglass_render::{
     MediaGlyph, RenderDevice, UiTokens, WindowPlacement,
 };
 
+use crate::context_menu::{show_widget_context_menu, WidgetContextChoice};
 use crate::snap::snap_rect;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WidgetEvent {
+    ConfigureWidget {
+        widget_id: String,
+        kind: WidgetKind,
+    },
+    ToggleEditMode {
+        enabled: bool,
+    },
+    SetThemeOverride {
+        widget_id: String,
+        theme: Option<ThemeId>,
+    },
+    RemoveWidget {
+        widget_id: String,
+    },
+    AddWidget {
+        kind: WidgetKind,
+        monitor_id: String,
+    },
+}
 
 #[derive(Debug, Clone)]
 enum WidgetHitAction {
@@ -185,6 +209,7 @@ pub struct WidgetsController {
     pub focused_note_widget: Option<String>,
     pub config_dirty: bool,
     last_edit_mode: bool,
+    pending_events: Vec<WidgetEvent>,
 }
 
 impl WidgetsController {
@@ -195,7 +220,12 @@ impl WidgetsController {
             focused_note_widget: None,
             config_dirty: false,
             last_edit_mode: false,
+            pending_events: Vec::new(),
         }
+    }
+
+    pub fn take_events(&mut self) -> Vec<WidgetEvent> {
+        std::mem::take(&mut self.pending_events)
     }
 
     pub fn active_timer_badge(&self) -> Option<String> {
@@ -360,6 +390,19 @@ impl WidgetsController {
         }
     }
 
+    pub fn handle_mouse_with_events(
+        &mut self,
+        hwnd_raw: isize,
+        msg: u32,
+        x_px: i32,
+        y_px: i32,
+        cfg: &mut MiniGlassConfig,
+        monitors: &[MonitorInfo],
+    ) -> Vec<WidgetEvent> {
+        self.handle_mouse(hwnd_raw, msg, x_px, y_px, cfg, monitors);
+        self.take_events()
+    }
+
     pub fn handle_mouse(
         &mut self,
         hwnd_raw: isize,
@@ -377,6 +420,84 @@ impl WidgetsController {
         else {
             return;
         };
+
+        if msg == WM_RBUTTONUP {
+            let Some(win_hwnd) = self.windows.get(&id).map(|w| w.surface.hwnd) else {
+                return;
+            };
+            let Some(mon) = self.windows.get(&id).map(|w| w.monitor.clone()) else {
+                return;
+            };
+            let Some(inst_snapshot) = cfg.widgets.instances.iter().find(|i| i.id == id).cloned()
+            else {
+                return;
+            };
+            if let Some(choice) = show_widget_context_menu(win_hwnd, &inst_snapshot, cfg.widgets.edit_mode)
+            {
+                match choice {
+                    WidgetContextChoice::Configure => {
+                        self.pending_events.push(WidgetEvent::ConfigureWidget {
+                            widget_id: id,
+                            kind: inst_snapshot.kind,
+                        });
+                    }
+                    WidgetContextChoice::ToggleEditMode => {
+                        cfg.widgets.edit_mode = !cfg.widgets.edit_mode;
+                        self.config_dirty = true;
+                        self.pending_events.push(WidgetEvent::ToggleEditMode {
+                            enabled: cfg.widgets.edit_mode,
+                        });
+                    }
+                    WidgetContextChoice::SetThemeOverride(theme) => {
+                        if let Some(inst) = cfg.widgets.instances.iter_mut().find(|i| i.id == id) {
+                            inst.theme_override = theme;
+                            self.config_dirty = true;
+                            self.pending_events.push(WidgetEvent::SetThemeOverride {
+                                widget_id: id,
+                                theme,
+                            });
+                        }
+                    }
+                    WidgetContextChoice::RemoveWidget => {
+                        cfg.widgets.instances.retain(|i| i.id != id);
+                        self.windows.remove(&id);
+                        self.config_dirty = true;
+                        self.pending_events
+                            .push(WidgetEvent::RemoveWidget { widget_id: id });
+                    }
+                    WidgetContextChoice::AddWidget(kind) => {
+                        let (w, h) = kind.default_size();
+                        let (ox, oy) = centered_widget_origin_dip(
+                            &mon,
+                            w,
+                            h,
+                            cfg.widgets.instances.len(),
+                        );
+                        let new_id = next_unique_widget_id(&cfg.widgets.instances);
+                        cfg.widgets.enabled = true;
+                        cfg.widgets.instances.push(WidgetInstanceConfig {
+                            id: new_id,
+                            kind,
+                            monitor_id: mon.id.clone(),
+                            x: ox,
+                            y: oy,
+                            width: w,
+                            height: h,
+                            opacity: 1.0,
+                            theme_override: None,
+                            visible: true,
+                        });
+                        let _ = self.sync_widgets(cfg, monitors);
+                        self.config_dirty = true;
+                        self.pending_events.push(WidgetEvent::AddWidget {
+                            kind,
+                            monitor_id: mon.id,
+                        });
+                    }
+                }
+            }
+            return;
+        }
 
         let dip_x = x_px as f32 / scale.max(0.5);
         let dip_y = y_px as f32 / scale.max(0.5);
@@ -1952,5 +2073,19 @@ mod tests {
         assert_eq!(days_in_month(2024, 2), 29);
         assert_eq!(days_in_month(2025, 2), 28);
         assert_eq!(days_in_month(2026, 12), 31);
+    }
+
+    #[test]
+    fn widget_events_drain_cleanly() {
+        let dev = RenderDevice::new().expect("render device");
+        let mut ctrl = WidgetsController::new(dev);
+        ctrl.pending_events.push(WidgetEvent::ToggleEditMode { enabled: true });
+        ctrl.pending_events.push(WidgetEvent::SetThemeOverride {
+            widget_id: "w-clock".into(),
+            theme: Some(ThemeId::OledPure),
+        });
+        let drained = ctrl.take_events();
+        assert_eq!(drained.len(), 2);
+        assert!(ctrl.take_events().is_empty());
     }
 }
