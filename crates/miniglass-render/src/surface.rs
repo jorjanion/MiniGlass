@@ -23,12 +23,13 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, IsWindowVisible,
-    LoadCursorW, RegisterClassExW, SetWindowLongPtrW, SetWindowPos, ShowWindow, CREATESTRUCTW,
-    GWLP_USERDATA, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNA, WM_NCCREATE, WNDCLASSEXW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowDisplayAffinity, GetWindowLongPtrW,
+    IsWindowVisible, LoadCursorW, RegisterClassExW, SetWindowDisplayAffinity, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, CREATESTRUCTW, GWLP_USERDATA, HWND_BOTTOM, HWND_NOTOPMOST,
+    HWND_TOPMOST, IDC_ARROW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNA, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_DISPLAY_AFFINITY,
+    WM_NCCREATE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::device::RenderDevice;
@@ -249,18 +250,31 @@ impl CompositionSurface {
     }
 
     pub fn set_bounds(&mut self, x: i32, y: i32, width: i32, height: i32, dpi_scale: f32) -> Result<()> {
+        let w = width.max(16);
+        let h = height.max(16);
+        let same_size = w as u32 == self.width && h as u32 == self.height;
+        let mut flags = SWP_NOACTIVATE | SWP_NOZORDER;
+        if same_size {
+            flags |= SWP_NOSIZE;
+        }
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, None, x, y, w, h, flags);
+        }
+        self.resize(w as u32, h as u32, dpi_scale)
+    }
+
+    pub fn set_position(&self, x: i32, y: i32) {
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
                 None,
                 x,
                 y,
-                width.max(16),
-                height.max(16),
-                SWP_NOACTIVATE,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
-        self.resize(width.max(16) as u32, height.max(16) as u32, dpi_scale)
     }
 
     pub fn set_topmost(&self, topmost: bool) {
@@ -325,18 +339,33 @@ impl CompositionSurface {
             let w = (rect.right - rect.left).max(16);
             let h = (rect.bottom - rect.top).max(16);
 
-            // If this surface is currently visible, hide briefly for one DWM frame so
-            // BitBlt captures the underlying desktop/windows instead of our own glass.
+            // Exclude this window from screen capture without hiding or flashing the HWND.
+            // Only fall back to keeping the cached backdrop if exclusion fails while visible.
             let was_visible = IsWindowVisible(self.hwnd).as_bool();
+            let mut restore_affinity: Option<WINDOW_DISPLAY_AFFINITY> = None;
             if was_visible {
-                let _ = ShowWindow(self.hwnd, SW_HIDE);
-                let _ = DwmFlush();
+                let mut prev_raw: u32 = 0;
+                let got_prev = GetWindowDisplayAffinity(self.hwnd, &mut prev_raw).is_ok();
+                let already_excluded = got_prev && prev_raw == WDA_EXCLUDEFROMCAPTURE.0;
+                if !already_excluded {
+                    if SetWindowDisplayAffinity(self.hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok() {
+                        restore_affinity = Some(if got_prev {
+                            WINDOW_DISPLAY_AFFINITY(prev_raw)
+                        } else {
+                            WDA_NONE
+                        });
+                        let _ = DwmFlush();
+                    } else {
+                        // Keep the cached backdrop rather than hiding a visible window and causing flicker.
+                        return;
+                    }
+                }
             }
 
             let screen_dc = GetDC(None);
             if screen_dc.is_invalid() {
-                if was_visible {
-                    let _ = ShowWindow(self.hwnd, SW_SHOWNA);
+                if let Some(prev) = restore_affinity {
+                    let _ = SetWindowDisplayAffinity(self.hwnd, prev);
                 }
                 return;
             }
@@ -378,8 +407,8 @@ impl CompositionSurface {
             let _ = DeleteDC(mem_dc);
             let _ = ReleaseDC(None, screen_dc);
 
-            if was_visible {
-                let _ = ShowWindow(self.hwnd, SW_SHOWNA);
+            if let Some(prev) = restore_affinity {
+                let _ = SetWindowDisplayAffinity(self.hwnd, prev);
             }
 
             if ok {
@@ -540,5 +569,62 @@ mod tests {
             assert!((dip_h - 128.0 / 1.25).abs() < 0.5);
         })
         .expect("render after resize");
+    }
+
+    #[test]
+    fn refresh_backdrop_blur_keeps_visible_window_shown_and_restores_affinity() {
+        let dev = RenderDevice::new().expect("render device");
+        let mut surf = CompositionSurface::new(
+            dev.clone(),
+            "MiniGlassTestSurfaceBackdrop",
+            "TestBackdrop",
+            WindowPlacement {
+                x: 40,
+                y: 40,
+                width: 160,
+                height: 90,
+                topmost: false,
+                click_through: false,
+                no_activate: true,
+            },
+            1.0,
+            None,
+        )
+        .expect("create surface");
+
+        // Pre-populate a cached backdrop SRV so we also verify fallback preservation
+        // when GDI BitBlt is unavailable (e.g. headless/locked sessions).
+        let pixels = vec![128u8; 160 * 90 * 4];
+        let cached_srv = unsafe {
+            RenderDevice::create_srv_from_bgra(&dev.d3d_device, 160, 90, &pixels)
+        }
+        .expect("create srv");
+        surf.backdrop_srv = Some(cached_srv);
+
+        surf.show();
+        assert!(unsafe { IsWindowVisible(surf.hwnd).as_bool() });
+        surf.refresh_backdrop_blur(1);
+
+        assert!(
+            unsafe { IsWindowVisible(surf.hwnd).as_bool() },
+            "refresh_backdrop_blur must never hide a visible window"
+        );
+        let mut aff: u32 = u32::MAX;
+        unsafe {
+            GetWindowDisplayAffinity(surf.hwnd, &mut aff).expect("query display affinity");
+        }
+        assert_eq!(aff, WDA_NONE.0);
+        assert!(surf.backdrop_srv.is_some());
+
+        surf.set_position(96, 72);
+        let mut rect = RECT::default();
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::GetWindowRect(surf.hwnd, &mut rect)
+                .expect("window rect");
+        }
+        assert_eq!(rect.left, 96);
+        assert_eq!(rect.top, 72);
+        assert_eq!(rect.right - rect.left, 160);
+        assert_eq!(rect.bottom - rect.top, 90);
     }
 }

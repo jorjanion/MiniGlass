@@ -205,6 +205,12 @@ impl SettingsWindow {
 
     pub fn close(&mut self) {
         self.is_open = false;
+        if self.dragging {
+            self.dragging = false;
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
         self.cursor_dip = None;
         if let Some(s) = &self.surface {
             s.hide();
@@ -255,25 +261,31 @@ impl SettingsWindow {
             unsafe {
                 let _ = GetCursorPos(&mut pt);
             }
-            self.win_pos[0] = self.drag_start_win[0] + (pt.x - self.drag_start_cursor[0]);
-            self.win_pos[1] = self.drag_start_win[1] + (pt.y - self.drag_start_cursor[1]);
-            if let Some(s) = &mut self.surface {
-                let w = s.width as i32;
-                let h = s.height as i32;
-                let _ = s.set_bounds(self.win_pos[0], self.win_pos[1], w, h, self.scale);
+            let next_x = self.drag_start_win[0] + (pt.x - self.drag_start_cursor[0]);
+            let next_y = self.drag_start_win[1] + (pt.y - self.drag_start_cursor[1]);
+            if next_x != self.win_pos[0] || next_y != self.win_pos[1] {
+                self.win_pos = [next_x, next_y];
+                if let Some(s) = &self.surface {
+                    s.set_position(self.win_pos[0], self.win_pos[1]);
+                }
             }
         } else if msg == WM_LBUTTONUP || msg == WM_CAPTURECHANGED {
             if self.dragging {
+                // Clear dragging before ReleaseCapture so the synchronous WM_CAPTURECHANGED
+                // does not re-enter and trigger a duplicate backdrop recapture.
+                self.dragging = false;
+                let moved = self.win_pos != self.drag_start_win;
                 if msg == WM_LBUTTONUP {
                     unsafe {
                         let _ = ReleaseCapture();
                     }
                 }
-                if let Some(s) = &mut self.surface {
-                    s.refresh_backdrop_blur(2);
+                if moved {
+                    if let Some(s) = &mut self.surface {
+                        s.refresh_backdrop_blur(2);
+                    }
                 }
             }
-            self.dragging = false;
         }
         SettingsEvent::None
     }
@@ -2193,5 +2205,62 @@ fn browse_for_folder(owner: HWND) -> Option<String> {
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+
+    #[test]
+    fn settings_drag_release_clears_state_and_stays_visible() {
+        let dev = RenderDevice::new().expect("render device");
+        let mut win = SettingsWindow::new(dev);
+        let monitors = vec![MonitorInfo {
+            id: "mon0".into(),
+            is_primary: true,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            work_x: 0,
+            work_y: 0,
+            work_width: 1920,
+            work_height: 1040,
+            dpi_x: 96,
+            dpi_y: 96,
+            scale_factor: 1.0,
+            refresh_hz: 60,
+            is_portrait: false,
+            hmonitor_raw: 0,
+        }];
+        let mut cfg = MiniGlassConfig::default();
+
+        win.open(&monitors).expect("open settings");
+        let hwnd = win.surface.as_ref().expect("surface").hwnd;
+        assert!(unsafe { IsWindowVisible(hwnd).as_bool() });
+
+        // Simulate titlebar press and drag release
+        win.handle_mouse(WM_LBUTTONDOWN, 120, 24, &mut cfg, &monitors);
+        assert!(win.dragging);
+
+        // Simulate window moved before mouse-up
+        win.win_pos[0] += 40;
+        win.win_pos[1] += 20;
+        win.handle_mouse(WM_LBUTTONUP, 160, 44, &mut cfg, &monitors);
+        assert!(!win.dragging);
+        assert!(
+            unsafe { IsWindowVisible(hwnd).as_bool() },
+            "settings window must remain visible on drag release"
+        );
+
+        // Subsequent WM_CAPTURECHANGED must be a no-op once dragging is false
+        win.handle_mouse(WM_CAPTURECHANGED, 0, 0, &mut cfg, &monitors);
+        assert!(!win.dragging);
+        assert!(unsafe { IsWindowVisible(hwnd).as_bool() });
+
+        win.close();
+        assert!(!win.is_open());
     }
 }
