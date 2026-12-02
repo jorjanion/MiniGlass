@@ -19,10 +19,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_MOUSEMOVE,
 };
 
+use miniglass_core::config::{
+    LauncherHotkeyMode, LaunchpadSection, LaunchpadSectionKind, LaunchpadTile, ScreensaverStyle,
+    WallpaperPackMode,
+};
 use miniglass_core::{
     autostart::{is_autostart_enabled, set_autostart},
-    cursor_monitor, import_windows_pinned_taskbar_apps, AccentMode, DockPosition,
-    DockVisibilityMode, MiniGlassConfig, MonitorInfo, ThemeId, ThemeTokens, WallpaperTransition,
+    cursor_monitor, import_windows_pinned_taskbar_apps, AccentMode, CustomDockButton,
+    DockMonitorConfig, DockPosition, DockVisibilityMode, DockWidgetConfig, DockWidgetKind,
+    DockZone, MiniGlassConfig, MonitorInfo, ThemeId, ThemeTokens, WallpaperTransition,
     WidgetInstanceConfig, WidgetKind,
 };
 use miniglass_render::surface::make_glass_uniforms_from_theme;
@@ -54,7 +59,9 @@ pub enum SettingsEvent {
     RestoreAllDefaults,
     CheckUpdatesNow,
     PreviewScreensaver,
+    PrevWallpaper,
     NextWallpaper,
+    SyncOnlineWallpaperPack,
     QuitApp,
 }
 
@@ -82,16 +89,45 @@ enum HitBtn {
     CycleDockVisibility,
     ToggleMonitorDock,
     ToggleDockClock24h,
+    ToggleDockLyrics,
+    ToggleWeatherFahrenheit,
     ImportPinnedApps,
+    MovePinnedApp { index: usize, delta: isize },
+    RemovePinnedApp { index: usize },
+    ToggleDockWidget { widget_id: String, kind: DockWidgetKind },
+    MoveDockWidget { widget_id: String, delta: isize },
+    CycleDockWidgetZone { widget_id: String },
+    RemoveCustomDockButton { id: String },
+    AddCustomDockButton,
     CycleHotkeyMode,
     ToggleCursorMonitor,
+    CycleLaunchpadColumns,
+    AddLaunchpadSection,
+    RemoveLaunchpadSection { section_id: String },
+    MoveLaunchpadSection { section_id: String, delta: isize },
+    CycleLaunchpadSectionKind { section_id: String },
+    CycleLaunchpadSectionCols { section_id: String },
+    AddLaunchpadTile { section_id: String, tile_kind: &'static str },
+    MoveLaunchpadTile { section_id: String, tile_id: String, delta: isize },
+    RemoveLaunchpadTile { section_id: String, tile_id: String },
     ToggleWidgetEdit,
     ToggleWidgetSnap,
     CycleGridSize,
     AddWidget(WidgetKind),
+    ToggleDesktopWidgetVisible { id: String },
+    RemoveDesktopWidget { id: String },
+    SetWallpaperPackMode(WallpaperPackMode),
     PickWallpaperFolder,
+    PrevWallpaper,
     NextWallpaper,
-    CycleTransition,
+    SetWallpaperTransition(WallpaperTransition),
+    SetWallpaperInterval(u32),
+    SetWallpaperTransitionDuration(u32),
+    ToggleWallpaperOnlineSync,
+    SyncOnlineWallpaperPack,
+    SetScreensaverStyle(ScreensaverStyle),
+    ToggleScreensaverShowDate,
+    ToggleScreensaverSecondsArc,
     PreviewScreensaver,
     TogglePixelShift,
     CycleSaverTimeout,
@@ -120,6 +156,14 @@ pub struct SettingsWindow {
     cursor_dip: Option<[f32; 2]>,
     autostart_enabled: bool,
     toggle_anim: HashMap<&'static str, f32>,
+    scroll_y: f32,
+    target_scroll_y: f32,
+    max_scroll_y: f32,
+    highlighted_pinned_idx: Option<usize>,
+    highlighted_dock_widget_id: Option<String>,
+    highlighted_launcher_section_id: Option<String>,
+    highlighted_launcher_tile_id: Option<String>,
+    highlighted_desktop_widget_id: Option<String>,
     pub status_banner: String,
 }
 
@@ -140,6 +184,14 @@ impl SettingsWindow {
             cursor_dip: None,
             autostart_enabled: false,
             toggle_anim: HashMap::new(),
+            scroll_y: 0.0,
+            target_scroll_y: 0.0,
+            max_scroll_y: 0.0,
+            highlighted_pinned_idx: None,
+            highlighted_dock_widget_id: None,
+            highlighted_launcher_section_id: None,
+            highlighted_launcher_tile_id: None,
+            highlighted_desktop_widget_id: None,
             status_banner: String::new(),
         }
     }
@@ -201,6 +253,47 @@ impl SettingsWindow {
         self.autostart_enabled = is_autostart_enabled();
         self.is_open = true;
         Ok(())
+    }
+
+    pub fn open_tab(&mut self, tab: SettingsTab, monitors: &[MonitorInfo]) -> Result<()> {
+        if self.tab != tab {
+            self.tab = tab;
+            self.scroll_y = 0.0;
+            self.target_scroll_y = 0.0;
+            self.max_scroll_y = 0.0;
+        }
+        self.open(monitors)
+    }
+
+    pub fn select_monitor_by_id(&mut self, monitor_id: &str, monitors: &[MonitorInfo]) {
+        self.selected_monitor = monitors.iter().position(|m| m.id == monitor_id);
+    }
+
+    pub fn focus_dock_pinned_app(&mut self, index: usize) {
+        self.highlighted_pinned_idx = Some(index);
+        self.highlighted_dock_widget_id = None;
+    }
+
+    pub fn focus_dock_widget(&mut self, widget_id: &str) {
+        self.highlighted_dock_widget_id = Some(widget_id.to_string());
+        self.highlighted_pinned_idx = None;
+    }
+
+    pub fn focus_launcher_target(&mut self, section_id: Option<&str>, tile_id: Option<&str>) {
+        self.highlighted_launcher_section_id = section_id.map(str::to_string);
+        self.highlighted_launcher_tile_id = tile_id.map(str::to_string);
+    }
+
+    pub fn focus_desktop_widget(&mut self, widget_id: &str) {
+        self.highlighted_desktop_widget_id = Some(widget_id.to_string());
+    }
+
+    pub fn handle_mouse_wheel(&mut self, delta: i16) {
+        if !self.is_open {
+            return;
+        }
+        let step = -(delta as f32 / 120.0) * 64.0;
+        self.target_scroll_y = (self.target_scroll_y + step).clamp(0.0, self.max_scroll_y);
     }
 
     pub fn close(&mut self) {
@@ -300,7 +393,12 @@ impl SettingsWindow {
                 SettingsEvent::None
             }
             HitBtn::Tab(t) => {
-                self.tab = t;
+                if self.tab != t {
+                    self.tab = t;
+                    self.scroll_y = 0.0;
+                    self.target_scroll_y = 0.0;
+                    self.max_scroll_y = 0.0;
+                }
                 SettingsEvent::None
             }
             HitBtn::ToggleTaskbarHide => {
@@ -436,6 +534,14 @@ impl SettingsWindow {
                 cfg.dock.clock_24h = !cfg.dock.clock_24h;
                 SettingsEvent::ConfigChanged
             }
+            HitBtn::ToggleDockLyrics => {
+                cfg.dock.show_lyrics_in_dock = !cfg.dock.show_lyrics_in_dock;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::ToggleWeatherFahrenheit => {
+                cfg.dock.weather_fahrenheit = !cfg.dock.weather_fahrenheit;
+                SettingsEvent::ConfigChanged
+            }
             HitBtn::ImportPinnedApps => {
                 let imported = import_windows_pinned_taskbar_apps();
                 if imported.is_empty() {
@@ -444,27 +550,300 @@ impl SettingsWindow {
                 } else {
                     let count = imported.len();
                     cfg.dock.pinned_apps = imported;
+                    self.highlighted_pinned_idx = None;
                     self.status_banner = format!("Imported {count} pinned Windows apps");
                     SettingsEvent::ConfigChanged
                 }
             }
+            HitBtn::MovePinnedApp { index, delta } => {
+                if cfg.dock.move_pinned_app_by(index, delta) {
+                    let next_idx = (index as isize + delta)
+                        .clamp(0, cfg.dock.pinned_apps.len().saturating_sub(1) as isize)
+                        as usize;
+                    self.highlighted_pinned_idx = Some(next_idx);
+                    SettingsEvent::ConfigChanged
+                } else {
+                    SettingsEvent::None
+                }
+            }
+            HitBtn::RemovePinnedApp { index } => {
+                if cfg.dock.unpin_app_at(index).is_some() {
+                    self.highlighted_pinned_idx = None;
+                    SettingsEvent::ConfigChanged
+                } else {
+                    SettingsEvent::None
+                }
+            }
+            HitBtn::ToggleDockWidget { widget_id, kind } => {
+                let target_vis = {
+                    let mcfg = active_dock_monitor_cfg(cfg, monitors, self.selected_monitor);
+                    let eff = mcfg.effective_widgets(&cfg.dock.custom_buttons);
+                    !eff.iter()
+                        .find(|w| w.id == widget_id)
+                        .map(|w| w.visible)
+                        .unwrap_or_else(|| mcfg.legacy_flag_visible(kind))
+                };
+                if kind == DockWidgetKind::CustomButton {
+                    if let Some(btn) = cfg.dock.custom_buttons.iter_mut().find(|b| b.id == widget_id)
+                    {
+                        btn.visible = target_vis;
+                    }
+                }
+                mutate_dock_monitor_cfg(cfg, monitors, self.selected_monitor, |mcfg, custom| {
+                    sync_custom_buttons_into_monitor(mcfg, custom);
+                    mcfg.set_widget_visible(&widget_id, kind, target_vis);
+                });
+                self.highlighted_dock_widget_id = Some(widget_id);
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::MoveDockWidget { widget_id, delta } => {
+                let mut changed = false;
+                mutate_dock_monitor_cfg(cfg, monitors, self.selected_monitor, |mcfg, custom| {
+                    sync_custom_buttons_into_monitor(mcfg, custom);
+                    changed |= mcfg.move_widget(&widget_id, delta);
+                });
+                self.highlighted_dock_widget_id = Some(widget_id);
+                if changed {
+                    SettingsEvent::ConfigChanged
+                } else {
+                    SettingsEvent::None
+                }
+            }
+            HitBtn::CycleDockWidgetZone { widget_id } => {
+                let next_zone = {
+                    let mcfg = active_dock_monitor_cfg(cfg, monitors, self.selected_monitor);
+                    let cur = mcfg
+                        .effective_widgets(&cfg.dock.custom_buttons)
+                        .into_iter()
+                        .find(|w| w.id == widget_id)
+                        .map(|w| w.zone)
+                        .unwrap_or(DockZone::Right);
+                    match cur {
+                        DockZone::Left => DockZone::Center,
+                        DockZone::Center => DockZone::Right,
+                        DockZone::Right => DockZone::Left,
+                    }
+                };
+                if let Some(btn) = cfg.dock.custom_buttons.iter_mut().find(|b| b.id == widget_id) {
+                    btn.zone = next_zone;
+                }
+                mutate_dock_monitor_cfg(cfg, monitors, self.selected_monitor, |mcfg, custom| {
+                    sync_custom_buttons_into_monitor(mcfg, custom);
+                    mcfg.set_widget_zone(&widget_id, next_zone);
+                });
+                self.highlighted_dock_widget_id = Some(widget_id);
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::RemoveCustomDockButton { id } => {
+                cfg.dock.custom_buttons.retain(|b| b.id != id);
+                cfg.dock.default_monitor.widgets.retain(|w| w.id != id);
+                for mcfg in cfg.dock.per_monitor.values_mut() {
+                    mcfg.widgets.retain(|w| w.id != id);
+                }
+                if self.highlighted_dock_widget_id.as_deref() == Some(&id) {
+                    self.highlighted_dock_widget_id = None;
+                }
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::AddCustomDockButton => {
+                let presets = [
+                    ("Files", "explorer.exe"),
+                    ("Terminal", "wt.exe"),
+                    ("Notepad", "notepad.exe"),
+                    ("Search Web", "https://duckduckgo.com"),
+                ];
+                let idx = cfg.dock.custom_buttons.len();
+                let (lbl, cmd) = if idx < presets.len() {
+                    presets[idx]
+                } else {
+                    ("Shortcut", "explorer.exe")
+                };
+                let target_mon_id = self
+                    .selected_monitor
+                    .and_then(|i| monitors.get(i))
+                    .map(|m| m.id.clone())
+                    .unwrap_or_default();
+                let new_id = cfg.dock.add_custom_button(
+                    &target_mon_id,
+                    CustomDockButton {
+                        id: String::new(),
+                        label: lbl.to_string(),
+                        icon_path: String::new(),
+                        command: cmd.to_string(),
+                        args: String::new(),
+                        zone: DockZone::Right,
+                        visible: true,
+                    },
+                );
+                if self.selected_monitor.is_none() {
+                    for mcfg in cfg.dock.per_monitor.values_mut() {
+                        sync_custom_buttons_into_monitor(mcfg, &cfg.dock.custom_buttons);
+                    }
+                }
+                self.highlighted_dock_widget_id = Some(new_id);
+                self.status_banner = format!("Added custom dock button: {lbl}");
+                SettingsEvent::ConfigChanged
+            }
             HitBtn::CycleHotkeyMode => {
                 cfg.launcher.hotkey_mode = match cfg.launcher.hotkey_mode {
-                    miniglass_core::config::LauncherHotkeyMode::WinKeySolo => {
-                        miniglass_core::config::LauncherHotkeyMode::Both
-                    }
-                    miniglass_core::config::LauncherHotkeyMode::Both => {
-                        miniglass_core::config::LauncherHotkeyMode::AltSpace
-                    }
-                    miniglass_core::config::LauncherHotkeyMode::AltSpace => {
-                        miniglass_core::config::LauncherHotkeyMode::WinKeySolo
-                    }
+                    LauncherHotkeyMode::WinKeySolo => LauncherHotkeyMode::Both,
+                    LauncherHotkeyMode::Both => LauncherHotkeyMode::AltSpace,
+                    LauncherHotkeyMode::AltSpace => LauncherHotkeyMode::WinKeySolo,
                 };
                 SettingsEvent::ConfigChanged
             }
             HitBtn::ToggleCursorMonitor => {
                 cfg.launcher.open_on_cursor_monitor = !cfg.launcher.open_on_cursor_monitor;
                 SettingsEvent::ConfigChanged
+            }
+            HitBtn::CycleLaunchpadColumns => {
+                cfg.launcher.columns = match cfg.launcher.columns {
+                    4 => 5,
+                    5 => 6,
+                    6 => 7,
+                    7 => 8,
+                    _ => 4,
+                };
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::AddLaunchpadSection => {
+                cfg.launcher.ensure_sections_initialized();
+                let mut n = cfg.launcher.sections.len() + 1;
+                let sec_id = loop {
+                    let cand = format!("sec-custom-{n}");
+                    if !cfg.launcher.sections.iter().any(|s| s.id == cand) {
+                        break cand;
+                    }
+                    n += 1;
+                };
+                let order = cfg.launcher.sections.len();
+                cfg.launcher.sections.push(LaunchpadSection {
+                    id: sec_id.clone(),
+                    title: format!("Custom Section {n}"),
+                    kind: LaunchpadSectionKind::TileGrid,
+                    columns: cfg.launcher.columns.max(4),
+                    collapsed: false,
+                    order,
+                    tiles: Vec::new(),
+                });
+                self.highlighted_launcher_section_id = Some(sec_id);
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::RemoveLaunchpadSection { section_id } => {
+                cfg.launcher.ensure_sections_initialized();
+                if cfg.launcher.sections.len() > 1 {
+                    cfg.launcher.sections.retain(|s| s.id != section_id);
+                    reindex_sections(&mut cfg.launcher.sections);
+                    SettingsEvent::ConfigChanged
+                } else {
+                    self.status_banner = "Keep at least one Launchpad section".into();
+                    SettingsEvent::None
+                }
+            }
+            HitBtn::MoveLaunchpadSection { section_id, delta } => {
+                cfg.launcher.ensure_sections_initialized();
+                cfg.launcher.sections.sort_by_key(|s| s.order);
+                if let Some(pos) = cfg.launcher.sections.iter().position(|s| s.id == section_id) {
+                    let target = (pos as isize + delta)
+                        .clamp(0, cfg.launcher.sections.len().saturating_sub(1) as isize)
+                        as usize;
+                    if target != pos {
+                        let item = cfg.launcher.sections.remove(pos);
+                        cfg.launcher.sections.insert(target, item);
+                        reindex_sections(&mut cfg.launcher.sections);
+                        self.highlighted_launcher_section_id = Some(section_id);
+                        return SettingsEvent::ConfigChanged;
+                    }
+                }
+                SettingsEvent::None
+            }
+            HitBtn::CycleLaunchpadSectionKind { section_id } => {
+                cfg.launcher.ensure_sections_initialized();
+                if let Some(sec) = cfg.launcher.sections.iter_mut().find(|s| s.id == section_id) {
+                    sec.kind = match sec.kind {
+                        LaunchpadSectionKind::TileGrid => LaunchpadSectionKind::WidgetsStrip,
+                        LaunchpadSectionKind::WidgetsStrip => LaunchpadSectionKind::ShortcutsBar,
+                        LaunchpadSectionKind::ShortcutsBar => LaunchpadSectionKind::TileGrid,
+                    };
+                    SettingsEvent::ConfigChanged
+                } else {
+                    SettingsEvent::None
+                }
+            }
+            HitBtn::CycleLaunchpadSectionCols { section_id } => {
+                cfg.launcher.ensure_sections_initialized();
+                if let Some(sec) = cfg.launcher.sections.iter_mut().find(|s| s.id == section_id) {
+                    sec.columns = match sec.columns {
+                        3 => 4,
+                        4 => 5,
+                        5 => 6,
+                        6 => 8,
+                        _ => 3,
+                    };
+                    SettingsEvent::ConfigChanged
+                } else {
+                    SettingsEvent::None
+                }
+            }
+            HitBtn::AddLaunchpadTile {
+                section_id,
+                tile_kind,
+            } => {
+                cfg.launcher.ensure_sections_initialized();
+                if let Some(sec) = cfg.launcher.sections.iter_mut().find(|s| s.id == section_id) {
+                    let tile = next_preset_launchpad_tile(sec, tile_kind);
+                    self.highlighted_launcher_section_id = Some(section_id);
+                    self.highlighted_launcher_tile_id = Some(tile.id.clone());
+                    sec.tiles.push(tile);
+                    SettingsEvent::ConfigChanged
+                } else {
+                    SettingsEvent::None
+                }
+            }
+            HitBtn::MoveLaunchpadTile {
+                section_id,
+                tile_id,
+                delta,
+            } => {
+                cfg.launcher.ensure_sections_initialized();
+                if let Some(sec) = cfg.launcher.sections.iter_mut().find(|s| s.id == section_id) {
+                    sec.tiles.sort_by_key(|t| t.order);
+                    if let Some(pos) = sec.tiles.iter().position(|t| t.id == tile_id) {
+                        let target = (pos as isize + delta)
+                            .clamp(0, sec.tiles.len().saturating_sub(1) as isize)
+                            as usize;
+                        if target != pos {
+                            let item = sec.tiles.remove(pos);
+                            sec.tiles.insert(target, item);
+                            for (i, t) in sec.tiles.iter_mut().enumerate() {
+                                t.order = i;
+                            }
+                            self.highlighted_launcher_tile_id = Some(tile_id);
+                            return SettingsEvent::ConfigChanged;
+                        }
+                    }
+                }
+                SettingsEvent::None
+            }
+            HitBtn::RemoveLaunchpadTile {
+                section_id,
+                tile_id,
+            } => {
+                cfg.launcher.ensure_sections_initialized();
+                if let Some(sec) = cfg.launcher.sections.iter_mut().find(|s| s.id == section_id) {
+                    let prev_len = sec.tiles.len();
+                    sec.tiles.retain(|t| t.id != tile_id);
+                    if sec.tiles.len() != prev_len {
+                        for (i, t) in sec.tiles.iter_mut().enumerate() {
+                            t.order = i;
+                        }
+                        if self.highlighted_launcher_tile_id.as_deref() == Some(&tile_id) {
+                            self.highlighted_launcher_tile_id = None;
+                        }
+                        return SettingsEvent::ConfigChanged;
+                    }
+                }
+                SettingsEvent::None
             }
             HitBtn::ToggleWidgetEdit => {
                 cfg.widgets.edit_mode = !cfg.widgets.edit_mode;
@@ -497,7 +876,7 @@ impl SettingsWindow {
                     (String::new(), 120, 120)
                 };
                 cfg.widgets.instances.push(WidgetInstanceConfig {
-                    id,
+                    id: id.clone(),
                     kind,
                     monitor_id: mon_id,
                     x: cx,
@@ -509,24 +888,74 @@ impl SettingsWindow {
                     visible: true,
                 });
                 cfg.widgets.enabled = true;
+                self.highlighted_desktop_widget_id = Some(id);
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::ToggleDesktopWidgetVisible { id } => {
+                if let Some(inst) = cfg.widgets.instances.iter_mut().find(|i| i.id == id) {
+                    inst.visible = !inst.visible;
+                    self.highlighted_desktop_widget_id = Some(id);
+                    SettingsEvent::ConfigChanged
+                } else {
+                    SettingsEvent::None
+                }
+            }
+            HitBtn::RemoveDesktopWidget { id } => {
+                let prev = cfg.widgets.instances.len();
+                cfg.widgets.instances.retain(|i| i.id != id);
+                if cfg.widgets.instances.len() != prev {
+                    if self.highlighted_desktop_widget_id.as_deref() == Some(&id) {
+                        self.highlighted_desktop_widget_id = None;
+                    }
+                    SettingsEvent::ConfigChanged
+                } else {
+                    SettingsEvent::None
+                }
+            }
+            HitBtn::SetWallpaperPackMode(mode) => {
+                cfg.wallpaper.pack_mode = mode;
+                cfg.wallpaper.enabled = true;
                 SettingsEvent::ConfigChanged
             }
             HitBtn::PickWallpaperFolder => {
                 let hwnd = self.surface.as_ref().map(|s| s.hwnd).unwrap_or_default();
                 if let Some(folder) = browse_for_folder(hwnd) {
                     cfg.wallpaper.folder_path = folder;
+                    cfg.wallpaper.pack_mode = WallpaperPackMode::CustomFolder;
                     cfg.wallpaper.enabled = true;
                 }
                 SettingsEvent::ConfigChanged
             }
+            HitBtn::PrevWallpaper => SettingsEvent::PrevWallpaper,
             HitBtn::NextWallpaper => SettingsEvent::NextWallpaper,
-            HitBtn::CycleTransition => {
-                cfg.wallpaper.transition = match cfg.wallpaper.transition {
-                    WallpaperTransition::Fade => WallpaperTransition::LiquidRipple,
-                    WallpaperTransition::LiquidRipple => WallpaperTransition::InkContagion,
-                    WallpaperTransition::InkContagion => WallpaperTransition::RadialWipe,
-                    WallpaperTransition::RadialWipe => WallpaperTransition::Fade,
-                };
+            HitBtn::SetWallpaperTransition(t) => {
+                cfg.wallpaper.transition = t;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::SetWallpaperInterval(secs) => {
+                cfg.wallpaper.rotate_interval_seconds = secs;
+                cfg.wallpaper.rotate_interval_minutes = (secs / 60).max(1);
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::SetWallpaperTransitionDuration(ms) => {
+                cfg.wallpaper.transition_duration_ms = ms;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::ToggleWallpaperOnlineSync => {
+                cfg.wallpaper.online_sync_enabled = !cfg.wallpaper.online_sync_enabled;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::SyncOnlineWallpaperPack => SettingsEvent::SyncOnlineWallpaperPack,
+            HitBtn::SetScreensaverStyle(style) => {
+                cfg.screensaver.style = style;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::ToggleScreensaverShowDate => {
+                cfg.screensaver.show_date = !cfg.screensaver.show_date;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::ToggleScreensaverSecondsArc => {
+                cfg.screensaver.show_seconds_arc = !cfg.screensaver.show_seconds_arc;
                 SettingsEvent::ConfigChanged
             }
             HitBtn::PreviewScreensaver => SettingsEvent::PreviewScreensaver,
@@ -579,24 +1008,54 @@ impl SettingsWindow {
         if !self.is_open {
             return Ok(false);
         }
-        let Some(surf) = &mut self.surface else {
+        if self.surface.is_none() {
             return Ok(false);
-        };
+        }
+
+        let mut any_anim = false;
+        self.target_scroll_y = self.target_scroll_y.clamp(0.0, self.max_scroll_y);
+        if (self.scroll_y - self.target_scroll_y).abs() > 0.35 && dt > 0.0 {
+            let rate = 1.0 - (-18.0 * dt.clamp(0.001, 0.05)).exp();
+            self.scroll_y += (self.target_scroll_y - self.scroll_y) * rate;
+            if (self.scroll_y - self.target_scroll_y).abs() <= 0.35 {
+                self.scroll_y = self.target_scroll_y;
+            } else {
+                any_anim = true;
+            }
+        } else {
+            self.scroll_y = self.target_scroll_y;
+        }
+        self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
+
+        let surf = self.surface.as_mut().expect("checked is_some");
         let sw = surf.width as f32;
         let sh = surf.height as f32;
         let glass = make_settings_glass_uniform(tokens, accent, sw, sh, self.scale, time_sec);
 
         let dwrite = surf.device.dwrite_factory.clone();
         let d2d_factory = surf.device.d2d_factory.clone();
-        let tab = self.tab;
-        let sel_mon = self.selected_monitor;
         let banner = self.status_banner.clone();
-        let autostart = self.autostart_enabled;
-        let cursor_dip = self.cursor_dip;
+        let hl_dock_wid = self.highlighted_dock_widget_id.clone();
+        let hl_l_sec = self.highlighted_launcher_section_id.clone();
+        let hl_l_tile = self.highlighted_launcher_tile_id.clone();
+        let hl_desk_wid = self.highlighted_desktop_widget_id.clone();
+        let view = SettingsViewState {
+            tab: self.tab,
+            sel_mon: self.selected_monitor,
+            banner: &banner,
+            autostart: self.autostart_enabled,
+            cursor_dip: self.cursor_dip,
+            scroll_y: self.scroll_y,
+            highlighted_pinned_idx: self.highlighted_pinned_idx,
+            highlighted_dock_widget_id: hl_dock_wid.as_deref(),
+            highlighted_launcher_section_id: hl_l_sec.as_deref(),
+            highlighted_launcher_tile_id: hl_l_tile.as_deref(),
+            highlighted_desktop_widget_id: hl_desk_wid.as_deref(),
+        };
         let toggle_anim = &mut self.toggle_anim;
         let hits = &mut self.hits;
         hits.clear();
-        let mut any_anim = false;
+        let mut next_max_scroll = 0.0f32;
 
         surf.render_frame(&[glass], |ctx, dip_w, dip_h| {
             draw_settings_d2d(
@@ -609,17 +1068,17 @@ impl SettingsWindow {
                 monitors,
                 tokens,
                 accent,
-                tab,
-                sel_mon,
-                &banner,
-                autostart,
-                cursor_dip,
+                &view,
                 dt,
                 toggle_anim,
                 &mut any_anim,
+                &mut next_max_scroll,
                 hits,
             );
         })?;
+        self.max_scroll_y = next_max_scroll;
+        self.target_scroll_y = self.target_scroll_y.clamp(0.0, self.max_scroll_y);
+        self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
         Ok(any_anim)
     }
 
@@ -652,6 +1111,20 @@ impl SettingsWindow {
         let mut hits = Vec::new();
         let mut toggle_anim = HashMap::new();
         let mut anim = false;
+        let mut max_scroll = 0.0f32;
+        let view = SettingsViewState {
+            tab,
+            sel_mon: None,
+            banner: "",
+            autostart: false,
+            cursor_dip: None,
+            scroll_y: 0.0,
+            highlighted_pinned_idx: None,
+            highlighted_dock_widget_id: None,
+            highlighted_launcher_section_id: None,
+            highlighted_launcher_tile_id: None,
+            highlighted_desktop_widget_id: None,
+        };
         render_offscreen_glass_bgra(
             device,
             w_px,
@@ -670,18 +1143,137 @@ impl SettingsWindow {
                     monitors,
                     tokens,
                     accent,
-                    tab,
-                    None,
-                    "",
-                    false,
-                    None,
+                    &view,
                     0.0,
                     &mut toggle_anim,
                     &mut anim,
+                    &mut max_scroll,
                     &mut hits,
                 );
             },
         )
+    }
+}
+
+struct SettingsViewState<'a> {
+    tab: SettingsTab,
+    sel_mon: Option<usize>,
+    banner: &'a str,
+    autostart: bool,
+    cursor_dip: Option<[f32; 2]>,
+    scroll_y: f32,
+    highlighted_pinned_idx: Option<usize>,
+    highlighted_dock_widget_id: Option<&'a str>,
+    highlighted_launcher_section_id: Option<&'a str>,
+    highlighted_launcher_tile_id: Option<&'a str>,
+    highlighted_desktop_widget_id: Option<&'a str>,
+}
+
+fn active_dock_monitor_cfg(
+    cfg: &MiniGlassConfig,
+    monitors: &[MonitorInfo],
+    sel_mon: Option<usize>,
+) -> DockMonitorConfig {
+    if let Some(idx) = sel_mon {
+        if let Some(m) = monitors.get(idx) {
+            return cfg.dock.config_for_monitor(&m.id);
+        }
+    }
+    cfg.dock.default_monitor.clone()
+}
+
+fn mutate_dock_monitor_cfg<F: FnMut(&mut DockMonitorConfig, &[CustomDockButton])>(
+    cfg: &mut MiniGlassConfig,
+    monitors: &[MonitorInfo],
+    sel_mon: Option<usize>,
+    mut f: F,
+) {
+    let custom = &cfg.dock.custom_buttons;
+    if let Some(idx) = sel_mon {
+        if let Some(m) = monitors.get(idx) {
+            let entry = cfg
+                .dock
+                .per_monitor
+                .entry(m.id.clone())
+                .or_insert_with(|| cfg.dock.default_monitor.clone());
+            f(entry, custom);
+            return;
+        }
+    }
+    f(&mut cfg.dock.default_monitor, custom);
+    for entry in cfg.dock.per_monitor.values_mut() {
+        f(entry, custom);
+    }
+}
+
+fn sync_custom_buttons_into_monitor(mcfg: &mut DockMonitorConfig, custom_buttons: &[CustomDockButton]) {
+    mcfg.ensure_widgets_initialized();
+    for btn in custom_buttons {
+        if !mcfg.widgets.iter().any(|w| w.id == btn.id) {
+            mcfg.widgets.push(DockWidgetConfig {
+                id: btn.id.clone(),
+                kind: DockWidgetKind::CustomButton,
+                zone: btn.zone,
+                visible: btn.visible,
+                label: btn.label.clone(),
+                command: btn.command.clone(),
+                args: btn.args.clone(),
+                icon_path: btn.icon_path.clone(),
+            });
+        }
+    }
+}
+
+fn reindex_sections(sections: &mut [LaunchpadSection]) {
+    for (idx, sec) in sections.iter_mut().enumerate() {
+        sec.order = idx;
+    }
+}
+
+fn next_preset_launchpad_tile(sec: &LaunchpadSection, tile_kind: &str) -> LaunchpadTile {
+    let mut n = sec.tiles.len() + 1;
+    let id = loop {
+        let cand = format!("{}-tile-{n}", sec.id);
+        if !sec.tiles.iter().any(|t| t.id == cand) {
+            break cand;
+        }
+        n += 1;
+    };
+    let presets: &[(&str, &str)] = match tile_kind {
+        "widget" => &[
+            ("Clock", "widget:clock_calendar"),
+            ("Now Playing", "widget:media_player"),
+            ("System Stats", "widget:system_monitor"),
+            ("To-Dos", "widget:todo_notes"),
+            ("Calculator", "widget:calculator"),
+            ("Alarms", "widget:alarm_stopwatch"),
+        ],
+        "shortcut" => &[
+            ("DuckDuckGo", "https://duckduckgo.com"),
+            ("Downloads", "shell:Downloads"),
+            ("Settings", "miniglass://settings"),
+            ("Next Wall", "miniglass://next_wallpaper"),
+        ],
+        _ => &[
+            ("Files", "explorer.exe"),
+            ("Terminal", "wt.exe"),
+            ("Notepad", "notepad.exe"),
+            ("Calculator", "calc.exe"),
+            ("Task Manager", "taskmgr.exe"),
+        ],
+    };
+    let picked = presets
+        .iter()
+        .find(|(_, act)| !sec.tiles.iter().any(|t| t.action == *act))
+        .copied()
+        .unwrap_or(presets[sec.tiles.len() % presets.len()]);
+    LaunchpadTile {
+        id,
+        label: picked.0.to_string(),
+        action: picked.1.to_string(),
+        tile_kind: tile_kind.to_string(),
+        order: sec.tiles.len(),
+        ..Default::default()
     }
 }
 
@@ -1088,6 +1680,81 @@ fn draw_widget_kind_icon(
     }
 }
 
+fn push_clipped_hit(
+    hits: &mut Vec<HitZone>,
+    rect: [f32; 4],
+    btn: HitBtn,
+    clip_top: f32,
+    clip_bottom: f32,
+) {
+    let top = rect[1].max(clip_top);
+    let bottom = (rect[1] + rect[3]).min(clip_bottom);
+    if bottom - top > 1.0 && rect[2] > 1.0 {
+        hits.push(HitZone {
+            rect: [rect[0], top, rect[2], bottom - top],
+            btn,
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_compact_btn(
+    ctx: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    hits: &mut Vec<HitZone>,
+    rect: [f32; 4],
+    label: &str,
+    btn: HitBtn,
+    tokens: &ThemeTokens,
+    accent: [f32; 4],
+    accented: bool,
+    disabled: bool,
+    cursor_dip: Option<[f32; 2]>,
+    clip_top: f32,
+    clip_bottom: f32,
+) {
+    let hovered = !disabled && pt_in(cursor_dip, rect);
+    let fill = if accented {
+        [
+            accent[0],
+            accent[1],
+            accent[2],
+            if tokens.dark {
+                if hovered { 0.30 } else { 0.22 }
+            } else if hovered {
+                0.22
+            } else {
+                0.15
+            },
+        ]
+    } else {
+        surface_fill(tokens, if hovered { 0.13 } else { 0.075 })
+    };
+    let border = if accented {
+        [accent[0], accent[1], accent[2], 0.38]
+    } else {
+        hairline_color(tokens, if hovered { 0.22 } else { 0.14 })
+    };
+    let mut text_col = if accented {
+        tokens.text_primary
+    } else {
+        tokens.text_secondary
+    };
+    if disabled {
+        text_col[3] *= 0.42;
+    }
+    draw_glass_pill(ctx, rect, 7.0, fill, border, 0.75);
+    draw_text_centered(ctx, dwrite, label, rect, 11.0, 600, text_col);
+    if !disabled {
+        push_clipped_hit(hits, rect, btn, clip_top, clip_bottom);
+    }
+}
+
+struct ScrollViewport {
+    top: f32,
+    bottom: f32,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_settings_d2d(
     ctx: &ID2D1DeviceContext,
@@ -1099,16 +1766,19 @@ fn draw_settings_d2d(
     monitors: &[MonitorInfo],
     tokens: &ThemeTokens,
     accent: [f32; 4],
-    tab: SettingsTab,
-    sel_mon: Option<usize>,
-    banner: &str,
-    autostart: bool,
-    cursor_dip: Option<[f32; 2]>,
+    view: &SettingsViewState<'_>,
     dt: f32,
     toggle_anim: &mut HashMap<&'static str, f32>,
     any_anim: &mut bool,
+    max_scroll_y: &mut f32,
     hits: &mut Vec<HitZone>,
 ) {
+    let tab = view.tab;
+    let sel_mon = view.sel_mon;
+    let banner = view.banner;
+    let autostart = view.autostart;
+    let cursor_dip = view.cursor_dip;
+    let scroll_y = view.scroll_y;
     let pri = tokens.text_primary;
     let sec = tokens.text_secondary;
     let pad = UiTokens::SHADOW_PAD;
@@ -1280,7 +1950,7 @@ fn draw_settings_d2d(
     // Content Area
     let cx = pad + sidebar_w + 24.0;
     let cw = dip_w - cx - pad - 22.0;
-    let mut cy = pad + 18.0;
+    let header_y = pad + 18.0;
 
     let (tab_title, tab_sub) = match tab {
         SettingsTab::Modules => (
@@ -1293,11 +1963,11 @@ fn draw_settings_d2d(
         ),
         SettingsTab::Dock => (
             "Dock & Monitors",
-            "Per-monitor edge placement, DPI awareness, and visibility behavior",
+            "Per-monitor edge placement, HaloBar widgets, and pinned apps",
         ),
         SettingsTab::Launcher => (
             "Launcher & Win Key",
-            "Instant Launchpad and Spotlight search with native shortcut safety",
+            "Launchpad sections, tiles, and Spotlight search shortcuts",
         ),
         SettingsTab::Widgets => (
             "Widgets & Snap",
@@ -1305,16 +1975,33 @@ fn draw_settings_d2d(
         ),
         SettingsTab::WallpaperOled => (
             "Wallpaper & OLED",
-            "Animated shader transitions and OLED burn-in protection",
+            "Theme wallpaper packs, shader transitions, and OLED screensaver",
         ),
         SettingsTab::Updates => (
             "Updates & About",
             "Version details, open-source license, and background update policy",
         ),
     };
-    draw_text(ctx, dwrite, tab_title, [cx, cy, cw - 44.0, 24.0], 18.5, 600, pri, false, false);
-    draw_text(ctx, dwrite, tab_sub, [cx, cy + 25.0, cw - 44.0, 18.0], 11.8, 400, sec, false, false);
-    cy += 54.0;
+    draw_text(ctx, dwrite, tab_title, [cx, header_y, cw - 44.0, 24.0], 18.5, 600, pri, false, false);
+    draw_text(ctx, dwrite, tab_sub, [cx, header_y + 25.0, cw - 44.0, 18.0], 11.8, 400, sec, false, false);
+
+    let vp = ScrollViewport {
+        top: header_y + 52.0,
+        bottom: dip_h - pad - if !banner.is_empty() && tab != SettingsTab::Updates { 34.0 } else { 14.0 },
+    };
+    let mut cy = vp.top - scroll_y;
+
+    unsafe {
+        ctx.PushAxisAlignedClip(
+            &D2D_RECT_F {
+                left: cx - 6.0,
+                top: vp.top,
+                right: cx + cw + 12.0,
+                bottom: vp.bottom,
+            },
+            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+        );
+    }
 
     match tab {
         SettingsTab::Modules => {
@@ -1362,10 +2049,7 @@ fn draw_settings_d2d(
                 if idx + 1 < items.len() {
                     draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
                 }
-                hits.push(HitZone {
-                    rect: r,
-                    btn: act.clone(),
-                });
+                push_clipped_hit(hits, r, act.clone(), vp.top, vp.bottom);
                 cy += row_h;
             }
 
@@ -1393,10 +2077,7 @@ fn draw_settings_d2d(
                 accent,
                 tokens,
             );
-            hits.push(HitZone {
-                rect: auto_r,
-                btn: HitBtn::ToggleAutostart,
-            });
+            push_clipped_hit(hits, auto_r, HitBtn::ToggleAutostart, vp.top, vp.bottom);
             cy += 56.0;
 
             let b1 = [cx, cy, (cw - 20.0) * 0.36, 38.0];
@@ -1429,9 +2110,10 @@ fn draw_settings_d2d(
             draw_text_centered(ctx, dwrite, "Restore Taskbar", b1, 12.5, 600, pri);
             draw_text_centered(ctx, dwrite, "Restore All Defaults", b2, 12.5, 600, pri);
             draw_text_centered(ctx, dwrite, "Quit", b3, 12.5, 600, pri);
-            hits.push(HitZone { rect: b1, btn: HitBtn::RestoreTaskbarNow });
-            hits.push(HitZone { rect: b2, btn: HitBtn::RestoreAllDefaults });
-            hits.push(HitZone { rect: b3, btn: HitBtn::QuitApp });
+            push_clipped_hit(hits, b1, HitBtn::RestoreTaskbarNow, vp.top, vp.bottom);
+            push_clipped_hit(hits, b2, HitBtn::RestoreAllDefaults, vp.top, vp.bottom);
+            push_clipped_hit(hits, b3, HitBtn::QuitApp, vp.top, vp.bottom);
+            cy += 48.0;
         }
         SettingsTab::Themes => {
             draw_section_label(ctx, dwrite, "Visual Preset", cx, cy, cw, sec);
@@ -1530,7 +2212,7 @@ fn draw_settings_d2d(
                 if idx + 1 < all_themes.len() {
                     draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
                 }
-                hits.push(HitZone { rect: r, btn: HitBtn::SetTheme(*id) });
+                push_clipped_hit(hits, r, HitBtn::SetTheme(*id), vp.top, vp.bottom);
                 cy += row_h;
             }
 
@@ -1567,8 +2249,8 @@ fn draw_settings_d2d(
             );
             draw_text_centered(ctx, dwrite, "Adaptive Wallpaper", m1, 12.5, 600, pri);
             draw_text_centered(ctx, dwrite, "Manual Accent", m2, 12.5, 600, pri);
-            hits.push(HitZone { rect: m1, btn: HitBtn::SetAccentMode(AccentMode::AdaptiveWallpaper) });
-            hits.push(HitZone { rect: m2, btn: HitBtn::SetAccentMode(AccentMode::Manual) });
+            push_clipped_hit(hits, m1, HitBtn::SetAccentMode(AccentMode::AdaptiveWallpaper), vp.top, vp.bottom);
+            push_clipped_hit(hits, m2, HitBtn::SetAccentMode(AccentMode::Manual), vp.top, vp.bottom);
             cy += 48.0;
 
             let swatches = ["#6BB8FF", "#9C7CFF", "#FF6B9C", "#4ADE80", "#FBBF24", "#F87171"];
@@ -1595,7 +2277,7 @@ fn draw_settings_d2d(
                         0.0,
                     );
                 }
-                hits.push(HitZone { rect: sr, btn: HitBtn::SetManualAccent((*hex).into()) });
+                push_clipped_hit(hits, sr, HitBtn::SetManualAccent((*hex).into()), vp.top, vp.bottom);
             }
             let badge_txt = if adapt_on {
                 "Source: Wallpaper Palette".to_string()
@@ -1605,6 +2287,7 @@ fn draw_settings_d2d(
             let badge_r = [cx + cw - 196.0, cy + 3.0, 196.0, 28.0];
             draw_glass_pill(ctx, badge_r, 9.0, soft_group, card_border, 0.75);
             draw_text_centered(ctx, dwrite, &badge_txt, badge_r, 11.5, 600, sec);
+            cy += 44.0;
         }
         SettingsTab::Dock => {
             draw_section_label(ctx, dwrite, "Display Target", cx, cy, cw, sec);
@@ -1648,7 +2331,7 @@ fn draw_settings_d2d(
                 if all_sel { accent } else { sec },
             );
             let all_desc = format!(
-                "All Monitors  —  Apply changes across {} displays",
+                "All Monitors - Apply changes across {} displays",
                 monitors.len().max(1)
             );
             draw_text(
@@ -1675,10 +2358,7 @@ fn draw_settings_d2d(
             if !monitors.is_empty() {
                 draw_hairline_h(ctx, cx + 16.0, cy + row_m, cw - 32.0, row_divider);
             }
-            hits.push(HitZone {
-                rect: all_r,
-                btn: HitBtn::SelectAllMonitors,
-            });
+            push_clipped_hit(hits, all_r, HitBtn::SelectAllMonitors, vp.top, vp.bottom);
             cy += row_m;
 
             for (i, m) in monitors.iter().enumerate() {
@@ -1711,7 +2391,7 @@ fn draw_settings_d2d(
                 );
                 let orient = if m.is_portrait { "Portrait" } else { "Landscape" };
                 let desc = format!(
-                    "{}  —  {}x{} @ {}Hz  ({:.0}% · {})",
+                    "{} - {}x{} @ {}Hz ({:.0}% {})",
                     m.id,
                     m.width,
                     m.height,
@@ -1746,20 +2426,17 @@ fn draw_settings_d2d(
                 if i + 1 < monitors.len() {
                     draw_hairline_h(ctx, cx + 16.0, cy + row_m, cw - 32.0, row_divider);
                 }
-                hits.push(HitZone {
-                    rect: r,
-                    btn: HitBtn::SelectMonitor(i),
-                });
+                push_clipped_hit(hits, r, HitBtn::SelectMonitor(i), vp.top, vp.bottom);
                 cy += row_m;
             }
 
             let target_title = if let Some(idx) = sel_mon {
                 monitors
                     .get(idx)
-                    .map(|m| format!("Dock Configuration — {}", m.id))
+                    .map(|m| format!("Dock Configuration: {}", m.id))
                     .unwrap_or_else(|| "Dock Configuration".into())
             } else {
-                "Dock Configuration — All Monitors".into()
+                "Dock Configuration: All Monitors".into()
             };
             cy += 14.0;
             draw_section_label(ctx, dwrite, &target_title, cx, cy, cw, sec);
@@ -1813,28 +2490,28 @@ fn draw_settings_d2d(
             };
 
             let row_h = 40.0;
-            draw_glass_pill(ctx, [cx, cy, cw, row_h * 5.0], 14.0, soft_group, card_border, 0.75);
+            draw_glass_pill(ctx, [cx, cy, cw, row_h * 7.0], 14.0, soft_group, card_border, 0.75);
 
             let r1 = [cx, cy, cw, row_h];
             draw_text(ctx, dwrite, &enable_lbl, [r1[0] + 16.0, r1[1] + 11.0, cw - 92.0, 20.0], 13.0, 500, pri, false, false);
             let mon_prog = step_toggle(toggle_anim, "dock_mon_enabled", dock_on, dt, any_anim);
             draw_toggle_switch_animated(ctx, [r1[0] + cw - 58.0, r1[1] + 9.0, 42.0, 22.0], mon_prog, accent, tokens);
             draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
-            hits.push(HitZone { rect: r1, btn: HitBtn::ToggleMonitorDock });
+            push_clipped_hit(hits, r1, HitBtn::ToggleMonitorDock, vp.top, vp.bottom);
             cy += row_h;
 
             let r2 = [cx, cy, cw, row_h];
             draw_text(ctx, dwrite, "Dock Edge Position", [r2[0] + 16.0, r2[1] + 11.0, cw * 0.48, 20.0], 13.0, 500, pri, false, false);
             draw_value_pill(ctx, dwrite, r2, pos_label, tokens, accent, true);
             draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
-            hits.push(HitZone { rect: r2, btn: HitBtn::CycleDockPos });
+            push_clipped_hit(hits, r2, HitBtn::CycleDockPos, vp.top, vp.bottom);
             cy += row_h;
 
             let r3 = [cx, cy, cw, row_h];
             draw_text(ctx, dwrite, "Visibility Mode", [r3[0] + 16.0, r3[1] + 11.0, cw * 0.44, 20.0], 13.0, 500, pri, false, false);
             draw_value_pill(ctx, dwrite, r3, vis_label, tokens, accent, true);
             draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
-            hits.push(HitZone { rect: r3, btn: HitBtn::CycleDockVisibility });
+            push_clipped_hit(hits, r3, HitBtn::CycleDockVisibility, vp.top, vp.bottom);
             cy += row_h;
 
             let r4 = [cx, cy, cw, row_h];
@@ -1842,63 +2519,654 @@ fn draw_settings_d2d(
             let clk_prog = step_toggle(toggle_anim, "dock_clock_24h", cfg.dock.clock_24h, dt, any_anim);
             draw_toggle_switch_animated(ctx, [r4[0] + cw - 58.0, r4[1] + 9.0, 42.0, 22.0], clk_prog, accent, tokens);
             draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
-            hits.push(HitZone { rect: r4, btn: HitBtn::ToggleDockClock24h });
+            push_clipped_hit(hits, r4, HitBtn::ToggleDockClock24h, vp.top, vp.bottom);
             cy += row_h;
 
             let r5 = [cx, cy, cw, row_h];
-            draw_text(ctx, dwrite, "Windows Taskbar Apps", [r5[0] + 16.0, r5[1] + 11.0, cw * 0.50, 20.0], 13.0, 500, pri, false, false);
-            draw_value_pill(ctx, dwrite, r5, "Import Pinned", tokens, accent, true);
-            hits.push(HitZone { rect: r5, btn: HitBtn::ImportPinnedApps });
+            draw_text(ctx, dwrite, "Show Live Lyrics in Dock", [r5[0] + 16.0, r5[1] + 11.0, cw - 92.0, 20.0], 13.0, 500, pri, false, false);
+            let lyr_prog = step_toggle(toggle_anim, "dock_lyrics", cfg.dock.show_lyrics_in_dock, dt, any_anim);
+            draw_toggle_switch_animated(ctx, [r5[0] + cw - 58.0, r5[1] + 9.0, 42.0, 22.0], lyr_prog, accent, tokens);
+            draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
+            push_clipped_hit(hits, r5, HitBtn::ToggleDockLyrics, vp.top, vp.bottom);
+            cy += row_h;
+
+            let r6 = [cx, cy, cw, row_h];
+            draw_text(ctx, dwrite, "Weather Temperature Unit", [r6[0] + 16.0, r6[1] + 11.0, cw * 0.50, 20.0], 13.0, 500, pri, false, false);
+            let temp_lbl = if cfg.dock.weather_fahrenheit { "Fahrenheit (F)" } else { "Celsius (C)" };
+            draw_value_pill(ctx, dwrite, r6, temp_lbl, tokens, accent, true);
+            draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
+            push_clipped_hit(hits, r6, HitBtn::ToggleWeatherFahrenheit, vp.top, vp.bottom);
+            cy += row_h;
+
+            let r7 = [cx, cy, cw, row_h];
+            draw_text(ctx, dwrite, "Windows Taskbar Apps", [r7[0] + 16.0, r7[1] + 11.0, cw * 0.50, 20.0], 13.0, 500, pri, false, false);
+            draw_value_pill(ctx, dwrite, r7, "Import Pinned", tokens, accent, true);
+            push_clipped_hit(hits, r7, HitBtn::ImportPinnedApps, vp.top, vp.bottom);
+            cy += row_h + 16.0;
+
+            // HaloBar Dock Widgets section
+            draw_section_label(ctx, dwrite, "HaloBar Dock Widgets & Order", cx, cy, cw * 0.6, sec);
+            let add_btn_r = [cx + cw - 178.0, cy - 4.0, 178.0, 24.0];
+            draw_compact_btn(
+                ctx,
+                dwrite,
+                hits,
+                add_btn_r,
+                "+ Add Custom Shortcut",
+                HitBtn::AddCustomDockButton,
+                tokens,
+                accent,
+                true,
+                false,
+                cursor_dip,
+                vp.top,
+                vp.bottom,
+            );
+            cy += 24.0;
+
+            let active_mcfg = active_dock_monitor_cfg(cfg, monitors, sel_mon);
+            let dock_widgets: Vec<DockWidgetConfig> = active_mcfg
+                .effective_widgets(&cfg.dock.custom_buttons)
+                .into_iter()
+                .filter(|w| !matches!(w.kind, DockWidgetKind::Launcher | DockWidgetKind::AppsStrip))
+                .collect();
+            let w_row_h = 38.0;
+            if !dock_widgets.is_empty() {
+                draw_glass_pill(
+                    ctx,
+                    [cx, cy, cw, dock_widgets.len() as f32 * w_row_h],
+                    14.0,
+                    soft_group,
+                    card_border,
+                    0.75,
+                );
+                for (wi, dw) in dock_widgets.iter().enumerate() {
+                    let wr = [cx, cy, cw, w_row_h];
+                    let is_hl = view.highlighted_dock_widget_id == Some(dw.id.as_str());
+                    if is_hl {
+                        draw_glass_pill(
+                            ctx,
+                            [wr[0] + 4.0, wr[1] + 3.0, wr[2] - 8.0, wr[3] - 6.0],
+                            9.0,
+                            [accent[0], accent[1], accent[2], if tokens.dark { 0.16 } else { 0.12 }],
+                            [accent[0], accent[1], accent[2], 0.30],
+                            0.75,
+                        );
+                    }
+                    let title = if dw.kind == DockWidgetKind::CustomButton && !dw.label.is_empty() {
+                        format!("{} ({})", dw.label, dw.command)
+                    } else {
+                        dw.kind.display_name().to_string()
+                    };
+                    draw_text(
+                        ctx,
+                        dwrite,
+                        &title,
+                        [wr[0] + 16.0, wr[1] + 10.0, cw - 230.0, 18.0],
+                        12.4,
+                        if dw.visible { 600 } else { 400 },
+                        if dw.visible { pri } else { sec },
+                        false,
+                        false,
+                    );
+
+                    let zone_lbl = match dw.zone {
+                        DockZone::Left => "Left",
+                        DockZone::Center => "Center",
+                        DockZone::Right => "Right",
+                    };
+                    let mut bx = wr[0] + cw - 208.0;
+                    draw_compact_btn(
+                        ctx,
+                        dwrite,
+                        hits,
+                        [bx, wr[1] + 7.0, 52.0, 24.0],
+                        zone_lbl,
+                        HitBtn::CycleDockWidgetZone {
+                            widget_id: dw.id.clone(),
+                        },
+                        tokens,
+                        accent,
+                        false,
+                        false,
+                        cursor_dip,
+                        vp.top,
+                        vp.bottom,
+                    );
+                    bx += 56.0;
+                    draw_compact_btn(
+                        ctx,
+                        dwrite,
+                        hits,
+                        [bx, wr[1] + 7.0, 28.0, 24.0],
+                        "<",
+                        HitBtn::MoveDockWidget {
+                            widget_id: dw.id.clone(),
+                            delta: -1,
+                        },
+                        tokens,
+                        accent,
+                        false,
+                        !dw.visible,
+                        cursor_dip,
+                        vp.top,
+                        vp.bottom,
+                    );
+                    bx += 32.0;
+                    draw_compact_btn(
+                        ctx,
+                        dwrite,
+                        hits,
+                        [bx, wr[1] + 7.0, 28.0, 24.0],
+                        ">",
+                        HitBtn::MoveDockWidget {
+                            widget_id: dw.id.clone(),
+                            delta: 1,
+                        },
+                        tokens,
+                        accent,
+                        false,
+                        !dw.visible,
+                        cursor_dip,
+                        vp.top,
+                        vp.bottom,
+                    );
+                    bx += 34.0;
+                    if dw.kind == DockWidgetKind::CustomButton {
+                        draw_compact_btn(
+                            ctx,
+                            dwrite,
+                            hits,
+                            [bx, wr[1] + 7.0, 24.0, 24.0],
+                            "x",
+                            HitBtn::RemoveCustomDockButton { id: dw.id.clone() },
+                            tokens,
+                            accent,
+                            false,
+                            false,
+                            cursor_dip,
+                            vp.top,
+                            vp.bottom,
+                        );
+                    }
+                    let vis_btn = [wr[0] + cw - 52.0, wr[1] + 7.0, 38.0, 24.0];
+                    draw_compact_btn(
+                        ctx,
+                        dwrite,
+                        hits,
+                        vis_btn,
+                        if dw.visible { "On" } else { "Off" },
+                        HitBtn::ToggleDockWidget {
+                            widget_id: dw.id.clone(),
+                            kind: dw.kind,
+                        },
+                        tokens,
+                        accent,
+                        dw.visible,
+                        false,
+                        cursor_dip,
+                        vp.top,
+                        vp.bottom,
+                    );
+                    if wi + 1 < dock_widgets.len() {
+                        draw_hairline_h(ctx, cx + 16.0, cy + w_row_h, cw - 32.0, row_divider);
+                    }
+                    cy += w_row_h;
+                }
+            }
+            cy += 16.0;
+
+            // Pinned Apps list with Move Up/Left, Move Down/Right, Remove
+            draw_section_label(
+                ctx,
+                dwrite,
+                &format!("Pinned Dock Apps ({})", cfg.dock.pinned_apps.len()),
+                cx,
+                cy,
+                cw,
+                sec,
+            );
+            cy += 22.0;
+            let p_row_h = 38.0;
+            if cfg.dock.pinned_apps.is_empty() {
+                let empty_r = [cx, cy, cw, 40.0];
+                draw_glass_pill(ctx, empty_r, 12.0, soft_group, card_border, 0.75);
+                draw_text(
+                    ctx,
+                    dwrite,
+                    "No pinned apps. Right-click any running app on the Dock to pin it.",
+                    [empty_r[0] + 16.0, empty_r[1] + 11.0, cw - 32.0, 18.0],
+                    12.0,
+                    400,
+                    sec,
+                    false,
+                    false,
+                );
+                cy += 50.0;
+            } else {
+                draw_glass_pill(
+                    ctx,
+                    [cx, cy, cw, cfg.dock.pinned_apps.len() as f32 * p_row_h],
+                    14.0,
+                    soft_group,
+                    card_border,
+                    0.75,
+                );
+                let total_pinned = cfg.dock.pinned_apps.len();
+                for (pi, app) in cfg.dock.pinned_apps.iter().enumerate() {
+                    let pr = [cx, cy, cw, p_row_h];
+                    if view.highlighted_pinned_idx == Some(pi) {
+                        draw_glass_pill(
+                            ctx,
+                            [pr[0] + 4.0, pr[1] + 3.0, pr[2] - 8.0, pr[3] - 6.0],
+                            9.0,
+                            [accent[0], accent[1], accent[2], if tokens.dark { 0.16 } else { 0.12 }],
+                            [accent[0], accent[1], accent[2], 0.30],
+                            0.75,
+                        );
+                    }
+                    let label = format!("{}. {}  ({})", pi + 1, app.name, app.exec_path);
+                    draw_text(
+                        ctx,
+                        dwrite,
+                        &label,
+                        [pr[0] + 16.0, pr[1] + 10.0, cw - 178.0, 18.0],
+                        12.3,
+                        500,
+                        pri,
+                        false,
+                        false,
+                    );
+                    draw_compact_btn(
+                        ctx,
+                        dwrite,
+                        hits,
+                        [pr[0] + cw - 156.0, pr[1] + 7.0, 34.0, 24.0],
+                        "Up",
+                        HitBtn::MovePinnedApp { index: pi, delta: -1 },
+                        tokens,
+                        accent,
+                        false,
+                        pi == 0,
+                        cursor_dip,
+                        vp.top,
+                        vp.bottom,
+                    );
+                    draw_compact_btn(
+                        ctx,
+                        dwrite,
+                        hits,
+                        [pr[0] + cw - 118.0, pr[1] + 7.0, 44.0, 24.0],
+                        "Down",
+                        HitBtn::MovePinnedApp { index: pi, delta: 1 },
+                        tokens,
+                        accent,
+                        false,
+                        pi + 1 >= total_pinned,
+                        cursor_dip,
+                        vp.top,
+                        vp.bottom,
+                    );
+                    draw_compact_btn(
+                        ctx,
+                        dwrite,
+                        hits,
+                        [pr[0] + cw - 68.0, pr[1] + 7.0, 56.0, 24.0],
+                        "Remove",
+                        HitBtn::RemovePinnedApp { index: pi },
+                        tokens,
+                        accent,
+                        false,
+                        false,
+                        cursor_dip,
+                        vp.top,
+                        vp.bottom,
+                    );
+                    if pi + 1 < total_pinned {
+                        draw_hairline_h(ctx, cx + 16.0, cy + p_row_h, cw - 32.0, row_divider);
+                    }
+                    cy += p_row_h;
+                }
+                cy += 12.0;
+            }
         }
         SettingsTab::Launcher => {
             draw_section_label(ctx, dwrite, "Activation & Display", cx, cy, cw, sec);
             cy += 22.0;
 
-            let row_h = 46.0;
+            let row_h = 44.0;
             draw_glass_pill(ctx, [cx, cy, cw, row_h * 3.0], 14.0, soft_group, card_border, 0.75);
 
             let hotkey_label = match cfg.launcher.hotkey_mode {
-                miniglass_core::config::LauncherHotkeyMode::WinKeySolo => "Win Key (Solo)",
-                miniglass_core::config::LauncherHotkeyMode::AltSpace => "Alt + Space",
-                miniglass_core::config::LauncherHotkeyMode::Both => "Win Key + Alt + Space",
+                LauncherHotkeyMode::WinKeySolo => "Win Key (Solo)",
+                LauncherHotkeyMode::AltSpace => "Alt + Space",
+                LauncherHotkeyMode::Both => "Win Key + Alt + Space",
             };
             let r1 = [cx, cy, cw, row_h];
-            draw_text(ctx, dwrite, "Activation Hotkey", [r1[0] + 16.0, r1[1] + 14.0, cw * 0.46, 20.0], 13.0, 500, pri, false, false);
+            draw_text(ctx, dwrite, "Activation Hotkey", [r1[0] + 16.0, r1[1] + 13.0, cw * 0.46, 20.0], 13.0, 500, pri, false, false);
             draw_value_pill(ctx, dwrite, r1, hotkey_label, tokens, accent, true);
             draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
-            hits.push(HitZone { rect: r1, btn: HitBtn::CycleHotkeyMode });
+            push_clipped_hit(hits, r1, HitBtn::CycleHotkeyMode, vp.top, vp.bottom);
             cy += row_h;
 
             let r2 = [cx, cy, cw, row_h];
-            draw_text(ctx, dwrite, "Open on Cursor Monitor", [r2[0] + 16.0, r2[1] + 14.0, cw - 92.0, 20.0], 13.0, 500, pri, false, false);
+            draw_text(ctx, dwrite, "Open on Cursor Monitor", [r2[0] + 16.0, r2[1] + 13.0, cw - 92.0, 20.0], 13.0, 500, pri, false, false);
             let cur_mon_prog = step_toggle(toggle_anim, "launch_cursor_mon", cfg.launcher.open_on_cursor_monitor, dt, any_anim);
-            draw_toggle_switch_animated(ctx, [r2[0] + cw - 58.0, r2[1] + 12.0, 42.0, 22.0], cur_mon_prog, accent, tokens);
+            draw_toggle_switch_animated(ctx, [r2[0] + cw - 58.0, r2[1] + 11.0, 42.0, 22.0], cur_mon_prog, accent, tokens);
             draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
-            hits.push(HitZone { rect: r2, btn: HitBtn::ToggleCursorMonitor });
+            push_clipped_hit(hits, r2, HitBtn::ToggleCursorMonitor, vp.top, vp.bottom);
             cy += row_h;
 
             let r3 = [cx, cy, cw, row_h];
-            draw_text(ctx, dwrite, "Launchpad Tile Grid", [r3[0] + 16.0, r3[1] + 14.0, cw * 0.50, 20.0], 13.0, 500, pri, false, false);
+            draw_text(ctx, dwrite, "Default Launchpad Grid Columns", [r3[0] + 16.0, r3[1] + 13.0, cw * 0.50, 20.0], 13.0, 500, pri, false, false);
             draw_value_pill(
                 ctx,
                 dwrite,
                 r3,
-                &format!("{} Columns x {} Rows", cfg.launcher.columns, cfg.launcher.rows),
+                &format!("{} Columns", cfg.launcher.columns),
                 tokens,
                 accent,
-                false,
+                true,
             );
-            cy += row_h + 18.0;
+            push_clipped_hit(hits, r3, HitBtn::CycleLaunchpadColumns, vp.top, vp.bottom);
+            cy += row_h + 16.0;
 
+            // Launchpad Sections & Tiles customization
+            draw_section_label(ctx, dwrite, "Launchpad Sections & Tiles", cx, cy, cw * 0.65, sec);
+            draw_compact_btn(
+                ctx,
+                dwrite,
+                hits,
+                [cx + cw - 120.0, cy - 4.0, 120.0, 24.0],
+                "+ Add Section",
+                HitBtn::AddLaunchpadSection,
+                tokens,
+                accent,
+                true,
+                false,
+                cursor_dip,
+                vp.top,
+                vp.bottom,
+            );
+            cy += 24.0;
+
+            let sections = cfg.launcher.resolved_sections();
+            let total_secs = sections.len();
+            for (si, sec_cfg) in sections.iter().enumerate() {
+                let tile_row_h = 34.0;
+                let header_h = 38.0;
+                let footer_h = 36.0;
+                let card_h = header_h + (sec_cfg.tiles.len() as f32 * tile_row_h) + footer_h;
+                let sec_hl = view.highlighted_launcher_section_id == Some(sec_cfg.id.as_str());
+                let sec_border = if sec_hl {
+                    [accent[0], accent[1], accent[2], 0.42]
+                } else {
+                    card_border
+                };
+                draw_glass_pill(ctx, [cx, cy, cw, card_h], 13.0, soft_group, sec_border, 0.8);
+
+                let hr = [cx, cy, cw, header_h];
+                draw_text(
+                    ctx,
+                    dwrite,
+                    &sec_cfg.title,
+                    [hr[0] + 14.0, hr[1] + 10.0, cw - 246.0, 18.0],
+                    12.8,
+                    600,
+                    pri,
+                    false,
+                    false,
+                );
+                let kind_lbl = match sec_cfg.kind {
+                    LaunchpadSectionKind::TileGrid => "Grid",
+                    LaunchpadSectionKind::WidgetsStrip => "Widgets",
+                    LaunchpadSectionKind::ShortcutsBar => "Bar",
+                };
+                draw_compact_btn(
+                    ctx,
+                    dwrite,
+                    hits,
+                    [hr[0] + cw - 224.0, hr[1] + 7.0, 58.0, 24.0],
+                    kind_lbl,
+                    HitBtn::CycleLaunchpadSectionKind {
+                        section_id: sec_cfg.id.clone(),
+                    },
+                    tokens,
+                    accent,
+                    false,
+                    false,
+                    cursor_dip,
+                    vp.top,
+                    vp.bottom,
+                );
+                draw_compact_btn(
+                    ctx,
+                    dwrite,
+                    hits,
+                    [hr[0] + cw - 162.0, hr[1] + 7.0, 42.0, 24.0],
+                    &format!("{}c", sec_cfg.columns.max(3)),
+                    HitBtn::CycleLaunchpadSectionCols {
+                        section_id: sec_cfg.id.clone(),
+                    },
+                    tokens,
+                    accent,
+                    false,
+                    false,
+                    cursor_dip,
+                    vp.top,
+                    vp.bottom,
+                );
+                draw_compact_btn(
+                    ctx,
+                    dwrite,
+                    hits,
+                    [hr[0] + cw - 116.0, hr[1] + 7.0, 28.0, 24.0],
+                    "Up",
+                    HitBtn::MoveLaunchpadSection {
+                        section_id: sec_cfg.id.clone(),
+                        delta: -1,
+                    },
+                    tokens,
+                    accent,
+                    false,
+                    si == 0,
+                    cursor_dip,
+                    vp.top,
+                    vp.bottom,
+                );
+                draw_compact_btn(
+                    ctx,
+                    dwrite,
+                    hits,
+                    [hr[0] + cw - 84.0, hr[1] + 7.0, 38.0, 24.0],
+                    "Dn",
+                    HitBtn::MoveLaunchpadSection {
+                        section_id: sec_cfg.id.clone(),
+                        delta: 1,
+                    },
+                    tokens,
+                    accent,
+                    false,
+                    si + 1 >= total_secs,
+                    cursor_dip,
+                    vp.top,
+                    vp.bottom,
+                );
+                draw_compact_btn(
+                    ctx,
+                    dwrite,
+                    hits,
+                    [hr[0] + cw - 42.0, hr[1] + 7.0, 28.0, 24.0],
+                    "x",
+                    HitBtn::RemoveLaunchpadSection {
+                        section_id: sec_cfg.id.clone(),
+                    },
+                    tokens,
+                    accent,
+                    false,
+                    total_secs <= 1,
+                    cursor_dip,
+                    vp.top,
+                    vp.bottom,
+                );
+                draw_hairline_h(ctx, cx + 14.0, cy + header_h, cw - 28.0, row_divider);
+                cy += header_h;
+
+                let tile_count = sec_cfg.tiles.len();
+                for (ti, tile) in sec_cfg.tiles.iter().enumerate() {
+                    let tr = [cx, cy, cw, tile_row_h];
+                    if view.highlighted_launcher_tile_id == Some(tile.id.as_str()) {
+                        draw_glass_pill(
+                            ctx,
+                            [tr[0] + 6.0, tr[1] + 2.0, tr[2] - 12.0, tr[3] - 4.0],
+                            8.0,
+                            [accent[0], accent[1], accent[2], if tokens.dark { 0.16 } else { 0.12 }],
+                            [accent[0], accent[1], accent[2], 0.30],
+                            0.75,
+                        );
+                    }
+                    let t_desc = format!("{}  [{}]  {}", tile.label, tile.tile_kind, tile.action);
+                    draw_text(
+                        ctx,
+                        dwrite,
+                        &t_desc,
+                        [tr[0] + 18.0, tr[1] + 8.0, cw - 124.0, 18.0],
+                        11.8,
+                        500,
+                        pri,
+                        false,
+                        false,
+                    );
+                    draw_compact_btn(
+                        ctx,
+                        dwrite,
+                        hits,
+                        [tr[0] + cw - 102.0, tr[1] + 5.0, 26.0, 24.0],
+                        "<",
+                        HitBtn::MoveLaunchpadTile {
+                            section_id: sec_cfg.id.clone(),
+                            tile_id: tile.id.clone(),
+                            delta: -1,
+                        },
+                        tokens,
+                        accent,
+                        false,
+                        ti == 0,
+                        cursor_dip,
+                        vp.top,
+                        vp.bottom,
+                    );
+                    draw_compact_btn(
+                        ctx,
+                        dwrite,
+                        hits,
+                        [tr[0] + cw - 72.0, tr[1] + 5.0, 26.0, 24.0],
+                        ">",
+                        HitBtn::MoveLaunchpadTile {
+                            section_id: sec_cfg.id.clone(),
+                            tile_id: tile.id.clone(),
+                            delta: 1,
+                        },
+                        tokens,
+                        accent,
+                        false,
+                        ti + 1 >= tile_count,
+                        cursor_dip,
+                        vp.top,
+                        vp.bottom,
+                    );
+                    draw_compact_btn(
+                        ctx,
+                        dwrite,
+                        hits,
+                        [tr[0] + cw - 42.0, tr[1] + 5.0, 28.0, 24.0],
+                        "x",
+                        HitBtn::RemoveLaunchpadTile {
+                            section_id: sec_cfg.id.clone(),
+                            tile_id: tile.id.clone(),
+                        },
+                        tokens,
+                        accent,
+                        false,
+                        false,
+                        cursor_dip,
+                        vp.top,
+                        vp.bottom,
+                    );
+                    draw_hairline_h(ctx, cx + 14.0, cy + tile_row_h, cw - 28.0, row_divider);
+                    cy += tile_row_h;
+                }
+
+                // Quick-add tile bar for this section
+                let fr = [cx, cy, cw, footer_h];
+                let bw = 104.0;
+                draw_compact_btn(
+                    ctx,
+                    dwrite,
+                    hits,
+                    [fr[0] + 14.0, fr[1] + 6.0, bw, 24.0],
+                    "+ App Tile",
+                    HitBtn::AddLaunchpadTile {
+                        section_id: sec_cfg.id.clone(),
+                        tile_kind: "app",
+                    },
+                    tokens,
+                    accent,
+                    false,
+                    false,
+                    cursor_dip,
+                    vp.top,
+                    vp.bottom,
+                );
+                draw_compact_btn(
+                    ctx,
+                    dwrite,
+                    hits,
+                    [fr[0] + 14.0 + bw + 8.0, fr[1] + 6.0, bw + 12.0, 24.0],
+                    "+ Shortcut Tile",
+                    HitBtn::AddLaunchpadTile {
+                        section_id: sec_cfg.id.clone(),
+                        tile_kind: "shortcut",
+                    },
+                    tokens,
+                    accent,
+                    false,
+                    false,
+                    cursor_dip,
+                    vp.top,
+                    vp.bottom,
+                );
+                draw_compact_btn(
+                    ctx,
+                    dwrite,
+                    hits,
+                    [fr[0] + 14.0 + (bw + 8.0) * 2.0 + 12.0, fr[1] + 6.0, bw + 8.0, 24.0],
+                    "+ Widget Tile",
+                    HitBtn::AddLaunchpadTile {
+                        section_id: sec_cfg.id.clone(),
+                        tile_kind: "widget",
+                    },
+                    tokens,
+                    accent,
+                    false,
+                    false,
+                    cursor_dip,
+                    vp.top,
+                    vp.bottom,
+                );
+                cy += footer_h + 12.0;
+            }
+
+            cy += 4.0;
             draw_section_label(ctx, dwrite, "Windows Shortcut Pass-Through", cx, cy, cw, sec);
             cy += 22.0;
-            let info_r = [cx, cy, cw, 114.0];
+            let info_r = [cx, cy, cw, 108.0];
             draw_glass_pill(ctx, info_r, 14.0, soft_group, card_border, 0.75);
             draw_text(
                 ctx,
                 dwrite,
                 "Only a standalone Win key press and release toggles Launchpad. System shortcuts pass straight through to Windows untouched:",
-                [info_r[0] + 16.0, info_r[1] + 14.0, cw - 32.0, 40.0],
+                [info_r[0] + 16.0, info_r[1] + 14.0, cw - 32.0, 38.0],
                 12.2,
                 400,
                 sec,
@@ -1908,7 +3176,7 @@ fn draw_settings_d2d(
 
             let keycaps = ["Win + E", "Win + R", "Win + Shift + S", "Win + L", "Win + Tab", "Win + 1..9"];
             let mut kx = info_r[0] + 16.0;
-            let ky = info_r[1] + 68.0;
+            let ky = info_r[1] + 64.0;
             for cap in keycaps {
                 let kw = cap.len() as f32 * 6.8 + 18.0;
                 if kx + kw > info_r[0] + cw - 12.0 {
@@ -1919,6 +3187,7 @@ fn draw_settings_d2d(
                 draw_text_centered(ctx, dwrite, cap, kr, 11.0, 600, pri);
                 kx += kw + 8.0;
             }
+            cy += 118.0;
         }
         SettingsTab::Widgets => {
             draw_section_label(ctx, dwrite, "Layout & Grid", cx, cy, cw, sec);
@@ -1932,7 +3201,7 @@ fn draw_settings_d2d(
             let w_edit_prog = step_toggle(toggle_anim, "w_edit", cfg.widgets.edit_mode, dt, any_anim);
             draw_toggle_switch_animated(ctx, [r1[0] + cw - 58.0, r1[1] + 11.0, 42.0, 22.0], w_edit_prog, accent, tokens);
             draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
-            hits.push(HitZone { rect: r1, btn: HitBtn::ToggleWidgetEdit });
+            push_clipped_hit(hits, r1, HitBtn::ToggleWidgetEdit, vp.top, vp.bottom);
             cy += row_h;
 
             let r2 = [cx, cy, cw, row_h];
@@ -1940,13 +3209,13 @@ fn draw_settings_d2d(
             let w_snap_prog = step_toggle(toggle_anim, "w_snap", cfg.widgets.snap_enabled, dt, any_anim);
             draw_toggle_switch_animated(ctx, [r2[0] + cw - 58.0, r2[1] + 11.0, 42.0, 22.0], w_snap_prog, accent, tokens);
             draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
-            hits.push(HitZone { rect: r2, btn: HitBtn::ToggleWidgetSnap });
+            push_clipped_hit(hits, r2, HitBtn::ToggleWidgetSnap, vp.top, vp.bottom);
             cy += row_h;
 
             let r3 = [cx, cy, cw, row_h];
             draw_text(ctx, dwrite, "Grid Snap Size", [r3[0] + 16.0, r3[1] + 13.0, cw * 0.5, 20.0], 13.0, 500, pri, false, false);
             draw_value_pill(ctx, dwrite, r3, &format!("{} px", cfg.widgets.grid_size), tokens, accent, true);
-            hits.push(HitZone { rect: r3, btn: HitBtn::CycleGridSize });
+            push_clipped_hit(hits, r3, HitBtn::CycleGridSize, vp.top, vp.bottom);
             cy += row_h + 18.0;
 
             draw_section_label(ctx, dwrite, "Add Widget to Desktop", cx, cy, cw * 0.6, sec);
@@ -2015,57 +3284,335 @@ fn draw_settings_d2d(
                     0.75,
                 );
                 draw_text_centered(ctx, dwrite, "+ Add", add_pill, 11.2, 600, pri);
-                hits.push(HitZone { rect: r, btn: HitBtn::AddWidget(*k) });
+                push_clipped_hit(hits, r, HitBtn::AddWidget(*k), vp.top, vp.bottom);
+            }
+            cy += kinds.len().div_ceil(2) as f32 * 58.0 + 8.0;
+
+            if !cfg.widgets.instances.is_empty() {
+                draw_section_label(ctx, dwrite, "Configured Desktop Widgets", cx, cy, cw, sec);
+                cy += 22.0;
+                let w_row_h = 38.0;
+                draw_glass_pill(
+                    ctx,
+                    [cx, cy, cw, cfg.widgets.instances.len() as f32 * w_row_h],
+                    14.0,
+                    soft_group,
+                    card_border,
+                    0.75,
+                );
+                let total_inst = cfg.widgets.instances.len();
+                for (wi, inst) in cfg.widgets.instances.iter().enumerate() {
+                    let wr = [cx, cy, cw, w_row_h];
+                    if view.highlighted_desktop_widget_id == Some(inst.id.as_str()) {
+                        draw_glass_pill(
+                            ctx,
+                            [wr[0] + 4.0, wr[1] + 3.0, wr[2] - 8.0, wr[3] - 6.0],
+                            9.0,
+                            [accent[0], accent[1], accent[2], if tokens.dark { 0.16 } else { 0.12 }],
+                            [accent[0], accent[1], accent[2], 0.30],
+                            0.75,
+                        );
+                    }
+                    let mon_lbl = if inst.monitor_id.is_empty() {
+                        "Primary"
+                    } else {
+                        inst.monitor_id.as_str()
+                    };
+                    let lbl = format!("{} ({} - {}x{})", inst.kind.display_name(), mon_lbl, inst.width, inst.height);
+                    draw_text(
+                        ctx,
+                        dwrite,
+                        &lbl,
+                        [wr[0] + 16.0, wr[1] + 10.0, cw - 134.0, 18.0],
+                        12.2,
+                        500,
+                        if inst.visible { pri } else { sec },
+                        false,
+                        false,
+                    );
+                    draw_compact_btn(
+                        ctx,
+                        dwrite,
+                        hits,
+                        [wr[0] + cw - 114.0, wr[1] + 7.0, 46.0, 24.0],
+                        if inst.visible { "Shown" } else { "Hidden" },
+                        HitBtn::ToggleDesktopWidgetVisible { id: inst.id.clone() },
+                        tokens,
+                        accent,
+                        inst.visible,
+                        false,
+                        cursor_dip,
+                        vp.top,
+                        vp.bottom,
+                    );
+                    draw_compact_btn(
+                        ctx,
+                        dwrite,
+                        hits,
+                        [wr[0] + cw - 62.0, wr[1] + 7.0, 48.0, 24.0],
+                        "Remove",
+                        HitBtn::RemoveDesktopWidget { id: inst.id.clone() },
+                        tokens,
+                        accent,
+                        false,
+                        false,
+                        cursor_dip,
+                        vp.top,
+                        vp.bottom,
+                    );
+                    if wi + 1 < total_inst {
+                        draw_hairline_h(ctx, cx + 16.0, cy + w_row_h, cw - 32.0, row_divider);
+                    }
+                    cy += w_row_h;
+                }
+                cy += 12.0;
             }
         }
         SettingsTab::WallpaperOled => {
-            draw_section_label(ctx, dwrite, "Wallpaper Manager", cx, cy, cw, sec);
+            draw_section_label(ctx, dwrite, "Wallpaper Pack Source", cx, cy, cw, sec);
             cy += 22.0;
 
-            let folder_lbl = if cfg.wallpaper.folder_path.is_empty() {
-                "Choose Folder...".to_string()
-            } else {
-                cfg.wallpaper.folder_path.clone()
-            };
-            let trans_lbl = match cfg.wallpaper.transition {
-                WallpaperTransition::Fade => "Crossfade",
-                WallpaperTransition::LiquidRipple => "Liquid Ripple",
-                WallpaperTransition::InkContagion => "Ink Contagion",
-                WallpaperTransition::RadialWipe => "Radial Wipe",
-            };
-            let row_h = 44.0;
-            draw_glass_pill(ctx, [cx, cy, cw, row_h * 3.0], 14.0, soft_group, card_border, 0.75);
+            let pack_modes = [
+                ("Auto-Match Theme", WallpaperPackMode::AutoMatchTheme, matches!(cfg.wallpaper.pack_mode, WallpaperPackMode::AutoMatchTheme)),
+                ("Theme Pack", WallpaperPackMode::ThemePack(cfg.theme), matches!(cfg.wallpaper.pack_mode, WallpaperPackMode::ThemePack(_))),
+                ("Custom Folder", WallpaperPackMode::CustomFolder, matches!(cfg.wallpaper.pack_mode, WallpaperPackMode::CustomFolder)),
+            ];
+            let seg_w = (cw - 16.0) / 3.0;
+            for (i, (lbl, mode, active)) in pack_modes.into_iter().enumerate() {
+                let r = [cx + i as f32 * (seg_w + 8.0), cy, seg_w, 34.0];
+                draw_compact_btn(
+                    ctx,
+                    dwrite,
+                    hits,
+                    r,
+                    lbl,
+                    HitBtn::SetWallpaperPackMode(mode),
+                    tokens,
+                    accent,
+                    active,
+                    false,
+                    cursor_dip,
+                    vp.top,
+                    vp.bottom,
+                );
+            }
+            cy += 42.0;
 
-            let w1 = [cx, cy, cw, row_h];
-            draw_text(ctx, dwrite, "Wallpaper Folder", [w1[0] + 16.0, w1[1] + 13.0, cw * 0.42, 20.0], 13.0, 500, pri, false, false);
-            draw_value_pill(ctx, dwrite, w1, &folder_lbl, tokens, accent, cfg.wallpaper.folder_path.is_empty());
+            if let WallpaperPackMode::ThemePack(selected_theme) = cfg.wallpaper.pack_mode {
+                let themes = ThemeId::all();
+                let tw = (cw - 24.0) / 4.0;
+                for (i, tid) in themes.into_iter().enumerate() {
+                    let r = [cx + i as f32 * (tw + 8.0), cy, tw, 28.0];
+                    draw_compact_btn(
+                        ctx,
+                        dwrite,
+                        hits,
+                        r,
+                        tid.display_name(),
+                        HitBtn::SetWallpaperPackMode(WallpaperPackMode::ThemePack(tid)),
+                        tokens,
+                        accent,
+                        tid == selected_theme,
+                        false,
+                        cursor_dip,
+                        vp.top,
+                        vp.bottom,
+                    );
+                }
+                cy += 36.0;
+            }
+
+            let row_h = 42.0;
+            let show_folder_row = matches!(cfg.wallpaper.pack_mode, WallpaperPackMode::CustomFolder);
+            let card_rows = if show_folder_row { 4.0 } else { 3.0 };
+            draw_glass_pill(ctx, [cx, cy, cw, row_h * card_rows], 14.0, soft_group, card_border, 0.75);
+
+            if show_folder_row {
+                let folder_lbl = if cfg.wallpaper.folder_path.is_empty() {
+                    "Choose Folder...".to_string()
+                } else {
+                    cfg.wallpaper.folder_path.clone()
+                };
+                let wf = [cx, cy, cw, row_h];
+                draw_text(ctx, dwrite, "Custom Wallpaper Folder", [wf[0] + 16.0, wf[1] + 12.0, cw * 0.44, 20.0], 13.0, 500, pri, false, false);
+                draw_value_pill(ctx, dwrite, wf, &folder_lbl, tokens, accent, cfg.wallpaper.folder_path.is_empty());
+                draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
+                push_clipped_hit(hits, wf, HitBtn::PickWallpaperFolder, vp.top, vp.bottom);
+                cy += row_h;
+            }
+
+            let w_nav = [cx, cy, cw, row_h];
+            draw_text(ctx, dwrite, "Browse Active Pack", [w_nav[0] + 16.0, w_nav[1] + 12.0, cw * 0.44, 20.0], 13.0, 500, pri, false, false);
+            draw_compact_btn(
+                ctx,
+                dwrite,
+                hits,
+                [w_nav[0] + cw - 208.0, w_nav[1] + 8.0, 92.0, 26.0],
+                "Previous",
+                HitBtn::PrevWallpaper,
+                tokens,
+                accent,
+                false,
+                false,
+                cursor_dip,
+                vp.top,
+                vp.bottom,
+            );
+            draw_compact_btn(
+                ctx,
+                dwrite,
+                hits,
+                [w_nav[0] + cw - 108.0, w_nav[1] + 8.0, 94.0, 26.0],
+                "Next",
+                HitBtn::NextWallpaper,
+                tokens,
+                accent,
+                true,
+                false,
+                cursor_dip,
+                vp.top,
+                vp.bottom,
+            );
             draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
-            hits.push(HitZone { rect: w1, btn: HitBtn::PickWallpaperFolder });
             cy += row_h;
 
-            let w2 = [cx, cy, cw, row_h];
-            draw_text(ctx, dwrite, "Advance to Next Wallpaper", [w2[0] + 16.0, w2[1] + 13.0, cw * 0.56, 20.0], 13.0, 500, pri, false, false);
-            draw_value_pill(ctx, dwrite, w2, "Next Wallpaper", tokens, accent, true);
+            let w_sync_tog = [cx, cy, cw, row_h];
+            draw_text(ctx, dwrite, "Auto-Sync Online Curated Theme Packs", [w_sync_tog[0] + 16.0, w_sync_tog[1] + 12.0, cw - 92.0, 20.0], 13.0, 500, pri, false, false);
+            let sync_prog = step_toggle(toggle_anim, "wp_online_sync", cfg.wallpaper.online_sync_enabled, dt, any_anim);
+            draw_toggle_switch_animated(ctx, [w_sync_tog[0] + cw - 58.0, w_sync_tog[1] + 10.0, 42.0, 22.0], sync_prog, accent, tokens);
             draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
-            hits.push(HitZone { rect: w2, btn: HitBtn::NextWallpaper });
+            push_clipped_hit(hits, w_sync_tog, HitBtn::ToggleWallpaperOnlineSync, vp.top, vp.bottom);
             cy += row_h;
 
-            let w3 = [cx, cy, cw, row_h];
-            draw_text(ctx, dwrite, "Shader Transition", [w3[0] + 16.0, w3[1] + 13.0, cw * 0.48, 20.0], 13.0, 500, pri, false, false);
-            draw_value_pill(ctx, dwrite, w3, trans_lbl, tokens, accent, true);
-            hits.push(HitZone { rect: w3, btn: HitBtn::CycleTransition });
+            let w_sync_btn = [cx, cy, cw, row_h];
+            draw_text(ctx, dwrite, "Download Curated Wallpapers Now", [w_sync_btn[0] + 16.0, w_sync_btn[1] + 12.0, cw * 0.56, 20.0], 13.0, 500, pri, false, false);
+            draw_value_pill(ctx, dwrite, w_sync_btn, "Sync Online Pack", tokens, accent, true);
+            push_clipped_hit(hits, w_sync_btn, HitBtn::SyncOnlineWallpaperPack, vp.top, vp.bottom);
             cy += row_h + 16.0;
+
+            draw_section_label(ctx, dwrite, "Shader Transition Style", cx, cy, cw, sec);
+            cy += 22.0;
+            let all_trans = WallpaperTransition::all();
+            let tw = (cw - 16.0) / 3.0;
+            for (i, tr) in all_trans.into_iter().enumerate() {
+                let col = i % 3;
+                let row = i / 3;
+                let r = [cx + col as f32 * (tw + 8.0), cy + row as f32 * 34.0, tw, 28.0];
+                draw_compact_btn(
+                    ctx,
+                    dwrite,
+                    hits,
+                    r,
+                    tr.display_name(),
+                    HitBtn::SetWallpaperTransition(tr),
+                    tokens,
+                    accent,
+                    cfg.wallpaper.transition == tr,
+                    false,
+                    cursor_dip,
+                    vp.top,
+                    vp.bottom,
+                );
+            }
+            cy += 76.0;
+
+            draw_section_label(ctx, dwrite, "Rotation Interval", cx, cy, cw, sec);
+            cy += 22.0;
+            let cur_secs = cfg.wallpaper.effective_rotate_interval_seconds();
+            let intervals = [(30u32, "30s"), (60, "1m"), (300, "5m"), (900, "15m"), (1800, "30m"), (3600, "1h")];
+            let iw = (cw - 40.0) / 6.0;
+            for (i, (secs, lbl)) in intervals.into_iter().enumerate() {
+                let r = [cx + i as f32 * (iw + 8.0), cy, iw, 28.0];
+                draw_compact_btn(
+                    ctx,
+                    dwrite,
+                    hits,
+                    r,
+                    lbl,
+                    HitBtn::SetWallpaperInterval(secs),
+                    tokens,
+                    accent,
+                    cur_secs == secs,
+                    false,
+                    cursor_dip,
+                    vp.top,
+                    vp.bottom,
+                );
+            }
+            cy += 38.0;
+
+            draw_section_label(ctx, dwrite, "Transition Duration", cx, cy, cw, sec);
+            cy += 22.0;
+            let durations = [(450u32, "450ms"), (700, "700ms"), (950, "950ms"), (1400, "1400ms")];
+            let dw = (cw - 24.0) / 4.0;
+            for (i, (ms, lbl)) in durations.into_iter().enumerate() {
+                let r = [cx + i as f32 * (dw + 8.0), cy, dw, 28.0];
+                draw_compact_btn(
+                    ctx,
+                    dwrite,
+                    hits,
+                    r,
+                    lbl,
+                    HitBtn::SetWallpaperTransitionDuration(ms),
+                    tokens,
+                    accent,
+                    cfg.wallpaper.transition_duration_ms == ms,
+                    false,
+                    cursor_dip,
+                    vp.top,
+                    vp.bottom,
+                );
+            }
+            cy += 42.0;
 
             draw_section_label(ctx, dwrite, "OLED Screensaver & Burn-In Protection", cx, cy, cw, sec);
             cy += 22.0;
-            draw_glass_pill(ctx, [cx, cy, cw, row_h * 4.0], 14.0, soft_group, card_border, 0.75);
+            let styles = ScreensaverStyle::all();
+            let sw_btn = (cw - 16.0) / 3.0;
+            for (i, st) in styles.into_iter().enumerate() {
+                let r = [cx + i as f32 * (sw_btn + 8.0), cy, sw_btn, 32.0];
+                draw_compact_btn(
+                    ctx,
+                    dwrite,
+                    hits,
+                    r,
+                    st.display_name(),
+                    HitBtn::SetScreensaverStyle(st),
+                    tokens,
+                    accent,
+                    cfg.screensaver.style == st,
+                    false,
+                    cursor_dip,
+                    vp.top,
+                    vp.bottom,
+                );
+            }
+            cy += 40.0;
+
+            draw_glass_pill(ctx, [cx, cy, cw, row_h * 6.0], 14.0, soft_group, card_border, 0.75);
+
+            let sd = [cx, cy, cw, row_h];
+            draw_text(ctx, dwrite, "Show Date Below Clock", [sd[0] + 16.0, sd[1] + 12.0, cw - 92.0, 20.0], 13.0, 500, pri, false, false);
+            let sd_prog = step_toggle(toggle_anim, "ss_show_date", cfg.screensaver.show_date, dt, any_anim);
+            draw_toggle_switch_animated(ctx, [sd[0] + cw - 58.0, sd[1] + 10.0, 42.0, 22.0], sd_prog, accent, tokens);
+            draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
+            push_clipped_hit(hits, sd, HitBtn::ToggleScreensaverShowDate, vp.top, vp.bottom);
+            cy += row_h;
+
+            let sa = [cx, cy, cw, row_h];
+            draw_text(ctx, dwrite, "Show Animated Seconds Arc", [sa[0] + 16.0, sa[1] + 12.0, cw - 92.0, 20.0], 13.0, 500, pri, false, false);
+            let sa_prog = step_toggle(toggle_anim, "ss_seconds_arc", cfg.screensaver.show_seconds_arc, dt, any_anim);
+            draw_toggle_switch_animated(ctx, [sa[0] + cw - 58.0, sa[1] + 10.0, 42.0, 22.0], sa_prog, accent, tokens);
+            draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
+            push_clipped_hit(hits, sa, HitBtn::ToggleScreensaverSecondsArc, vp.top, vp.bottom);
+            cy += row_h;
 
             let s1 = [cx, cy, cw, row_h];
-            draw_text(ctx, dwrite, "OLED Pixel-Shift Orbit", [s1[0] + 16.0, s1[1] + 13.0, cw - 92.0, 20.0], 13.0, 500, pri, false, false);
+            draw_text(ctx, dwrite, "OLED Pixel-Shift Orbit", [s1[0] + 16.0, s1[1] + 12.0, cw - 92.0, 20.0], 13.0, 500, pri, false, false);
             let ss_prog = step_toggle(toggle_anim, "ss_pixel_shift", cfg.screensaver.oled_pixel_shift, dt, any_anim);
-            draw_toggle_switch_animated(ctx, [s1[0] + cw - 58.0, s1[1] + 11.0, 42.0, 22.0], ss_prog, accent, tokens);
+            draw_toggle_switch_animated(ctx, [s1[0] + cw - 58.0, s1[1] + 10.0, 42.0, 22.0], ss_prog, accent, tokens);
             draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
-            hits.push(HitZone { rect: s1, btn: HitBtn::TogglePixelShift });
+            push_clipped_hit(hits, s1, HitBtn::TogglePixelShift, vp.top, vp.bottom);
             cy += row_h;
 
             let timeout_min = cfg.screensaver.idle_timeout_seconds / 60;
@@ -2075,14 +3622,14 @@ fn draw_settings_d2d(
                 format!("{} sec", cfg.screensaver.idle_timeout_seconds)
             };
             let s2 = [cx, cy, cw, row_h];
-            draw_text(ctx, dwrite, "Idle Activation Timeout", [s2[0] + 16.0, s2[1] + 13.0, cw * 0.56, 20.0], 13.0, 500, pri, false, false);
+            draw_text(ctx, dwrite, "Idle Activation Timeout", [s2[0] + 16.0, s2[1] + 12.0, cw * 0.56, 20.0], 13.0, 500, pri, false, false);
             draw_value_pill(ctx, dwrite, s2, &timeout_lbl, tokens, accent, false);
             draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
-            hits.push(HitZone { rect: s2, btn: HitBtn::CycleSaverTimeout });
+            push_clipped_hit(hits, s2, HitBtn::CycleSaverTimeout, vp.top, vp.bottom);
             cy += row_h;
 
             let s3 = [cx, cy, cw, row_h];
-            draw_text(ctx, dwrite, "Peak OLED Luminance", [s3[0] + 16.0, s3[1] + 13.0, cw * 0.56, 20.0], 13.0, 500, pri, false, false);
+            draw_text(ctx, dwrite, "Peak OLED Luminance", [s3[0] + 16.0, s3[1] + 12.0, cw * 0.56, 20.0], 13.0, 500, pri, false, false);
             draw_value_pill(
                 ctx,
                 dwrite,
@@ -2093,13 +3640,14 @@ fn draw_settings_d2d(
                 false,
             );
             draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
-            hits.push(HitZone { rect: s3, btn: HitBtn::CycleSaverBrightness });
+            push_clipped_hit(hits, s3, HitBtn::CycleSaverBrightness, vp.top, vp.bottom);
             cy += row_h;
 
             let s4 = [cx, cy, cw, row_h];
-            draw_text(ctx, dwrite, "OLED Animated Screensaver", [s4[0] + 16.0, s4[1] + 13.0, cw * 0.56, 20.0], 13.0, 500, pri, false, false);
+            draw_text(ctx, dwrite, "OLED Animated Screensaver", [s4[0] + 16.0, s4[1] + 12.0, cw * 0.56, 20.0], 13.0, 500, pri, false, false);
             draw_value_pill(ctx, dwrite, s4, "Preview Now", tokens, accent, true);
-            hits.push(HitZone { rect: s4, btn: HitBtn::PreviewScreensaver });
+            push_clipped_hit(hits, s4, HitBtn::PreviewScreensaver, vp.top, vp.bottom);
+            cy += row_h + 12.0;
         }
         SettingsTab::Updates => {
             let mode = if miniglass_updater::is_portable_mode() {
@@ -2129,7 +3677,7 @@ fn draw_settings_d2d(
             draw_text(
                 ctx,
                 dwrite,
-                &format!("Distribution: {mode}  ·  License: GNU GPL-3.0"),
+                &format!("Distribution: {mode}  -  License: GNU GPL-3.0"),
                 [hero_r[0] + 72.0, hero_r[1] + 42.0, cw - 92.0, 18.0],
                 12.0,
                 500,
@@ -2161,14 +3709,14 @@ fn draw_settings_d2d(
             let upd_prog = step_toggle(toggle_anim, "upd_enabled", cfg.updater.enabled, dt, any_anim);
             draw_toggle_switch_animated(ctx, [r1[0] + cw - 58.0, r1[1] + 12.0, 42.0, 22.0], upd_prog, accent, tokens);
             draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
-            hits.push(HitZone { rect: r1, btn: HitBtn::ToggleUpdater });
+            push_clipped_hit(hits, r1, HitBtn::ToggleUpdater, vp.top, vp.bottom);
             cy += row_h;
 
             let r2 = [cx, cy, cw, row_h];
             draw_text(ctx, dwrite, "Defer Restarts in Fullscreen Games", [r2[0] + 16.0, r2[1] + 14.0, cw - 92.0, 20.0], 13.0, 500, pri, false, false);
             let def_prog = step_toggle(toggle_anim, "upd_defer", cfg.updater.defer_in_fullscreen, dt, any_anim);
             draw_toggle_switch_animated(ctx, [r2[0] + cw - 58.0, r2[1] + 12.0, 42.0, 22.0], def_prog, accent, tokens);
-            hits.push(HitZone { rect: r2, btn: HitBtn::ToggleDeferFullscreen });
+            push_clipped_hit(hits, r2, HitBtn::ToggleDeferFullscreen, vp.top, vp.bottom);
             cy += row_h + 18.0;
 
             let btn_r = [cx, cy, 212.0, 38.0];
@@ -2181,7 +3729,7 @@ fn draw_settings_d2d(
                 0.8,
             );
             draw_text_centered(ctx, dwrite, "Check for Updates Now", btn_r, 12.8, 600, pri);
-            hits.push(HitZone { rect: btn_r, btn: HitBtn::CheckUpdatesNow });
+            push_clipped_hit(hits, btn_r, HitBtn::CheckUpdatesNow, vp.top, vp.bottom);
 
             let status_txt = if banner.is_empty() {
                 "Updates pause automatically while fullscreen apps run"
@@ -2199,7 +3747,38 @@ fn draw_settings_d2d(
                 false,
                 false,
             );
+            cy += 48.0;
         }
+    }
+
+    unsafe {
+        ctx.PopAxisAlignedClip();
+    }
+
+    let content_h = (cy + scroll_y) - vp.top;
+    let viewport_h = (vp.bottom - vp.top).max(1.0);
+    *max_scroll_y = (content_h - viewport_h).max(0.0);
+    if *max_scroll_y > 1.0 {
+        let track_x = cx + cw + 5.0;
+        let thumb_h = (viewport_h * (viewport_h / content_h)).clamp(28.0, viewport_h);
+        let frac = (scroll_y / *max_scroll_y).clamp(0.0, 1.0);
+        let thumb_y = vp.top + (viewport_h - thumb_h) * frac;
+        draw_glass_pill(
+            ctx,
+            [track_x, vp.top, 4.0, viewport_h],
+            2.0,
+            surface_fill(tokens, 0.04),
+            [0.0; 4],
+            0.0,
+        );
+        draw_glass_pill(
+            ctx,
+            [track_x, thumb_y, 4.0, thumb_h],
+            2.0,
+            [accent[0], accent[1], accent[2], 0.45],
+            [0.0; 4],
+            0.0,
+        );
     }
 
     if !banner.is_empty() && tab != SettingsTab::Updates {
@@ -2310,5 +3889,89 @@ mod tests {
         )
         .expect("render settings snapshot");
         assert_eq!(bgra.len(), 860 * 580 * 4);
+    }
+
+    #[test]
+    fn phase2_settings_tabs_scroll_and_controls_work() {
+        let dev = RenderDevice::new().expect("render device");
+        let mut win = SettingsWindow::new(dev);
+        let monitors = vec![MonitorInfo {
+            id: "DISPLAY1".into(),
+            is_primary: true,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            work_x: 0,
+            work_y: 0,
+            work_width: 1920,
+            work_height: 1080,
+            dpi_x: 96,
+            dpi_y: 96,
+            scale_factor: 1.0,
+            refresh_hz: 60,
+            is_portrait: false,
+            hmonitor_raw: 0,
+        }];
+        let mut cfg = MiniGlassConfig::default();
+        assert!(cfg.wallpaper.enabled);
+
+        win.open_tab(SettingsTab::Dock, &monitors).expect("open dock tab");
+        let tokens = ThemeTokens::from_preset(cfg.theme);
+        let _ = win.render(&cfg, &monitors, &tokens, tokens.default_accent, 0.0, 0.016).expect("render dock");
+        assert!(win.max_scroll_y > 0.0);
+        win.handle_mouse_wheel(-120);
+        assert!(win.target_scroll_y > 0.0);
+
+        // Dock custom button & widget toggle
+        let before_btns = cfg.dock.custom_buttons.len();
+        assert!(matches!(
+            win.apply_btn(HitBtn::AddCustomDockButton, &mut cfg, &monitors),
+            SettingsEvent::ConfigChanged
+        ));
+        assert_eq!(cfg.dock.custom_buttons.len(), before_btns + 1);
+
+        // Launcher section & tile add
+        let before_secs = cfg.launcher.resolved_sections().len();
+        assert!(matches!(
+            win.apply_btn(HitBtn::AddLaunchpadSection, &mut cfg, &monitors),
+            SettingsEvent::ConfigChanged
+        ));
+        assert_eq!(cfg.launcher.sections.len(), before_secs + 1);
+        let sec_id = cfg.launcher.sections.last().unwrap().id.clone();
+        assert!(matches!(
+            win.apply_btn(
+                HitBtn::AddLaunchpadTile {
+                    section_id: sec_id,
+                    tile_kind: "shortcut"
+                },
+                &mut cfg,
+                &monitors
+            ),
+            SettingsEvent::ConfigChanged
+        ));
+
+        // Wallpaper transitions & screensaver styles
+        for tr in WallpaperTransition::all() {
+            assert!(matches!(
+                win.apply_btn(HitBtn::SetWallpaperTransition(tr), &mut cfg, &monitors),
+                SettingsEvent::ConfigChanged
+            ));
+            assert_eq!(cfg.wallpaper.transition, tr);
+        }
+        assert!(matches!(
+            win.apply_btn(HitBtn::SetWallpaperInterval(30), &mut cfg, &monitors),
+            SettingsEvent::ConfigChanged
+        ));
+        assert_eq!(cfg.wallpaper.effective_rotate_interval_seconds(), 30);
+        for st in ScreensaverStyle::all() {
+            assert!(matches!(
+                win.apply_btn(HitBtn::SetScreensaverStyle(st), &mut cfg, &monitors),
+                SettingsEvent::ConfigChanged
+            ));
+            assert_eq!(cfg.screensaver.style, st);
+        }
+
+        win.close();
     }
 }
