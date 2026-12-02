@@ -269,21 +269,19 @@ impl SettingsWindow {
                     s.set_position(self.win_pos[0], self.win_pos[1]);
                 }
             }
-        } else if msg == WM_LBUTTONUP || msg == WM_CAPTURECHANGED {
-            if self.dragging {
-                // Clear dragging before ReleaseCapture so the synchronous WM_CAPTURECHANGED
-                // does not re-enter and trigger a duplicate backdrop recapture.
-                self.dragging = false;
-                let moved = self.win_pos != self.drag_start_win;
-                if msg == WM_LBUTTONUP {
-                    unsafe {
-                        let _ = ReleaseCapture();
-                    }
+        } else if (msg == WM_LBUTTONUP || msg == WM_CAPTURECHANGED) && self.dragging {
+            // Clear dragging before ReleaseCapture so the synchronous WM_CAPTURECHANGED
+            // does not re-enter and trigger a duplicate backdrop recapture.
+            self.dragging = false;
+            let moved = self.win_pos != self.drag_start_win;
+            if msg == WM_LBUTTONUP {
+                unsafe {
+                    let _ = ReleaseCapture();
                 }
-                if moved {
-                    if let Some(s) = &mut self.surface {
-                        s.refresh_backdrop_blur(2);
-                    }
+            }
+            if moved {
+                if let Some(s) = &mut self.surface {
+                    s.refresh_backdrop_blur(2);
                 }
             }
         }
@@ -793,6 +791,10 @@ fn make_settings_glass_uniform(
     uni
 }
 
+fn sidebar_version_label() -> String {
+    format!("v{}", env!("CARGO_PKG_VERSION"))
+}
+
 fn draw_section_label(
     ctx: &ID2D1DeviceContext,
     dwrite: &IDWriteFactory,
@@ -1253,6 +1255,27 @@ fn draw_settings_d2d(
         });
         ty += 44.0;
     }
+
+    // Installed version at the bottom-left of the sidebar
+    let version_y = (dip_h - pad - 30.0).max(ty + 10.0);
+    draw_hairline_h(
+        ctx,
+        pad + 18.0,
+        version_y - 10.0,
+        sidebar_w - 36.0,
+        row_divider,
+    );
+    draw_text(
+        ctx,
+        dwrite,
+        &sidebar_version_label(),
+        [pad + 18.0, version_y, sidebar_w - 36.0, 18.0],
+        11.2,
+        500,
+        sec,
+        false,
+        false,
+    );
 
     // Content Area
     let cx = pad + sidebar_w + 24.0;
@@ -2262,5 +2285,30 @@ mod tests {
 
         win.close();
         assert!(!win.is_open());
+    }
+
+    #[test]
+    fn sidebar_version_label_uses_pkg_version_and_snapshot_renders() {
+        assert_eq!(
+            sidebar_version_label(),
+            format!("v{}", env!("CARGO_PKG_VERSION"))
+        );
+        let dev = RenderDevice::new().expect("render device");
+        let cfg = MiniGlassConfig::default();
+        let tokens = ThemeTokens::from_preset(cfg.theme);
+        let bgra = SettingsWindow::render_snapshot(
+            &dev,
+            860,
+            580,
+            1.0,
+            &cfg,
+            &[],
+            &tokens,
+            [0.35, 0.65, 1.0, 1.0],
+            SettingsTab::Modules,
+            None,
+        )
+        .expect("render settings snapshot");
+        assert_eq!(bgra.len(), 860 * 580 * 4);
     }
 }

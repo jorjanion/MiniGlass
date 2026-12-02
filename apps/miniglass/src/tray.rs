@@ -1,4 +1,4 @@
-use windows::core::w;
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
@@ -11,9 +11,9 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, BringWindowToTop, CreateIconFromResourceEx, CreatePopupMenu, DestroyIcon,
     DestroyMenu, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, PostMessageW,
-    SetForegroundWindow, TrackPopupMenu, HICON, LR_DEFAULTCOLOR, MF_CHECKED, MF_SEPARATOR,
-    MF_STRING, MF_UNCHECKED, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TPM_TOPALIGN, WM_NULL, WM_USER,
+    SetForegroundWindow, TrackPopupMenu, HICON, LR_DEFAULTCOLOR, MF_CHECKED, MF_DISABLED,
+    MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, WM_NULL, WM_USER,
 };
 
 pub const WM_TRAY_CALLBACK: u32 = WM_USER + 42;
@@ -32,6 +32,10 @@ pub enum TrayCommand {
     RestoreAllDefaults = 1007,
     CheckUpdates = 1008,
     Exit = 1009,
+}
+
+pub fn tray_version_label() -> String {
+    format!("MiniGlass v{}", env!("CARGO_PKG_VERSION"))
 }
 
 /// Parses a standard `.ico` (`ICONDIR` + 16-byte `ICONDIRENTRY`) and creates a 32x32 `HICON`.
@@ -126,6 +130,17 @@ impl TrayIcon {
     pub fn show_context_menu(&self, taskbar_hidden: bool, edit_mode: bool) -> Option<TrayCommand> {
         unsafe {
             let menu = CreatePopupMenu().ok()?;
+            let version_w: Vec<u16> = tray_version_label()
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING | MF_DISABLED | MF_GRAYED,
+                0,
+                PCWSTR(version_w.as_ptr()),
+            );
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
             let _ = AppendMenuW(menu, MF_STRING, TrayCommand::OpenLauncher as usize, w!("Open Launchpad (Win)"));
             let _ = AppendMenuW(menu, MF_STRING, TrayCommand::OpenSettings as usize, w!("MiniGlass Settings"));
             let _ = AppendMenuW(
@@ -256,5 +271,13 @@ mod tests {
         unsafe {
             let _ = DestroyIcon(icon);
         }
+    }
+
+    #[test]
+    fn tray_version_label_uses_pkg_version() {
+        assert_eq!(
+            tray_version_label(),
+            format!("MiniGlass v{}", env!("CARGO_PKG_VERSION"))
+        );
     }
 }
