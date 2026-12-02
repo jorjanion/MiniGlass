@@ -26,11 +26,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use miniglass_core::{
-    adjust_master_volume, apply_monitor_work_areas_async, get_master_volume,
-    restore_all_work_areas, send_media_action, toggle_master_mute, AudioStatus, DockAlarmItem,
-    DockConfig, DockMonitorConfig, DockPosition, DockVisibilityMode, DockWidgetConfig,
-    DockWidgetKind, DockZone, FullscreenReport, HardwareSnapshot, LyricsService, LyricsState,
-    MediaAction, MediaSnapshot, MiniGlassConfig, MonitorInfo, PinnedApp, ThemeTokens,
+    adjust_master_volume, apply_monitor_work_areas_async, current_work_area_for_monitor,
+    get_master_volume, restore_all_work_areas, send_media_action, toggle_master_mute, AudioStatus,
+    DockAlarmItem, DockConfig, DockMonitorConfig, DockPosition, DockVisibilityMode,
+    DockWidgetConfig, DockWidgetKind, DockZone, FullscreenReport, HardwareSnapshot, LyricsService,
+    LyricsState, MediaAction, MediaSnapshot, MiniGlassConfig, MonitorInfo, PinnedApp, ThemeTokens,
     WeatherService, WeatherSnapshot,
 };
 use miniglass_render::d2d_helpers::{
@@ -550,13 +550,10 @@ impl DockController {
             }
             if let Some(desired) = compute_desired_work_area(m, cfg, &mcfg) {
                 let desired_arr = rect_to_arr(desired);
-                let current_arr = [
-                    m.work_x,
-                    m.work_y,
-                    m.work_x + m.work_width,
-                    m.work_y + m.work_height,
-                ];
-                if current_arr != desired_arr {
+                let current_arr = rect_to_arr(current_work_area_for_monitor(m));
+                let already_applied =
+                    self.last_applied_work_area.get(&m.id).copied() == Some(desired_arr);
+                if current_arr != desired_arr && !already_applied {
                     changed_rects.push(desired);
                 }
                 self.last_applied_work_area.insert(m.id.clone(), desired_arr);

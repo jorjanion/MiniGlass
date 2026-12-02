@@ -1,19 +1,22 @@
 use parking_lot::Mutex;
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{mpsc, OnceLock};
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+use std::time::Duration;
+use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    GetMonitorInfoW, MonitorFromRect, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::UI::Shell::{
     SHAppBarMessage, ABM_GETSTATE, ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetWindowRect, IsWindowVisible, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, HWND_BOTTOM, HWND_TOPMOST, SPIF_SENDCHANGE, SPI_SETWORKAREA,
+    EnumWindows, GetClassNameW, GetWindowLongPtrW, GetWindowRect, IsWindowVisible,
+    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW,
+    GWL_EXSTYLE, HWND_BOTTOM, HWND_TOPMOST, LWA_ALPHA, SPIF_SENDCHANGE, SPI_SETWORKAREA,
     SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNA,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WS_EX_LAYERED,
 };
 
 use crate::config::MiniGlassConfig;
@@ -26,6 +29,11 @@ struct WorkAreaBatch {
 
 static WORKAREA_TX: OnceLock<mpsc::Sender<WorkAreaBatch>> = OnceLock::new();
 static ORIGINAL_APPBAR_STATE: Mutex<Option<u32>> = Mutex::new(None);
+static ORIGINAL_EX_STYLES: OnceLock<Mutex<HashMap<isize, isize>>> = OnceLock::new();
+
+fn original_ex_styles() -> &'static Mutex<HashMap<isize, isize>> {
+    ORIGINAL_EX_STYLES.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 fn rects_equal(a: RECT, b: RECT) -> bool {
     a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom
@@ -92,14 +100,42 @@ fn work_area_sender() -> &'static mpsc::Sender<WorkAreaBatch> {
                     while let Ok(newer) = rx.try_recv() {
                         batch = newer;
                     }
+                    if batch.rehide_taskbar {
+                        enforce_native_taskbars_hidden();
+                    }
                     let updated = apply_work_areas_deduped(&batch.rects);
                     if batch.rehide_taskbar && (updated > 0 || is_native_taskbar_visible()) {
                         enforce_native_taskbars_hidden();
+                        if updated > 0 {
+                            std::thread::sleep(Duration::from_millis(90));
+                            enforce_native_taskbars_hidden();
+                        }
                     }
                 }
             });
         tx
     })
+}
+
+/// Reads the live OS work area (`rcWork`) for `monitor` when a valid `HMONITOR` handle
+/// is present, falling back to `monitor.work_*` in headless test fixtures.
+pub fn current_work_area_for_monitor(monitor: &MonitorInfo) -> RECT {
+    if monitor.hmonitor_raw != 0 {
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let hmon = HMONITOR(monitor.hmonitor_raw as *mut std::ffi::c_void);
+        if unsafe { GetMonitorInfoW(hmon, &mut mi).as_bool() } {
+            return mi.rcWork;
+        }
+    }
+    RECT {
+        left: monitor.work_x,
+        top: monitor.work_y,
+        right: monitor.work_x + monitor.work_width,
+        bottom: monitor.work_y + monitor.work_height,
+    }
 }
 
 /// Applies monitor work-area updates asynchronously so `SPIF_SENDCHANGE` broadcasts never stall the UI thread.
@@ -200,6 +236,41 @@ pub fn is_native_taskbar_visible() -> bool {
         .any(|(hwnd, _)| unsafe { IsWindowVisible(hwnd).as_bool() })
 }
 
+unsafe fn cloak_and_hide_taskbar(hwnd: HWND) {
+    let key = hwnd.0 as isize;
+    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    {
+        let mut guard = original_ex_styles().lock();
+        guard.entry(key).or_insert(ex);
+    }
+    if (ex & WS_EX_LAYERED.0 as isize) == 0 {
+        let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
+    }
+    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
+    let _ = ShowWindow(hwnd, SW_HIDE);
+    let _ = SetWindowPos(
+        hwnd,
+        HWND_BOTTOM,
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_HIDEWINDOW,
+    );
+}
+
+unsafe fn uncloak_taskbar(hwnd: HWND) {
+    let key = hwnd.0 as isize;
+    let orig_ex = original_ex_styles().lock().remove(&key);
+    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+    if let Some(ex) = orig_ex {
+        let cur_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if cur_ex != ex {
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+        }
+    }
+}
+
 pub fn hide_native_taskbar() {
     let hwnds = find_all_taskbars();
     if hwnds.is_empty() {
@@ -230,44 +301,21 @@ pub fn hide_native_taskbar() {
 
     unsafe {
         for (hwnd, _) in hwnds {
-            let _ = ShowWindow(hwnd, SW_HIDE);
-            let _ = SetWindowPos(
-                hwnd,
-                HWND_BOTTOM,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_HIDEWINDOW,
-            );
+            cloak_and_hide_taskbar(hwnd);
         }
     }
 }
 
 /// Re-hides any primary or secondary Windows taskbar that Explorer re-showed
-/// after display/work-area updates (e.g. `Shell_SecondaryTrayWnd` on vertical monitors)
-/// and ensures Explorer keeps `ABS_AUTOHIDE` while hidden so maximized windows reach the screen edge.
+/// while keeping it 0%-alpha cloaked so `SPI_SETWORKAREA` transitions never flash pixels.
 pub fn enforce_native_taskbars_hidden() {
     let hwnds = find_all_taskbars();
-    for (hwnd, is_primary) in hwnds {
-        if is_primary {
-            let cur_state = get_appbar_state(hwnd);
-            if (cur_state & ABS_AUTOHIDE) == 0 {
-                set_appbar_state(hwnd, cur_state | ABS_AUTOHIDE);
-            }
-        }
+    for (hwnd, _) in hwnds {
         unsafe {
-            if IsWindowVisible(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_HIDE);
-                let _ = SetWindowPos(
-                    hwnd,
-                    HWND_BOTTOM,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_HIDEWINDOW,
-                );
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let needs_cloak = (ex & WS_EX_LAYERED.0 as isize) == 0;
+            if needs_cloak || IsWindowVisible(hwnd).as_bool() {
+                cloak_and_hide_taskbar(hwnd);
             }
         }
     }
@@ -291,6 +339,7 @@ pub fn restore_native_taskbar() {
     let mut taskbar_rects = Vec::new();
     unsafe {
         for (hwnd, _) in hwnds {
+            uncloak_taskbar(hwnd);
             let _ = SetWindowPos(
                 hwnd,
                 HWND_TOPMOST,

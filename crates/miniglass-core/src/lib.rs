@@ -36,7 +36,7 @@ pub use monitors::{
 pub use pinned_apps::import_windows_pinned_taskbar_apps;
 pub use smtc::{query_smtc_snapshot, send_media_action, MediaAction, MediaSnapshot};
 pub use taskbar::{
-    apply_monitor_work_areas_async, enforce_native_taskbars_hidden,
+    apply_monitor_work_areas_async, current_work_area_for_monitor, enforce_native_taskbars_hidden,
     ensure_taskbar_recovered_on_startup, hide_native_taskbar, is_native_taskbar_visible,
     restore_all_work_areas, restore_native_taskbar, set_monitor_work_area,
 };
