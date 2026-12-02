@@ -105,6 +105,8 @@ pub struct PinnedApp {
     pub name: String,
     pub exec_path: String,
     pub args: String,
+    #[serde(default)]
+    pub icon_path: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -134,18 +136,21 @@ impl Default for DockConfig {
                     name: "Explorer".into(),
                     exec_path: "explorer.exe".into(),
                     args: String::new(),
+                    icon_path: String::new(),
                 },
                 PinnedApp {
                     id: "terminal".into(),
                     name: "Terminal".into(),
                     exec_path: "wt.exe".into(),
                     args: String::new(),
+                    icon_path: String::new(),
                 },
                 PinnedApp {
                     id: "settings".into(),
                     name: "MiniGlass Settings".into(),
                     exec_path: "miniglass://settings".into(),
                     args: String::new(),
+                    icon_path: String::new(),
                 },
             ],
             per_monitor: BTreeMap::new(),
@@ -520,7 +525,7 @@ pub struct MiniGlassConfig {
 impl Default for MiniGlassConfig {
     fn default() -> Self {
         Self {
-            schema_version: 2,
+            schema_version: 3,
             theme: ThemeId::LiquidGlass,
             accent_mode: AccentMode::AdaptiveWallpaper,
             manual_accent_hex: "#6BB8FF".into(),
@@ -556,20 +561,41 @@ impl MiniGlassConfig {
         match fs::read_to_string(path) {
             Ok(raw) => {
                 let mut cfg: Self = toml::from_str(&raw).unwrap_or_default();
+                let mut dirty = false;
                 if cfg.schema_version < 2 {
-                    cfg.schema_version = 2;
                     if matches!(cfg.dock.default_monitor.visibility, DockVisibilityMode::AlwaysOnTop) {
                         cfg.dock.default_monitor.visibility = DockVisibilityMode::ReserveWorkArea;
                     }
                     if cfg.dock.hover_magnification > 1.25 {
                         cfg.dock.hover_magnification = 1.18;
                     }
+                    dirty = true;
+                }
+                if cfg.schema_version < 3 {
+                    cfg.schema_version = 3;
+                    let is_untouched_defaults = cfg.dock.pinned_apps.len() == 3
+                        && cfg.dock.pinned_apps[0].id == "explorer"
+                        && cfg.dock.pinned_apps[1].id == "terminal"
+                        && cfg.dock.pinned_apps[2].id == "settings";
+                    if is_untouched_defaults {
+                        let imported = crate::pinned_apps::import_windows_pinned_taskbar_apps();
+                        if !imported.is_empty() {
+                            cfg.dock.pinned_apps = imported;
+                        }
+                    }
+                    dirty = true;
+                }
+                if dirty {
                     let _ = cfg.save(path);
                 }
                 cfg
             }
             Err(_) => {
-                let cfg = Self::default();
+                let mut cfg = Self::default();
+                let imported = crate::pinned_apps::import_windows_pinned_taskbar_apps();
+                if !imported.is_empty() {
+                    cfg.dock.pinned_apps = imported;
+                }
                 let _ = cfg.save(path);
                 cfg
             }

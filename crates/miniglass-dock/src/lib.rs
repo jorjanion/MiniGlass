@@ -666,7 +666,7 @@ impl DockController {
             let unpinned_running: Vec<&RunningWindow> = if mcfg.show_running_apps {
                 self.running_windows
                     .iter()
-                    .filter(|w| !cfg.dock.pinned_apps.iter().any(|p| app_matches_window(&p.exec_path, &w.exe_path)))
+                    .filter(|w| !cfg.dock.pinned_apps.iter().any(|p| app_matches_window(p, &w.exe_path)))
                     .take(8)
                     .collect()
             } else {
@@ -1252,6 +1252,7 @@ fn draw_app_icon(
     d2d_factory: &ID2D1Factory1,
     cache_key: &str,
     exec_path: &str,
+    icon_path: &str,
     hwnd_raw: isize,
     icon_rect: [f32; 4],
     accent: [f32; 4],
@@ -1263,7 +1264,7 @@ fn draw_app_icon(
     }
 
     if !icon_cache.contains_key(cache_key) {
-        if let Some(ext) = extract_window_hicon(hwnd_raw, exec_path) {
+        if let Some(ext) = extract_window_hicon(hwnd_raw, exec_path, icon_path) {
             if let Some(bmp) = create_bitmap_from_hicon(ctx, ext.hicon) {
                 icon_cache.insert(cache_key.to_string(), bmp);
             }
@@ -1307,6 +1308,7 @@ fn draw_app_slot(
     dt: f32,
     cache_key: &str,
     exec_path: &str,
+    icon_path: &str,
     hwnd_raw: isize,
     is_running: bool,
     is_foreground: bool,
@@ -1376,6 +1378,7 @@ fn draw_app_slot(
         d2d_factory,
         cache_key,
         exec_path,
+        icon_path,
         hwnd_raw,
         icon_rect,
         accent,
@@ -1797,14 +1800,12 @@ fn draw_dock_d2d(
                 break;
             }
             let slot = [cap_x + 4.0, cur, cap_w - 8.0, 40.0];
-            let matched_win = all_running
-                .iter()
-                .find(|w| app_matches_window(&app.exec_path, &w.exe_path));
+            let matched_win = all_running.iter().find(|w| app_matches_window(app, &w.exe_path));
             let win_hwnd = matched_win.map(|w| w.hwnd_raw).unwrap_or(0);
             let win_exe = matched_win
                 .map(|w| w.exe_path.as_str())
                 .unwrap_or(&app.exec_path);
-            let cache_key = format!("pin:{}", app.exec_path);
+            let cache_key = format!("pin:{}:{}:{}", app.exec_path, app.args, app.icon_path);
 
             draw_app_slot(
                 ctx,
@@ -1819,6 +1820,7 @@ fn draw_dock_d2d(
                 dt,
                 &cache_key,
                 win_exe,
+                &app.icon_path,
                 win_hwnd,
                 matched_win.is_some(),
                 matched_win.is_some_and(|w| w.is_foreground),
@@ -1861,6 +1863,7 @@ fn draw_dock_d2d(
                     dt,
                     &cache_key,
                     &w.exe_path,
+                    "",
                     w.hwnd_raw,
                     true,
                     w.is_foreground,
@@ -2317,14 +2320,12 @@ fn draw_dock_d2d(
             break;
         }
         let slot = [cur, cap_y + 3.0, slot_step - 2.0, cap_h - 6.0];
-        let matched_win = all_running
-            .iter()
-            .find(|w| app_matches_window(&app.exec_path, &w.exe_path));
+        let matched_win = all_running.iter().find(|w| app_matches_window(app, &w.exe_path));
         let win_hwnd = matched_win.map(|w| w.hwnd_raw).unwrap_or(0);
         let win_exe = matched_win
             .map(|w| w.exe_path.as_str())
             .unwrap_or(&app.exec_path);
-        let cache_key = format!("pin:{}", app.exec_path);
+        let cache_key = format!("pin:{}:{}:{}", app.exec_path, app.args, app.icon_path);
 
         draw_app_slot(
             ctx,
@@ -2339,6 +2340,7 @@ fn draw_dock_d2d(
             dt,
             &cache_key,
             win_exe,
+            &app.icon_path,
             win_hwnd,
             matched_win.is_some(),
             matched_win.is_some_and(|w| w.is_foreground),
@@ -2381,6 +2383,7 @@ fn draw_dock_d2d(
                 dt,
                 &cache_key,
                 &w.exe_path,
+                "",
                 w.hwnd_raw,
                 true,
                 w.is_foreground,

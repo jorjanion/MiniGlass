@@ -143,18 +143,56 @@ impl Drop for ExtractedIcon {
     }
 }
 
-pub fn app_matches_window(pinned_exec: &str, window_exe: &str) -> bool {
-    if pinned_exec.is_empty() || window_exe.is_empty() {
+pub fn app_matches_window(pinned: &miniglass_core::PinnedApp, window_exe: &str) -> bool {
+    if pinned.exec_path.is_empty() || window_exe.is_empty() {
         return false;
     }
-    let p = pinned_exec.to_ascii_lowercase();
+    let p = pinned.exec_path.to_ascii_lowercase();
     let w = window_exe.to_ascii_lowercase();
-    if w.contains(&p) {
+    if w.contains(&p) || p == w {
         return true;
     }
     if p.ends_with("wt.exe") && w.ends_with("windowsterminal.exe") {
         return true;
     }
+
+    let w_file = std::path::Path::new(&w)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    let p_file = std::path::Path::new(&p)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+
+    if !p_file.is_empty()
+        && p_file.ends_with(".exe")
+        && p_file != "update.exe"
+        && p_file != "cmd.exe"
+        && p_file == w_file
+    {
+        return true;
+    }
+
+    // Handle Squirrel launchers like `Update.exe --processStart Discord.exe`
+    let args_lower = pinned.args.to_ascii_lowercase();
+    if let Some(idx) = args_lower.find("--processstart") {
+        let rest = args_lower[idx + "--processstart".len()..].trim_start();
+        let rest = rest.strip_prefix('=').unwrap_or(rest).trim_start();
+        let token = if let Some(stripped) = rest.strip_prefix('"') {
+            stripped.split('"').next().unwrap_or_default()
+        } else {
+            rest.split_whitespace().next().unwrap_or_default()
+        };
+        let tok_file = std::path::Path::new(token)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(token);
+        if !tok_file.is_empty() && tok_file == w_file {
+            return true;
+        }
+    }
+
     false
 }
 
@@ -199,7 +237,26 @@ fn resolve_exe_path(exe_path: &str) -> Option<String> {
     }
 }
 
-pub fn extract_window_hicon(hwnd_raw: isize, exe_path: &str) -> Option<ExtractedIcon> {
+unsafe fn extract_shell_file_icon(path: &str) -> Option<ExtractedIcon> {
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut sfi = SHFILEINFOW::default();
+    let ok = SHGetFileInfoW(
+        PCWSTR(wide.as_ptr()),
+        Default::default(),
+        Some(&mut sfi),
+        std::mem::size_of::<SHFILEINFOW>() as u32,
+        SHGFI_ICON | SHGFI_LARGEICON,
+    );
+    if ok != 0 && !sfi.hIcon.is_invalid() {
+        return Some(ExtractedIcon {
+            hicon: sfi.hIcon,
+            owned: true,
+        });
+    }
+    None
+}
+
+pub fn extract_window_hicon(hwnd_raw: isize, exe_path: &str, icon_path: &str) -> Option<ExtractedIcon> {
     unsafe {
         if hwnd_raw != 0 {
             let hwnd = HWND(hwnd_raw as *mut _);
@@ -228,6 +285,19 @@ pub fn extract_window_hicon(hwnd_raw: isize, exe_path: &str) -> Option<Extracted
             }
         }
 
+        if !icon_path.is_empty() && std::path::Path::new(icon_path).exists() {
+            if let Some(ext) = extract_shell_file_icon(icon_path) {
+                return Some(ext);
+            }
+        }
+
+        if exe_path.to_ascii_lowercase().ends_with(".lnk") && std::path::Path::new(exe_path).exists()
+        {
+            if let Some(ext) = extract_shell_file_icon(exe_path) {
+                return Some(ext);
+            }
+        }
+
         if let Some(resolved) = resolve_exe_path(exe_path) {
             let wide: Vec<u16> = resolved.encode_utf16().chain(std::iter::once(0)).collect();
             if wide.len() <= 260 {
@@ -252,19 +322,8 @@ pub fn extract_window_hicon(hwnd_raw: isize, exe_path: &str) -> Option<Extracted
                 }
             }
 
-            let mut sfi = SHFILEINFOW::default();
-            let ok = SHGetFileInfoW(
-                PCWSTR(wide.as_ptr()),
-                Default::default(),
-                Some(&mut sfi),
-                std::mem::size_of::<SHFILEINFOW>() as u32,
-                SHGFI_ICON | SHGFI_LARGEICON,
-            );
-            if ok != 0 && !sfi.hIcon.is_invalid() {
-                return Some(ExtractedIcon {
-                    hicon: sfi.hIcon,
-                    owned: true,
-                });
+            if let Some(ext) = extract_shell_file_icon(&resolved) {
+                return Some(ext);
             }
         }
 
@@ -333,5 +392,51 @@ pub fn launch_app(exec_path: &str, args: &str) {
             PCWSTR::null(),
             windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use miniglass_core::PinnedApp;
+
+    #[test]
+    fn app_matches_window_supports_paths_basenames_terminal_and_squirrel() {
+        let explorer = PinnedApp {
+            id: "explorer".into(),
+            name: "File Explorer".into(),
+            exec_path: "explorer.exe".into(),
+            args: String::new(),
+            icon_path: String::new(),
+        };
+        assert!(app_matches_window(&explorer, r"C:\Windows\explorer.exe"));
+
+        let terminal = PinnedApp {
+            id: "wt".into(),
+            name: "Terminal".into(),
+            exec_path: "wt.exe".into(),
+            args: String::new(),
+            icon_path: String::new(),
+        };
+        assert!(app_matches_window(
+            &terminal,
+            r"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal_1.0\WindowsTerminal.exe"
+        ));
+
+        let discord = PinnedApp {
+            id: "discord".into(),
+            name: "Discord".into(),
+            exec_path: r"C:\Users\u\AppData\Local\Discord\Update.exe".into(),
+            args: "--processStart Discord.exe".into(),
+            icon_path: String::new(),
+        };
+        assert!(app_matches_window(
+            &discord,
+            r"C:\Users\u\AppData\Local\Discord\app-1.0\Discord.exe"
+        ));
+        assert!(!app_matches_window(
+            &discord,
+            r"C:\Users\u\AppData\Local\Slack\Update.exe"
+        ));
     }
 }
