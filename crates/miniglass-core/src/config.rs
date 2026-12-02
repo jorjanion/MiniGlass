@@ -589,14 +589,39 @@ pub enum LauncherHotkeyMode {
     Both,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LaunchpadSectionKind {
+    #[default]
+    TileGrid,
+    WidgetsStrip,
+    ShortcutsBar,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct LaunchpadTile {
     pub id: String,
     pub label: String,
     pub action: String,
-    pub tile_kind: String, // "app", "url", "command", "widget"
+    pub tile_kind: String, // "app", "shortcut", "url", "command", "button", "widget"
     pub page: usize,
+    pub icon_path: Option<String>,
+    pub accent_hex: Option<String>,
+    pub subtitle: Option<String>,
+    pub order: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct LaunchpadSection {
+    pub id: String,
+    pub title: String,
+    pub kind: LaunchpadSectionKind,
+    pub columns: usize,
+    pub collapsed: bool,
+    pub order: usize,
+    pub tiles: Vec<LaunchpadTile>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -610,10 +635,190 @@ pub struct LauncherConfig {
     pub rows: usize,
     pub web_search_template: String,
     pub tiles: Vec<LaunchpadTile>,
+    #[serde(default = "Vec::new")]
+    pub sections: Vec<LaunchpadSection>,
 }
 
 impl Default for LauncherConfig {
     fn default() -> Self {
+        let default_tiles = vec![
+            LaunchpadTile {
+                id: "tile-clock".into(),
+                label: "Clock".into(),
+                action: "widget:clock_calendar".into(),
+                tile_kind: "widget".into(),
+                page: 0,
+                order: 0,
+                ..Default::default()
+            },
+            LaunchpadTile {
+                id: "tile-media".into(),
+                label: "Now Playing".into(),
+                action: "widget:media_player".into(),
+                tile_kind: "widget".into(),
+                page: 0,
+                order: 1,
+                ..Default::default()
+            },
+            LaunchpadTile {
+                id: "tile-stats".into(),
+                label: "System Stats".into(),
+                action: "widget:system_monitor".into(),
+                tile_kind: "widget".into(),
+                page: 0,
+                order: 2,
+                ..Default::default()
+            },
+            LaunchpadTile {
+                id: "tile-explorer".into(),
+                label: "Files".into(),
+                action: "explorer.exe".into(),
+                tile_kind: "app".into(),
+                page: 0,
+                order: 0,
+                ..Default::default()
+            },
+            LaunchpadTile {
+                id: "tile-terminal".into(),
+                label: "Terminal".into(),
+                action: "wt.exe".into(),
+                tile_kind: "app".into(),
+                page: 0,
+                order: 1,
+                ..Default::default()
+            },
+            LaunchpadTile {
+                id: "tile-settings".into(),
+                label: "MiniGlass".into(),
+                action: "miniglass://settings".into(),
+                tile_kind: "command".into(),
+                page: 0,
+                order: 0,
+                ..Default::default()
+            },
+        ];
+
+        let default_sections = vec![
+            LaunchpadSection {
+                id: "sec-widgets".into(),
+                title: "Quick Widgets".into(),
+                kind: LaunchpadSectionKind::WidgetsStrip,
+                columns: 3,
+                collapsed: false,
+                order: 0,
+                tiles: vec![
+                    LaunchpadTile {
+                        id: "tile-clock".into(),
+                        label: "Clock".into(),
+                        action: "widget:clock_calendar".into(),
+                        tile_kind: "widget".into(),
+                        order: 0,
+                        ..Default::default()
+                    },
+                    LaunchpadTile {
+                        id: "tile-media".into(),
+                        label: "Now Playing".into(),
+                        action: "widget:media_player".into(),
+                        tile_kind: "widget".into(),
+                        order: 1,
+                        ..Default::default()
+                    },
+                    LaunchpadTile {
+                        id: "tile-stats".into(),
+                        label: "System Stats".into(),
+                        action: "widget:system_monitor".into(),
+                        tile_kind: "widget".into(),
+                        order: 2,
+                        ..Default::default()
+                    },
+                ],
+            },
+            LaunchpadSection {
+                id: "sec-pinned".into(),
+                title: "Pinned & Apps".into(),
+                kind: LaunchpadSectionKind::TileGrid,
+                columns: 6,
+                collapsed: false,
+                order: 1,
+                tiles: vec![
+                    LaunchpadTile {
+                        id: "tile-explorer".into(),
+                        label: "Files".into(),
+                        action: "explorer.exe".into(),
+                        tile_kind: "app".into(),
+                        order: 0,
+                        ..Default::default()
+                    },
+                    LaunchpadTile {
+                        id: "tile-terminal".into(),
+                        label: "Terminal".into(),
+                        action: "wt.exe".into(),
+                        tile_kind: "app".into(),
+                        order: 1,
+                        ..Default::default()
+                    },
+                    LaunchpadTile {
+                        id: "tile-notepad".into(),
+                        label: "Notepad".into(),
+                        action: "notepad.exe".into(),
+                        tile_kind: "app".into(),
+                        order: 2,
+                        ..Default::default()
+                    },
+                    LaunchpadTile {
+                        id: "tile-calc".into(),
+                        label: "Calculator".into(),
+                        action: "calc.exe".into(),
+                        tile_kind: "app".into(),
+                        order: 3,
+                        ..Default::default()
+                    },
+                ],
+            },
+            LaunchpadSection {
+                id: "sec-actions".into(),
+                title: "Shortcuts & Actions".into(),
+                kind: LaunchpadSectionKind::ShortcutsBar,
+                columns: 6,
+                collapsed: false,
+                order: 2,
+                tiles: vec![
+                    LaunchpadTile {
+                        id: "tile-settings".into(),
+                        label: "MiniGlass".into(),
+                        action: "miniglass://settings".into(),
+                        tile_kind: "command".into(),
+                        order: 0,
+                        ..Default::default()
+                    },
+                    LaunchpadTile {
+                        id: "tile-next-wall".into(),
+                        label: "Next Wallpaper".into(),
+                        action: "miniglass://next_wallpaper".into(),
+                        tile_kind: "button".into(),
+                        order: 1,
+                        ..Default::default()
+                    },
+                    LaunchpadTile {
+                        id: "tile-edit-widgets".into(),
+                        label: "Edit Widgets".into(),
+                        action: "miniglass://edit_widgets".into(),
+                        tile_kind: "button".into(),
+                        order: 2,
+                        ..Default::default()
+                    },
+                    LaunchpadTile {
+                        id: "tile-web-docs".into(),
+                        label: "DuckDuckGo".into(),
+                        action: "https://duckduckgo.com".into(),
+                        tile_kind: "url".into(),
+                        order: 3,
+                        ..Default::default()
+                    },
+                ],
+            },
+        ];
+
         Self {
             enabled: true,
             hotkey_mode: LauncherHotkeyMode::WinKeySolo,
@@ -622,50 +827,74 @@ impl Default for LauncherConfig {
             columns: 6,
             rows: 3,
             web_search_template: "https://duckduckgo.com/?q={query}".into(),
-            tiles: vec![
-                LaunchpadTile {
-                    id: "tile-clock".into(),
-                    label: "Clock".into(),
-                    action: "widget:clock_calendar".into(),
-                    tile_kind: "widget".into(),
-                    page: 0,
-                },
-                LaunchpadTile {
-                    id: "tile-media".into(),
-                    label: "Now Playing".into(),
-                    action: "widget:media_player".into(),
-                    tile_kind: "widget".into(),
-                    page: 0,
-                },
-                LaunchpadTile {
-                    id: "tile-stats".into(),
-                    label: "System Stats".into(),
-                    action: "widget:system_monitor".into(),
-                    tile_kind: "widget".into(),
-                    page: 0,
-                },
-                LaunchpadTile {
-                    id: "tile-explorer".into(),
-                    label: "Files".into(),
-                    action: "explorer.exe".into(),
-                    tile_kind: "app".into(),
-                    page: 0,
-                },
-                LaunchpadTile {
-                    id: "tile-terminal".into(),
-                    label: "Terminal".into(),
-                    action: "wt.exe".into(),
-                    tile_kind: "app".into(),
-                    page: 0,
-                },
-                LaunchpadTile {
-                    id: "tile-settings".into(),
-                    label: "MiniGlass".into(),
-                    action: "miniglass://settings".into(),
-                    tile_kind: "command".into(),
-                    page: 0,
-                },
-            ],
+            tiles: default_tiles,
+            sections: default_sections,
+        }
+    }
+}
+
+impl LauncherConfig {
+    /// Returns sections ordered by `order`, migrating legacy `tiles` when `sections` is empty.
+    pub fn resolved_sections(&self) -> Vec<LaunchpadSection> {
+        if !self.sections.is_empty() {
+            let mut secs = self.sections.clone();
+            secs.sort_by_key(|s| s.order);
+            for sec in &mut secs {
+                sec.tiles.sort_by_key(|t| t.order);
+            }
+            return secs;
+        }
+        let mut widgets = Vec::new();
+        let mut pinned = Vec::new();
+        let mut actions = Vec::new();
+        for (idx, mut tile) in self.tiles.clone().into_iter().enumerate() {
+            tile.order = idx;
+            match tile.tile_kind.as_str() {
+                "widget" => widgets.push(tile),
+                "command" | "button" | "url" | "shortcut" => actions.push(tile),
+                _ => pinned.push(tile),
+            }
+        }
+        let mut out = Vec::new();
+        if !widgets.is_empty() {
+            out.push(LaunchpadSection {
+                id: "sec-widgets".into(),
+                title: "Quick Widgets".into(),
+                kind: LaunchpadSectionKind::WidgetsStrip,
+                columns: 3,
+                collapsed: false,
+                order: 0,
+                tiles: widgets,
+            });
+        }
+        if !pinned.is_empty() {
+            out.push(LaunchpadSection {
+                id: "sec-pinned".into(),
+                title: "Pinned & Apps".into(),
+                kind: LaunchpadSectionKind::TileGrid,
+                columns: self.columns.max(3),
+                collapsed: false,
+                order: 1,
+                tiles: pinned,
+            });
+        }
+        if !actions.is_empty() {
+            out.push(LaunchpadSection {
+                id: "sec-actions".into(),
+                title: "Shortcuts & Actions".into(),
+                kind: LaunchpadSectionKind::ShortcutsBar,
+                columns: self.columns.max(3),
+                collapsed: false,
+                order: 2,
+                tiles: actions,
+            });
+        }
+        out
+    }
+
+    pub fn ensure_sections_initialized(&mut self) {
+        if self.sections.is_empty() {
+            self.sections = self.resolved_sections();
         }
     }
 }
