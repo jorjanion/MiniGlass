@@ -158,6 +158,11 @@ pub fn app_matches_window(pinned_exec: &str, window_exe: &str) -> bool {
     false
 }
 
+fn is_zero_byte_app_alias(path: &str) -> bool {
+    path.to_ascii_lowercase().contains("\\windowsapps\\")
+        && std::fs::metadata(path).map(|m| m.len() == 0).unwrap_or(true)
+}
+
 fn resolve_exe_path(exe_path: &str) -> Option<String> {
     if exe_path.is_empty() || exe_path.contains("://") {
         return None;
@@ -176,7 +181,7 @@ fn resolve_exe_path(exe_path: &str) -> Option<String> {
         }
         return None;
     }
-    if std::path::Path::new(exe_path).exists() {
+    if std::path::Path::new(exe_path).exists() && !is_zero_byte_app_alias(exe_path) {
         return Some(exe_path.to_string());
     }
     let wide: Vec<u16> = exe_path.encode_utf16().chain(std::iter::once(0)).collect();
@@ -185,9 +190,7 @@ fn resolve_exe_path(exe_path: &str) -> Option<String> {
     if len > 0 && (len as usize) < buf.len() {
         let resolved = String::from_utf16_lossy(&buf[..len as usize]);
         // Avoid 0-byte WindowsApps AppExecutionAlias stubs returning generic exe icons
-        if resolved.to_ascii_lowercase().contains("\\windowsapps\\")
-            && std::fs::metadata(&resolved).map(|m| m.len() == 0).unwrap_or(true)
-        {
+        if is_zero_byte_app_alias(&resolved) {
             return None;
         }
         Some(resolved)
@@ -216,32 +219,10 @@ pub fn extract_window_hicon(hwnd_raw: isize, exe_path: &str) -> Option<Extracted
                     owned: false,
                 });
             }
-            let _ = SendMessageTimeoutW(
-                hwnd,
-                WM_GETICON,
-                WPARAM(ICON_SMALL2 as usize),
-                LPARAM(0),
-                SMTO_ABORTIFHUNG,
-                40,
-                Some(&mut res),
-            );
-            if res != 0 {
-                return Some(ExtractedIcon {
-                    hicon: HICON(res as *mut _),
-                    owned: false,
-                });
-            }
             let ch = GetClassLongPtrW(hwnd, GCLP_HICON);
             if ch != 0 {
                 return Some(ExtractedIcon {
                     hicon: HICON(ch as *mut _),
-                    owned: false,
-                });
-            }
-            let chs = GetClassLongPtrW(hwnd, GCLP_HICONSM);
-            if chs != 0 {
-                return Some(ExtractedIcon {
-                    hicon: HICON(chs as *mut _),
                     owned: false,
                 });
             }
@@ -283,6 +264,33 @@ pub fn extract_window_hicon(hwnd_raw: isize, exe_path: &str) -> Option<Extracted
                 return Some(ExtractedIcon {
                     hicon: sfi.hIcon,
                     owned: true,
+                });
+            }
+        }
+
+        if hwnd_raw != 0 {
+            let hwnd = HWND(hwnd_raw as *mut _);
+            let mut res = 0usize;
+            let _ = SendMessageTimeoutW(
+                hwnd,
+                WM_GETICON,
+                WPARAM(ICON_SMALL2 as usize),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                40,
+                Some(&mut res),
+            );
+            if res != 0 {
+                return Some(ExtractedIcon {
+                    hicon: HICON(res as *mut _),
+                    owned: false,
+                });
+            }
+            let chs = GetClassLongPtrW(hwnd, GCLP_HICONSM);
+            if chs != 0 {
+                return Some(ExtractedIcon {
+                    hicon: HICON(chs as *mut _),
+                    owned: false,
                 });
             }
         }
