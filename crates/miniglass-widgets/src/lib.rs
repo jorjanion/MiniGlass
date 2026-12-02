@@ -3,10 +3,24 @@ pub mod snap;
 use anyhow::Result;
 use std::collections::HashMap;
 use std::sync::Arc;
+use windows::core::w;
+use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::POINT;
-use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory1};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_GRADIENT_STOP, D2D_POINT_2F, D2D_RECT_F,
+};
+use windows::Win32::Graphics::Direct2D::{
+    ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory1, ID2D1RenderTarget,
+    D2D1_BITMAP_BRUSH_PROPERTIES1, D2D1_BRUSH_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_ELLIPSE,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_INTERPOLATION_MODE_LINEAR,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_LINE_JOIN_ROUND,
+    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1,
+};
 use windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView;
-use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
+use windows::Win32::Graphics::DirectWrite::{
+    IDWriteFactory, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_METRICS,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VK_BACK, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, SetForegroundWindow, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP,
@@ -19,10 +33,10 @@ use miniglass_core::{
 };
 use miniglass_render::surface::make_glass_uniforms_from_theme;
 use miniglass_render::{
-    create_bitmap_from_rgba, draw_checkbox_icon, draw_close_icon, draw_glass_pill,
-    draw_hairline_h, draw_media_glyph, draw_music_icon, draw_progress_bar, draw_text,
-    draw_text_centered, hairline_color, render_offscreen_glass_bgra, surface_fill,
-    CompositionSurface, GlassUniforms, MediaGlyph, RenderDevice, UiTokens, WindowPlacement,
+    create_bitmap_from_rgba, d2d_color, draw_checkbox_icon, draw_close_icon, draw_glass_pill,
+    draw_hairline_h, draw_media_glyph, draw_music_icon, draw_text, draw_text_centered,
+    hairline_color, render_offscreen_glass_bgra, surface_fill, CompositionSurface, GlassUniforms,
+    MediaGlyph, RenderDevice, UiTokens, WindowPlacement,
 };
 
 use crate::snap::snap_rect;
@@ -866,308 +880,987 @@ fn draw_widget_d2d(
     edit_mode: bool,
     hits: &mut Vec<WidgetHit>,
 ) {
-    let text_pri = tokens.text_primary;
-    let text_sec = tokens.text_secondary;
     let pad = UiTokens::SHADOW_PAD;
-    let inner_x = pad + 14.0;
-    let inner_y = pad + 14.0;
-    let inner_w = (dip_w - (pad + 14.0) * 2.0).max(80.0);
-    let inner_h = (dip_h - (pad + 14.0) * 2.0).max(60.0);
-    let soft_fill = surface_fill(tokens, 0.08);
-    let subtle_divider = hairline_color(tokens, 0.09);
+    let inset = 15.0;
+    let inner = [
+        pad + inset,
+        pad + inset,
+        (dip_w - (pad + inset) * 2.0).max(80.0),
+        (dip_h - (pad + inset) * 2.0).max(60.0),
+    ];
 
     match kind {
         WidgetKind::MediaPlayer => {
-            let art_sz = (inner_h - 4.0).clamp(64.0, 96.0);
-            let art_y = inner_y + (inner_h - art_sz) * 0.5;
-            let art_r = [inner_x, art_y, art_sz, art_sz];
-            if let Some(bmp) = album_bmp {
-                unsafe {
-                    ctx.DrawBitmap(
-                        bmp,
-                        Some(&windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
-                            left: art_r[0],
-                            top: art_r[1],
-                            right: art_r[0] + art_r[2],
-                            bottom: art_r[1] + art_r[3],
-                        }),
-                        1.0,
-                        windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_LINEAR,
-                        None,
-                        None,
-                    );
-                }
-                draw_glass_pill(ctx, art_r, 14.0, [0.0; 4], hairline_color(tokens, 0.16), 1.0);
-            } else {
-                draw_glass_pill(ctx, art_r, 14.0, [accent[0], accent[1], accent[2], 0.16], [0.0; 4], 0.0);
-                draw_music_icon(ctx, d2d_factory, art_r, accent);
-            }
-
-            let tx = inner_x + art_sz + 14.0;
-            let tw = (inner_x + inner_w - tx).max(70.0);
-            let title = if media.active && !media.title.is_empty() {
-                media.title.as_str()
-            } else {
-                "Nothing Playing"
-            };
-            let artist = if media.active && !media.artist.is_empty() {
-                media.artist.as_str()
-            } else {
-                "Ready for Spotify, YouTube, or system audio"
-            };
-            draw_text(ctx, dwrite, title, [tx, art_y + 2.0, tw, 20.0], 14.5, 600, text_pri, false, false);
-            draw_text(ctx, dwrite, artist, [tx, art_y + 23.0, tw, 18.0], 11.5, 400, text_sec, false, false);
-            draw_progress_bar(ctx, [tx, art_y + 49.0, tw, 4.0], media.progress(), soft_fill, accent);
-
-            let cy_btn = art_y + 62.0;
-            let prev_r = [tx, cy_btn, 34.0, 30.0];
-            let play_r = [tx + 40.0, cy_btn - 2.0, 38.0, 34.0];
-            let next_r = [tx + 84.0, cy_btn, 34.0, 30.0];
-            draw_glass_pill(ctx, prev_r, 10.0, soft_fill, [0.0; 4], 0.0);
-            draw_glass_pill(ctx, play_r, 12.0, [accent[0], accent[1], accent[2], 0.28], [0.0; 4], 0.0);
-            draw_glass_pill(ctx, next_r, 10.0, soft_fill, [0.0; 4], 0.0);
-            draw_media_glyph(ctx, d2d_factory, prev_r, MediaGlyph::Prev, text_sec);
-            draw_media_glyph(
-                ctx,
-                d2d_factory,
-                play_r,
-                if media.is_playing { MediaGlyph::Pause } else { MediaGlyph::Play },
-                text_pri,
-            );
-            draw_media_glyph(ctx, d2d_factory, next_r, MediaGlyph::Next, text_sec);
-
-            hits.push(WidgetHit { rect: prev_r, action: WidgetHitAction::MediaPrev });
-            hits.push(WidgetHit { rect: play_r, action: WidgetHitAction::MediaPlayPause });
-            hits.push(WidgetHit { rect: next_r, action: WidgetHitAction::MediaNext });
+            draw_media_player_widget(ctx, dwrite, d2d_factory, inner, tokens, accent, media, album_bmp, hits);
         }
         WidgetKind::ClockCalendar => {
-            let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-            let clock_s = format!("{:02}:{:02}", st.wHour, st.wMinute);
-            let date_s = format!("{:04}-{:02}-{:02}", st.wYear, st.wMonth, st.wDay);
-            draw_text(ctx, dwrite, &clock_s, [inner_x, inner_y - 2.0, inner_w, 42.0], 34.0, 600, text_pri, false, false);
-            draw_text(ctx, dwrite, &date_s, [inner_x + 2.0, inner_y + 40.0, inner_w, 18.0], 12.5, 500, accent, false, false);
-            draw_hairline_h(ctx, inner_x, inner_y + 64.0, inner_w, subtle_divider);
-
-            let days = ["M", "T", "W", "T", "F", "S", "S"];
-            let cell_w = inner_w / 7.0;
-            let header_y = inner_y + 72.0;
-            for (i, d) in days.iter().enumerate() {
-                draw_text_centered(ctx, dwrite, d, [inner_x + i as f32 * cell_w, header_y, cell_w, 18.0], 10.5, 600, text_sec);
-            }
-            let dim = days_in_month(st.wYear as i32, st.wMonth as u32);
-            let first_wd = weekday_mon0(st.wYear as i32, st.wMonth as i32, 1);
-            let row_h = ((inner_h - 96.0) / 6.0).clamp(22.0, 28.0);
-            for d in 1..=dim {
-                let idx = first_wd + (d - 1) as usize;
-                let col = idx % 7;
-                let row = idx / 7;
-                let cx = inner_x + col as f32 * cell_w;
-                let cy = header_y + 22.0 + row as f32 * row_h;
-                let cr = [cx + 2.0, cy + 1.0, cell_w - 4.0, row_h - 2.0];
-                if d == st.wDay as u32 {
-                    draw_glass_pill(ctx, cr, 8.0, [accent[0], accent[1], accent[2], 0.34], [0.0; 4], 0.0);
-                }
-                draw_text_centered(ctx, dwrite, &d.to_string(), cr, 11.5, if d == st.wDay as u32 { 600 } else { 400 }, text_pri);
-            }
+            draw_clock_calendar_widget(ctx, dwrite, inner, tokens, accent);
         }
         WidgetKind::TodoNotes => {
-            draw_text(ctx, dwrite, "To-Dos & Notes", [inner_x, inner_y, inner_w - 36.0, 22.0], 14.5, 600, text_pri, false, false);
-            let add_r = [inner_x + inner_w - 26.0, inner_y - 2.0, 26.0, 24.0];
-            draw_glass_pill(ctx, add_r, 8.0, [accent[0], accent[1], accent[2], 0.24], [0.0; 4], 0.0);
-            draw_text_centered(ctx, dwrite, "+", add_r, 14.0, 600, text_pri);
-            hits.push(WidgetHit { rect: add_r, action: WidgetHitAction::TodoAdd });
-
-            let mut ty = inner_y + 32.0;
-            for (i, t) in todos.iter().take(4).enumerate() {
-                let row = [inner_x, ty, inner_w, 30.0];
-                draw_checkbox_icon(
-                    ctx,
-                    d2d_factory,
-                    [row[0] + 2.0, row[1] + 6.0, 16.0, 16.0],
-                    t.done,
-                    accent,
-                    hairline_color(tokens, 0.28),
-                );
-                draw_text(
-                    ctx,
-                    dwrite,
-                    &t.text,
-                    [row[0] + 26.0, row[1] + 5.0, row[2] - 30.0, 20.0],
-                    12.5,
-                    400,
-                    if t.done { text_sec } else { text_pri },
-                    false,
-                    false,
-                );
-                draw_hairline_h(ctx, row[0], ty + 31.0, row[2], subtle_divider);
-                hits.push(WidgetHit { rect: row, action: WidgetHitAction::TodoToggle(i) });
-                ty += 34.0;
-            }
-            let note_top = (ty + 8.0).min(inner_y + inner_h - 68.0);
-            let note_h = (inner_y + inner_h - note_top).max(56.0);
-            let note_r = [inner_x, note_top, inner_w, note_h];
-            draw_glass_pill(
-                ctx,
-                note_r,
-                12.0,
-                surface_fill(tokens, if note_focused { 0.11 } else { 0.05 }),
-                if note_focused { accent } else { [0.0; 4] },
-                if note_focused { 1.1 } else { 0.0 },
-            );
-            let note_display = if note_focused {
-                format!("{note}|")
-            } else {
-                note.to_string()
-            };
-            draw_text(
-                ctx,
-                dwrite,
-                &note_display,
-                [note_r[0] + 10.0, note_r[1] + 8.0, note_r[2] - 20.0, note_r[3] - 16.0],
-                11.5,
-                400,
-                if note_focused { text_pri } else { text_sec },
-                false,
-                true,
-            );
-            hits.push(WidgetHit { rect: note_r, action: WidgetHitAction::NoteFocus });
+            draw_todo_notes_widget(ctx, dwrite, d2d_factory, inner, tokens, accent, todos, note, note_focused, hits);
         }
         WidgetKind::Calculator => {
-            let disp = [inner_x, inner_y, inner_w, 46.0];
-            draw_text(ctx, dwrite, &calc.display, [disp[0] + 4.0, disp[1] + 8.0, disp[2] - 8.0, 32.0], 28.0, 600, text_pri, true, false);
-            draw_hairline_h(ctx, inner_x, inner_y + 52.0, inner_w, subtle_divider);
-            let keys = [
-                ["7", "8", "9", "÷"],
-                ["4", "5", "6", "×"],
-                ["1", "2", "3", "-"],
-                ["C", "0", "=", "+"],
-            ];
-            let gap = 7.0;
-            let grid_y = inner_y + 62.0;
-            let bw = (inner_w - gap * 3.0) / 4.0;
-            let bh = ((inner_h - 62.0) - gap * 3.0) / 4.0;
-            for (r_idx, row) in keys.iter().enumerate() {
-                for (c_idx, lbl) in row.iter().enumerate() {
-                    let kr = [
-                        inner_x + c_idx as f32 * (bw + gap),
-                        grid_y + r_idx as f32 * (bh + gap),
-                        bw,
-                        bh,
-                    ];
-                    let is_eq = *lbl == "=";
-                    let is_op = matches!(*lbl, "÷" | "×" | "-" | "+");
-                    let fill = if is_eq {
-                        [accent[0], accent[1], accent[2], 0.45]
-                    } else if is_op {
-                        [accent[0], accent[1], accent[2], 0.20]
-                    } else {
-                        soft_fill
-                    };
-                    draw_glass_pill(ctx, kr, 11.0, fill, [0.0; 4], 0.0);
-                    draw_text_centered(ctx, dwrite, lbl, kr, 15.5, 600, text_pri);
-                    hits.push(WidgetHit { rect: kr, action: WidgetHitAction::CalcButton((*lbl).into()) });
-                }
-            }
+            draw_calculator_widget(ctx, dwrite, inner, tokens, accent, calc, hits);
         }
         WidgetKind::AlarmStopwatch => {
-            draw_text(
-                ctx,
-                dwrite,
-                if timer.is_stopwatch { "Stopwatch" } else { "Focus Timer" },
-                [inner_x, inner_y, inner_w, 20.0],
-                13.5,
-                600,
-                text_sec,
-                false,
-                false,
-            );
-            let secs = if timer.is_stopwatch {
-                timer.elapsed_secs as u64
-            } else {
-                timer.remaining_secs.ceil() as u64
-            };
-            draw_text_centered(
-                ctx,
-                dwrite,
-                &format!("{:02}:{:02}", secs / 60, secs % 60),
-                [inner_x, inner_y + 24.0, inner_w, 52.0],
-                36.0,
-                600,
-                text_pri,
-            );
-            let btn_y = inner_y + 86.0;
-            let bw = (inner_w - 8.0) * 0.5;
-            let b1 = [inner_x, btn_y, bw, 34.0];
-            let b2 = [inner_x + bw + 8.0, btn_y, bw, 34.0];
-            draw_glass_pill(ctx, b1, 10.0, [accent[0], accent[1], accent[2], 0.30], [0.0; 4], 0.0);
-            draw_glass_pill(ctx, b2, 10.0, soft_fill, [0.0; 4], 0.0);
-            draw_text_centered(ctx, dwrite, if timer.running { "Pause" } else { "Start" }, b1, 12.5, 600, text_pri);
-            draw_text_centered(ctx, dwrite, "Reset", b2, 12.5, 500, text_pri);
-            hits.push(WidgetHit { rect: b1, action: WidgetHitAction::TimerStartPause });
-            hits.push(WidgetHit { rect: b2, action: WidgetHitAction::TimerReset });
-
-            let py = btn_y + 42.0;
-            let pw = (inner_w - 14.0) / 3.0;
-            let p1 = [inner_x, py, pw, 30.0];
-            let p2 = [inner_x + pw + 7.0, py, pw, 30.0];
-            let p3 = [inner_x + (pw + 7.0) * 2.0, py, pw, 30.0];
-            draw_glass_pill(ctx, p1, 9.0, soft_fill, [0.0; 4], 0.0);
-            draw_glass_pill(ctx, p2, 9.0, soft_fill, [0.0; 4], 0.0);
-            draw_glass_pill(ctx, p3, 9.0, soft_fill, [0.0; 4], 0.0);
-            draw_text_centered(ctx, dwrite, "25m", p1, 11.5, 500, text_pri);
-            draw_text_centered(ctx, dwrite, "5m", p2, 11.5, 500, text_pri);
-            draw_text_centered(ctx, dwrite, "Stopwatch", p3, 11.5, 500, text_pri);
-            hits.push(WidgetHit { rect: p1, action: WidgetHitAction::TimerPreset(25) });
-            hits.push(WidgetHit { rect: p2, action: WidgetHitAction::TimerPreset(5) });
-            hits.push(WidgetHit { rect: p3, action: WidgetHitAction::TimerPreset(0) });
+            draw_timer_stopwatch_widget(ctx, dwrite, inner, tokens, accent, timer, edit_mode, hits);
         }
         WidgetKind::SystemMonitor => {
-            draw_text(ctx, dwrite, "System Telemetry", [inner_x, inner_y, inner_w, 20.0], 14.0, 600, text_pri, false, false);
-            let rows = [
-                ("CPU", hw.cpu_percent, format!("{:.0}%", hw.cpu_percent)),
-                ("RAM", hw.ram_percent, format!("{:.1}/{:.0} GB", hw.ram_used_gb, hw.ram_total_gb)),
-                (
-                    "GPU",
-                    hw.gpu_percent.unwrap_or(0.0),
-                    match (hw.gpu_percent, hw.gpu_temp_c) {
-                        (Some(g), Some(t)) => format!("{:.0}% · {}°C", g, t),
-                        _ => "N/A".into(),
-                    },
-                ),
-                (
-                    "Disk",
-                    hw.disk_percent,
-                    format!("{:.0}% · {:.0} KB/s", hw.disk_percent, hw.net_kb_per_sec),
-                ),
-            ];
-            let mut ry = inner_y + 30.0;
-            let row_step = ((inner_h - 32.0) / 4.0).clamp(28.0, 36.0);
-            for (lbl, pct, val) in rows {
-                draw_text(ctx, dwrite, lbl, [inner_x, ry, 48.0, 16.0], 11.5, 600, text_sec, false, false);
-                draw_text(ctx, dwrite, &val, [inner_x + 50.0, ry, inner_w - 50.0, 16.0], 11.5, 500, text_pri, true, false);
-                draw_progress_bar(ctx, [inner_x, ry + 18.0, inner_w, 5.0], pct / 100.0, soft_fill, accent);
-                ry += row_step;
-            }
+            draw_system_monitor_widget(ctx, dwrite, inner, tokens, accent, hw);
         }
     }
 
     if edit_mode {
+        draw_edit_chrome(ctx, d2d_factory, dip_w, dip_h, pad, tokens, accent, hits);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_media_player_widget(
+    ctx: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    d2d_factory: &ID2D1Factory1,
+    inner: [f32; 4],
+    tokens: &ThemeTokens,
+    accent: [f32; 4],
+    media: &MediaSnapshot,
+    album_bmp: Option<&ID2D1Bitmap1>,
+    hits: &mut Vec<WidgetHit>,
+) {
+    let [ix, iy, iw, ih] = inner;
+    let text_pri = tokens.text_primary;
+    let text_sec = tokens.text_secondary;
+    let soft_fill = surface_fill(tokens, 0.08);
+    let is_tall = ih >= 164.0 && iw <= ih * 1.45;
+
+    let title = if media.active && !media.title.is_empty() {
+        media.title.as_str()
+    } else {
+        "Nothing Playing"
+    };
+    let artist = if media.active && !media.artist.is_empty() {
+        media.artist.as_str()
+    } else {
+        "Play audio to control"
+    };
+
+    if is_tall {
+        let art_sz = (iw * 0.56).min(ih - 118.0).clamp(72.0, 140.0);
+        let art_r = [ix + (iw - art_sz) * 0.5, iy, art_sz, art_sz];
+        draw_album_artwork(ctx, d2d_factory, art_r, 18.0, tokens, accent, album_bmp, media.is_playing);
+
+        let info_y = art_r[1] + art_sz + 12.0;
+        draw_text_centered(ctx, dwrite, title, [ix, info_y, iw, 20.0], 15.0, 600, text_pri);
+        draw_text_centered(ctx, dwrite, artist, [ix, info_y + 20.0, iw, 16.0], 11.5, 400, text_sec);
+
+        let bar_y = info_y + 44.0;
+        draw_glowing_progress_bar(ctx, [ix, bar_y, iw, 3.5], media.progress(), soft_fill, accent, media.active);
+        draw_media_timestamps(ctx, dwrite, [ix, bar_y + 7.0, iw, 14.0], media, text_sec);
+
+        let ctrl_y = bar_y + 24.0;
+        draw_media_transport(ctx, d2d_factory, ix + iw * 0.5, ctrl_y, 44.0, tokens, accent, media.is_playing, hits);
+        return;
+    }
+
+    let art_sz = (ih + 2.0).clamp(72.0, 100.0);
+    let art_y = iy + (ih - art_sz) * 0.5;
+    let art_r = [ix, art_y, art_sz, art_sz];
+    draw_album_artwork(ctx, d2d_factory, art_r, 16.0, tokens, accent, album_bmp, media.is_playing);
+
+    let tx = ix + art_sz + 16.0;
+    let tw = (ix + iw - tx).max(80.0);
+
+    let eq_w = if media.active && media.is_playing { 20.0 } else { 0.0 };
+    draw_text(ctx, dwrite, title, [tx, art_y + 1.0, (tw - eq_w).max(40.0), 21.0], 15.0, 600, text_pri, false, false);
+    if media.active && media.is_playing {
+        draw_equalizer_bars(ctx, [tx + tw - 14.0, art_y + 5.0, 14.0, 12.0], accent);
+    }
+    draw_text(ctx, dwrite, artist, [tx, art_y + 22.0, tw, 17.0], 12.0, 400, text_sec, false, false);
+
+    let bar_y = art_y + 42.5;
+    draw_glowing_progress_bar(ctx, [tx, bar_y, tw, 3.5], media.progress(), soft_fill, accent, media.active);
+    draw_media_timestamps(ctx, dwrite, [tx, bar_y + 6.0, tw, 13.0], media, text_sec);
+
+    let ctrl_cy = art_y + art_sz - 13.0;
+    let span = (tw * 0.30).clamp(36.0, 48.0);
+    draw_media_transport(ctx, d2d_factory, tx + tw * 0.5, ctrl_cy, span, tokens, accent, media.is_playing, hits);
+}
+
+fn draw_media_timestamps(
+    ctx: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    rect: [f32; 4],
+    media: &MediaSnapshot,
+    color: [f32; 4],
+) {
+    let (pos_s, dur_s) = if media.active && media.duration_sec > 0.5 {
+        (format_mm_ss(media.position_sec), format_mm_ss(media.duration_sec))
+    } else {
+        ("--:--".to_string(), "--:--".to_string())
+    };
+    let muted = [color[0], color[1], color[2], color[3] * 0.85];
+    draw_text(ctx, dwrite, &pos_s, [rect[0], rect[1], rect[2] * 0.5, rect[3]], 9.5, 500, muted, false, false);
+    draw_text(
+        ctx,
+        dwrite,
+        &dur_s,
+        [rect[0] + rect[2] * 0.5, rect[1], rect[2] * 0.5, rect[3]],
+        9.5,
+        500,
+        muted,
+        true,
+        false,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_media_transport(
+    ctx: &ID2D1DeviceContext,
+    d2d_factory: &ID2D1Factory1,
+    cx: f32,
+    cy: f32,
+    span: f32,
+    tokens: &ThemeTokens,
+    accent: [f32; 4],
+    is_playing: bool,
+    hits: &mut Vec<WidgetHit>,
+) {
+    let play_w = 40.0;
+    let play_h = 28.0;
+    let side_sz = 30.0;
+    let prev_r = [cx - span - side_sz * 0.5, cy - side_sz * 0.5, side_sz, side_sz];
+    let play_r = [cx - play_w * 0.5, cy - play_h * 0.5, play_w, play_h];
+    let next_r = [cx + span - side_sz * 0.5, cy - side_sz * 0.5, side_sz, side_sz];
+
+    let play_fill = if tokens.dark {
+        [accent[0], accent[1], accent[2], 0.36]
+    } else {
+        [accent[0], accent[1], accent[2], 0.88]
+    };
+    let play_icon_col = [0.98, 0.99, 1.0, 0.98];
+    let side_icon_col = [
+        tokens.text_primary[0],
+        tokens.text_primary[1],
+        tokens.text_primary[2],
+        tokens.text_primary[3] * 0.84,
+    ];
+
+    draw_glass_pill(ctx, play_r, play_h * 0.5, play_fill, [0.0; 4], 0.0);
+    draw_media_glyph(ctx, d2d_factory, prev_r, MediaGlyph::Prev, side_icon_col);
+    draw_media_glyph(
+        ctx,
+        d2d_factory,
+        play_r,
+        if is_playing { MediaGlyph::Pause } else { MediaGlyph::Play },
+        play_icon_col,
+    );
+    draw_media_glyph(ctx, d2d_factory, next_r, MediaGlyph::Next, side_icon_col);
+
+    hits.push(WidgetHit { rect: prev_r, action: WidgetHitAction::MediaPrev });
+    hits.push(WidgetHit { rect: play_r, action: WidgetHitAction::MediaPlayPause });
+    hits.push(WidgetHit { rect: next_r, action: WidgetHitAction::MediaNext });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_album_artwork(
+    ctx: &ID2D1DeviceContext,
+    d2d_factory: &ID2D1Factory1,
+    rect: [f32; 4],
+    radius: f32,
+    tokens: &ThemeTokens,
+    accent: [f32; 4],
+    album_bmp: Option<&ID2D1Bitmap1>,
+    is_playing: bool,
+) {
+    // Soft ambient halo beneath the hero sleeve
+    draw_glass_pill(
+        ctx,
+        [rect[0] - 2.0, rect[1] + 2.0, rect[2] + 4.0, rect[3] + 4.0],
+        radius + 2.0,
+        [accent[0], accent[1], accent[2], if tokens.oled_pure { 0.08 } else { 0.14 }],
+        [0.0; 4],
+        0.0,
+    );
+
+    let rr = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: rect[0],
+            top: rect[1],
+            right: rect[0] + rect[2],
+            bottom: rect[1] + rect[3],
+        },
+        radiusX: radius,
+        radiusY: radius,
+    };
+
+    if let Some(bmp) = album_bmp {
+        let drawn_clipped = unsafe {
+            let sz = bmp.GetSize();
+            let props = D2D1_BITMAP_BRUSH_PROPERTIES1 {
+                extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
+            };
+            let sx = rect[2] / sz.width.max(1.0);
+            let sy = rect[3] / sz.height.max(1.0);
+            let brush_props = D2D1_BRUSH_PROPERTIES {
+                opacity: 1.0,
+                transform: Matrix3x2 {
+                    M11: sx,
+                    M12: 0.0,
+                    M21: 0.0,
+                    M22: sy,
+                    M31: rect[0],
+                    M32: rect[1],
+                },
+            };
+            if let Ok(brush) = ctx.CreateBitmapBrush(bmp, Some(&props), Some(&brush_props)) {
+                ctx.FillRoundedRectangle(&rr, &brush);
+                true
+            } else {
+                false
+            }
+        };
+        if !drawn_clipped {
+            unsafe {
+                ctx.DrawBitmap(
+                    bmp,
+                    Some(&rr.rect),
+                    1.0,
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    None,
+                    None,
+                );
+            }
+        }
+        draw_glass_pill(ctx, rect, radius, [0.0; 4], hairline_color(tokens, 0.18), 0.9);
+        return;
+    }
+
+    // Procedural layered gradient + vinyl sleeve artwork
+    unsafe {
+        let rt: &ID2D1RenderTarget = ctx;
+        let stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: d2d_color([0.08 + accent[0] * 0.20, 0.11 + accent[1] * 0.18, 0.24 + accent[2] * 0.20, 0.96]),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 0.55,
+                color: d2d_color([0.05 + accent[0] * 0.10, 0.07 + accent[1] * 0.10, 0.15 + accent[2] * 0.16, 0.98]),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: d2d_color([0.03, 0.04, 0.09, 0.98]),
+            },
+        ];
+        if let Ok(col) = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
+            let lg_props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: D2D_POINT_2F { x: rect[0], y: rect[1] },
+                endPoint: D2D_POINT_2F { x: rect[0] + rect[2], y: rect[1] + rect[3] },
+            };
+            if let Ok(lg) = ctx.CreateLinearGradientBrush(&lg_props, None, &col) {
+                ctx.FillRoundedRectangle(&rr, &lg);
+            }
+        }
+
+        // Subtle ambient radial sheen on top-left corner
+        let glow_stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: d2d_color([accent[0], accent[1], accent[2], 0.34]),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: d2d_color([accent[0], accent[1], accent[2], 0.0]),
+            },
+        ];
+        if let Ok(gcol) = rt.CreateGradientStopCollection(&glow_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
+            let rg_props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                center: D2D_POINT_2F {
+                    x: rect[0] + rect[2] * 0.25,
+                    y: rect[1] + rect[3] * 0.22,
+                },
+                gradientOriginOffset: D2D_POINT_2F { x: 0.0, y: 0.0 },
+                radiusX: rect[2] * 0.72,
+                radiusY: rect[3] * 0.72,
+            };
+            if let Ok(rg) = ctx.CreateRadialGradientBrush(&rg_props, None, &gcol) {
+                ctx.FillRoundedRectangle(&rr, &rg);
+            }
+        }
+
+        // Centered glossy vinyl disc + subtle grooves + accent label
+        let cx = rect[0] + rect[2] * 0.5;
+        let cy = rect[1] + rect[3] * 0.5;
+        let disc_r = rect[2].min(rect[3]) * 0.37;
+        if let Ok(disc_brush) = ctx.CreateSolidColorBrush(&d2d_color([0.05, 0.06, 0.09, 0.94]), None) {
+            ctx.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: cx, y: cy },
+                    radiusX: disc_r,
+                    radiusY: disc_r,
+                },
+                &disc_brush,
+            );
+        }
+        if let Ok(groove_brush) = ctx.CreateSolidColorBrush(&d2d_color([1.0, 1.0, 1.0, 0.08]), None) {
+            for frac in [0.95, 0.78, 0.62] {
+                ctx.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: cx, y: cy },
+                        radiusX: disc_r * frac,
+                        radiusY: disc_r * frac,
+                    },
+                    &groove_brush,
+                    0.75,
+                    None,
+                );
+            }
+        }
+        let label_r = disc_r * 0.44;
+        if let Ok(label_brush) = ctx.CreateSolidColorBrush(
+            &d2d_color([accent[0], accent[1], accent[2], if is_playing { 0.88 } else { 0.68 }]),
+            None,
+        ) {
+            ctx.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: cx, y: cy },
+                    radiusX: label_r,
+                    radiusY: label_r,
+                },
+                &label_brush,
+            );
+        }
+    }
+
+    let note_sz = rect[2].min(rect[3]) * 0.44;
+    draw_music_icon(
+        ctx,
+        d2d_factory,
+        [
+            rect[0] + (rect[2] - note_sz) * 0.5,
+            rect[1] + (rect[3] - note_sz) * 0.5,
+            note_sz,
+            note_sz,
+        ],
+        [0.98, 0.99, 1.0, 0.95],
+    );
+    draw_glass_pill(ctx, rect, radius, [0.0; 4], hairline_color(tokens, 0.20), 0.8);
+}
+
+fn draw_clock_calendar_widget(
+    ctx: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    inner: [f32; 4],
+    tokens: &ThemeTokens,
+    accent: [f32; 4],
+) {
+    let [ix, iy, iw, ih] = inner;
+    let text_pri = tokens.text_primary;
+    let text_sec = tokens.text_secondary;
+    let subtle_divider = hairline_color(tokens, 0.08);
+
+    let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    let clock_s = format!("{:02}:{:02}", st.wHour, st.wMinute);
+    let weekday_s = weekday_name(st.wDayOfWeek);
+    let date_s = format!("{} {}, {}", month_short_name(st.wMonth), st.wDay, st.wYear);
+
+    draw_text(ctx, dwrite, &clock_s, [ix, iy - 4.0, iw * 0.54, 42.0], 35.0, 600, text_pri, false, false);
+    draw_text(ctx, dwrite, weekday_s, [ix + iw * 0.48, iy + 3.0, iw * 0.52, 18.0], 12.0, 600, accent, true, false);
+    draw_text(ctx, dwrite, &date_s, [ix + iw * 0.44, iy + 20.0, iw * 0.56, 17.0], 11.5, 500, text_sec, true, false);
+    draw_hairline_h(ctx, ix, iy + 47.0, iw, subtle_divider);
+
+    let days = ["M", "T", "W", "T", "F", "S", "S"];
+    let cell_w = iw / 7.0;
+    let header_y = iy + 55.0;
+    let weekend_col = [text_sec[0], text_sec[1], text_sec[2], text_sec[3] * 0.65];
+    for (i, d) in days.iter().enumerate() {
+        let col = if i >= 5 { weekend_col } else { text_sec };
+        draw_text_centered(ctx, dwrite, d, [ix + i as f32 * cell_w, header_y, cell_w, 18.0], 10.5, 600, col);
+    }
+
+    let dim = days_in_month(st.wYear as i32, st.wMonth as u32);
+    let first_wd = weekday_mon0(st.wYear as i32, st.wMonth as i32, 1);
+    let num_rows = (first_wd + dim as usize).div_ceil(7).clamp(4, 6) as f32;
+    let grid_top = header_y + 22.0;
+    let avail_h = (iy + ih - grid_top).max(100.0);
+    let row_h = (avail_h / num_rows).clamp(24.0, 34.0);
+    let grid_v_pad = ((avail_h - row_h * num_rows) * 0.5).max(0.0);
+
+    for d in 1..=dim {
+        let idx = first_wd + (d - 1) as usize;
+        let col = idx % 7;
+        let row = idx / 7;
+        let cx = ix + col as f32 * cell_w;
+        let cy = grid_top + grid_v_pad + row as f32 * row_h;
+        let cr = [cx, cy, cell_w, row_h];
+        let is_today = d == st.wDay as u32;
+        if is_today {
+            let pill_sz = (cell_w - 6.0).min(row_h - 4.0).clamp(22.0, 28.0);
+            let pr = [
+                cx + (cell_w - pill_sz) * 0.5,
+                cy + (row_h - pill_sz) * 0.5,
+                pill_sz,
+                pill_sz,
+            ];
+            let pill_fill = if tokens.dark {
+                [accent[0], accent[1], accent[2], 0.36]
+            } else {
+                [accent[0], accent[1], accent[2], 0.88]
+            };
+            let pill_border = [accent[0], accent[1], accent[2], 0.58];
+            draw_glass_pill(ctx, pr, pill_sz * 0.5, pill_fill, pill_border, 0.8);
+        }
+        let day_col = if is_today {
+            [0.98, 0.99, 1.0, 0.98]
+        } else if col >= 5 {
+            weekend_col
+        } else {
+            text_pri
+        };
+        draw_text_centered(ctx, dwrite, &d.to_string(), cr, 12.0, if is_today { 600 } else { 400 }, day_col);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_todo_notes_widget(
+    ctx: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    d2d_factory: &ID2D1Factory1,
+    inner: [f32; 4],
+    tokens: &ThemeTokens,
+    accent: [f32; 4],
+    todos: &[miniglass_core::config::TodoItem],
+    note: &str,
+    note_focused: bool,
+    hits: &mut Vec<WidgetHit>,
+) {
+    let [ix, iy, iw, ih] = inner;
+    let text_pri = tokens.text_primary;
+    let text_sec = tokens.text_secondary;
+    let subtle_divider = hairline_color(tokens, 0.08);
+
+    draw_text(ctx, dwrite, "To-Dos", [ix, iy, iw - 34.0, 22.0], 14.5, 600, text_pri, false, false);
+    let add_r = [ix + iw - 24.0, iy - 1.0, 24.0, 24.0];
+    draw_glass_pill(
+        ctx,
+        add_r,
+        12.0,
+        [accent[0], accent[1], accent[2], if tokens.dark { 0.24 } else { 0.16 }],
+        [0.0; 4],
+        0.0,
+    );
+    draw_plus_icon(ctx, d2d_factory, add_r, if tokens.dark { text_pri } else { accent });
+    hits.push(WidgetHit { rect: add_r, action: WidgetHitAction::TodoAdd });
+
+    let mut ty = iy + 32.0;
+    let visible_todos = todos.iter().take(4).collect::<Vec<_>>();
+    for (i, t) in visible_todos.iter().enumerate() {
+        let row = [ix, ty, iw, 28.0];
+        draw_checkbox_icon(
+            ctx,
+            d2d_factory,
+            [row[0] + 1.0, row[1] + 6.0, 16.0, 16.0],
+            t.done,
+            accent,
+            hairline_color(tokens, 0.28),
+        );
+        let txt_x = row[0] + 25.0;
+        let txt_w = (row[2] - 27.0).max(40.0);
+        let txt_col = if t.done {
+            [text_sec[0], text_sec[1], text_sec[2], text_sec[3] * 0.72]
+        } else {
+            text_pri
+        };
+        draw_text(ctx, dwrite, &t.text, [txt_x, row[1] + 5.0, txt_w, 20.0], 12.5, 400, txt_col, false, false);
+        if t.done {
+            let strike_w = measure_text_width(dwrite, &t.text, 12.5, txt_w).clamp(12.0, txt_w);
+            draw_hairline_h(ctx, txt_x, row[1] + 14.5, strike_w, txt_col);
+        }
+        if i + 1 < visible_todos.len() {
+            draw_hairline_h(ctx, txt_x, ty + 29.0, iw - 25.0, hairline_color(tokens, 0.06));
+        }
+        hits.push(WidgetHit { rect: row, action: WidgetHitAction::TodoToggle(i) });
+        ty += 32.0;
+    }
+
+    let div_y = (ty + 6.0).min(iy + ih - 94.0);
+    draw_hairline_h(ctx, ix, div_y, iw, subtle_divider);
+    draw_text(
+        ctx,
+        dwrite,
+        "NOTES",
+        [ix, div_y + 8.0, iw, 14.0],
+        9.5,
+        600,
+        [text_sec[0], text_sec[1], text_sec[2], text_sec[3] * 0.78],
+        false,
+        false,
+    );
+
+    let note_top = div_y + 24.0;
+    let note_h = (iy + ih - note_top).max(48.0);
+    let note_r = [ix, note_top, iw, note_h];
+    draw_glass_pill(
+        ctx,
+        note_r,
+        12.0,
+        surface_fill(tokens, if note_focused { 0.09 } else { 0.04 }),
+        if note_focused { accent } else { [0.0; 4] },
+        if note_focused { 1.0 } else { 0.0 },
+    );
+
+    let (note_display, note_col) = if note.is_empty() && !note_focused {
+        ("Click to add a quick note...".to_string(), [text_sec[0], text_sec[1], text_sec[2], text_sec[3] * 0.65])
+    } else if note_focused {
+        (format!("{note}|"), text_pri)
+    } else {
+        (note.to_string(), [text_pri[0], text_pri[1], text_pri[2], text_pri[3] * 0.88])
+    };
+    draw_text(
+        ctx,
+        dwrite,
+        &note_display,
+        [note_r[0] + 10.0, note_r[1] + 9.0, note_r[2] - 20.0, note_r[3] - 18.0],
+        12.0,
+        400,
+        note_col,
+        false,
+        true,
+    );
+    hits.push(WidgetHit { rect: note_r, action: WidgetHitAction::NoteFocus });
+}
+
+fn draw_calculator_widget(
+    ctx: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    inner: [f32; 4],
+    tokens: &ThemeTokens,
+    accent: [f32; 4],
+    calc: &CalcState,
+    hits: &mut Vec<WidgetHit>,
+) {
+    let [ix, iy, iw, ih] = inner;
+    let text_pri = tokens.text_primary;
+    let text_sec = tokens.text_secondary;
+    let subtle_divider = hairline_color(tokens, 0.07);
+
+    if let (Some(a), Some(op)) = (calc.acc, calc.pending_op) {
+        let expr = format!("{} {}", format_calc_num(a), op);
+        draw_text(ctx, dwrite, &expr, [ix + 4.0, iy - 3.0, iw - 8.0, 15.0], 11.0, 500, text_sec, true, false);
+    }
+    let disp_size = if calc.display.len() > 10 {
+        22.0
+    } else if calc.display.len() > 7 {
+        26.0
+    } else {
+        31.0
+    };
+    draw_text(ctx, dwrite, &calc.display, [ix + 4.0, iy + 8.0, iw - 8.0, 36.0], disp_size, 600, text_pri, true, false);
+    draw_hairline_h(ctx, ix, iy + 52.0, iw, subtle_divider);
+
+    let keys = [
+        ["7", "8", "9", "÷"],
+        ["4", "5", "6", "×"],
+        ["1", "2", "3", "-"],
+        ["C", "0", "=", "+"],
+    ];
+    let gap = 8.0;
+    let grid_y = iy + 61.0;
+    let bw = (iw - gap * 3.0) / 4.0;
+    let bh = ((ih - 61.0) - gap * 3.0) / 4.0;
+    let key_sz = bw.min(bh + 4.0);
+    let radius = (key_sz.min(bh) * 0.48).max(10.0);
+
+    for (r_idx, row) in keys.iter().enumerate() {
+        for (c_idx, lbl) in row.iter().enumerate() {
+            let cell_x = ix + c_idx as f32 * (bw + gap);
+            let cell_y = grid_y + r_idx as f32 * (bh + gap);
+            let kw = bw.min(bh + 6.0);
+            let kr = [cell_x + (bw - kw) * 0.5, cell_y, kw, bh];
+
+            let is_eq = *lbl == "=";
+            let is_op = matches!(*lbl, "÷" | "×" | "-" | "+");
+            let is_clear = *lbl == "C";
+            let is_active_op = is_op && calc.pending_op.map(|c| c.to_string()).as_deref() == Some(*lbl);
+
+            let (fill, key_txt_col, font_sz, weight) = if is_eq {
+                (
+                    [accent[0], accent[1], accent[2], if tokens.dark { 0.72 } else { 0.90 }],
+                    [0.98, 0.99, 1.0, 0.98],
+                    18.0,
+                    600,
+                )
+            } else if is_op {
+                (
+                    [accent[0], accent[1], accent[2], if is_active_op { 0.40 } else { 0.18 }],
+                    if tokens.dark { text_pri } else { accent },
+                    18.0,
+                    500,
+                )
+            } else if is_clear {
+                (
+                    surface_fill(tokens, 0.14),
+                    [text_pri[0], text_pri[1], text_pri[2], text_pri[3] * 0.86],
+                    14.5,
+                    600,
+                )
+            } else {
+                (surface_fill(tokens, 0.08), text_pri, 16.5, 500)
+            };
+
+            draw_glass_pill(ctx, kr, radius, fill, [0.0; 4], 0.0);
+            draw_text_centered(ctx, dwrite, lbl, kr, font_sz, weight, key_txt_col);
+            hits.push(WidgetHit {
+                rect: [cell_x, cell_y, bw, bh],
+                action: WidgetHitAction::CalcButton((*lbl).into()),
+            });
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_timer_stopwatch_widget(
+    ctx: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    inner: [f32; 4],
+    tokens: &ThemeTokens,
+    accent: [f32; 4],
+    timer: &TimerState,
+    edit_mode: bool,
+    hits: &mut Vec<WidgetHit>,
+) {
+    let [ix, iy, iw, ih] = inner;
+    let text_pri = tokens.text_primary;
+    let text_sec = tokens.text_secondary;
+
+    let dot_col = if timer.running {
+        accent
+    } else {
+        [text_sec[0], text_sec[1], text_sec[2], text_sec[3] * 0.45]
+    };
+    draw_glass_pill(ctx, [ix, iy + 6.0, 7.0, 7.0], 3.5, dot_col, [0.0; 4], 0.0);
+    draw_text(
+        ctx,
+        dwrite,
+        if timer.is_stopwatch { "Stopwatch" } else { "Focus Timer" },
+        [ix + 13.0, iy, iw - (if edit_mode { 40.0 } else { 14.0 }), 20.0],
+        13.0,
+        600,
+        text_sec,
+        false,
+        false,
+    );
+
+    let secs = if timer.is_stopwatch {
+        timer.elapsed_secs as u64
+    } else {
+        timer.remaining_secs.ceil() as u64
+    };
+    draw_text_centered(
+        ctx,
+        dwrite,
+        &format!("{:02}:{:02}", secs / 60, secs % 60),
+        [ix, iy + 22.0, iw, 54.0],
+        42.0,
+        600,
+        text_pri,
+    );
+
+    let btn_y = iy + 84.0;
+    let bw = (iw - 10.0) * 0.5;
+    let b1 = [ix, btn_y, bw, 32.0];
+    let b2 = [ix + bw + 10.0, btn_y, bw, 32.0];
+    let start_fill = [accent[0], accent[1], accent[2], if tokens.dark { 0.42 } else { 0.88 }];
+    draw_glass_pill(ctx, b1, 16.0, start_fill, [0.0; 4], 0.0);
+    draw_glass_pill(ctx, b2, 16.0, surface_fill(tokens, 0.08), [0.0; 4], 0.0);
+    draw_text_centered(ctx, dwrite, if timer.running { "Pause" } else { "Start" }, b1, 12.5, 600, [0.98, 0.99, 1.0, 0.98]);
+    draw_text_centered(ctx, dwrite, "Reset", b2, 12.5, 500, text_pri);
+    hits.push(WidgetHit { rect: b1, action: WidgetHitAction::TimerStartPause });
+    hits.push(WidgetHit { rect: b2, action: WidgetHitAction::TimerReset });
+
+    let py = (btn_y + 42.0).min(iy + ih - 28.0);
+    let pw = (iw - 14.0) / 3.0;
+    let presets = [
+        ("25m", 25u64, !timer.is_stopwatch && (timer.remaining_secs - 1500.0).abs() < 60.0),
+        ("5m", 5u64, !timer.is_stopwatch && timer.remaining_secs <= 305.0),
+        ("Stopwatch", 0u64, timer.is_stopwatch),
+    ];
+    for (idx, (lbl, mins, active)) in presets.into_iter().enumerate() {
+        let pr = [ix + idx as f32 * (pw + 7.0), py, pw, 26.0];
+        let p_fill = if active {
+            [accent[0], accent[1], accent[2], if tokens.dark { 0.22 } else { 0.16 }]
+        } else {
+            surface_fill(tokens, 0.05)
+        };
+        let p_col = if active { text_pri } else { text_sec };
+        draw_glass_pill(ctx, pr, 13.0, p_fill, [0.0; 4], 0.0);
+        draw_text_centered(ctx, dwrite, lbl, pr, 11.0, if active { 600 } else { 500 }, p_col);
+        hits.push(WidgetHit { rect: pr, action: WidgetHitAction::TimerPreset(mins) });
+    }
+}
+
+fn draw_system_monitor_widget(
+    ctx: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    inner: [f32; 4],
+    tokens: &ThemeTokens,
+    accent: [f32; 4],
+    hw: &HardwareSnapshot,
+) {
+    let [ix, iy, iw, ih] = inner;
+    let text_pri = tokens.text_primary;
+    let text_sec = tokens.text_secondary;
+    let track_fill = surface_fill(tokens, 0.08);
+
+    draw_text(ctx, dwrite, "System Telemetry", [ix, iy, iw * 0.58, 20.0], 14.0, 600, text_pri, false, false);
+    let net_label = format!("Net {:.0} KB/s", hw.net_kb_per_sec);
+    let net_pill = [ix + iw - 92.0, iy, 92.0, 19.0];
+    draw_glass_pill(ctx, net_pill, 9.5, surface_fill(tokens, 0.07), [0.0; 4], 0.0);
+    draw_text_centered(ctx, dwrite, &net_label, net_pill, 10.0, 500, text_sec);
+    draw_hairline_h(ctx, ix, iy + 25.0, iw, hairline_color(tokens, 0.07));
+
+    let rows = [
+        ("CPU", hw.cpu_percent, format!("{:.0}%", hw.cpu_percent)),
+        ("RAM", hw.ram_percent, format!("{:.1} / {:.0} GB", hw.ram_used_gb, hw.ram_total_gb)),
+        (
+            "GPU",
+            hw.gpu_percent.unwrap_or(0.0),
+            match (hw.gpu_percent, hw.gpu_temp_c) {
+                (Some(g), Some(t)) => format!("{:.0}% · {}°C", g, t),
+                _ => "N/A".into(),
+            },
+        ),
+        ("Disk", hw.disk_percent, format!("{:.0}%", hw.disk_percent)),
+    ];
+
+    let mut ry = iy + 34.0;
+    let row_step = ((ih - 34.0) / 4.0).clamp(27.0, 36.0);
+    for (lbl, pct, val) in rows {
+        let bar_col = if pct >= 85.0 {
+            [0.96, 0.45, 0.36, 0.96]
+        } else {
+            accent
+        };
+        draw_text(ctx, dwrite, lbl, [ix, ry, 50.0, 16.0], 11.5, 600, text_sec, false, false);
+        draw_text(ctx, dwrite, &val, [ix + 52.0, ry, iw - 52.0, 16.0], 11.5, 600, text_pri, true, false);
+        draw_glowing_progress_bar(ctx, [ix, ry + 18.0, iw, 4.5], pct / 100.0, track_fill, bar_col, false);
+        ry += row_step;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_edit_chrome(
+    ctx: &ID2D1DeviceContext,
+    d2d_factory: &ID2D1Factory1,
+    dip_w: f32,
+    dip_h: f32,
+    pad: f32,
+    tokens: &ThemeTokens,
+    accent: [f32; 4],
+    hits: &mut Vec<WidgetHit>,
+) {
+    draw_glass_pill(
+        ctx,
+        [pad, pad, dip_w - pad * 2.0, dip_h - pad * 2.0],
+        tokens.corner_radius.min((dip_w - pad * 2.0).min(dip_h - pad * 2.0) * 0.45),
+        [0.0; 4],
+        [accent[0], accent[1], accent[2], 0.72],
+        1.4,
+    );
+    let close_r = [dip_w - pad - 28.0, pad + 6.0, 22.0, 22.0];
+    draw_glass_pill(ctx, close_r, 11.0, [0.88, 0.26, 0.32, 0.90], [0.0; 4], 0.0);
+    draw_close_icon(ctx, d2d_factory, close_r, [1.0; 4]);
+    hits.push(WidgetHit { rect: close_r, action: WidgetHitAction::CloseWidget });
+
+    let res_r = [dip_w - pad - 22.0, dip_h - pad - 22.0, 16.0, 16.0];
+    draw_resize_grip(ctx, d2d_factory, res_r, [accent[0], accent[1], accent[2], 0.85]);
+    hits.push(WidgetHit { rect: res_r, action: WidgetHitAction::ResizeCorner });
+}
+
+fn draw_glowing_progress_bar(
+    ctx: &ID2D1DeviceContext,
+    rect: [f32; 4],
+    progress: f32,
+    track: [f32; 4],
+    fill: [f32; 4],
+    show_knob: bool,
+) {
+    let r = (rect[3] * 0.5).max(1.0);
+    draw_glass_pill(ctx, rect, r, track, [0.0; 4], 0.0);
+    let p = progress.clamp(0.0, 1.0);
+    if p > 0.005 {
+        let w = (rect[2] * p).max(rect[3]);
         draw_glass_pill(
             ctx,
-            [pad, pad, dip_w - pad * 2.0, dip_h - pad * 2.0],
-            tokens.corner_radius.min((dip_w - pad * 2.0).min(dip_h - pad * 2.0) * 0.45),
+            [rect[0], rect[1] - 1.5, w, rect[3] + 3.0],
+            r + 1.5,
+            [fill[0], fill[1], fill[2], 0.22],
             [0.0; 4],
-            accent,
-            1.6,
+            0.0,
         );
-        let close_r = [dip_w - pad - 28.0, pad + 6.0, 22.0, 22.0];
-        draw_glass_pill(ctx, close_r, 8.0, [0.88, 0.25, 0.30, 0.85], [0.0; 4], 0.0);
-        draw_close_icon(ctx, d2d_factory, close_r, [1.0; 4]);
-        hits.push(WidgetHit { rect: close_r, action: WidgetHitAction::CloseWidget });
+        draw_glass_pill(ctx, [rect[0], rect[1], w, rect[3]], r, fill, [0.0; 4], 0.0);
+        if show_knob {
+            let kd = (rect[3] + 3.0).clamp(5.5, 8.0);
+            let kx = (rect[0] + w - kd * 0.5).clamp(rect[0], rect[0] + rect[2] - kd);
+            let ky = rect[1] + (rect[3] - kd) * 0.5;
+            draw_glass_pill(ctx, [kx, ky, kd, kd], kd * 0.5, [0.98, 0.99, 1.0, 0.96], [0.0; 4], 0.0);
+        }
+    }
+}
 
-        let res_r = [dip_w - pad - 25.0, dip_h - pad - 25.0, 14.0, 14.0];
-        draw_glass_pill(ctx, res_r, 5.0, [accent[0], accent[1], accent[2], 0.72], [0.0; 4], 0.0);
-        hits.push(WidgetHit { rect: res_r, action: WidgetHitAction::ResizeCorner });
+fn draw_plus_icon(
+    ctx: &ID2D1DeviceContext,
+    d2d_factory: &ID2D1Factory1,
+    rect: [f32; 4],
+    color: [f32; 4],
+) {
+    let cx = rect[0] + rect[2] * 0.5;
+    let cy = rect[1] + rect[3] * 0.5;
+    let arm = (rect[2].min(rect[3]) * 0.23).max(3.5);
+    unsafe {
+        let Ok(brush) = ctx.CreateSolidColorBrush(&d2d_color(color), None) else {
+            return;
+        };
+        let Ok(stroke) = d2d_factory.CreateStrokeStyle(
+            &D2D1_STROKE_STYLE_PROPERTIES1 {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                lineJoin: D2D1_LINE_JOIN_ROUND,
+                ..Default::default()
+            },
+            None,
+        ) else {
+            return;
+        };
+        ctx.DrawLine(D2D_POINT_2F { x: cx - arm, y: cy }, D2D_POINT_2F { x: cx + arm, y: cy }, &brush, 1.6, &stroke);
+        ctx.DrawLine(D2D_POINT_2F { x: cx, y: cy - arm }, D2D_POINT_2F { x: cx, y: cy + arm }, &brush, 1.6, &stroke);
+    }
+}
+
+fn draw_resize_grip(
+    ctx: &ID2D1DeviceContext,
+    d2d_factory: &ID2D1Factory1,
+    rect: [f32; 4],
+    color: [f32; 4],
+) {
+    let x1 = rect[0] + rect[2] - 2.0;
+    let y1 = rect[1] + rect[3] - 2.0;
+    unsafe {
+        let Ok(brush) = ctx.CreateSolidColorBrush(&d2d_color(color), None) else {
+            return;
+        };
+        let Ok(stroke) = d2d_factory.CreateStrokeStyle(
+            &D2D1_STROKE_STYLE_PROPERTIES1 {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                lineJoin: D2D1_LINE_JOIN_ROUND,
+                ..Default::default()
+            },
+            None,
+        ) else {
+            return;
+        };
+        ctx.DrawLine(D2D_POINT_2F { x: x1 - 9.0, y: y1 }, D2D_POINT_2F { x: x1, y: y1 - 9.0 }, &brush, 1.6, &stroke);
+        ctx.DrawLine(D2D_POINT_2F { x: x1 - 4.5, y: y1 }, D2D_POINT_2F { x: x1, y: y1 - 4.5 }, &brush, 1.6, &stroke);
+    }
+}
+
+fn draw_equalizer_bars(ctx: &ID2D1DeviceContext, rect: [f32; 4], color: [f32; 4]) {
+    let bw = 2.6;
+    let gap = 2.2;
+    let heights = [rect[3] * 0.58, rect[3], rect[3] * 0.72];
+    for (i, h) in heights.into_iter().enumerate() {
+        let bx = rect[0] + i as f32 * (bw + gap);
+        let by = rect[1] + (rect[3] - h);
+        draw_glass_pill(ctx, [bx, by, bw, h], 1.3, color, [0.0; 4], 0.0);
+    }
+}
+
+fn measure_text_width(dwrite: &IDWriteFactory, text: &str, size: f32, max_w: f32) -> f32 {
+    unsafe {
+        let Ok(fmt) = dwrite
+            .CreateTextFormat(
+                w!("Segoe UI Variable Text"),
+                None,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size,
+                w!(""),
+            )
+            .or_else(|_| {
+                dwrite.CreateTextFormat(
+                    w!("Segoe UI"),
+                    None,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size,
+                    w!(""),
+                )
+            })
+        else {
+            return max_w * 0.5;
+        };
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let Ok(layout) = dwrite.CreateTextLayout(&wide, &fmt, max_w, 24.0) else {
+            return max_w * 0.5;
+        };
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        if layout.GetMetrics(&mut metrics).is_ok() {
+            metrics.width
+        } else {
+            max_w * 0.5
+        }
+    }
+}
+
+fn format_mm_ss(sec: f64) -> String {
+    let total = sec.max(0.0).floor() as u64;
+    format!("{}:{:02}", total / 60, total % 60)
+}
+
+fn format_calc_num(v: f64) -> String {
+    if (v - v.round()).abs() < 1e-9 {
+        format!("{}", v.round() as i64)
+    } else {
+        format!("{:.4}", v)
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string()
+    }
+}
+
+fn weekday_name(dow: u16) -> &'static str {
+    match dow {
+        0 => "Sunday",
+        1 => "Monday",
+        2 => "Tuesday",
+        3 => "Wednesday",
+        4 => "Thursday",
+        5 => "Friday",
+        6 => "Saturday",
+        _ => "",
+    }
+}
+
+fn month_short_name(m: u16) -> &'static str {
+    match m {
+        1 => "Jan",
+        2 => "Feb",
+        3 => "Mar",
+        4 => "Apr",
+        5 => "May",
+        6 => "Jun",
+        7 => "Jul",
+        8 => "Aug",
+        9 => "Sep",
+        10 => "Oct",
+        11 => "Nov",
+        12 => "Dec",
+        _ => "",
     }
 }
 
@@ -1239,5 +1932,25 @@ mod tests {
             },
         ];
         assert_eq!(next_unique_widget_id(&list), "w-2");
+    }
+
+    #[test]
+    fn media_timestamp_and_calc_state_behave_cleanly() {
+        assert_eq!(format_mm_ss(68.0), "1:08");
+        assert_eq!(format_mm_ss(162.0), "2:42");
+        assert_eq!(format_mm_ss(-5.0), "0:00");
+
+        let mut calc = CalcState::default();
+        calc.press("9");
+        calc.press("÷");
+        calc.press("2");
+        calc.press("=");
+        assert_eq!(calc.display, "4.5");
+        calc.press("C");
+        assert_eq!(calc.display, "0");
+
+        assert_eq!(days_in_month(2024, 2), 29);
+        assert_eq!(days_in_month(2025, 2), 28);
+        assert_eq!(days_in_month(2026, 12), 31);
     }
 }
