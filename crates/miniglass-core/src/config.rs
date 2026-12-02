@@ -1103,7 +1103,7 @@ pub struct WallpaperConfig {
 impl Default for WallpaperConfig {
     fn default() -> Self {
         Self {
-            enabled: false, // Enabled once user picks a folder or turns on Wallpaper Manager
+            enabled: true, // Automatic theme-matched starter packs enabled out-of-the-box
             pack_mode: WallpaperPackMode::AutoMatchTheme,
             folder_path: String::new(),
             rotate_interval_seconds: 1800,
