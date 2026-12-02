@@ -471,6 +471,13 @@ pub struct PinnedApp {
     pub icon_path: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorldClockEntry {
+    pub id: String,
+    pub city: String,
+    pub utc_offset_minutes: i32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct DockConfig {
@@ -479,6 +486,7 @@ pub struct DockConfig {
     pub hover_magnification: f32,
     pub clock_24h: bool,
     pub clock_show_seconds: bool,
+    pub world_clocks: Vec<WorldClockEntry>,
     pub show_lyrics_in_dock: bool,
     pub weather_city: String,
     pub weather_fahrenheit: bool,
@@ -497,6 +505,7 @@ impl Default for DockConfig {
             hover_magnification: 1.18,
             clock_24h: true,
             clock_show_seconds: false,
+            world_clocks: Vec::new(),
             show_lyrics_in_dock: true,
             weather_city: String::new(),
             weather_fahrenheit: false,

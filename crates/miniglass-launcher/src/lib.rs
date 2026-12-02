@@ -3763,6 +3763,7 @@ mod tests {
             gpu_name: Some("NVIDIA RTX".into()),
             disk_percent: 12.0,
             net_kb_per_sec: 148.0,
+            ..Default::default()
         };
         let media = MediaSnapshot {
             active: true,
@@ -3773,6 +3774,7 @@ mod tests {
             position_sec: 68.0,
             duration_sec: 162.0,
             thumbnail_bytes: None,
+            ..Default::default()
         };
         let lw = 1440u32;
         let lh = 900u32;

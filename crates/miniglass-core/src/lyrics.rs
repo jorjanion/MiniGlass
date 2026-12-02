@@ -14,31 +14,25 @@ pub struct LyricLine {
     pub text: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum LyricsStatus {
+    #[default]
     Idle,
     Loading,
     Available,
     NotFound,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct LyricsState {
     pub status: LyricsStatus,
+    pub prev_line: Option<String>,
     pub active_line: Option<String>,
     pub next_line: Option<String>,
     pub is_synced: bool,
-}
-
-impl Default for LyricsState {
-    fn default() -> Self {
-        Self {
-            status: LyricsStatus::Idle,
-            active_line: None,
-            next_line: None,
-            is_synced: false,
-        }
-    }
+    pub lines: Vec<LyricLine>,
+    pub plain_lines: Vec<String>,
+    pub active_index: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -171,20 +165,33 @@ fn resolve_state_from_cached(entry: &CachedLyrics, position_sec: f64) -> LyricsS
         };
     }
     if !entry.synced.is_empty() {
+        let idx = active_lrc_index(&entry.synced, position_sec);
+        let prev = idx
+            .and_then(|i| i.checked_sub(1))
+            .and_then(|i| entry.synced.get(i))
+            .map(|l| l.text.clone());
         let (active, next) = active_lrc_line(&entry.synced, position_sec);
         return LyricsState {
             status: LyricsStatus::Available,
+            prev_line: prev,
             active_line: active.map(str::to_string),
             next_line: next.map(str::to_string),
             is_synced: true,
+            lines: entry.synced.clone(),
+            plain_lines: Vec::new(),
+            active_index: idx,
         };
     }
     if !entry.plain.is_empty() {
         return LyricsState {
             status: LyricsStatus::Available,
+            prev_line: None,
             active_line: entry.plain.first().cloned(),
             next_line: entry.plain.get(1).cloned(),
             is_synced: false,
+            lines: Vec::new(),
+            plain_lines: entry.plain.clone(),
+            active_index: Some(0),
         };
     }
     LyricsState {
@@ -193,17 +200,26 @@ fn resolve_state_from_cached(entry: &CachedLyrics, position_sec: f64) -> LyricsS
     }
 }
 
+const LYRIC_ANTICIPATION_SEC: f64 = 0.40;
+
+pub fn active_lrc_index(lines: &[LyricLine], position_sec: f64) -> Option<usize> {
+    if lines.is_empty() {
+        return None;
+    }
+    let pos = position_sec.max(0.0) + LYRIC_ANTICIPATION_SEC;
+    let idx = lines.partition_point(|l| l.time_sec <= pos);
+    idx.checked_sub(1)
+}
+
 pub fn active_lrc_line(lines: &[LyricLine], position_sec: f64) -> (Option<&str>, Option<&str>) {
     if lines.is_empty() {
         return (None, None);
     }
-    let pos = position_sec.max(0.0) + 0.15;
-    let idx = lines.partition_point(|l| l.time_sec <= pos);
-    if idx == 0 {
+    let Some(cur_idx) = active_lrc_index(lines, position_sec) else {
         return (None, lines.first().map(|l| l.text.as_str()));
-    }
-    let cur = &lines[idx - 1];
-    let next = lines.get(idx).map(|l| l.text.as_str());
+    };
+    let cur = &lines[cur_idx];
+    let next = lines.get(cur_idx + 1).map(|l| l.text.as_str());
     let cur_text = if cur.text.trim().is_empty() {
         None
     } else {
@@ -466,5 +482,34 @@ mod tests {
             "Midnight City"
         );
         assert_eq!(clean_track_query("Starlight [Lyrics]"), "Starlight");
+    }
+
+    #[test]
+    fn active_lrc_index_and_context_apply_anticipation_lead() {
+        let cached = CachedLyrics {
+            found: true,
+            synced: vec![
+                LyricLine {
+                    time_sec: 10.0,
+                    text: "Line A".into(),
+                },
+                LyricLine {
+                    time_sec: 20.0,
+                    text: "Line B".into(),
+                },
+                LyricLine {
+                    time_sec: 30.0,
+                    text: "Line C".into(),
+                },
+            ],
+            plain: Vec::new(),
+            fetched_epoch_secs: 0,
+        };
+        assert_eq!(active_lrc_index(&cached.synced, 19.65), Some(1));
+        let st = resolve_state_from_cached(&cached, 19.65);
+        assert_eq!(st.active_index, Some(1));
+        assert_eq!(st.prev_line.as_deref(), Some("Line A"));
+        assert_eq!(st.active_line.as_deref(), Some("Line B"));
+        assert_eq!(st.next_line.as_deref(), Some("Line C"));
     }
 }

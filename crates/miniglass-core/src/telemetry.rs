@@ -1,11 +1,25 @@
 use libloading::Library;
 use serde::{Deserialize, Serialize};
-use windows::core::w;
+use std::time::{Duration, Instant};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Storage::FileSystem::{
+    GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDriveStringsW, GetVolumeInformationW,
+};
 use windows::Win32::System::Performance::{
     PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterValue,
     PdhOpenQueryW, PDH_FMT_COUNTERVALUE, PDH_FMT_DOUBLE,
 };
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DiskVolumeInfo {
+    pub mount: String,
+    pub label: String,
+    pub used_gb: f32,
+    pub total_gb: f32,
+    pub free_gb: f32,
+    pub used_percent: f32,
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct HardwareSnapshot {
@@ -18,6 +32,90 @@ pub struct HardwareSnapshot {
     pub gpu_percent: Option<f32>,
     pub gpu_temp_c: Option<u32>,
     pub gpu_name: Option<String>,
+    pub gpu_vram_used_gb: Option<f32>,
+    pub gpu_vram_total_gb: Option<f32>,
+    #[serde(default)]
+    pub disks: Vec<DiskVolumeInfo>,
+}
+
+const DRIVE_FIXED_TYPE: u32 = 3;
+
+pub fn enumerate_disk_volumes() -> Vec<DiskVolumeInfo> {
+    let mut out = Vec::new();
+    let mut buf = [0u16; 512];
+    let len = unsafe { GetLogicalDriveStringsW(Some(&mut buf)) } as usize;
+    if len == 0 {
+        return out;
+    }
+
+    let mut pos = 0usize;
+    let limit = len.min(buf.len());
+    while pos < limit {
+        let slice = &buf[pos..limit];
+        let Some(nul) = slice.iter().position(|&c| c == 0) else {
+            break;
+        };
+        if nul == 0 {
+            break;
+        }
+        let drive_w = &slice[..=nul];
+        let dtype = unsafe { GetDriveTypeW(PCWSTR(drive_w.as_ptr())) };
+        if dtype == DRIVE_FIXED_TYPE {
+            let mut free_avail = 0u64;
+            let mut total_bytes = 0u64;
+            let mut total_free = 0u64;
+            let ok_space = unsafe {
+                GetDiskFreeSpaceExW(
+                    PCWSTR(drive_w.as_ptr()),
+                    Some(&mut free_avail),
+                    Some(&mut total_bytes),
+                    Some(&mut total_free),
+                )
+                .is_ok()
+            };
+            if ok_space && total_bytes > 0 {
+                let mut vol_name = [0u16; 128];
+                let ok_name = unsafe {
+                    GetVolumeInformationW(
+                        PCWSTR(drive_w.as_ptr()),
+                        Some(&mut vol_name),
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .is_ok()
+                };
+                let label = if ok_name {
+                    let end = vol_name.iter().position(|&c| c == 0).unwrap_or(vol_name.len());
+                    String::from_utf16_lossy(&vol_name[..end]).trim().to_string()
+                } else {
+                    String::new()
+                };
+                let mount = String::from_utf16_lossy(&slice[..nul])
+                    .trim_end_matches('\\')
+                    .to_string();
+                let used_bytes = total_bytes.saturating_sub(total_free);
+                let gib = 1024.0 * 1024.0 * 1024.0;
+                let total_gb = (total_bytes as f64 / gib) as f32;
+                let used_gb = (used_bytes as f64 / gib) as f32;
+                let free_gb = (total_free as f64 / gib) as f32;
+                let used_percent = ((used_bytes as f64 / total_bytes as f64) * 100.0)
+                    .clamp(0.0, 100.0) as f32;
+                out.push(DiskVolumeInfo {
+                    mount,
+                    label,
+                    used_gb,
+                    total_gb,
+                    free_gb,
+                    used_percent,
+                });
+            }
+        }
+        pos += nul + 1;
+    }
+
+    out
 }
 
 type NvmlReturn = i32;
@@ -30,12 +128,21 @@ struct NvmlUtilization {
     memory: u32,
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct NvmlMemory {
+    total: u64,
+    free: u64,
+    used: u64,
+}
+
 struct NvmlBridge {
     _lib: Library,
     device: *mut std::ffi::c_void,
     fn_shutdown: unsafe extern "C" fn() -> NvmlReturn,
     fn_get_util: unsafe extern "C" fn(*mut std::ffi::c_void, *mut NvmlUtilization) -> NvmlReturn,
     fn_get_temp: unsafe extern "C" fn(*mut std::ffi::c_void, u32, *mut u32) -> NvmlReturn,
+    fn_get_mem: Option<unsafe extern "C" fn(*mut std::ffi::c_void, *mut NvmlMemory) -> NvmlReturn>,
     gpu_name: Option<String>,
 }
 
@@ -68,6 +175,12 @@ impl NvmlBridge {
                 u32,
                 *mut u32,
             ) -> NvmlReturn = *lib.get(b"nvmlDeviceGetTemperature\0").ok()?;
+            let fn_get_mem = lib
+                .get::<unsafe extern "C" fn(*mut std::ffi::c_void, *mut NvmlMemory) -> NvmlReturn>(
+                    b"nvmlDeviceGetMemoryInfo\0",
+                )
+                .ok()
+                .map(|s| *s);
 
             let mut device = std::ptr::null_mut();
             if fn_get_handle(0, &mut device) != NVML_SUCCESS || device.is_null() {
@@ -98,12 +211,13 @@ impl NvmlBridge {
                 fn_shutdown,
                 fn_get_util,
                 fn_get_temp,
+                fn_get_mem,
                 gpu_name,
             })
         }
     }
 
-    fn sample(&self) -> (Option<f32>, Option<u32>) {
+    fn sample(&self) -> (Option<f32>, Option<u32>, Option<f32>, Option<f32>) {
         unsafe {
             let mut util = NvmlUtilization::default();
             let gpu_pct = if (self.fn_get_util)(self.device, &mut util) == NVML_SUCCESS {
@@ -117,7 +231,21 @@ impl NvmlBridge {
             } else {
                 None
             };
-            (gpu_pct, gpu_temp)
+            let (vram_used, vram_total) = if let Some(get_mem) = self.fn_get_mem {
+                let mut mem = NvmlMemory::default();
+                if get_mem(self.device, &mut mem) == NVML_SUCCESS && mem.total > 0 {
+                    let gib = 1024.0 * 1024.0 * 1024.0;
+                    (
+                        Some((mem.used as f64 / gib) as f32),
+                        Some((mem.total as f64 / gib) as f32),
+                    )
+                } else {
+                    (None, None)
+                }
+            } else {
+                (None, None)
+            };
+            (gpu_pct, gpu_temp, vram_used, vram_total)
         }
     }
 }
@@ -137,6 +265,8 @@ pub struct TelemetryCollector {
     net_counter: isize,
     nvml: Option<NvmlBridge>,
     warmed_up: bool,
+    cached_disks: Vec<DiskVolumeInfo>,
+    last_disk_scan: Option<Instant>,
 }
 
 impl TelemetryCollector {
@@ -183,6 +313,8 @@ impl TelemetryCollector {
             net_counter,
             nvml,
             warmed_up: false,
+            cached_disks: enumerate_disk_volumes(),
+            last_disk_scan: Some(Instant::now()),
         }
     }
 
@@ -215,11 +347,22 @@ impl TelemetryCollector {
         }
 
         if let Some(nvml) = &self.nvml {
-            let (gpu_pct, gpu_temp) = nvml.sample();
+            let (gpu_pct, gpu_temp, vram_used, vram_total) = nvml.sample();
             snap.gpu_percent = gpu_pct;
             snap.gpu_temp_c = gpu_temp;
             snap.gpu_name = nvml.gpu_name.clone();
+            snap.gpu_vram_used_gb = vram_used;
+            snap.gpu_vram_total_gb = vram_total;
         }
+
+        if self
+            .last_disk_scan
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+        {
+            self.cached_disks = enumerate_disk_volumes();
+            self.last_disk_scan = Some(Instant::now());
+        }
+        snap.disks = self.cached_disks.clone();
 
         snap
     }
@@ -260,5 +403,7 @@ mod tests {
         assert!(s2.ram_total_gb > 0.1);
         assert!(s2.ram_percent >= 0.0 && s2.ram_percent <= 100.0);
         assert!(s1.ram_total_gb > 0.1);
+        assert!(!s2.disks.is_empty());
+        assert!(s2.disks[0].total_gb > 0.0);
     }
 }

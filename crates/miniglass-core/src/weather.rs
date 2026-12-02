@@ -54,6 +54,23 @@ impl WeatherCondition {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HourlyForecast {
+    pub hour_label: String,
+    pub temperature: f32,
+    pub condition: WeatherCondition,
+    pub is_day: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DailyForecast {
+    pub day_label: String,
+    pub condition: WeatherCondition,
+    pub temp_max: f32,
+    pub temp_min: f32,
+    pub precip_prob: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WeatherSnapshot {
     pub available: bool,
     pub temperature: f32,
@@ -66,6 +83,10 @@ pub struct WeatherSnapshot {
     pub location: String,
     pub query_city: String,
     pub fetched_epoch_secs: u64,
+    #[serde(default)]
+    pub hourly: Vec<HourlyForecast>,
+    #[serde(default)]
+    pub daily: Vec<DailyForecast>,
 }
 
 impl Default for WeatherSnapshot {
@@ -82,6 +103,8 @@ impl Default for WeatherSnapshot {
             location: String::new(),
             query_city: String::new(),
             fetched_epoch_secs: 0,
+            hourly: Vec::new(),
+            daily: Vec::new(),
         }
     }
 }
@@ -176,6 +199,7 @@ impl WeatherService {
             Some(snap) => {
                 !snap.query_city.eq_ignore_ascii_case(&clean_city)
                     || snap.fahrenheit != fahrenheit
+                    || snap.daily.is_empty()
                     || now.saturating_sub(snap.fetched_epoch_secs) >= WEATHER_TTL_SECS
             }
         };
@@ -232,16 +256,45 @@ struct IpGeoResponse {
 #[derive(Debug, Deserialize)]
 struct OpenMeteoResponse {
     current: Option<OpenMeteoCurrent>,
+    hourly: Option<OpenMeteoHourly>,
+    daily: Option<OpenMeteoDaily>,
 }
 
 #[derive(Debug, Deserialize)]
 struct OpenMeteoCurrent {
+    time: Option<String>,
     temperature_2m: f32,
     apparent_temperature: Option<f32>,
     relative_humidity_2m: Option<f32>,
     weather_code: i32,
     is_day: Option<i32>,
     wind_speed_10m: Option<f32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenMeteoHourly {
+    #[serde(default)]
+    time: Vec<String>,
+    #[serde(default)]
+    temperature_2m: Vec<f32>,
+    #[serde(default)]
+    weather_code: Vec<i32>,
+    #[serde(default)]
+    is_day: Vec<i32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenMeteoDaily {
+    #[serde(default)]
+    time: Vec<String>,
+    #[serde(default)]
+    weather_code: Vec<i32>,
+    #[serde(default)]
+    temperature_2m_max: Vec<f32>,
+    #[serde(default)]
+    temperature_2m_min: Vec<f32>,
+    #[serde(default)]
+    precipitation_probability_max: Vec<Option<f32>>,
 }
 
 fn cache_path() -> PathBuf {
@@ -319,6 +372,29 @@ fn resolve_coords(agent: &ureq::Agent, city: &str) -> Option<(f64, f64, String)>
     None
 }
 
+fn format_day_label(iso_date: &str, idx: usize) -> String {
+    if idx == 0 {
+        return "Today".into();
+    }
+    let parts: Vec<i32> = iso_date
+        .split('-')
+        .filter_map(|p| p.parse::<i32>().ok())
+        .collect();
+    if parts.len() == 3 {
+        let (mut y, m, d) = (parts[0], parts[1], parts[2]);
+        const T: [i32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+        if (1..=12).contains(&m) {
+            if m < 3 {
+                y -= 1;
+            }
+            let dow = (y + y / 4 - y / 100 + y / 400 + T[(m - 1) as usize] + d).rem_euclid(7);
+            const NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+            return NAMES[dow as usize].into();
+        }
+    }
+    iso_date.to_string()
+}
+
 fn parse_open_meteo_current(
     json: &str,
     location: String,
@@ -327,6 +403,67 @@ fn parse_open_meteo_current(
 ) -> Option<WeatherSnapshot> {
     let parsed: OpenMeteoResponse = serde_json::from_str(json).ok()?;
     let cur = parsed.current?;
+
+    let mut hourly = Vec::new();
+    if let Some(h) = parsed.hourly {
+        let cur_hour_prefix = cur
+            .time
+            .as_deref()
+            .and_then(|t| t.get(..13))
+            .unwrap_or("");
+        let start_idx = if !cur_hour_prefix.is_empty() {
+            h.time
+                .iter()
+                .position(|t| t.as_str() >= cur_hour_prefix)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let end_idx = (start_idx + 8).min(h.time.len());
+        for i in start_idx..end_idx {
+            let Some(&temp) = h.temperature_2m.get(i) else {
+                break;
+            };
+            let code = h.weather_code.get(i).copied().unwrap_or(cur.weather_code);
+            let day_flag = h.is_day.get(i).copied().unwrap_or(1) != 0;
+            let hour_label = h.time[i]
+                .split_once('T')
+                .map(|(_, hh)| hh.to_string())
+                .unwrap_or_else(|| h.time[i].clone());
+            hourly.push(HourlyForecast {
+                hour_label,
+                temperature: temp,
+                condition: WeatherCondition::from_wmo_code(code),
+                is_day: day_flag,
+            });
+        }
+    }
+
+    let mut daily = Vec::new();
+    if let Some(d) = parsed.daily {
+        let count = d.time.len().min(5);
+        for i in 0..count {
+            let (Some(&tmax), Some(&tmin)) = (d.temperature_2m_max.get(i), d.temperature_2m_min.get(i))
+            else {
+                break;
+            };
+            let code = d.weather_code.get(i).copied().unwrap_or(cur.weather_code);
+            let precip = d
+                .precipitation_probability_max
+                .get(i)
+                .and_then(|v| *v)
+                .unwrap_or(0.0)
+                .clamp(0.0, 100.0) as u8;
+            daily.push(DailyForecast {
+                day_label: format_day_label(&d.time[i], i),
+                condition: WeatherCondition::from_wmo_code(code),
+                temp_max: tmax,
+                temp_min: tmin,
+                precip_prob: precip,
+            });
+        }
+    }
+
     Some(WeatherSnapshot {
         available: true,
         temperature: cur.temperature_2m,
@@ -339,6 +476,8 @@ fn parse_open_meteo_current(
         location,
         query_city,
         fetched_epoch_secs: now_epoch_secs(),
+        hourly,
+        daily,
     })
 }
 
@@ -351,7 +490,7 @@ fn fetch_weather(city: &str, fahrenheit: bool) -> Option<WeatherSnapshot> {
     let (lat, lon, loc_name) = resolve_coords(&agent, city)?;
     let unit = if fahrenheit { "fahrenheit" } else { "celsius" };
     let url = format!(
-        "https://api.open-meteo.com/v1/forecast?latitude={lat:.4}&longitude={lon:.4}&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,is_day,wind_speed_10m&temperature_unit={unit}&timezone=auto"
+        "https://api.open-meteo.com/v1/forecast?latitude={lat:.4}&longitude={lon:.4}&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,is_day,wind_speed_10m&hourly=temperature_2m,weather_code,is_day&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max&forecast_days=5&temperature_unit={unit}&timezone=auto"
     );
     let resp = agent.get(&url).call().ok()?;
     let body = resp.into_string().ok()?;
@@ -396,5 +535,43 @@ mod tests {
         assert_eq!(snap.condition, WeatherCondition::PartlyCloudy);
         assert_eq!(snap.compact_temp_label(), "21°");
         assert_eq!(snap.temp_label(), "21°C");
+    }
+
+    #[test]
+    fn parse_open_meteo_extracts_night_hourly_and_daily_forecasts() {
+        let sample = r#"{
+            "current": {
+                "time": "2026-12-02T21:15",
+                "temperature_2m": 8.2,
+                "apparent_temperature": 6.4,
+                "relative_humidity_2m": 78,
+                "weather_code": 3,
+                "is_day": 0,
+                "wind_speed_10m": 14.0
+            },
+            "hourly": {
+                "time": ["2026-12-02T20:00", "2026-12-02T21:00", "2026-12-02T22:00", "2026-12-02T23:00"],
+                "temperature_2m": [9.0, 8.2, 7.5, 6.8],
+                "weather_code": [2, 3, 2, 0],
+                "is_day": [0, 0, 0, 0]
+            },
+            "daily": {
+                "time": ["2026-12-02", "2026-12-03", "2026-12-04"],
+                "weather_code": [3, 61, 0],
+                "temperature_2m_max": [11.0, 12.0, 14.5],
+                "temperature_2m_min": [5.0, 6.0, 4.0],
+                "precipitation_probability_max": [10, 75, 0]
+            }
+        }"#;
+        let snap = parse_open_meteo_current(sample, "Madrid".into(), "Madrid".into(), false)
+            .expect("should parse full open-meteo forecast");
+        assert!(!snap.is_day);
+        assert_eq!(snap.hourly.len(), 3);
+        assert_eq!(snap.hourly[0].hour_label, "21:00");
+        assert!(!snap.hourly[0].is_day);
+        assert_eq!(snap.daily.len(), 3);
+        assert_eq!(snap.daily[0].day_label, "Today");
+        assert_eq!(snap.daily[1].day_label, "Thu");
+        assert_eq!(snap.daily[1].precip_prob, 75);
     }
 }

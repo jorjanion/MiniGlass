@@ -10,13 +10,15 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
 };
 use windows::Storage::Streams::{DataReader, IRandomAccessStreamReference};
+use windows::Win32::Foundation::FILETIME;
+use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
     VIRTUAL_KEY, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK,
 };
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MediaSnapshot {
     pub active: bool,
     pub is_playing: bool,
@@ -27,12 +29,43 @@ pub struct MediaSnapshot {
     pub duration_sec: f64,
     #[serde(skip)]
     pub thumbnail_bytes: Option<Vec<u8>>,
+    #[serde(skip)]
+    pub captured_at: Option<Instant>,
+}
+
+impl PartialEq for MediaSnapshot {
+    fn eq(&self, other: &Self) -> bool {
+        self.active == other.active
+            && self.is_playing == other.is_playing
+            && self.title == other.title
+            && self.artist == other.artist
+            && self.album == other.album
+            && self.position_sec == other.position_sec
+            && self.duration_sec == other.duration_sec
+            && self.thumbnail_bytes == other.thumbnail_bytes
+    }
 }
 
 impl MediaSnapshot {
+    pub fn live_position_sec(&self) -> f64 {
+        let extra = if self.is_playing {
+            self.captured_at
+                .map(|t| t.elapsed().as_secs_f64())
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let raw = (self.position_sec + extra).max(0.0);
+        if self.duration_sec > 0.5 {
+            raw.min(self.duration_sec)
+        } else {
+            raw
+        }
+    }
+
     pub fn progress(&self) -> f32 {
         if self.duration_sec > 0.5 {
-            (self.position_sec / self.duration_sec).clamp(0.0, 1.0) as f32
+            (self.live_position_sec() / self.duration_sec).clamp(0.0, 1.0) as f32
         } else {
             0.0
         }
@@ -297,6 +330,23 @@ fn collect_sessions(
             if let Ok(end) = tl.EndTime() {
                 duration_sec = (end.Duration as f64 / 10_000_000.0).max(0.0);
             }
+            if is_playing {
+                if let Ok(last_updated) = tl.LastUpdatedTime() {
+                    if last_updated.UniversalTime > 0 {
+                        let ft: FILETIME = unsafe { GetSystemTimeAsFileTime() };
+                        let now_100ns =
+                            (((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)) as i64;
+                        let delta =
+                            (now_100ns - last_updated.UniversalTime) as f64 / 10_000_000.0;
+                        if (0.0..=300.0).contains(&delta) {
+                            position_sec += delta;
+                            if duration_sec > 0.5 {
+                                position_sec = position_sec.min(duration_sec);
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         let app_id = session
@@ -392,6 +442,7 @@ fn poll_once(
         position_sec: chosen.position_sec,
         duration_sec: chosen.duration_sec,
         thumbnail_bytes: cached_or_none,
+        captured_at: Some(Instant::now()),
     };
 
     // Publish metadata immediately before potentially slow thumbnail stream IO.
@@ -597,5 +648,29 @@ mod tests {
         assert_ne!(k1, k2);
         assert!(!k1.is_empty());
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn live_position_extrapolates_when_playing_and_clamps_to_duration() {
+        let paused = MediaSnapshot {
+            active: true,
+            is_playing: false,
+            position_sec: 30.0,
+            duration_sec: 120.0,
+            captured_at: Some(Instant::now() - Duration::from_secs(5)),
+            ..Default::default()
+        };
+        assert!((paused.live_position_sec() - 30.0).abs() < 1e-6);
+
+        let playing = MediaSnapshot {
+            active: true,
+            is_playing: true,
+            position_sec: 118.0,
+            duration_sec: 120.0,
+            captured_at: Some(Instant::now() - Duration::from_secs(5)),
+            ..Default::default()
+        };
+        assert!((playing.live_position_sec() - 120.0).abs() < 1e-6);
+        assert!((playing.progress() - 1.0).abs() < 1e-6);
     }
 }

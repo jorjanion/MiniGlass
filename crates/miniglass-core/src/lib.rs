@@ -13,13 +13,17 @@ pub mod theme;
 pub mod tray_apps;
 pub mod weather;
 
-pub use audio::{adjust_master_volume, get_master_volume, toggle_master_mute, AudioStatus};
+pub use audio::{
+    adjust_master_volume, get_master_volume, list_audio_output_devices,
+    set_default_audio_output_device, set_master_volume, toggle_master_mute, AudioOutputDevice,
+    AudioStatus,
+};
 pub use config::{
     default_dock_widgets, AccentMode, CustomDockButton, DockAlarmItem, DockConfig,
     DockMonitorConfig, DockPosition, DockVisibilityMode, DockWidgetConfig, DockWidgetKind,
     DockZone, LauncherConfig, MiniGlassConfig, PinnedApp, ScreensaverConfig, ThemeId,
     UpdaterConfig, WallpaperConfig, WallpaperTransition, WidgetInstanceConfig, WidgetKind,
-    WidgetsConfig,
+    WidgetsConfig, WorldClockEntry,
 };
 pub use fullscreen::{
     is_fullscreen_or_busy, query_fullscreen_report, FullscreenReport, FullscreenState,
@@ -31,7 +35,10 @@ pub use icon_extract::{
     parse_icon_location, query_process_aumid, resolve_executable_path, resolve_shortcut_lnk,
     ExtractedIconHandle, IconBitmapData, ResolvedShortcut,
 };
-pub use lyrics::{active_lrc_line, parse_lrc, LyricLine, LyricsService, LyricsState, LyricsStatus};
+pub use lyrics::{
+    active_lrc_index, active_lrc_line, parse_lrc, LyricLine, LyricsService, LyricsState,
+    LyricsStatus,
+};
 pub use monitors::{
     cursor_monitor, enable_per_monitor_dpi_v2, enumerate_monitors, MonitorInfo,
 };
@@ -44,10 +51,12 @@ pub use taskbar::{
     ensure_taskbar_recovered_on_startup, hide_native_taskbar, is_native_taskbar_visible,
     restore_all_work_areas, restore_native_taskbar, set_monitor_work_area,
 };
-pub use telemetry::{HardwareSnapshot, TelemetryCollector};
+pub use telemetry::{DiskVolumeInfo, HardwareSnapshot, TelemetryCollector};
 pub use theme::{extract_adaptive_palette, AdaptivePalette, Rgba, ThemeTokens};
 pub use tray_apps::{
     close_tray_app, enumerate_system_tray_apps, invoke_tray_app, open_native_tray_overflow,
     SystemTrayApp,
 };
-pub use weather::{WeatherCondition, WeatherService, WeatherSnapshot};
+pub use weather::{
+    DailyForecast, HourlyForecast, WeatherCondition, WeatherService, WeatherSnapshot,
+};

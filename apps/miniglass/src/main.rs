@@ -998,6 +998,7 @@ fn run_snapshot_mode(out_dir: &Path) -> Result<()> {
         gpu_name: Some("NVIDIA RTX".into()),
         disk_percent: 12.0,
         net_kb_per_sec: 148.0,
+        ..Default::default()
     };
     let media = MediaSnapshot {
         active: true,
@@ -1008,6 +1009,7 @@ fn run_snapshot_mode(out_dir: &Path) -> Result<()> {
         position_sec: 68.0,
         duration_sec: 162.0,
         thumbnail_bytes: None,
+        ..Default::default()
     };
     let audio = AudioStatus {
         volume_percent: 68.0,
