@@ -29,9 +29,9 @@ use miniglass_core::{
     adjust_master_volume, apply_monitor_work_areas_async, get_master_volume,
     restore_all_work_areas, send_media_action, toggle_master_mute, AudioStatus, DockAlarmItem,
     DockConfig, DockMonitorConfig, DockPosition, DockVisibilityMode, DockWidgetConfig,
-    DockWidgetKind, DockZone, HardwareSnapshot, LyricsService, LyricsState, MediaAction,
-    MediaSnapshot, MiniGlassConfig, MonitorInfo, PinnedApp, ThemeTokens, WeatherService,
-    WeatherSnapshot,
+    DockWidgetKind, DockZone, FullscreenReport, HardwareSnapshot, LyricsService, LyricsState,
+    MediaAction, MediaSnapshot, MiniGlassConfig, MonitorInfo, PinnedApp, ThemeTokens,
+    WeatherService, WeatherSnapshot,
 };
 use miniglass_render::d2d_helpers::{
     create_text_format, d2d_color, draw_app_icon_fallback, draw_external_icon,
@@ -470,7 +470,7 @@ fn compute_should_hide(
         if !monitor.contains_point(cx, cy) {
             return false;
         }
-        let thresh = (18.0 * monitor.scale_factor.max(1.0)).round() as i32;
+        let thresh = (20.0 * monitor.scale_factor.max(1.0)).round() as i32;
         match mcfg.position {
             DockPosition::Bottom => cy >= monitor.y + monitor.height - thresh,
             DockPosition::Top => cy <= monitor.y + thresh,
@@ -694,7 +694,7 @@ impl DockController {
         &self,
         cfg: &MiniGlassConfig,
         cursor_screen: Option<[i32; 2]>,
-        fullscreen_active: bool,
+        fullscreen: &FullscreenReport,
     ) -> bool {
         if !cfg.dock.enabled {
             return false;
@@ -710,17 +710,18 @@ impl DockController {
                 surface_thick_dip(is_vertical),
                 0.0,
             );
+            let mon_fullscreen = fullscreen.is_fullscreen_on_monitor(inst.monitor.hmonitor_raw);
             let was_hiding = inst.hide_spring.target > 0.5;
-            if matches!(mcfg.visibility, DockVisibilityMode::AutoHide) || fullscreen_active {
+            if matches!(mcfg.visibility, DockVisibilityMode::AutoHide) || mon_fullscreen {
                 let should_hide = compute_should_hide(
                     &inst.monitor,
                     &mcfg,
                     base_rect,
                     cursor_screen,
-                    fullscreen_active,
+                    mon_fullscreen,
                     was_hiding,
                 );
-                if fullscreen_active || !inst.revealed_by_cursor {
+                if mon_fullscreen || !inst.revealed_by_cursor {
                     if should_hide != was_hiding {
                         return true;
                     }
@@ -1180,7 +1181,7 @@ impl DockController {
         dt: f32,
         time_sec: f32,
         cursor_screen: Option<[i32; 2]>,
-        fullscreen_active: bool,
+        fullscreen: &FullscreenReport,
     ) -> Result<bool> {
         if !cfg.dock.enabled {
             return Ok(false);
@@ -1230,17 +1231,18 @@ impl DockController {
                 surf_thick,
                 0.0,
             );
-            if matches!(mcfg.visibility, DockVisibilityMode::AutoHide) || fullscreen_active {
+            let mon_fullscreen = fullscreen.is_fullscreen_on_monitor(inst.monitor.hmonitor_raw);
+            if matches!(mcfg.visibility, DockVisibilityMode::AutoHide) || mon_fullscreen {
                 let was_hidden = inst.hide_spring.target > 0.5;
                 let should_hide = compute_should_hide(
                     &inst.monitor,
                     &mcfg,
                     base_rect,
                     cursor_screen,
-                    fullscreen_active,
+                    mon_fullscreen,
                     was_hidden,
                 );
-                if fullscreen_active {
+                if mon_fullscreen {
                     inst.leave_started_at = None;
                     inst.revealed_by_cursor = false;
                     if should_hide {
@@ -1272,6 +1274,10 @@ impl DockController {
                         }
                     }
                 } else {
+                    if was_hidden {
+                        inst.surface.set_topmost(true);
+                        inst.is_topmost = true;
+                    }
                     inst.leave_started_at = None;
                     inst.revealed_by_cursor = true;
                     inst.hide_spring.set_target(0.0);
@@ -1284,13 +1290,16 @@ impl DockController {
                 update_cursor_hover(inst, base_rect, cursor_screen);
             }
 
-            if fullscreen_active != inst.was_fullscreen_topmost {
-                inst.was_fullscreen_topmost = fullscreen_active;
-                let desired_top = !fullscreen_active;
+            if mon_fullscreen != inst.was_fullscreen_topmost {
+                inst.was_fullscreen_topmost = mon_fullscreen;
+                let desired_top = !mon_fullscreen;
                 if inst.is_topmost != desired_top {
                     inst.surface.set_topmost(desired_top);
                     inst.is_topmost = desired_top;
                 }
+            } else if !mon_fullscreen && !inst.is_topmost {
+                inst.surface.set_topmost(true);
+                inst.is_topmost = true;
             }
 
             if inst.hide_spring.step(dt) {
@@ -3984,6 +3993,7 @@ mod tests {
         dock.sync_monitors(&cfg, std::slice::from_ref(&mon))
             .expect("sync auto-hide dock");
 
+        let no_fs = FullscreenReport::default();
         let _ = dock
             .update_and_render(
                 &cfg,
@@ -3994,7 +4004,7 @@ mod tests {
                 0.016,
                 0.1,
                 Some([1280, 720]),
-                false,
+                &no_fs,
             )
             .expect("render");
         assert!(dock.instances[0].hide_spring.target > 0.5);
@@ -4009,10 +4019,10 @@ mod tests {
         assert!(!dock.poll_cursor_state_changed(
             &cfg,
             Some([base_rect.x + 80, base_rect.y + 10]),
-            false
+            &no_fs
         ));
 
-        assert!(dock.poll_cursor_state_changed(&cfg, Some([1280, 1435]), false));
+        assert!(dock.poll_cursor_state_changed(&cfg, Some([1280, 1435]), &no_fs));
         let _ = dock
             .update_and_render(
                 &cfg,
@@ -4023,7 +4033,7 @@ mod tests {
                 0.016,
                 0.2,
                 Some([1280, 1435]),
-                false,
+                &no_fs,
             )
             .expect("reveal");
         assert!(dock.instances[0].hide_spring.target < 0.5);
@@ -4032,7 +4042,7 @@ mod tests {
         let _ = dock.handle_mouse_input(hwnd_raw, WM_MOUSEMOVE, 120, 30, 0);
         assert!(dock.has_active_hover());
 
-        assert!(dock.poll_cursor_state_changed(&cfg, Some([10, 1435]), false));
+        assert!(dock.poll_cursor_state_changed(&cfg, Some([10, 1435]), &no_fs));
         let _ = dock
             .update_and_render(
                 &cfg,
@@ -4043,16 +4053,20 @@ mod tests {
                 0.016,
                 0.3,
                 Some([10, 1435]),
-                false,
+                &no_fs,
             )
             .expect("clear hover at edge");
         assert!(!dock.has_active_hover());
-        assert!(!dock.poll_cursor_state_changed(&cfg, Some([10, 1435]), false));
+        assert!(!dock.poll_cursor_state_changed(&cfg, Some([10, 1435]), &no_fs));
 
         cfg.dock.default_monitor.visibility = DockVisibilityMode::AlwaysOnTop;
         dock.sync_monitors(&cfg, std::slice::from_ref(&mon))
             .expect("sync always-on-top");
-        assert!(dock.poll_cursor_state_changed(&cfg, Some([1280, 720]), true));
+        let fs_this_mon = FullscreenReport {
+            state: miniglass_core::FullscreenState::D3dFullscreen,
+            monitor_hmon: None,
+        };
+        assert!(dock.poll_cursor_state_changed(&cfg, Some([1280, 720]), &fs_this_mon));
         let _ = dock
             .update_and_render(
                 &cfg,
@@ -4063,11 +4077,55 @@ mod tests {
                 0.016,
                 0.4,
                 Some([1280, 720]),
-                true,
+                &fs_this_mon,
             )
             .expect("hide in fullscreen");
         assert!(dock.instances[0].hide_spring.target > 0.5);
-        assert!(dock.poll_cursor_state_changed(&cfg, Some([1280, 720]), false));
+        assert!(dock.poll_cursor_state_changed(&cfg, Some([1280, 720]), &no_fs));
+    }
+
+    #[test]
+    fn multi_monitor_fullscreen_only_hides_active_monitor_dock() {
+        let dev = RenderDevice::new().expect("render device");
+        let mut mon1 = sample_monitor();
+        mon1.id = "DISPLAY1".into();
+        mon1.hmonitor_raw = 111;
+        let mut mon2 = sample_monitor();
+        mon2.id = "DISPLAY2".into();
+        mon2.is_primary = false;
+        mon2.x = 2560;
+        mon2.work_x = 2560;
+        mon2.hmonitor_raw = 222;
+
+        let mut cfg = MiniGlassConfig::default();
+        cfg.dock.default_monitor.visibility = DockVisibilityMode::AlwaysOnTop;
+        let tokens = ThemeTokens::from_preset(cfg.theme);
+        let hw = HardwareSnapshot::default();
+        let media = MediaSnapshot::default();
+
+        let mut dock = DockController::new(dev);
+        dock.sync_monitors(&cfg, &[mon1, mon2])
+            .expect("sync dual monitor docks");
+
+        let fs_mon1 = FullscreenReport {
+            state: miniglass_core::FullscreenState::BorderlessFullscreenWindow,
+            monitor_hmon: Some(111),
+        };
+        let _ = dock
+            .update_and_render(
+                &cfg,
+                &tokens,
+                [0.4, 0.7, 1.0, 1.0],
+                &hw,
+                &media,
+                0.016,
+                0.1,
+                None,
+                &fs_mon1,
+            )
+            .expect("render dual monitor");
+        assert!(dock.instances[0].hide_spring.target > 0.5);
+        assert!(dock.instances[1].hide_spring.target < 0.5);
     }
 
     #[test]
@@ -4082,6 +4140,7 @@ mod tests {
         let mut dock = DockController::new(dev);
         dock.sync_monitors(&cfg, std::slice::from_ref(&mon))
             .expect("sync dock");
+        let no_fs = FullscreenReport::default();
         let _ = dock
             .update_and_render(
                 &cfg,
@@ -4092,7 +4151,7 @@ mod tests {
                 0.016,
                 0.1,
                 None,
-                false,
+                &no_fs,
             )
             .expect("initial render");
 

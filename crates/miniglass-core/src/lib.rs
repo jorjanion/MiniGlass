@@ -20,7 +20,9 @@ pub use config::{
     UpdaterConfig, WallpaperConfig, WallpaperTransition, WidgetInstanceConfig, WidgetKind,
     WidgetsConfig,
 };
-pub use fullscreen::{is_fullscreen_or_busy, FullscreenState};
+pub use fullscreen::{
+    is_fullscreen_or_busy, query_fullscreen_report, FullscreenReport, FullscreenState,
+};
 pub use icon_extract::{
     expand_env_vars, extract_clean_hicon, extract_clean_icon_bgra, extract_clean_icon_rgba,
     extract_icon_from_resource, extract_shell_icon_no_overlay, hicon_to_bgra,

@@ -1,9 +1,15 @@
-use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Gdi::{MonitorFromWindow, GetMonitorInfoW, MONITORINFO, MONITOR_DEFAULTTONEAREST};
-use windows::Win32::UI::Shell::{
-    SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow, GetWindowRect};
+use windows::Win32::UI::Shell::{
+    SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect, IsIconic, IsWindowVisible,
+    IsZoomed, GWL_STYLE, WS_CAPTION, WS_DLGFRAME, WS_THICKFRAME,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FullscreenState {
@@ -19,50 +25,197 @@ impl FullscreenState {
     }
 }
 
-pub fn is_fullscreen_or_busy() -> FullscreenState {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FullscreenReport {
+    pub state: FullscreenState,
+    pub monitor_hmon: Option<isize>,
+}
+
+impl Default for FullscreenReport {
+    fn default() -> Self {
+        Self {
+            state: FullscreenState::Normal,
+            monitor_hmon: None,
+        }
+    }
+}
+
+impl FullscreenReport {
+    pub fn is_any_fullscreen(&self) -> bool {
+        self.state.is_fullscreen()
+    }
+
+    pub fn is_fullscreen_on_monitor(&self, hmonitor_raw: isize) -> bool {
+        if !self.state.is_fullscreen() {
+            return false;
+        }
+        match self.monitor_hmon {
+            Some(mon) => hmonitor_raw != 0 && mon == hmonitor_raw,
+            None => matches!(self.state, FullscreenState::D3dFullscreen),
+        }
+    }
+}
+
+/// Returns `true` only when a window's style indicates a genuine borderless/exclusive
+/// fullscreen window rather than a normal maximized application window.
+pub fn is_borderless_fullscreen_style(style: u32, is_zoomed: bool) -> bool {
+    if (style & WS_CAPTION.0) == WS_CAPTION.0 {
+        return false;
+    }
+    if (style & WS_THICKFRAME.0) != 0 {
+        return false;
+    }
+    if is_zoomed && (style & (WS_CAPTION.0 | WS_THICKFRAME.0 | WS_DLGFRAME.0)) != 0 {
+        return false;
+    }
+    true
+}
+
+unsafe fn window_class_name(hwnd: HWND) -> String {
+    let mut class_buf = [0u16; 128];
+    let len = GetClassNameW(hwnd, &mut class_buf);
+    String::from_utf16_lossy(&class_buf[..len as usize])
+}
+
+fn is_ignored_shell_or_overlay_class(class_name: &str) -> bool {
+    matches!(
+        class_name,
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "NotifyIconOverflowWindow"
+            | "TopLevelWindowForOverflowXamlIsland"
+    ) || class_name.starts_with("MiniGlass")
+}
+
+unsafe fn query_window_bounds(hwnd: HWND) -> Option<RECT> {
+    let mut ext_rect = RECT::default();
+    let hr = DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_EXTENDED_FRAME_BOUNDS,
+        &mut ext_rect as *mut RECT as *mut std::ffi::c_void,
+        std::mem::size_of::<RECT>() as u32,
+    );
+    if hr.is_ok() && ext_rect.right > ext_rect.left && ext_rect.bottom > ext_rect.top {
+        return Some(ext_rect);
+    }
+    let mut win_rect = RECT::default();
+    if GetWindowRect(hwnd, &mut win_rect).is_ok() {
+        Some(win_rect)
+    } else {
+        None
+    }
+}
+
+pub fn query_fullscreen_report() -> FullscreenReport {
     unsafe {
+        let fg = GetForegroundWindow();
+        let fg_valid = !fg.0.is_null() && IsWindowVisible(fg).as_bool() && !IsIconic(fg).as_bool();
+        let fg_class = if fg_valid {
+            window_class_name(fg)
+        } else {
+            String::new()
+        };
+        let fg_is_app = fg_valid && !is_ignored_shell_or_overlay_class(&fg_class);
+        let fg_hmon = if fg_is_app {
+            let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+            if hmon.is_invalid() {
+                None
+            } else {
+                Some(hmon.0 as isize)
+            }
+        } else {
+            None
+        };
+
         if let Ok(state) = SHQueryUserNotificationState() {
             if state == QUNS_RUNNING_D3D_FULL_SCREEN {
-                return FullscreenState::D3dFullscreen;
+                return FullscreenReport {
+                    state: FullscreenState::D3dFullscreen,
+                    monitor_hmon: fg_hmon,
+                };
             }
-            if state == QUNS_BUSY || state == QUNS_PRESENTATION_MODE {
-                return FullscreenState::PresentationOrBusy;
+            if state == QUNS_PRESENTATION_MODE {
+                return FullscreenReport {
+                    state: FullscreenState::PresentationOrBusy,
+                    monitor_hmon: fg_hmon,
+                };
             }
         }
 
-        let fg = GetForegroundWindow();
-        if !fg.0.is_null() {
-            let mut class_buf = [0u16; 128];
-            let len = GetClassNameW(fg, &mut class_buf);
-            let class_name = String::from_utf16_lossy(&class_buf[..len as usize]);
-            // Ignore Windows shell / desktop / MiniGlass own overlay windows
-            if matches!(
-                class_name.as_str(),
-                "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
-            ) || class_name.starts_with("MiniGlass")
-            {
-                return FullscreenState::Normal;
-            }
+        if !fg_is_app {
+            return FullscreenReport::default();
+        }
 
-            let mut win_rect = RECT::default();
-            if GetWindowRect(fg, &mut win_rect).is_ok() {
-                let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
-                let mut mi = MONITORINFO {
-                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                    ..Default::default()
-                };
-                if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-                    let mr = mi.rcMonitor;
-                    if win_rect.left <= mr.left
-                        && win_rect.top <= mr.top
-                        && win_rect.right >= mr.right
-                        && win_rect.bottom >= mr.bottom
-                    {
-                        return FullscreenState::BorderlessFullscreenWindow;
-                    }
+        let style = GetWindowLongW(fg, GWL_STYLE) as u32;
+        let zoomed = IsZoomed(fg).as_bool();
+        if !is_borderless_fullscreen_style(style, zoomed) {
+            return FullscreenReport::default();
+        }
+
+        if let Some(win_rect) = query_window_bounds(fg) {
+            let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                let mr = mi.rcMonitor;
+                if win_rect.left <= mr.left + 1
+                    && win_rect.top <= mr.top + 1
+                    && win_rect.right >= mr.right - 1
+                    && win_rect.bottom >= mr.bottom - 1
+                {
+                    return FullscreenReport {
+                        state: FullscreenState::BorderlessFullscreenWindow,
+                        monitor_hmon: Some(hmon.0 as isize),
+                    };
                 }
             }
         }
     }
-    FullscreenState::Normal
+    FullscreenReport::default()
+}
+
+pub fn is_fullscreen_or_busy() -> FullscreenState {
+    query_fullscreen_report().state
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maximized_titled_windows_are_not_treated_as_borderless_fullscreen() {
+        // Typical maximized Chrome/Brave/Explorer/VSCode styles include WS_CAPTION and WS_THICKFRAME
+        let browser_style = WS_CAPTION.0 | WS_THICKFRAME.0;
+        assert!(!is_borderless_fullscreen_style(browser_style, true));
+        assert!(!is_borderless_fullscreen_style(browser_style, false));
+        assert!(!is_borderless_fullscreen_style(WS_THICKFRAME.0, true));
+        assert!(!is_borderless_fullscreen_style(WS_DLGFRAME.0, true));
+
+        // Pure borderless fullscreen games/video players omit caption and thickframe
+        assert!(is_borderless_fullscreen_style(0x9600_0000, false));
+        assert!(is_borderless_fullscreen_style(0x9600_0000, true));
+    }
+
+    #[test]
+    fn fullscreen_report_isolates_monitors() {
+        let rep = FullscreenReport {
+            state: FullscreenState::BorderlessFullscreenWindow,
+            monitor_hmon: Some(101),
+        };
+        assert!(rep.is_any_fullscreen());
+        assert!(rep.is_fullscreen_on_monitor(101));
+        assert!(!rep.is_fullscreen_on_monitor(202));
+        assert!(!rep.is_fullscreen_on_monitor(0));
+
+        let d3d_unknown_mon = FullscreenReport {
+            state: FullscreenState::D3dFullscreen,
+            monitor_hmon: None,
+        };
+        assert!(d3d_unknown_mon.is_fullscreen_on_monitor(101));
+        assert!(d3d_unknown_mon.is_fullscreen_on_monitor(202));
+    }
 }

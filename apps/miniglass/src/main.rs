@@ -26,10 +26,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use miniglass_core::{
     enable_per_monitor_dpi_v2, enforce_native_taskbars_hidden, ensure_taskbar_recovered_on_startup,
-    enumerate_monitors, hide_native_taskbar, is_fullscreen_or_busy, query_smtc_snapshot,
-    restore_native_taskbar, AccentMode, AudioStatus, DockPosition, HardwareSnapshot,
-    MediaSnapshot, MiniGlassConfig, MonitorInfo, Rgba, TelemetryCollector, ThemeId, ThemeTokens,
-    WidgetInstanceConfig, WidgetKind,
+    enumerate_monitors, hide_native_taskbar, query_fullscreen_report, query_smtc_snapshot,
+    restore_native_taskbar, AccentMode, AudioStatus, DockPosition, FullscreenReport,
+    HardwareSnapshot, MediaSnapshot, MiniGlassConfig, MonitorInfo, Rgba, TelemetryCollector,
+    ThemeId, ThemeTokens, WidgetInstanceConfig, WidgetKind,
 };
 use miniglass_dock::{DockController, DockEvent};
 use miniglass_launcher::win_hook::WinHotkeyGuard;
@@ -236,7 +236,7 @@ fn run_app() -> Result<()> {
         current_desktop_name(),
         monitors.len(),
         cfg.taskbar.hide_native,
-        is_fullscreen_or_busy().is_fullscreen()
+        query_fullscreen_report().is_any_fullscreen()
     );
 
     if args.iter().any(|a| a == "--settings") {
@@ -259,7 +259,7 @@ fn run_app() -> Result<()> {
     let init_tokens = ThemeTokens::from_preset(cfg.theme);
     let init_accent = resolve_accent(&cfg, &init_tokens, &wallpaper);
     let mut theme_anim = ThemeAnimator::new(init_tokens, init_accent);
-    let mut fullscreen_active = is_fullscreen_or_busy().is_fullscreen();
+    let mut fullscreen_report: FullscreenReport = query_fullscreen_report();
     let mut last_wp_sync_state = wallpaper.sync_status();
     let mut needs_redraw = true;
     let mut running = true;
@@ -750,19 +750,19 @@ fn run_app() -> Result<()> {
             if cfg.taskbar.hide_native {
                 enforce_native_taskbars_hidden();
             }
-            let next_fullscreen = is_fullscreen_or_busy().is_fullscreen();
-            if next_fullscreen != fullscreen_active {
-                fullscreen_active = next_fullscreen;
+            let next_fullscreen = query_fullscreen_report();
+            if next_fullscreen != fullscreen_report {
+                fullscreen_report = next_fullscreen;
                 needs_redraw = true;
             }
         }
 
         if !needs_redraw && dock.needs_cursor_poll(&cfg) {
             let cursor_pt = get_cursor_screen();
-            if dock.poll_cursor_state_changed(&cfg, cursor_pt, fullscreen_active) {
+            if dock.poll_cursor_state_changed(&cfg, cursor_pt, &fullscreen_report) {
                 last_fullscreen_check = now;
-                fullscreen_active = is_fullscreen_or_busy().is_fullscreen();
-                if dock.poll_cursor_state_changed(&cfg, cursor_pt, fullscreen_active) {
+                fullscreen_report = query_fullscreen_report();
+                if dock.poll_cursor_state_changed(&cfg, cursor_pt, &fullscreen_report) {
                     needs_redraw = true;
                 }
             }
@@ -780,7 +780,8 @@ fn run_app() -> Result<()> {
             let tokens = theme_anim.tokens.clone();
             let accent = theme_anim.accent;
             let cursor_pt = get_cursor_screen();
-            animating |= wallpaper.update_and_render(&cfg, dt, fullscreen_active)?;
+            let any_fullscreen = fullscreen_report.is_any_fullscreen();
+            animating |= wallpaper.update_and_render(&cfg, dt, any_fullscreen)?;
             animating |= dock.update_and_render(
                 &cfg,
                 &tokens,
@@ -790,7 +791,7 @@ fn run_app() -> Result<()> {
                 dt,
                 elapsed,
                 cursor_pt,
-                fullscreen_active,
+                &fullscreen_report,
             )?;
             animating |= widgets.update_and_render(
                 &cfg,
@@ -817,7 +818,7 @@ fn run_app() -> Result<()> {
                 &media,
                 dt,
                 elapsed,
-                fullscreen_active,
+                any_fullscreen,
             )?;
             if settings.is_open() {
                 animating |= settings.render(&cfg, &monitors, &tokens, accent, elapsed, dt)?;
