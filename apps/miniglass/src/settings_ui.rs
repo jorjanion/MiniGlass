@@ -347,6 +347,15 @@ impl SettingsWindow {
         Ok(())
     }
 
+    pub fn toggle(&mut self, monitors: &[MonitorInfo]) -> Result<()> {
+        if self.is_open() {
+            self.close();
+            Ok(())
+        } else {
+            self.open(monitors)
+        }
+    }
+
     pub fn open_tab(&mut self, tab: SettingsTab, monitors: &[MonitorInfo]) -> Result<()> {
         if self.tab != tab {
             self.tab = tab;
@@ -4273,5 +4282,16 @@ mod tests {
             }
         }
         assert!(!win.needs_render(), "close animation should hide and stop rendering");
+
+        win.toggle(&monitors).expect("toggle open settings");
+        assert!(win.is_open());
+        win.toggle(&monitors).expect("toggle close settings");
+        assert!(!win.is_open());
+        assert!(win.is_closing);
+        assert!(win.needs_render());
+        win.toggle(&monitors).expect("toggle reopen while closing");
+        assert!(win.is_open());
+        assert!(!win.is_closing);
+        win.close();
     }
 }

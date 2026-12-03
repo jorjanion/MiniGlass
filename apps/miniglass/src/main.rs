@@ -542,7 +542,7 @@ fn run_app() -> Result<()> {
                             }
                             DockEvent::OpenSettings => {
                                 dock.close_all_popups();
-                                let _ = settings.open(&monitors);
+                                let _ = settings.toggle(&monitors);
                             }
                             DockEvent::EditPinnedApp { id, index } => {
                                 settings.focus_dock_pinned_app(index);
