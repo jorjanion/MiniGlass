@@ -37,7 +37,7 @@ use miniglass_dock::{DockController, DockEvent};
 use miniglass_launcher::win_hook::WinHotkeyGuard;
 use miniglass_launcher::{LauncherAction, LauncherController};
 use miniglass_render::{
-    composite_premul_bgra_over_rgba, create_blurred_backdrop_srv,
+    capture_shared_desktop_backdrop, composite_premul_bgra_over_rgba, create_blurred_backdrop_srv,
     create_realistic_desktop_backdrop, save_rgba_png, RenderDevice,
 };
 use miniglass_screensaver::ScreensaverController;
@@ -749,13 +749,8 @@ fn run_app() -> Result<()> {
             last_smtc_rev = smtc_snapshot_revision();
             dock.refresh_audio();
             dock.refresh_running_windows();
-    dock.refresh_desktop_window_presence(&cfg);
+            dock.refresh_desktop_window_presence(&cfg);
             dock.active_alarm_label = widgets.active_timer_badge();
-            let wp_sig = native_wallpaper_signature();
-            if wp_sig != last_native_wp_sig {
-                last_native_wp_sig = wp_sig;
-                schedule_backdrop_refresh(&mut pending_backdrop_refreshes, now, true);
-            }
             let wp_sync = wallpaper.sync_status();
             if wp_sync != last_wp_sync_state {
                 last_wp_sync_state = wp_sync.clone();
@@ -796,6 +791,11 @@ fn run_app() -> Result<()> {
             }
             if dock.refresh_desktop_window_presence(&cfg) {
                 needs_redraw = true;
+            }
+            let wp_sig = native_wallpaper_signature();
+            if wp_sig != last_native_wp_sig {
+                last_native_wp_sig = wp_sig;
+                schedule_backdrop_refresh(&mut pending_backdrop_refreshes, now, true);
             }
             let smtc_rev = smtc_snapshot_revision();
             if smtc_rev != last_smtc_rev {
@@ -845,13 +845,31 @@ fn run_app() -> Result<()> {
             let cursor_pt = get_cursor_screen();
             let any_fullscreen = fullscreen_report.is_any_fullscreen();
             animating |= wallpaper.update_and_render(&cfg, dt, any_fullscreen)?;
+            if wallpaper.take_live_backdrops_updated() {
+                let mbs = wallpaper.monitor_backdrops();
+                dock.apply_monitor_backdrops(&cfg, &mbs);
+                widgets.apply_monitor_backdrops(&mbs);
+                settings.apply_monitor_backdrops(&mbs);
+            }
             if wallpaper.take_backdrop_invalidated() {
                 schedule_backdrop_refresh(&mut pending_backdrop_refreshes, now, false);
             }
             if due_backdrop_refresh {
-                dock.refresh_all_backdrops(&cfg);
-                widgets.refresh_all_backdrops();
-                settings.refresh_backdrop();
+                let mut overlay_hwnds = Vec::new();
+                dock.collect_overlay_hwnds(&mut overlay_hwnds);
+                widgets.collect_overlay_hwnds(&mut overlay_hwnds);
+                if let Some(sh) = settings.hwnd() {
+                    overlay_hwnds.push(sh);
+                }
+                if let Some(shared) = capture_shared_desktop_backdrop(&device, &overlay_hwnds, 2) {
+                    dock.apply_shared_backdrop(&cfg, &shared);
+                    widgets.apply_shared_backdrop(&shared);
+                    settings.apply_shared_backdrop(&shared);
+                } else {
+                    dock.refresh_all_backdrops(&cfg);
+                    widgets.refresh_all_backdrops();
+                    settings.refresh_backdrop();
+                }
             }
             animating |= dock.update_and_render(
                 &cfg,
@@ -1829,26 +1847,22 @@ fn schedule_backdrop_refresh(
     now: Instant,
     with_fade_followup: bool,
 ) {
-    let first = now + Duration::from_millis(120);
-    if !queue
-        .iter()
-        .any(|&t| t.saturating_duration_since(first) < Duration::from_millis(40)
-            && first.saturating_duration_since(t) < Duration::from_millis(40))
-    {
-        queue.push(first);
-    }
-    if with_fade_followup {
-        let second = now + Duration::from_millis(750);
-        if !queue
-            .iter()
-            .any(|&t| t.saturating_duration_since(second) < Duration::from_millis(80)
-                && second.saturating_duration_since(t) < Duration::from_millis(80))
-        {
-            queue.push(second);
+    let push_coalesced = |q: &mut Vec<Instant>, target: Instant, window_ms: u64| {
+        if !q.iter().any(|&t| {
+            t.saturating_duration_since(target) < Duration::from_millis(window_ms)
+                && target.saturating_duration_since(t) < Duration::from_millis(window_ms)
+        }) {
+            q.push(target);
         }
+    };
+    let first = now + Duration::from_millis(if with_fade_followup { 30 } else { 20 });
+    push_coalesced(queue, first, 25);
+    if with_fade_followup {
+        push_coalesced(queue, now + Duration::from_millis(260), 80);
+        push_coalesced(queue, now + Duration::from_millis(620), 80);
     }
     queue.sort();
-    queue.truncate(2);
+    queue.truncate(3);
 }
 
 #[cfg(test)]
@@ -1860,12 +1874,13 @@ mod tests {
         let base = Instant::now();
         let mut q = Vec::new();
         schedule_backdrop_refresh(&mut q, base, true);
-        assert_eq!(q.len(), 2);
-        assert_eq!(q[0], base + Duration::from_millis(120));
-        assert_eq!(q[1], base + Duration::from_millis(750));
+        assert_eq!(q.len(), 3);
+        assert_eq!(q[0], base + Duration::from_millis(30));
+        assert_eq!(q[1], base + Duration::from_millis(260));
+        assert_eq!(q[2], base + Duration::from_millis(620));
 
         // Duplicate call within coalescing window keeps queue bounded cleanly.
         schedule_backdrop_refresh(&mut q, base + Duration::from_millis(10), true);
-        assert_eq!(q.len(), 2);
+        assert_eq!(q.len(), 3);
     }
 }

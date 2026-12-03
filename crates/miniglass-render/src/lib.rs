@@ -21,7 +21,9 @@ pub use snapshot::{
     composite_premul_bgra_over_rgba, create_blurred_backdrop_srv,
     create_realistic_desktop_backdrop, render_offscreen_glass_bgra, save_rgba_png,
 };
-pub use surface::{CompositionSurface, WindowPlacement};
+pub use surface::{
+    capture_shared_desktop_backdrop, CompositionSurface, SharedBackdrop, WindowPlacement,
+};
 pub use tokens::{
     draw_hairline_h, draw_hairline_v, draw_toggle_switch, draw_toggle_switch_animated,
     hairline_color, surface_fill, UiTokens,

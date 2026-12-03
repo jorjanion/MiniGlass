@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
-use windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView;
+use windows::Win32::Graphics::Direct3D11::{
+    ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
@@ -18,7 +20,9 @@ use miniglass_core::{
     extract_adaptive_palette, AdaptivePalette, MiniGlassConfig, MonitorInfo, ThemeId,
 };
 use miniglass_render::shaders::TransitionUniforms;
-use miniglass_render::{ease_in_out_cubic, CompositionSurface, RenderDevice, WindowPlacement};
+use miniglass_render::{
+    ease_in_out_cubic, CompositionSurface, RenderDevice, SharedBackdrop, WindowPlacement,
+};
 
 pub use packs::{
     ensure_starter_packs_installed, resolve_pack_folder, theme_pack_dir, ThemeSyncState,
@@ -56,6 +60,14 @@ struct MonitorWallpaper {
     surface: CompositionSurface,
     old_srv: Option<ID3D11ShaderResourceView>,
     new_srv: Option<ID3D11ShaderResourceView>,
+    blur_src_rt: Option<(
+        ID3D11Texture2D,
+        ID3D11RenderTargetView,
+        ID3D11ShaderResourceView,
+        u32,
+        u32,
+    )>,
+    blurred_backdrop: Option<ID3D11ShaderResourceView>,
     transition_progress: f32,
     needs_present: bool,
 }
@@ -74,6 +86,7 @@ pub struct WallpaperController {
     sync_state: Arc<Mutex<ThemeSyncState>>,
     sync_refresh_flag: Arc<AtomicBool>,
     backdrop_invalidated: bool,
+    live_backdrops_updated: bool,
     pub current_palette: AdaptivePalette,
 }
 
@@ -94,12 +107,36 @@ impl WallpaperController {
             sync_state: Arc::new(Mutex::new(ThemeSyncState::Idle)),
             sync_refresh_flag: Arc::new(AtomicBool::new(false)),
             backdrop_invalidated: false,
+            live_backdrops_updated: false,
             current_palette: AdaptivePalette::default(),
         }
     }
 
     pub fn take_backdrop_invalidated(&mut self) -> bool {
         std::mem::replace(&mut self.backdrop_invalidated, false)
+    }
+
+    pub fn take_live_backdrops_updated(&mut self) -> bool {
+        std::mem::replace(&mut self.live_backdrops_updated, false)
+    }
+
+    pub fn monitor_backdrops(&self) -> Vec<(MonitorInfo, SharedBackdrop)> {
+        self.surfaces
+            .iter()
+            .filter_map(|mw| {
+                let srv = mw.blurred_backdrop.as_ref()?.clone();
+                Some((
+                    mw.monitor.clone(),
+                    SharedBackdrop {
+                        srv,
+                        origin_x: mw.monitor.x,
+                        origin_y: mw.monitor.y,
+                        width: mw.monitor.width,
+                        height: mw.monitor.height,
+                    },
+                ))
+            })
+            .collect()
     }
 
     pub fn scan_folder(folder: &str) -> Vec<PathBuf> {
@@ -228,6 +265,8 @@ impl WallpaperController {
                     surface: surf,
                     old_srv: None,
                     new_srv: None,
+                    blur_src_rt: None,
+                    blurred_backdrop: None,
                     transition_progress: 1.0,
                     needs_present: false,
                 });
@@ -535,6 +574,47 @@ impl WallpaperController {
                     .swapchain
                     .Present(0, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0));
                 let _ = self.device.dcomp_device.Commit();
+
+                let qw = (mw.surface.width / 4).max(64);
+                let qh = (mw.surface.height / 4).max(64);
+                let need_new_rt = mw
+                    .blur_src_rt
+                    .as_ref()
+                    .is_none_or(|(_, _, _, rw, rh)| *rw != qw || *rh != qh);
+                if need_new_rt {
+                    mw.blur_src_rt = self
+                        .device
+                        .create_rt_pair(qw, qh)
+                        .ok()
+                        .map(|(t, r, s)| (t, r, s, qw, qh));
+                }
+                if let Some((_, q_rtv, q_srv, _, _)) = &mw.blur_src_rt {
+                    let mut uni_q = uni;
+                    uni_q.resolution = [qw as f32, qh as f32];
+                    let qvp = windows::Win32::Graphics::Direct3D11::D3D11_VIEWPORT {
+                        TopLeftX: 0.0,
+                        TopLeftY: 0.0,
+                        Width: qw as f32,
+                        Height: qh as f32,
+                        MinDepth: 0.0,
+                        MaxDepth: 1.0,
+                    };
+                    self.device
+                        .update_constant_buffer(&self.device.shaders.transition_cb, &uni_q);
+                    ctx.OMSetRenderTargets(Some(&[Some(q_rtv.clone())]), None);
+                    ctx.RSSetViewports(Some(&[qvp]));
+                    ctx.PSSetShaderResources(
+                        0,
+                        Some(&[Some(old_srv.clone()), Some(new_srv.clone())]),
+                    );
+                    ctx.Draw(3, 0);
+                    ctx.PSSetShaderResources(0, Some(&[None, None]));
+                    ctx.OMSetRenderTargets(None, None);
+                    if let Ok(blurred) = self.device.blur_backdrop(q_srv, qw, qh, 1) {
+                        mw.blurred_backdrop = Some(blurred);
+                        self.live_backdrops_updated = true;
+                    }
+                }
             }
 
             if mw.transition_progress >= 1.0 {

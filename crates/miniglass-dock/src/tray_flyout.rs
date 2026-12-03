@@ -26,7 +26,7 @@ use miniglass_render::surface::make_glass_uniforms_from_theme;
 use miniglass_render::{
     create_bitmap_from_bgra, create_bitmap_from_hicon, draw_glass_pill, draw_hairline_h,
     draw_text, draw_text_centered, hairline_color, surface_fill, CompositionSurface,
-    RenderDevice, WindowPlacement,
+    RenderDevice, SharedBackdrop, WindowPlacement,
 };
 
 use crate::layout::DockRect;
@@ -131,6 +131,18 @@ impl DockTrayFlyout {
             GetWindowRect(surf.hwnd, &mut rect).ok()?;
         }
         Some(rect)
+    }
+
+    pub fn hwnd(&self) -> Option<HWND> {
+        self.surface.as_ref().map(|s| s.hwnd)
+    }
+
+    pub fn apply_shared_backdrop(&mut self, bd: &SharedBackdrop) {
+        if let Some(surf) = &mut self.surface {
+            let [x, y] = self.transition.target_pos;
+            let [w, h] = self.transition.size_px;
+            surf.set_shared_backdrop(bd, x, y, w, h);
+        }
     }
 
     pub fn active_monitor_id(&self) -> Option<&str> {

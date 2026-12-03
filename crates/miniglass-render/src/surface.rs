@@ -68,6 +68,15 @@ struct SurfaceCallbacks {
     on_msg: Option<WindowMsgCallback>,
 }
 
+#[derive(Clone)]
+pub struct SharedBackdrop {
+    pub srv: ID3D11ShaderResourceView,
+    pub origin_x: i32,
+    pub origin_y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
 struct CachedScreenBackdrop {
     srv: ID3D11ShaderResourceView,
     origin_x: i32,
@@ -89,6 +98,7 @@ pub struct CompositionSurface {
     pub height: u32,
     pub dpi: f32,
     pub backdrop_srv: Option<ID3D11ShaderResourceView>,
+    backdrop_uv_rect: [f32; 4],
     live_backdrop: Option<CachedScreenBackdrop>,
     live_win_pos: [i32; 2],
     _callbacks: Box<SurfaceCallbacks>,
@@ -197,6 +207,7 @@ impl CompositionSurface {
                 height: h,
                 dpi,
                 backdrop_srv: None,
+                backdrop_uv_rect: [0.0, 0.0, 1.0, 1.0],
                 live_backdrop: None,
                 live_win_pos: [placement.x, placement.y],
                 _callbacks: callbacks,
@@ -453,6 +464,7 @@ impl CompositionSurface {
                             .blur_backdrop(&raw_srv, w as u32, h as u32, passes)
                     {
                         self.backdrop_srv = Some(blurred);
+                        self.backdrop_uv_rect = [0.0, 0.0, 1.0, 1.0];
                     }
                 }
             }
@@ -589,6 +601,23 @@ impl CompositionSurface {
         self.live_backdrop = None;
     }
 
+    pub fn set_shared_backdrop(
+        &mut self,
+        backdrop: &SharedBackdrop,
+        rect_x: i32,
+        rect_y: i32,
+        rect_w: i32,
+        rect_h: i32,
+    ) {
+        self.backdrop_srv = Some(backdrop.srv.clone());
+        self.backdrop_uv_rect = [
+            (rect_x - backdrop.origin_x) as f32 / backdrop.width.max(1) as f32,
+            (rect_y - backdrop.origin_y) as f32 / backdrop.height.max(1) as f32,
+            rect_w.max(1) as f32 / backdrop.width.max(1) as f32,
+            rect_h.max(1) as f32 / backdrop.height.max(1) as f32,
+        ];
+    }
+
     fn compute_live_uv_rect(&self) -> Option<[f32; 4]> {
         let lb = self.live_backdrop.as_ref()?;
         Some([
@@ -620,9 +649,7 @@ impl CompositionSurface {
 
             for panel in glass_panels {
                 let mut adjusted = *panel;
-                if let Some(uv) = live_uv {
-                    adjusted.backdrop_uv_rect = uv;
-                }
+                adjusted.backdrop_uv_rect = live_uv.unwrap_or(self.backdrop_uv_rect);
                 self.device.draw_glass_panel(
                     rtv,
                     self.width,
@@ -684,6 +711,120 @@ unsafe extern "system" fn surface_wnd_proc(
         }
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+/// Captures and Dual-Kawase blurs the virtual desktop once while temporarily excluding
+/// all specified overlay HWNDs, so Dock, Widgets, and Settings can refresh in one batch.
+pub fn capture_shared_desktop_backdrop(
+    device: &RenderDevice,
+    exclude_hwnds: &[HWND],
+    passes: u32,
+) -> Option<SharedBackdrop> {
+    unsafe {
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        if vw <= 0 || vh <= 0 {
+            return None;
+        }
+
+        let mut restore_list: Vec<(HWND, WINDOW_DISPLAY_AFFINITY)> = Vec::new();
+        for &hwnd in exclude_hwnds {
+            if hwnd.0.is_null() || !IsWindowVisible(hwnd).as_bool() {
+                continue;
+            }
+            let mut prev_raw: u32 = 0;
+            let got_prev = GetWindowDisplayAffinity(hwnd, &mut prev_raw).is_ok();
+            let already_excluded = got_prev && prev_raw == WDA_EXCLUDEFROMCAPTURE.0;
+            if !already_excluded && SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok() {
+                restore_list.push((
+                    hwnd,
+                    if got_prev {
+                        WINDOW_DISPLAY_AFFINITY(prev_raw)
+                    } else {
+                        WDA_NONE
+                    },
+                ));
+            }
+        }
+        if !restore_list.is_empty() {
+            let _ = DwmFlush();
+        }
+
+        let cap_w = (vw / 2).clamp(64, 4096);
+        let cap_h = (vh / 2).clamp(64, 4096);
+        let screen_dc = GetDC(None);
+        if screen_dc.is_invalid() {
+            for (hwnd, prev) in restore_list {
+                let _ = SetWindowDisplayAffinity(hwnd, prev);
+            }
+            return None;
+        }
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        let bmp = CreateCompatibleBitmap(screen_dc, cap_w, cap_h);
+        let old = SelectObject(mem_dc, bmp);
+        let _ = SetStretchBltMode(mem_dc, HALFTONE);
+        let ok = StretchBlt(
+            mem_dc, 0, 0, cap_w, cap_h, screen_dc, vx, vy, vw, vh, SRCCOPY,
+        )
+        .as_bool();
+
+        let mut pixels = vec![0u8; (cap_w * cap_h * 4) as usize];
+        if ok {
+            let mut bi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: cap_w,
+                    biHeight: -cap_h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let _ = GetDIBits(
+                mem_dc,
+                bmp,
+                0,
+                cap_h as u32,
+                Some(pixels.as_mut_ptr() as *mut _),
+                &mut bi,
+                DIB_RGB_COLORS,
+            );
+            for px in pixels.as_chunks_mut::<4>().0 {
+                px[3] = 255;
+            }
+        }
+        SelectObject(mem_dc, old);
+        let _ = DeleteObject(bmp);
+        let _ = DeleteDC(mem_dc);
+        let _ = ReleaseDC(None, screen_dc);
+
+        for (hwnd, prev) in restore_list {
+            let _ = SetWindowDisplayAffinity(hwnd, prev);
+        }
+
+        if !ok {
+            return None;
+        }
+
+        let _guard = device.lock.lock();
+        let raw_srv =
+            RenderDevice::create_srv_from_bgra(&device.d3d_device, cap_w as u32, cap_h as u32, &pixels)
+                .ok()?;
+        let blurred = device
+            .blur_backdrop(&raw_srv, cap_w as u32, cap_h as u32, passes)
+            .ok()?;
+        Some(SharedBackdrop {
+            srv: blurred,
+            origin_x: vx,
+            origin_y: vy,
+            width: vw,
+            height: vh,
+        })
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

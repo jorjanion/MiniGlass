@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use windows::core::w;
 use windows::Foundation::Numerics::Matrix3x2;
-use windows::Win32::Foundation::POINT;
+use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_GRADIENT_STOP, D2D_POINT_2F, D2D_RECT_F,
 };
@@ -24,8 +24,8 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VK_BACK, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, SetForegroundWindow, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_RBUTTONUP,
+    GetCursorPos, GetWindowRect, SetForegroundWindow, WM_CAPTURECHANGED, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP,
 };
 
 use miniglass_core::{
@@ -37,7 +37,7 @@ use miniglass_render::{
     create_bitmap_from_rgba, d2d_color, draw_checkbox_icon, draw_close_icon, draw_glass_pill,
     draw_hairline_h, draw_media_glyph, draw_music_icon, draw_text, draw_text_centered,
     hairline_color, render_offscreen_glass_bgra, surface_fill, CompositionSurface, GlassUniforms,
-    MediaGlyph, RenderDevice, UiTokens, WindowPlacement,
+    MediaGlyph, RenderDevice, SharedBackdrop, UiTokens, WindowPlacement,
 };
 
 use crate::context_menu::{show_widget_context_menu, WidgetContextChoice};
@@ -234,6 +234,54 @@ impl WidgetsController {
                 continue;
             }
             w.surface.refresh_backdrop_blur(2);
+        }
+    }
+
+    pub fn collect_overlay_hwnds(&self, out: &mut Vec<HWND>) {
+        for w in self.windows.values() {
+            out.push(w.surface.hwnd);
+        }
+    }
+
+    pub fn apply_shared_backdrop(&mut self, backdrop: &SharedBackdrop) {
+        for w in self.windows.values_mut() {
+            if w.dragging || w.resizing {
+                continue;
+            }
+            let mut rect = RECT::default();
+            if unsafe { GetWindowRect(w.surface.hwnd, &mut rect).is_ok() } {
+                w.surface.set_shared_backdrop(
+                    backdrop,
+                    rect.left,
+                    rect.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                );
+            }
+        }
+    }
+
+    pub fn apply_monitor_backdrops(&mut self, backdrops: &[(MonitorInfo, SharedBackdrop)]) {
+        if backdrops.is_empty() {
+            return;
+        }
+        for w in self.windows.values_mut() {
+            if w.dragging || w.resizing {
+                continue;
+            }
+            let Some((_, bd)) = backdrops.iter().find(|(m, _)| m.id == w.monitor.id) else {
+                continue;
+            };
+            let mut rect = RECT::default();
+            if unsafe { GetWindowRect(w.surface.hwnd, &mut rect).is_ok() } {
+                w.surface.set_shared_backdrop(
+                    bd,
+                    rect.left,
+                    rect.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                );
+            }
         }
     }
 

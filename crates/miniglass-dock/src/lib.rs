@@ -10,7 +10,7 @@ use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::POINT;
+use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory1, ID2D1RenderTarget, D2D1_CAP_STYLE_ROUND,
@@ -49,7 +49,7 @@ use miniglass_render::{
     draw_glass_pill, draw_hairline_h, draw_hairline_v, draw_media_glyph, draw_speaker_icon,
     draw_text, draw_text_centered, draw_timer_icon, draw_win11_logo, hairline_color,
     render_offscreen_glass_bgra, surface_fill, CompositionSurface, GlassUniforms, MediaGlyph,
-    RenderDevice, SpringValue, WindowPlacement,
+    RenderDevice, SharedBackdrop, SpringValue, WindowPlacement,
 };
 
 use crate::context_menu::{
@@ -752,6 +752,120 @@ impl DockController {
             ];
             inst.last_backdrop_refresh = Instant::now();
             inst.backdrop_dirty = inst.hide_spring.value > 0.05;
+        }
+    }
+
+    pub fn collect_overlay_hwnds(&self, out: &mut Vec<HWND>) {
+        for inst in &self.instances {
+            out.push(inst.surface.hwnd);
+        }
+        if let Some(h) = self.tray_flyout.hwnd() {
+            out.push(h);
+        }
+        if let Some(h) = self.timers.hwnd() {
+            out.push(h);
+        }
+        if let Some(h) = self.widget_popup.hwnd() {
+            out.push(h);
+        }
+    }
+
+    pub fn apply_shared_backdrop(&mut self, cfg: &MiniGlassConfig, backdrop: &SharedBackdrop) {
+        if !cfg.dock.enabled {
+            return;
+        }
+        for inst in &mut self.instances {
+            let mcfg = cfg.dock.config_for_monitor(&inst.monitor.id);
+            if !mcfg.enabled {
+                continue;
+            }
+            let is_vertical = matches!(mcfg.position, DockPosition::Left | DockPosition::Right);
+            let surf_thick = surface_thick_dip(is_vertical);
+            let scfg = surface_cfg(&mcfg);
+            let base_rect = compute_dock_rect(
+                &inst.monitor,
+                &scfg,
+                inst.last_length_dip,
+                surf_thick,
+                0.0,
+            );
+            inst.surface.set_shared_backdrop(
+                backdrop,
+                base_rect.x,
+                base_rect.y,
+                base_rect.width,
+                base_rect.height,
+            );
+            inst.last_backdrop_rect = [
+                base_rect.x,
+                base_rect.y,
+                base_rect.width,
+                base_rect.height,
+            ];
+            inst.last_backdrop_refresh = Instant::now();
+            inst.backdrop_dirty = inst.hide_spring.value > 0.05;
+        }
+        self.tray_flyout.apply_shared_backdrop(backdrop);
+        self.timers.apply_shared_backdrop(backdrop);
+        self.widget_popup.apply_shared_backdrop(backdrop);
+    }
+
+    pub fn apply_monitor_backdrops(
+        &mut self,
+        cfg: &MiniGlassConfig,
+        backdrops: &[(MonitorInfo, SharedBackdrop)],
+    ) {
+        if !cfg.dock.enabled || backdrops.is_empty() {
+            return;
+        }
+        for inst in &mut self.instances {
+            let mcfg = cfg.dock.config_for_monitor(&inst.monitor.id);
+            if !mcfg.enabled {
+                continue;
+            }
+            let Some((_, bd)) = backdrops.iter().find(|(m, _)| m.id == inst.monitor.id) else {
+                continue;
+            };
+            let is_vertical = matches!(mcfg.position, DockPosition::Left | DockPosition::Right);
+            let surf_thick = surface_thick_dip(is_vertical);
+            let scfg = surface_cfg(&mcfg);
+            let base_rect = compute_dock_rect(
+                &inst.monitor,
+                &scfg,
+                inst.last_length_dip,
+                surf_thick,
+                0.0,
+            );
+            inst.surface.set_shared_backdrop(
+                bd,
+                base_rect.x,
+                base_rect.y,
+                base_rect.width,
+                base_rect.height,
+            );
+            inst.last_backdrop_rect = [
+                base_rect.x,
+                base_rect.y,
+                base_rect.width,
+                base_rect.height,
+            ];
+            inst.last_backdrop_refresh = Instant::now();
+            inst.backdrop_dirty = inst.hide_spring.value > 0.05;
+        }
+        if let Some(mon_id) = self.tray_flyout.active_monitor_id() {
+            if let Some((_, bd)) = backdrops.iter().find(|(m, _)| m.id == mon_id) {
+                self.tray_flyout.apply_shared_backdrop(bd);
+            }
+        }
+        if let Some(mon_id) = self.timers.active_monitor_id() {
+            if let Some((_, bd)) = backdrops.iter().find(|(m, _)| m.id == mon_id) {
+                self.timers.apply_shared_backdrop(bd);
+            }
+        }
+        if let Some(mon_id) = self.widget_popup.active_monitor_id() {
+            if let Some((_, bd)) = backdrops.iter().find(|(m, _)| m.id == mon_id) {
+                self.widget_popup.apply_shared_backdrop(bd);
+            }
         }
     }
 

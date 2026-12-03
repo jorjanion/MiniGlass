@@ -38,7 +38,8 @@ use miniglass_render::{
     draw_hairline_h, draw_hairline_v, draw_music_icon, draw_search_icon, draw_telemetry_icon,
     draw_text, draw_text_centered, draw_timer_icon, draw_toggle_switch_animated,
     draw_widget_icon, hairline_color, render_offscreen_glass_bgra, surface_fill,
-    CompositionSurface, GlassUniforms, RenderDevice, SpringValue, UiTokens, WindowPlacement,
+    CompositionSurface, GlassUniforms, RenderDevice, SharedBackdrop, SpringValue, UiTokens,
+    WindowPlacement,
 };
 use miniglass_widgets::{centered_widget_origin_dip, next_unique_widget_id};
 
@@ -213,11 +214,58 @@ impl SettingsWindow {
     }
 
     pub fn refresh_backdrop(&mut self) {
-        if !self.is_open || self.dragging {
+        if !self.is_open() || self.dragging {
             return;
         }
         if let Some(surf) = &mut self.surface {
             surf.refresh_backdrop_blur(2);
+        }
+    }
+
+    pub fn hwnd(&self) -> Option<HWND> {
+        if self.is_open {
+            self.surface.as_ref().map(|s| s.hwnd)
+        } else {
+            None
+        }
+    }
+
+    pub fn apply_shared_backdrop(&mut self, backdrop: &SharedBackdrop) {
+        if !self.is_open() || self.dragging {
+            return;
+        }
+        if let Some(surf) = &mut self.surface {
+            surf.set_shared_backdrop(
+                backdrop,
+                self.win_pos[0],
+                self.win_pos[1],
+                surf.width as i32,
+                surf.height as i32,
+            );
+        }
+    }
+
+    pub fn apply_monitor_backdrops(&mut self, backdrops: &[(MonitorInfo, SharedBackdrop)]) {
+        if !self.is_open() || self.dragging || backdrops.is_empty() {
+            return;
+        }
+        let Some(surf) = &mut self.surface else {
+            return;
+        };
+        let cx = self.win_pos[0] + (surf.width as i32) / 2;
+        let cy = self.win_pos[1] + (surf.height as i32) / 2;
+        let matched = backdrops
+            .iter()
+            .find(|(m, _)| m.contains_point(cx, cy))
+            .or_else(|| backdrops.first());
+        if let Some((_, bd)) = matched {
+            surf.set_shared_backdrop(
+                bd,
+                self.win_pos[0],
+                self.win_pos[1],
+                surf.width as i32,
+                surf.height as i32,
+            );
         }
     }
 

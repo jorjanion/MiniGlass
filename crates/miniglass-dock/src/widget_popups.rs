@@ -2,7 +2,7 @@ use anyhow::Result;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::RECT;
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory1};
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
@@ -21,7 +21,7 @@ use miniglass_render::surface::make_glass_uniforms_from_theme;
 use miniglass_render::{
     create_bitmap_from_rgba, draw_glass_pill, draw_hairline_h, draw_media_glyph, draw_speaker_icon,
     draw_text, draw_text_centered, hairline_color, surface_fill, CompositionSurface, MediaGlyph,
-    RenderDevice, WindowPlacement,
+    RenderDevice, SharedBackdrop, WindowPlacement,
 };
 
 use crate::layout::DockRect;
@@ -224,6 +224,18 @@ impl DockWidgetPopup {
             GetWindowRect(surf.hwnd, &mut rect).ok()?;
         }
         Some(rect)
+    }
+
+    pub fn hwnd(&self) -> Option<HWND> {
+        self.surface.as_ref().map(|s| s.hwnd)
+    }
+
+    pub fn apply_shared_backdrop(&mut self, bd: &SharedBackdrop) {
+        if let Some(surf) = &mut self.surface {
+            let [x, y] = self.transition.target_pos;
+            let [w, h] = self.transition.size_px;
+            surf.set_shared_backdrop(bd, x, y, w, h);
+        }
     }
 
     pub fn active_monitor_id(&self) -> Option<&str> {
