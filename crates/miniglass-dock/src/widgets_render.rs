@@ -1,4 +1,7 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use windows::Foundation::Numerics::Matrix3x2;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory1, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
@@ -8,12 +11,53 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_STROKE_STYLE_PROPERTIES1,
 };
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::UI::Input::KeyboardAndMouse::{SetActiveWindow, SetFocus};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AllowSetForegroundWindow, BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId,
+    PostMessageW, SetForegroundWindow, ASFW_ANY, WM_ACTIVATE, WM_NULL,
+};
 
 use miniglass_core::{DockPosition, MonitorInfo, ThemeTokens, WeatherCondition, WeatherSnapshot};
 use miniglass_render::d2d_helpers::{d2d_color, draw_glass_pill, draw_music_icon, draw_text_centered};
+use miniglass_render::surface::WindowMsgCallback;
 use miniglass_render::{hairline_color, surface_fill, CompositionSurface, GlassUniforms, SpringValue};
 
 use crate::layout::DockRect;
+
+pub(crate) fn force_foreground(hwnd: HWND) {
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let fg = GetForegroundWindow();
+        let cur_tid = GetCurrentThreadId();
+        let fg_tid = if !fg.0.is_null() && fg != hwnd {
+            GetWindowThreadProcessId(fg, None)
+        } else {
+            0
+        };
+        let attached =
+            fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetActiveWindow(hwnd);
+        let _ = SetFocus(hwnd);
+        if attached {
+            let _ = AttachThreadInput(cur_tid, fg_tid, false);
+        }
+    }
+}
+
+pub(crate) fn make_deactivate_callback(flag: Arc<AtomicBool>) -> WindowMsgCallback {
+    Box::new(move |hwnd, msg, wparam, _lparam| {
+        if msg == WM_ACTIVATE && (wparam.0 & 0xFFFF) == 0 {
+            flag.store(true, Ordering::Release);
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+            }
+        }
+        None
+    })
+}
 
 pub(crate) struct FlyoutPlacement {
     pub x: i32,

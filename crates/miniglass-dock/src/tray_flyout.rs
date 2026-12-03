@@ -1,17 +1,19 @@
 use anyhow::Result;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap1, ID2D1DeviceContext, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
 };
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, PostMessageW, SetForegroundWindow,
-    TrackPopupMenu, MF_DISABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NULL, WM_RBUTTONUP,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, GetWindowRect, PostMessageW,
+    SetForegroundWindow, TrackPopupMenu, MF_DISABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NULL, WM_RBUTTONUP,
 };
 
 use miniglass_core::{
@@ -29,7 +31,8 @@ use miniglass_render::{
 
 use crate::layout::DockRect;
 use crate::widgets_render::{
-    compute_flyout_placement, pop_opacity_layer, push_opacity_layer, FlyoutTransition,
+    compute_flyout_placement, force_foreground, make_deactivate_callback, pop_opacity_layer,
+    push_opacity_layer, FlyoutTransition,
 };
 
 const FLYOUT_W_DIP: f32 = 308.0;
@@ -63,6 +66,8 @@ pub struct DockTrayFlyout {
     scroll_y: f32,
     max_scroll_y: f32,
     menu_open: bool,
+    deactivated_flag: Arc<AtomicBool>,
+    opened_at: Instant,
     transition: FlyoutTransition,
 }
 
@@ -81,6 +86,8 @@ impl Default for DockTrayFlyout {
             scroll_y: 0.0,
             max_scroll_y: 0.0,
             menu_open: false,
+            deactivated_flag: Arc::new(AtomicBool::new(false)),
+            opened_at: Instant::now(),
             transition: FlyoutTransition::default(),
         }
     }
@@ -95,6 +102,35 @@ impl DockTrayFlyout {
 
     pub fn is_visible(&self) -> bool {
         self.flyout_open || self.transition.closing
+    }
+
+    pub fn is_open_active(&self) -> bool {
+        self.flyout_open && !self.transition.closing
+    }
+
+    pub fn is_menu_open(&self) -> bool {
+        self.menu_open
+    }
+
+    pub fn opened_elapsed(&self) -> Duration {
+        self.opened_at.elapsed()
+    }
+
+    pub fn take_deactivated(&mut self) -> bool {
+        if self.menu_open || self.opened_at.elapsed() < Duration::from_millis(120) {
+            self.deactivated_flag.store(false, Ordering::Release);
+            return false;
+        }
+        self.deactivated_flag.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn window_rect(&self) -> Option<RECT> {
+        let surf = self.surface.as_ref()?;
+        let mut rect = RECT::default();
+        unsafe {
+            GetWindowRect(surf.hwnd, &mut rect).ok()?;
+        }
+        Some(rect)
     }
 
     pub fn active_monitor_id(&self) -> Option<&str> {
@@ -178,6 +214,7 @@ impl DockTrayFlyout {
         );
         self.transition.start_open(&pl);
 
+        self.deactivated_flag.store(false, Ordering::Release);
         let mut surface = CompositionSurface::new(
             device.clone(),
             "MiniGlassDockTrayFlyout",
@@ -192,13 +229,13 @@ impl DockTrayFlyout {
                 no_activate: false,
             },
             monitor.scale_factor,
-            None,
+            Some(make_deactivate_callback(self.deactivated_flag.clone())),
         )?;
         surface.refresh_backdrop_blur_rect(pl.x, pl.y, pl.width, pl.height, 2);
         surface.show();
-        unsafe {
-            let _ = SetForegroundWindow(surface.hwnd);
-        }
+        force_foreground(surface.hwnd);
+        self.deactivated_flag.store(false, Ordering::Release);
+        self.opened_at = Instant::now();
 
         self.icon_cache.clear();
         self.apps = enumerate_system_tray_apps();
@@ -286,6 +323,7 @@ impl DockTrayFlyout {
                 self.menu_open = true;
                 let choice = show_tray_app_context_menu(hwnd, &app);
                 self.menu_open = false;
+                self.deactivated_flag.store(false, Ordering::Release);
 
                 match choice {
                     Some(TrayAppMenuChoice::OpenFocus) => {

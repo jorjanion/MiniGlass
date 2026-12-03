@@ -10,6 +10,7 @@ use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use windows::Win32::Foundation::POINT;
 use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory1, ID2D1RenderTarget, D2D1_CAP_STYLE_ROUND,
@@ -22,9 +23,12 @@ use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, ReleaseCapture, SetCapture, VK_LBUTTON, VK_RBUTTON,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP,
+    GetCursorPos, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_RBUTTONUP,
 };
 
 use miniglass_core::{
@@ -548,6 +552,7 @@ pub struct DockController {
     last_lyrics: LyricsState,
     cached_dock_cfg: DockConfig,
     widgets_edit_mode: bool,
+    outside_mouse_was_down: bool,
 }
 
 impl Drop for DockController {
@@ -578,6 +583,7 @@ impl DockController {
             last_lyrics: LyricsState::default(),
             cached_dock_cfg: DockConfig::default(),
             widgets_edit_mode: false,
+            outside_mouse_was_down: false,
         }
     }
 
@@ -773,6 +779,93 @@ impl DockController {
         self.tray_flyout.handle_deactivate(hwnd_raw);
         self.timers.handle_deactivate(hwnd_raw);
         self.widget_popup.handle_deactivate(hwnd_raw);
+    }
+
+    pub fn close_all_popups(&mut self) {
+        if self.tray_flyout.is_open_active() {
+            self.tray_flyout.close_flyout();
+        }
+        if self.timers.is_open_active() {
+            self.timers.close_flyout();
+        }
+        if self.widget_popup.is_open_active() {
+            self.widget_popup.close_popup();
+        }
+    }
+
+    pub fn poll_outside_dismiss(&mut self) -> bool {
+        let any_active = self.tray_flyout.is_open_active()
+            || self.timers.is_open_active()
+            || self.widget_popup.is_open_active();
+        if !any_active {
+            self.outside_mouse_was_down = false;
+            return false;
+        }
+
+        let mut dismissed = false;
+        if self.tray_flyout.take_deactivated() {
+            self.tray_flyout.close_flyout();
+            dismissed = true;
+        }
+        if self.timers.take_deactivated() {
+            self.timers.close_flyout();
+            dismissed = true;
+        }
+        if self.widget_popup.take_deactivated() {
+            self.widget_popup.close_popup();
+            dismissed = true;
+        }
+        if dismissed {
+            return true;
+        }
+
+        if self.tray_flyout.is_menu_open() {
+            self.outside_mouse_was_down = false;
+            return false;
+        }
+
+        let active_elapsed = if self.tray_flyout.is_open_active() {
+            self.tray_flyout.opened_elapsed()
+        } else if self.timers.is_open_active() {
+            self.timers.opened_elapsed()
+        } else {
+            self.widget_popup.opened_elapsed()
+        };
+        if active_elapsed < Duration::from_millis(140) {
+            self.outside_mouse_was_down = false;
+            return false;
+        }
+
+        let down = unsafe {
+            GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 || GetAsyncKeyState(VK_RBUTTON.0 as i32) < 0
+        };
+        let mut closed_on_click = false;
+        if down && !self.outside_mouse_was_down {
+            let mut pt = POINT::default();
+            if unsafe { GetCursorPos(&mut pt).is_ok() } {
+                let in_popup = [
+                    self.tray_flyout.window_rect(),
+                    self.timers.window_rect(),
+                    self.widget_popup.window_rect(),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|r| pt.x >= r.left && pt.x <= r.right && pt.y >= r.top && pt.y <= r.bottom);
+
+                let in_dock = self
+                    .instances
+                    .iter()
+                    .filter_map(|inst| inst.last_rect)
+                    .any(|r| point_in_dock_rect(pt.x, pt.y, r));
+
+                if !in_popup && !in_dock {
+                    self.close_all_popups();
+                    closed_on_click = true;
+                }
+            }
+        }
+        self.outside_mouse_was_down = down;
+        closed_on_click
     }
 
     pub fn handle_flyout_key(&mut self, hwnd_raw: isize, vk: u16) -> bool {
@@ -990,6 +1083,10 @@ impl DockController {
         }
 
         let pinned_count = self.cached_dock_cfg.pinned_apps.len();
+        let tray_active = self.tray_flyout.is_open_active();
+        let timers_active = self.timers.is_open_active();
+        let popup_kind_active = self.widget_popup.open_kind();
+        let mut dismiss_active_popup = false;
         let mut toggle_flyout_req: Option<(MonitorInfo, DockPosition, DockRect, f32, f32)> = None;
         let mut toggle_tray_flyout_req: Option<(MonitorInfo, DockPosition, DockRect, f32, f32)> =
             None;
@@ -1018,6 +1115,41 @@ impl DockController {
             let dip_y = y_px as f32 / inst.monitor.scale_factor.max(0.5);
             inst.cursor_local = Some([dip_x, dip_y]);
             inst.hover_spring.set_target(1.0);
+
+            if (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONUP)
+                && (tray_active || timers_active || popup_kind_active.is_some())
+            {
+                let hit_kind = inst
+                    .hits
+                    .iter()
+                    .rev()
+                    .find(|h| pt_in_rect(Some([dip_x, dip_y]), h.rect))
+                    .map(|h| &h.kind);
+                let keeps_same_toggle = msg == WM_LBUTTONDOWN
+                    && match hit_kind {
+                        Some(HitAction::TrayOverflow { .. }) => tray_active,
+                        Some(HitAction::AlarmsTimers { .. }) => timers_active,
+                        Some(HitAction::MediaWidgetZone { .. }) => {
+                            popup_kind_active == Some(WidgetPopupKind::Media)
+                        }
+                        Some(HitAction::Weather { .. }) => {
+                            popup_kind_active == Some(WidgetPopupKind::Weather)
+                        }
+                        Some(HitAction::HardwareStats { .. }) => {
+                            popup_kind_active == Some(WidgetPopupKind::System)
+                        }
+                        Some(HitAction::VolumeMute { .. }) => {
+                            popup_kind_active == Some(WidgetPopupKind::Volume)
+                        }
+                        Some(HitAction::Clock { .. }) => {
+                            popup_kind_active == Some(WidgetPopupKind::Clock)
+                        }
+                        _ => false,
+                    };
+                if !keeps_same_toggle {
+                    dismiss_active_popup = true;
+                }
+            }
 
             if msg == WM_LBUTTONDOWN {
                 if let Some(hit) = inst
@@ -1462,6 +1594,9 @@ impl DockController {
             }
         }
 
+        if dismiss_active_popup {
+            self.close_all_popups();
+        }
         if let Some((mon, pos, dock_rect, cx, cy)) = toggle_flyout_req {
             self.tray_flyout.close_immediately();
             self.widget_popup.close_immediately();

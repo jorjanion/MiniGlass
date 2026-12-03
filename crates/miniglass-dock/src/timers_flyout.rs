@@ -1,8 +1,11 @@
 use anyhow::Result;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct2D::ID2D1DeviceContext;
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
-use windows::Win32::UI::WindowsAndMessaging::{SetForegroundWindow, WM_LBUTTONUP, WM_MOUSEMOVE};
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, WM_LBUTTONUP, WM_MOUSEMOVE};
 
 use miniglass_core::{DockAlarmItem, DockPosition, MonitorInfo, ThemeTokens};
 use miniglass_render::surface::make_glass_uniforms_from_theme;
@@ -13,7 +16,8 @@ use miniglass_render::{
 
 use crate::layout::DockRect;
 use crate::widgets_render::{
-    compute_flyout_placement, pop_opacity_layer, push_opacity_layer, FlyoutTransition,
+    compute_flyout_placement, force_foreground, make_deactivate_callback, pop_opacity_layer,
+    push_opacity_layer, FlyoutTransition,
 };
 
 const FLYOUT_W_DIP: f32 = 286.0;
@@ -61,6 +65,8 @@ pub struct DockTimerState {
     hits: Vec<FlyoutHit>,
     cursor_local: Option<[f32; 2]>,
     last_alarm_minute_checked: Option<(u16, u16)>,
+    deactivated_flag: Arc<AtomicBool>,
+    opened_at: Instant,
     transition: FlyoutTransition,
 }
 
@@ -82,6 +88,8 @@ impl Default for DockTimerState {
             hits: Vec::new(),
             cursor_local: None,
             last_alarm_minute_checked: None,
+            deactivated_flag: Arc::new(AtomicBool::new(false)),
+            opened_at: Instant::now(),
             transition: FlyoutTransition::default(),
         }
     }
@@ -102,6 +110,31 @@ impl DockTimerState {
 
     pub fn is_visible(&self) -> bool {
         self.flyout_open || self.transition.closing
+    }
+
+    pub fn is_open_active(&self) -> bool {
+        self.flyout_open && !self.transition.closing
+    }
+
+    pub fn opened_elapsed(&self) -> Duration {
+        self.opened_at.elapsed()
+    }
+
+    pub fn take_deactivated(&mut self) -> bool {
+        if self.opened_at.elapsed() < Duration::from_millis(120) {
+            self.deactivated_flag.store(false, Ordering::Release);
+            return false;
+        }
+        self.deactivated_flag.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn window_rect(&self) -> Option<RECT> {
+        let surf = self.surface.as_ref()?;
+        let mut rect = RECT::default();
+        unsafe {
+            GetWindowRect(surf.hwnd, &mut rect).ok()?;
+        }
+        Some(rect)
     }
 
     pub fn active_monitor_id(&self) -> Option<&str> {
@@ -170,6 +203,7 @@ impl DockTimerState {
         );
         self.transition.start_open(&pl);
 
+        self.deactivated_flag.store(false, Ordering::Release);
         let mut surface = CompositionSurface::new(
             device.clone(),
             "MiniGlassDockFlyout",
@@ -184,13 +218,13 @@ impl DockTimerState {
                 no_activate: false,
             },
             monitor.scale_factor,
-            None,
+            Some(make_deactivate_callback(self.deactivated_flag.clone())),
         )?;
         surface.refresh_backdrop_blur_rect(pl.x, pl.y, pl.width, pl.height, 2);
         surface.show();
-        unsafe {
-            let _ = SetForegroundWindow(surface.hwnd);
-        }
+        force_foreground(surface.hwnd);
+        self.deactivated_flag.store(false, Ordering::Release);
+        self.opened_at = Instant::now();
 
         self.surface = Some(surface);
         self.monitor = Some(monitor.clone());

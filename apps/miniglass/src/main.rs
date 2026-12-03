@@ -464,6 +464,9 @@ fn run_app() -> Result<()> {
                             | WM_CAPTURECHANGED
                     )
                 {
+                    if matches!(msg.message, WM_LBUTTONDOWN | WM_RBUTTONUP) {
+                        dock.close_all_popups();
+                    }
                     let widget_events = widgets.handle_mouse_with_events(
                         hwnd_raw,
                         msg.message,
@@ -534,9 +537,11 @@ fn run_app() -> Result<()> {
                         }
                         match ev {
                             DockEvent::OpenLauncher(mon_id) => {
+                                dock.close_all_popups();
                                 let _ = launcher.toggle(&cfg, Some(&mon_id));
                             }
                             DockEvent::OpenSettings => {
+                                dock.close_all_popups();
                                 let _ = settings.open(&monitors);
                             }
                             DockEvent::EditPinnedApp { id, index } => {
@@ -622,6 +627,10 @@ fn run_app() -> Result<()> {
                 let _ = TranslateMessage(&msg);
                 let _ = DispatchMessageW(&msg);
             }
+        }
+
+        if dock.poll_outside_dismiss() {
+            needs_redraw = true;
         }
 
         // Process host window events (covers BOTH posted and sent Win32 messages!)

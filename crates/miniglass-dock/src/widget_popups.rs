@@ -1,10 +1,13 @@
 use anyhow::Result;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory1};
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
 use windows::Win32::UI::WindowsAndMessaging::{
-    SetForegroundWindow, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    GetWindowRect, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
 };
 
 use miniglass_core::{
@@ -23,8 +26,8 @@ use miniglass_render::{
 
 use crate::layout::DockRect;
 use crate::widgets_render::{
-    compute_flyout_placement, draw_rounded_album_art, draw_weather_icon, pop_opacity_layer,
-    push_opacity_layer, FlyoutTransition,
+    compute_flyout_placement, draw_rounded_album_art, draw_weather_icon, force_foreground,
+    make_deactivate_callback, pop_opacity_layer, push_opacity_layer, FlyoutTransition,
 };
 
 const POPUP_PAD_DIP: f32 = 10.0;
@@ -134,6 +137,8 @@ pub struct DockWidgetPopup {
     cal_year: i32,
     cal_month: u32,
     adding_world_clock: bool,
+    deactivated_flag: Arc<AtomicBool>,
+    opened_at: Instant,
     transition: FlyoutTransition,
 }
 
@@ -157,6 +162,8 @@ impl Default for DockWidgetPopup {
             cal_year: i32::from(st.wYear),
             cal_month: u32::from(st.wMonth).clamp(1, 12),
             adding_world_clock: false,
+            deactivated_flag: Arc::new(AtomicBool::new(false)),
+            opened_at: Instant::now(),
             transition: FlyoutTransition::default(),
         }
     }
@@ -184,6 +191,39 @@ impl DockWidgetPopup {
 
     pub fn is_visible(&self) -> bool {
         self.open_kind.is_some() || self.transition.closing
+    }
+
+    pub fn is_open_active(&self) -> bool {
+        self.open_kind.is_some() && !self.transition.closing
+    }
+
+    pub fn open_kind(&self) -> Option<WidgetPopupKind> {
+        if self.is_open_active() {
+            self.open_kind
+        } else {
+            None
+        }
+    }
+
+    pub fn opened_elapsed(&self) -> Duration {
+        self.opened_at.elapsed()
+    }
+
+    pub fn take_deactivated(&mut self) -> bool {
+        if self.opened_at.elapsed() < Duration::from_millis(120) {
+            self.deactivated_flag.store(false, Ordering::Release);
+            return false;
+        }
+        self.deactivated_flag.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn window_rect(&self) -> Option<RECT> {
+        let surf = self.surface.as_ref()?;
+        let mut rect = RECT::default();
+        unsafe {
+            GetWindowRect(surf.hwnd, &mut rect).ok()?;
+        }
+        Some(rect)
     }
 
     pub fn active_monitor_id(&self) -> Option<&str> {
@@ -266,6 +306,7 @@ impl DockWidgetPopup {
         );
         self.transition.start_open(&pl);
 
+        self.deactivated_flag.store(false, Ordering::Release);
         let mut surface = CompositionSurface::new(
             device.clone(),
             "MiniGlassDockWidgetPopup",
@@ -280,13 +321,13 @@ impl DockWidgetPopup {
                 no_activate: false,
             },
             monitor.scale_factor,
-            None,
+            Some(make_deactivate_callback(self.deactivated_flag.clone())),
         )?;
         surface.refresh_backdrop_blur_rect(pl.x, pl.y, pl.width, pl.height, 2);
         surface.show();
-        unsafe {
-            let _ = SetForegroundWindow(surface.hwnd);
-        }
+        force_foreground(surface.hwnd);
+        self.deactivated_flag.store(false, Ordering::Release);
+        self.opened_at = Instant::now();
 
         if kind == WidgetPopupKind::Volume {
             self.audio_devices = list_audio_output_devices();
