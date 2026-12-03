@@ -44,7 +44,8 @@ pub use monitors::{
 };
 pub use pinned_apps::import_windows_pinned_taskbar_apps;
 pub use smtc::{
-    query_smtc_snapshot, send_media_action, smtc_snapshot_revision, MediaAction, MediaSnapshot,
+    query_smtc_snapshot, seek_media_position, send_media_action, smtc_snapshot_revision,
+    MediaAction, MediaSnapshot,
 };
 pub use taskbar::{
     apply_monitor_work_areas_async, current_work_area_for_monitor, enforce_native_taskbars_hidden,

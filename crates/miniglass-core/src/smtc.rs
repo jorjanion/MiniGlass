@@ -137,6 +137,7 @@ fn thumbnail_cache_key(app_id: &str, title: &str, artist: &str, album: &str) -> 
 enum SmtcCmd {
     Refresh,
     Action(MediaAction),
+    Seek(f64),
 }
 
 static START_INSTANT: Lazy<Instant> = Lazy::new(Instant::now);
@@ -225,19 +226,26 @@ fn smtc_worker_loop(
             Ok(first_cmd) => {
                 let mut do_refresh = false;
                 let mut actions = Vec::new();
+                let mut pending_seek: Option<f64> = None;
                 match first_cmd {
                     SmtcCmd::Refresh => do_refresh = true,
                     SmtcCmd::Action(a) => actions.push(a),
+                    SmtcCmd::Seek(pos) => pending_seek = Some(pos),
                 }
                 while let Ok(cmd) = cmd_rx.try_recv() {
                     match cmd {
                         SmtcCmd::Refresh => do_refresh = true,
                         SmtcCmd::Action(a) => actions.push(a),
+                        SmtcCmd::Seek(pos) => pending_seek = Some(pos),
                     }
                 }
 
                 for action in actions {
                     execute_media_action(&mut cached_mgr, action);
+                    do_refresh = true;
+                }
+                if let Some(seek_sec) = pending_seek {
+                    execute_media_seek(&mut cached_mgr, seek_sec);
                     do_refresh = true;
                 }
                 if do_refresh {
@@ -493,6 +501,41 @@ fn execute_media_action(
     std::thread::sleep(Duration::from_millis(120));
 }
 
+pub fn position_sec_to_ticks(position_sec: f64) -> i64 {
+    if !position_sec.is_finite() {
+        return 0;
+    }
+    (position_sec.max(0.0) * 10_000_000.0).round() as i64
+}
+
+pub fn clamp_seek_position(position_sec: f64, duration_sec: f64) -> Option<f64> {
+    if !position_sec.is_finite() {
+        return None;
+    }
+    let pos = position_sec.max(0.0);
+    if duration_sec.is_finite() && duration_sec > 0.0 {
+        Some(pos.min(duration_sec))
+    } else {
+        Some(pos)
+    }
+}
+
+fn execute_media_seek(
+    cached_mgr: &mut Option<GlobalSystemMediaTransportControlsSessionManager>,
+    position_sec: f64,
+) {
+    let sessions = collect_sessions(cached_mgr);
+    let candidates: Vec<SessionCandidate> = sessions.iter().map(|s| s.candidate.clone()).collect();
+    if let Some(idx) = select_best_session_index(&candidates) {
+        let session = &sessions[idx].session;
+        let ticks = position_sec_to_ticks(position_sec);
+        let _ = session
+            .TryChangePlaybackPositionAsync(ticks)
+            .and_then(|op| op.get());
+        std::thread::sleep(Duration::from_millis(90));
+    }
+}
+
 fn send_media_virtual_key(action: MediaAction) {
     let vk: VIRTUAL_KEY = match action {
         MediaAction::PlayPause => VK_MEDIA_PLAY_PAUSE,
@@ -572,6 +615,24 @@ pub fn send_media_action(action: MediaAction) -> bool {
             send_media_virtual_key(action);
         });
     true
+}
+
+pub fn seek_media_position(position_sec: f64) -> bool {
+    let worker = &*SMTC_WORKER;
+    let clamped = {
+        let mut snap = worker.latest.lock();
+        if !snap.active {
+            return false;
+        }
+        let Some(pos) = clamp_seek_position(position_sec, snap.duration_sec) else {
+            return false;
+        };
+        snap.position_sec = pos;
+        snap.captured_at = Some(Instant::now());
+        pos
+    };
+    SMTC_REVISION.fetch_add(1, Ordering::Relaxed);
+    worker.cmd_tx.try_send(SmtcCmd::Seek(clamped)).is_ok()
 }
 
 #[cfg(test)]
@@ -672,5 +733,17 @@ mod tests {
         };
         assert!((playing.live_position_sec() - 120.0).abs() < 1e-6);
         assert!((playing.progress() - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn position_sec_to_ticks_and_clamping_work() {
+        assert_eq!(position_sec_to_ticks(0.0), 0);
+        assert_eq!(position_sec_to_ticks(-3.2), 0);
+        assert_eq!(position_sec_to_ticks(1.5), 15_000_000);
+        assert_eq!(position_sec_to_ticks(f64::NAN), 0);
+        assert_eq!(clamp_seek_position(f64::NAN, 100.0), None);
+        assert_eq!(clamp_seek_position(-5.0, 100.0), Some(0.0));
+        assert_eq!(clamp_seek_position(145.0, 100.0), Some(100.0));
+        assert_eq!(clamp_seek_position(42.5, 100.0), Some(42.5));
     }
 }

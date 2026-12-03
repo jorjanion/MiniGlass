@@ -6,12 +6,13 @@ use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory1};
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowRect, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    GetWindowRect, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
 };
 
 use miniglass_core::{
-    get_master_volume, list_audio_output_devices, send_media_action,
+    get_master_volume, list_audio_output_devices, seek_media_position, send_media_action,
     set_default_audio_output_device, set_master_volume, toggle_master_mute, AudioOutputDevice,
     AudioStatus, DockConfig, DockPosition, HardwareSnapshot, LyricsState, LyricsStatus,
     MediaAction, MediaSnapshot, MiniGlassConfig, MonitorInfo, ThemeTokens, WeatherSnapshot,
@@ -78,6 +79,7 @@ enum PopupHitKind {
     MediaPrev,
     MediaPlayPause,
     MediaNext,
+    MediaSeek,
     RefreshWeather,
     ToggleMute,
     VolumeSlider,
@@ -131,6 +133,11 @@ pub struct DockWidgetPopup {
     max_scroll_y: f32,
     dragging_volume: bool,
     volume_slider_rect: [f32; 4],
+    dragging_media_seek: bool,
+    media_seek_bar_rect: [f32; 4],
+    media_duration_sec: f64,
+    media_seek_preview: Option<f64>,
+    last_live_seek_sec: f64,
     audio_devices: Vec<AudioOutputDevice>,
     album_art_bmp: Option<ID2D1Bitmap1>,
     last_album_sig: String,
@@ -156,6 +163,11 @@ impl Default for DockWidgetPopup {
             max_scroll_y: 0.0,
             dragging_volume: false,
             volume_slider_rect: [0.0; 4],
+            dragging_media_seek: false,
+            media_seek_bar_rect: [0.0; 4],
+            media_duration_sec: 0.0,
+            media_seek_preview: None,
+            last_live_seek_sec: 0.0,
             audio_devices: Vec::new(),
             album_art_bmp: None,
             last_album_sig: String::new(),
@@ -252,6 +264,8 @@ impl DockWidgetPopup {
             self.hits.clear();
             self.cursor_local = None;
             self.dragging_volume = false;
+            self.dragging_media_seek = false;
+            self.media_seek_preview = None;
         } else {
             self.close_immediately();
         }
@@ -266,6 +280,11 @@ impl DockWidgetPopup {
         self.scroll_y = 0.0;
         self.max_scroll_y = 0.0;
         self.dragging_volume = false;
+        self.dragging_media_seek = false;
+        self.media_seek_bar_rect = [0.0; 4];
+        self.media_duration_sec = 0.0;
+        self.media_seek_preview = None;
+        self.last_live_seek_sec = 0.0;
         self.adding_world_clock = false;
         self.album_art_bmp = None;
         self.last_album_sig.clear();
@@ -398,19 +417,65 @@ impl DockWidgetPopup {
             return PopupOutcome::None;
         }
 
+        if self.dragging_media_seek {
+            if msg == WM_MOUSEMOVE {
+                let target = self.seek_pos_from_x(dip_x);
+                self.media_seek_preview = Some(target);
+                if (target - self.last_live_seek_sec).abs() >= 0.4 {
+                    self.last_live_seek_sec = target;
+                    let _ = seek_media_position(target);
+                }
+                return PopupOutcome::None;
+            }
+            if msg == WM_LBUTTONUP || msg == WM_CAPTURECHANGED {
+                self.dragging_media_seek = false;
+                if msg == WM_LBUTTONUP {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                    let target = self.seek_pos_from_x(dip_x);
+                    let _ = seek_media_position(target);
+                }
+                self.media_seek_preview = None;
+                return PopupOutcome::None;
+            }
+        }
+
         if self.dragging_volume {
             if msg == WM_MOUSEMOVE {
                 let st = self.apply_volume_slider_x(dip_x);
                 return PopupOutcome::VolumeChanged(st);
             }
-            if msg == WM_LBUTTONUP {
+            if msg == WM_LBUTTONUP || msg == WM_CAPTURECHANGED {
                 self.dragging_volume = false;
-                let st = self.apply_volume_slider_x(dip_x);
-                return PopupOutcome::VolumeChanged(st);
+                if msg == WM_LBUTTONUP {
+                    let st = self.apply_volume_slider_x(dip_x);
+                    return PopupOutcome::VolumeChanged(st);
+                }
+                return PopupOutcome::None;
             }
         }
 
         if msg == WM_LBUTTONDOWN {
+            if kind == WidgetPopupKind::Media
+                && self.media_duration_sec > 0.5
+                && self
+                    .hits
+                    .iter()
+                    .any(|h| matches!(h.kind, PopupHitKind::MediaSeek) && pt_in(dip_x, dip_y, h.rect))
+            {
+                let target = self.seek_pos_from_x(dip_x);
+                self.dragging_media_seek = true;
+                self.media_seek_preview = Some(target);
+                self.last_live_seek_sec = target;
+                if let Some(surf) = &self.surface {
+                    unsafe {
+                        SetCapture(surf.hwnd);
+                    }
+                }
+                let _ = seek_media_position(target);
+                return PopupOutcome::None;
+            }
             if kind == WidgetPopupKind::Volume && pt_in(dip_x, dip_y, self.volume_slider_rect) {
                 self.dragging_volume = true;
                 let st = self.apply_volume_slider_x(dip_x);
@@ -446,6 +511,7 @@ impl DockWidgetPopup {
                 send_media_action(MediaAction::Next);
                 PopupOutcome::MediaAction(MediaAction::Next)
             }
+            PopupHitKind::MediaSeek => PopupOutcome::None,
             PopupHitKind::RefreshWeather => PopupOutcome::RefreshWeather,
             PopupHitKind::ToggleMute => PopupOutcome::VolumeChanged(toggle_master_mute()),
             PopupHitKind::VolumeSlider => {
@@ -513,6 +579,16 @@ impl DockWidgetPopup {
                 }
                 PopupOutcome::None
             }
+        }
+    }
+
+    fn seek_pos_from_x(&self, dip_x: f32) -> f64 {
+        let r = self.media_seek_bar_rect;
+        if r[2] > 1.0 && self.media_duration_sec > 0.0 {
+            let ratio = ((dip_x - r[0]) / r[2]).clamp(0.0, 1.0) as f64;
+            ratio * self.media_duration_sec
+        } else {
+            0.0
         }
     }
 
@@ -604,6 +680,9 @@ impl DockWidgetPopup {
         let mut scroll_y = self.scroll_y;
         let mut max_scroll_y = self.max_scroll_y;
         let mut volume_slider_rect = self.volume_slider_rect;
+        let mut media_seek_bar_rect = self.media_seek_bar_rect;
+        let mut media_duration_sec = self.media_duration_sec;
+        let media_seek_preview = self.media_seek_preview;
 
         surf.render_frame(&[glass], |ctx, dip_w, dip_h| {
             let pushed = push_opacity_layer(ctx, fade);
@@ -618,6 +697,9 @@ impl DockWidgetPopup {
                 scroll_y: &mut scroll_y,
                 max_scroll_y: &mut max_scroll_y,
                 volume_slider_rect: &mut volume_slider_rect,
+                media_seek_bar_rect: &mut media_seek_bar_rect,
+                media_duration_sec: &mut media_duration_sec,
+                media_seek_preview,
             };
             match kind {
                 WidgetPopupKind::Media => draw_media_popup(&mut body, input, album_bmp),
@@ -634,6 +716,8 @@ impl DockWidgetPopup {
         self.scroll_y = scroll_y;
         self.max_scroll_y = max_scroll_y;
         self.volume_slider_rect = volume_slider_rect;
+        self.media_seek_bar_rect = media_seek_bar_rect;
+        self.media_duration_sec = media_duration_sec;
         Ok(animating)
     }
 }
@@ -649,6 +733,9 @@ struct PopupDrawState<'a> {
     scroll_y: &'a mut f32,
     max_scroll_y: &'a mut f32,
     volume_slider_rect: &'a mut [f32; 4],
+    media_seek_bar_rect: &'a mut [f32; 4],
+    media_duration_sec: &'a mut f64,
+    media_seek_preview: Option<f64>,
 }
 
 fn pt_in(x: f32, y: f32, r: [f32; 4]) -> bool {
@@ -868,11 +955,23 @@ fn draw_media_popup(
         );
     }
 
-    // Progress bar inside card bottom
+    // Progress bar inside card bottom (click or drag to seek)
     let bar_x = px + 12.0;
     let bar_w = pw - 24.0;
     let bar_y = py + 102.0;
-    let prog = input.media.progress();
+    let live_pos = s
+        .media_seek_preview
+        .unwrap_or_else(|| input.media.live_position_sec())
+        .max(0.0);
+    let can_seek = input.media.active && input.media.duration_sec > 0.5;
+    let prog = if can_seek {
+        (live_pos / input.media.duration_sec).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+    *s.media_seek_bar_rect = [bar_x, bar_y, bar_w, 4.5];
+    *s.media_duration_sec = input.media.duration_sec;
+
     draw_glass_pill(
         s.ctx,
         [bar_x, bar_y, bar_w, 4.5],
@@ -881,17 +980,43 @@ fn draw_media_popup(
         [0.0; 4],
         0.0,
     );
-    if prog > 0.01 {
+    let filled_w = if prog > 0.005 {
+        let w = (bar_w * prog).max(4.5);
         draw_glass_pill(
             s.ctx,
-            [bar_x, bar_y, (bar_w * prog).max(4.5), 4.5],
+            [bar_x, bar_y, w, 4.5],
             2.25,
             accent,
             [0.0; 4],
             0.0,
         );
+        w
+    } else {
+        0.0
+    };
+    if can_seek {
+        let hit_r = [bar_x, bar_y - 7.0, bar_w, 18.5];
+        let hovering_seek = s.cursor.is_some_and(|[cx, cy]| pt_in(cx, cy, hit_r));
+        let kd = if hovering_seek || s.media_seek_preview.is_some() {
+            10.0
+        } else {
+            7.5
+        };
+        let kx = (bar_x + filled_w - kd * 0.5).clamp(bar_x, bar_x + bar_w - kd);
+        let ky = bar_y + (4.5 - kd) * 0.5;
+        draw_glass_pill(
+            s.ctx,
+            [kx, ky, kd, kd],
+            kd * 0.5,
+            [0.98, 0.99, 1.0, 0.96],
+            [0.0; 4],
+            0.0,
+        );
+        s.hits.push(PopupHit {
+            rect: hit_r,
+            kind: PopupHitKind::MediaSeek,
+        });
     }
-    let live_pos = input.media.live_position_sec();
     draw_text(
         s.ctx,
         s.dwrite,

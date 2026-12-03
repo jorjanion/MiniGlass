@@ -29,8 +29,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use miniglass_core::{
-    send_media_action, HardwareSnapshot, MediaAction, MediaSnapshot, MiniGlassConfig, MonitorInfo,
-    ThemeId, ThemeTokens, WidgetInstanceConfig, WidgetKind,
+    seek_media_position, send_media_action, HardwareSnapshot, MediaAction, MediaSnapshot,
+    MiniGlassConfig, MonitorInfo, ThemeId, ThemeTokens, WidgetInstanceConfig, WidgetKind,
 };
 use miniglass_render::surface::make_glass_uniforms_from_theme;
 use miniglass_render::{
@@ -70,6 +70,11 @@ enum WidgetHitAction {
     MediaPrev,
     MediaPlayPause,
     MediaNext,
+    MediaSeek {
+        bar_x: f32,
+        bar_w: f32,
+        duration_sec: f64,
+    },
     TodoToggle(usize),
     TodoAdd,
     NoteFocus,
@@ -197,6 +202,9 @@ struct WidgetWindow {
     resizing: bool,
     drag_start_screen: [i32; 2],
     drag_start_rect: [i32; 4],
+    seeking_media: Option<(f32, f32, f64)>,
+    seek_preview_sec: Option<f64>,
+    last_live_seek_sec: f64,
     album_art_bmp: Option<ID2D1Bitmap1>,
     last_album_sig: String,
     calc: CalcState,
@@ -409,6 +417,9 @@ impl WidgetsController {
                     resizing: false,
                     drag_start_screen: [0, 0],
                     drag_start_rect: [cx, cy, cw, ch],
+                    seeking_media: None,
+                    seek_preview_sec: None,
+                    last_live_seek_sec: 0.0,
                     album_art_bmp: None,
                     last_album_sig: String::new(),
                     calc: CalcState::default(),
@@ -593,7 +604,6 @@ impl WidgetsController {
 
         if msg == WM_LBUTTONDOWN {
             let mut action_hit = None;
-            let mut start_drag_or_resize = false;
             if let Some(win) = self.windows.get_mut(&id) {
                 for h in win.hits.iter().rev() {
                     if dip_x >= h.rect[0]
@@ -605,7 +615,25 @@ impl WidgetsController {
                         break;
                     }
                 }
+                if let Some(WidgetHitAction::MediaSeek {
+                    bar_x,
+                    bar_w,
+                    duration_sec,
+                }) = action_hit
+                {
+                    let ratio = ((dip_x - bar_x) / bar_w.max(1.0)).clamp(0.0, 1.0);
+                    let target = ratio as f64 * duration_sec;
+                    win.seeking_media = Some((bar_x, bar_w, duration_sec));
+                    win.seek_preview_sec = Some(target);
+                    win.last_live_seek_sec = target;
+                    unsafe {
+                        SetCapture(win.surface.hwnd);
+                    }
+                    let _ = seek_media_position(target);
+                    return;
+                }
                 if cfg.widgets.edit_mode {
+                    let mut start_drag_or_resize = false;
                     if matches!(action_hit, Some(WidgetHitAction::ResizeCorner)) {
                         win.resizing = true;
                         start_drag_or_resize = true;
@@ -638,6 +666,16 @@ impl WidgetsController {
             }
         } else if msg == WM_MOUSEMOVE {
             if let Some(win) = self.windows.get_mut(&id) {
+                if let Some((bar_x, bar_w, duration_sec)) = win.seeking_media {
+                    let ratio = ((dip_x - bar_x) / bar_w.max(1.0)).clamp(0.0, 1.0);
+                    let target = ratio as f64 * duration_sec;
+                    win.seek_preview_sec = Some(target);
+                    if (target - win.last_live_seek_sec).abs() >= 0.4 {
+                        win.last_live_seek_sec = target;
+                        let _ = seek_media_position(target);
+                    }
+                    return;
+                }
                 if win.dragging || win.resizing {
                     let mut pt = POINT::default();
                     unsafe {
@@ -671,6 +709,20 @@ impl WidgetsController {
                 }
             }
         } else if msg == WM_LBUTTONUP || msg == WM_CAPTURECHANGED {
+            if let Some(win) = self.windows.get_mut(&id) {
+                if let Some((bar_x, bar_w, duration_sec)) = win.seeking_media.take() {
+                    if msg == WM_LBUTTONUP {
+                        unsafe {
+                            let _ = ReleaseCapture();
+                        }
+                        let ratio = ((dip_x - bar_x) / bar_w.max(1.0)).clamp(0.0, 1.0);
+                        let target = ratio as f64 * duration_sec;
+                        let _ = seek_media_position(target);
+                    }
+                    win.seek_preview_sec = None;
+                    return;
+                }
+            }
             let siblings: Vec<(i32, i32, i32, i32)> = cfg
                 .widgets
                 .instances
@@ -825,7 +877,7 @@ impl WidgetsController {
                 self.windows.remove(widget_id);
                 self.config_dirty = true;
             }
-            WidgetHitAction::ResizeCorner => {}
+            WidgetHitAction::ResizeCorner | WidgetHitAction::MediaSeek { .. } => {}
         }
     }
 
@@ -919,6 +971,7 @@ impl WidgetsController {
             let calc = &win.calc;
             let timer = &win.timer;
             let album_bmp = win.album_art_bmp.as_ref();
+            let seek_preview = win.seek_preview_sec;
 
             win.surface.render_frame(&[glass], |ctx, dip_w, dip_h| {
                 draw_widget_d2d(
@@ -932,6 +985,7 @@ impl WidgetsController {
                     accent,
                     hw,
                     media,
+                    seek_preview,
                     todos,
                     note,
                     note_focused,
@@ -999,6 +1053,7 @@ impl WidgetsController {
                     accent,
                     hw,
                     media,
+                    None,
                     &cfg.widgets.todos,
                     &cfg.widgets.quick_note,
                     false,
@@ -1098,6 +1153,7 @@ fn draw_widget_d2d(
     accent: [f32; 4],
     hw: &HardwareSnapshot,
     media: &MediaSnapshot,
+    seek_preview_sec: Option<f64>,
     todos: &[miniglass_core::config::TodoItem],
     note: &str,
     note_focused: bool,
@@ -1118,7 +1174,18 @@ fn draw_widget_d2d(
 
     match kind {
         WidgetKind::MediaPlayer => {
-            draw_media_player_widget(ctx, dwrite, d2d_factory, inner, tokens, accent, media, album_bmp, hits);
+            draw_media_player_widget(
+                ctx,
+                dwrite,
+                d2d_factory,
+                inner,
+                tokens,
+                accent,
+                media,
+                seek_preview_sec,
+                album_bmp,
+                hits,
+            );
         }
         WidgetKind::ClockCalendar => {
             draw_clock_calendar_widget(ctx, dwrite, inner, tokens, accent);
@@ -1151,6 +1218,7 @@ fn draw_media_player_widget(
     tokens: &ThemeTokens,
     accent: [f32; 4],
     media: &MediaSnapshot,
+    seek_preview_sec: Option<f64>,
     album_bmp: Option<&ID2D1Bitmap1>,
     hits: &mut Vec<WidgetHit>,
 ) {
@@ -1159,6 +1227,15 @@ fn draw_media_player_widget(
     let text_sec = tokens.text_secondary;
     let soft_fill = surface_fill(tokens, 0.08);
     let is_tall = ih >= 164.0 && iw <= ih * 1.45;
+    let display_pos_sec = seek_preview_sec
+        .unwrap_or_else(|| media.live_position_sec())
+        .max(0.0);
+    let progress = if media.duration_sec > 0.5 {
+        (display_pos_sec / media.duration_sec).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+    let can_seek = media.active && media.duration_sec > 0.5;
 
     let title = if media.active && !media.title.is_empty() {
         media.title.as_str()
@@ -1181,8 +1258,18 @@ fn draw_media_player_widget(
         draw_text_centered(ctx, dwrite, artist, [ix, info_y + 20.0, iw, 16.0], 11.5, 400, text_sec);
 
         let bar_y = info_y + 44.0;
-        draw_glowing_progress_bar(ctx, [ix, bar_y, iw, 3.5], media.progress(), soft_fill, accent, media.active);
-        draw_media_timestamps(ctx, dwrite, [ix, bar_y + 7.0, iw, 14.0], media, text_sec);
+        draw_glowing_progress_bar(ctx, [ix, bar_y, iw, 4.0], progress, soft_fill, accent, can_seek);
+        if can_seek {
+            hits.push(WidgetHit {
+                rect: [ix, bar_y - 7.0, iw, 18.0],
+                action: WidgetHitAction::MediaSeek {
+                    bar_x: ix,
+                    bar_w: iw,
+                    duration_sec: media.duration_sec,
+                },
+            });
+        }
+        draw_media_timestamps(ctx, dwrite, [ix, bar_y + 7.0, iw, 14.0], media, display_pos_sec, text_sec);
 
         let ctrl_y = bar_y + 24.0;
         draw_media_transport(ctx, d2d_factory, ix + iw * 0.5, ctrl_y, 44.0, tokens, accent, media.is_playing, hits);
@@ -1205,8 +1292,18 @@ fn draw_media_player_widget(
     draw_text(ctx, dwrite, artist, [tx, art_y + 22.0, tw, 17.0], 12.0, 400, text_sec, false, false);
 
     let bar_y = art_y + 42.5;
-    draw_glowing_progress_bar(ctx, [tx, bar_y, tw, 3.5], media.progress(), soft_fill, accent, media.active);
-    draw_media_timestamps(ctx, dwrite, [tx, bar_y + 6.0, tw, 13.0], media, text_sec);
+    draw_glowing_progress_bar(ctx, [tx, bar_y, tw, 4.0], progress, soft_fill, accent, can_seek);
+    if can_seek {
+        hits.push(WidgetHit {
+            rect: [tx, bar_y - 7.0, tw, 18.0],
+            action: WidgetHitAction::MediaSeek {
+                bar_x: tx,
+                bar_w: tw,
+                duration_sec: media.duration_sec,
+            },
+        });
+    }
+    draw_media_timestamps(ctx, dwrite, [tx, bar_y + 6.0, tw, 13.0], media, display_pos_sec, text_sec);
 
     let ctrl_cy = art_y + art_sz - 13.0;
     let span = (tw * 0.30).clamp(36.0, 48.0);
@@ -1218,10 +1315,11 @@ fn draw_media_timestamps(
     dwrite: &IDWriteFactory,
     rect: [f32; 4],
     media: &MediaSnapshot,
+    display_pos_sec: f64,
     color: [f32; 4],
 ) {
     let (pos_s, dur_s) = if media.active && media.duration_sec > 0.5 {
-        (format_mm_ss(media.position_sec), format_mm_ss(media.duration_sec))
+        (format_mm_ss(display_pos_sec), format_mm_ss(media.duration_sec))
     } else {
         ("--:--".to_string(), "--:--".to_string())
     };
@@ -1917,7 +2015,7 @@ fn draw_glowing_progress_bar(
     let r = (rect[3] * 0.5).max(1.0);
     draw_glass_pill(ctx, rect, r, track, [0.0; 4], 0.0);
     let p = progress.clamp(0.0, 1.0);
-    if p > 0.005 {
+    let filled_w = if p > 0.005 {
         let w = (rect[2] * p).max(rect[3]);
         draw_glass_pill(
             ctx,
@@ -1928,12 +2026,15 @@ fn draw_glowing_progress_bar(
             0.0,
         );
         draw_glass_pill(ctx, [rect[0], rect[1], w, rect[3]], r, fill, [0.0; 4], 0.0);
-        if show_knob {
-            let kd = (rect[3] + 3.0).clamp(5.5, 8.0);
-            let kx = (rect[0] + w - kd * 0.5).clamp(rect[0], rect[0] + rect[2] - kd);
-            let ky = rect[1] + (rect[3] - kd) * 0.5;
-            draw_glass_pill(ctx, [kx, ky, kd, kd], kd * 0.5, [0.98, 0.99, 1.0, 0.96], [0.0; 4], 0.0);
-        }
+        w
+    } else {
+        0.0
+    };
+    if show_knob {
+        let kd = (rect[3] + 4.0).clamp(6.5, 9.0);
+        let kx = (rect[0] + filled_w - kd * 0.5).clamp(rect[0], rect[0] + rect[2] - kd);
+        let ky = rect[1] + (rect[3] - kd) * 0.5;
+        draw_glass_pill(ctx, [kx, ky, kd, kd], kd * 0.5, [0.98, 0.99, 1.0, 0.96], [0.0; 4], 0.0);
     }
 }
 
