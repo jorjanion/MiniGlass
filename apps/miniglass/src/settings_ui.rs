@@ -171,6 +171,7 @@ pub struct SettingsWindow {
     highlighted_launcher_section_id: Option<String>,
     highlighted_launcher_tile_id: Option<String>,
     highlighted_desktop_widget_id: Option<String>,
+    cached_backdrops: Vec<(MonitorInfo, SharedBackdrop)>,
     pub status_banner: String,
 }
 
@@ -201,8 +202,25 @@ impl SettingsWindow {
             highlighted_launcher_section_id: None,
             highlighted_launcher_tile_id: None,
             highlighted_desktop_widget_id: None,
+            cached_backdrops: Vec::new(),
             status_banner: String::new(),
         }
+    }
+
+    fn backdrop_for_rect(
+        backdrops: &[(MonitorInfo, SharedBackdrop)],
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+    ) -> Option<&SharedBackdrop> {
+        let cx = x + w / 2;
+        let cy = y + h / 2;
+        backdrops
+            .iter()
+            .find(|(m, _)| m.contains_point(cx, cy))
+            .or_else(|| backdrops.first())
+            .map(|(_, bd)| bd)
     }
 
     pub fn is_open(&self) -> bool {
@@ -246,6 +264,7 @@ impl SettingsWindow {
     }
 
     pub fn apply_monitor_backdrops(&mut self, backdrops: &[(MonitorInfo, SharedBackdrop)]) {
+        self.cached_backdrops = backdrops.to_vec();
         if !self.is_open() || self.dragging || backdrops.is_empty() {
             return;
         }
@@ -312,7 +331,17 @@ impl SettingsWindow {
             surf.set_bounds(self.win_pos[0], self.win_pos[1], w, h, self.scale)?;
             if !resuming {
                 let _ = surf.render_frame(&[], |_, _, _| {});
-                surf.refresh_backdrop_blur(2);
+                if let Some(bd) = Self::backdrop_for_rect(
+                    &self.cached_backdrops,
+                    self.win_pos[0],
+                    self.win_pos[1],
+                    w,
+                    h,
+                ) {
+                    surf.set_shared_backdrop(bd, self.win_pos[0], self.win_pos[1], w, h);
+                } else {
+                    surf.refresh_backdrop_blur(2);
+                }
             }
             surf.show();
             unsafe {
@@ -336,7 +365,17 @@ impl SettingsWindow {
                 None,
             )?;
             let _ = surf.render_frame(&[], |_, _, _| {});
-            surf.refresh_backdrop_blur(2);
+            if let Some(bd) = Self::backdrop_for_rect(
+                &self.cached_backdrops,
+                self.win_pos[0],
+                self.win_pos[1],
+                w,
+                h,
+            ) {
+                surf.set_shared_backdrop(bd, self.win_pos[0], self.win_pos[1], w, h);
+            } else {
+                surf.refresh_backdrop_blur(2);
+            }
             surf.show();
             unsafe {
                 let _ = SetForegroundWindow(surf.hwnd);
@@ -456,10 +495,13 @@ impl SettingsWindow {
             }
             if dip_y <= 54.0 {
                 let mut pt = POINT::default();
+                let use_gdi_drag = self.cached_backdrops.is_empty();
                 unsafe {
                     let _ = GetCursorPos(&mut pt);
                     if let Some(s) = &mut self.surface {
-                        s.begin_live_drag_backdrop(2);
+                        if use_gdi_drag {
+                            s.begin_live_drag_backdrop(2);
+                        }
                         SetCapture(s.hwnd);
                     }
                 }
@@ -478,7 +520,23 @@ impl SettingsWindow {
                 self.win_pos = [next_x, next_y];
                 if let Some(s) = &mut self.surface {
                     s.set_position(self.win_pos[0], self.win_pos[1]);
-                    s.update_live_drag_position(self.win_pos[0], self.win_pos[1]);
+                    if let Some(bd) = Self::backdrop_for_rect(
+                        &self.cached_backdrops,
+                        self.win_pos[0],
+                        self.win_pos[1],
+                        s.width as i32,
+                        s.height as i32,
+                    ) {
+                        s.set_shared_backdrop(
+                            bd,
+                            self.win_pos[0],
+                            self.win_pos[1],
+                            s.width as i32,
+                            s.height as i32,
+                        );
+                    } else {
+                        s.update_live_drag_position(self.win_pos[0], self.win_pos[1]);
+                    }
                 }
             }
         } else if (msg == WM_LBUTTONUP || msg == WM_CAPTURECHANGED) && self.dragging {
@@ -492,7 +550,22 @@ impl SettingsWindow {
                 }
             }
             if let Some(s) = &mut self.surface {
-                if moved {
+                if let Some(bd) = Self::backdrop_for_rect(
+                    &self.cached_backdrops,
+                    self.win_pos[0],
+                    self.win_pos[1],
+                    s.width as i32,
+                    s.height as i32,
+                ) {
+                    s.clear_live_drag_backdrop();
+                    s.set_shared_backdrop(
+                        bd,
+                        self.win_pos[0],
+                        self.win_pos[1],
+                        s.width as i32,
+                        s.height as i32,
+                    );
+                } else if moved {
                     s.end_live_drag_backdrop(2);
                 } else {
                     s.clear_live_drag_backdrop();

@@ -210,6 +210,7 @@ pub struct WidgetsController {
     pub config_dirty: bool,
     last_edit_mode: bool,
     pending_events: Vec<WidgetEvent>,
+    cached_backdrops: Vec<(MonitorInfo, SharedBackdrop)>,
 }
 
 impl WidgetsController {
@@ -221,7 +222,24 @@ impl WidgetsController {
             config_dirty: false,
             last_edit_mode: false,
             pending_events: Vec::new(),
+            cached_backdrops: Vec::new(),
         }
+    }
+
+    fn backdrop_for_rect(
+        backdrops: &[(MonitorInfo, SharedBackdrop)],
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+    ) -> Option<&SharedBackdrop> {
+        let cx = x + w / 2;
+        let cy = y + h / 2;
+        backdrops
+            .iter()
+            .find(|(m, _)| m.contains_point(cx, cy))
+            .or_else(|| backdrops.first())
+            .map(|(_, bd)| bd)
     }
 
     pub fn take_events(&mut self) -> Vec<WidgetEvent> {
@@ -262,6 +280,7 @@ impl WidgetsController {
     }
 
     pub fn apply_monitor_backdrops(&mut self, backdrops: &[(MonitorInfo, SharedBackdrop)]) {
+        self.cached_backdrops = backdrops.to_vec();
         if backdrops.is_empty() {
             return;
         }
@@ -269,18 +288,23 @@ impl WidgetsController {
             if w.dragging || w.resizing {
                 continue;
             }
-            let Some((_, bd)) = backdrops.iter().find(|(m, _)| m.id == w.monitor.id) else {
-                continue;
-            };
             let mut rect = RECT::default();
             if unsafe { GetWindowRect(w.surface.hwnd, &mut rect).is_ok() } {
-                w.surface.set_shared_backdrop(
-                    bd,
-                    rect.left,
-                    rect.top,
-                    rect.right - rect.left,
-                    rect.bottom - rect.top,
-                );
+                let rw = rect.right - rect.left;
+                let rh = rect.bottom - rect.top;
+                let Some((_, bd)) = backdrops
+                    .iter()
+                    .find(|(m, _)| m.id == w.monitor.id)
+                    .or_else(|| {
+                        let cx = rect.left + rw / 2;
+                        let cy = rect.top + rh / 2;
+                        backdrops.iter().find(|(m, _)| m.contains_point(cx, cy))
+                    })
+                    .or_else(|| backdrops.first())
+                else {
+                    continue;
+                };
+                w.surface.set_shared_backdrop(bd, rect.left, rect.top, rw, rh);
             }
         }
     }
@@ -334,6 +358,10 @@ impl WidgetsController {
                 existing.monitor = mon.clone();
                 if !existing.dragging && !existing.resizing {
                     let _ = existing.surface.set_bounds(gx, gy, gw, gh, mon.scale_factor);
+                    if let Some(bd) = Self::backdrop_for_rect(&self.cached_backdrops, gx, gy, gw, gh)
+                    {
+                        existing.surface.set_shared_backdrop(bd, gx, gy, gw, gh);
+                    }
                 }
                 if cfg.widgets.edit_mode {
                     existing.surface.set_topmost(true);
@@ -360,7 +388,11 @@ impl WidgetsController {
                 mon.scale_factor,
                 None,
             )?;
-            surface.refresh_backdrop_blur(2);
+            if let Some(bd) = Self::backdrop_for_rect(&self.cached_backdrops, gx, gy, gw, gh) {
+                surface.set_shared_backdrop(bd, gx, gy, gw, gh);
+            } else {
+                surface.refresh_backdrop_blur(2);
+            }
             surface.show();
             if !cfg.widgets.edit_mode {
                 surface.send_to_bottom();
@@ -582,7 +614,7 @@ impl WidgetsController {
                         start_drag_or_resize = true;
                     }
                     if start_drag_or_resize {
-                        if win.dragging {
+                        if win.dragging && self.cached_backdrops.is_empty() {
                             win.surface.begin_live_drag_backdrop(2);
                         }
                         let mut pt = POINT::default();
@@ -627,7 +659,11 @@ impl WidgetsController {
                         let gw = (inst.width as f32 * scale).round() as i32;
                         let gh = (inst.height as f32 * scale).round() as i32;
                         let _ = win.surface.set_bounds(gx, gy, gw, gh, scale);
-                        if win.dragging {
+                        if let Some(bd) =
+                            Self::backdrop_for_rect(&self.cached_backdrops, gx, gy, gw, gh)
+                        {
+                            win.surface.set_shared_backdrop(bd, gx, gy, gw, gh);
+                        } else if win.dragging {
                             win.surface.update_live_drag_position(gx, gy);
                         }
                         self.config_dirty = true;
@@ -687,7 +723,14 @@ impl WidgetsController {
                         let gw = (sw as f32 * cur_scale).round() as i32;
                         let gh = (sh as f32 * cur_scale).round() as i32;
                         let _ = win.surface.set_bounds(gx, gy, gw, gh, cur_scale);
-                        win.surface.end_live_drag_backdrop(2);
+                        if let Some(bd) =
+                            Self::backdrop_for_rect(&self.cached_backdrops, gx, gy, gw, gh)
+                        {
+                            win.surface.clear_live_drag_backdrop();
+                            win.surface.set_shared_backdrop(bd, gx, gy, gw, gh);
+                        } else {
+                            win.surface.end_live_drag_backdrop(2);
+                        }
                         self.config_dirty = true;
                     }
                 }

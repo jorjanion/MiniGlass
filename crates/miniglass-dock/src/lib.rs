@@ -553,6 +553,7 @@ pub struct DockController {
     cached_dock_cfg: DockConfig,
     widgets_edit_mode: bool,
     outside_mouse_was_down: bool,
+    cached_backdrops: Vec<(MonitorInfo, SharedBackdrop)>,
 }
 
 impl Drop for DockController {
@@ -584,7 +585,25 @@ impl DockController {
             cached_dock_cfg: DockConfig::default(),
             widgets_edit_mode: false,
             outside_mouse_was_down: false,
+            cached_backdrops: Vec::new(),
         }
+    }
+
+    fn backdrop_for_monitor(&self, monitor_id: &str) -> Option<&SharedBackdrop> {
+        self.cached_backdrops
+            .iter()
+            .find(|(m, _)| m.id == monitor_id)
+            .map(|(_, bd)| bd)
+    }
+
+    fn backdrop_for_rect(&self, x: i32, y: i32, w: i32, h: i32) -> Option<&SharedBackdrop> {
+        let cx = x + w / 2;
+        let cy = y + h / 2;
+        self.cached_backdrops
+            .iter()
+            .find(|(m, _)| m.contains_point(cx, cy))
+            .or_else(|| self.cached_backdrops.first())
+            .map(|(_, bd)| bd)
     }
 
     pub fn refresh_audio(&mut self) {
@@ -676,8 +695,15 @@ impl DockController {
                 m.scale_factor,
                 None,
             )?;
-            // Capture initial blurred backdrop BEFORE showing so there is zero visible flicker.
-            surface.refresh_backdrop_blur(2);
+            // Apply clean wallpaper backdrop BEFORE showing when available; only fall back to GDI capture if absent.
+            if let Some(bd) = self
+                .backdrop_for_monitor(&m.id)
+                .or_else(|| self.backdrop_for_rect(rect.x, rect.y, rect.width, rect.height))
+            {
+                surface.set_shared_backdrop(bd, rect.x, rect.y, rect.width, rect.height);
+            } else {
+                surface.refresh_backdrop_blur(2);
+            }
             surface.show();
 
             self.instances.push(DockMonitorInstance {
@@ -815,6 +841,7 @@ impl DockController {
         cfg: &MiniGlassConfig,
         backdrops: &[(MonitorInfo, SharedBackdrop)],
     ) {
+        self.cached_backdrops = backdrops.to_vec();
         if !cfg.dock.enabled || backdrops.is_empty() {
             return;
         }
@@ -1714,23 +1741,54 @@ impl DockController {
         if let Some((mon, pos, dock_rect, cx, cy)) = toggle_flyout_req {
             self.tray_flyout.close_immediately();
             self.widget_popup.close_immediately();
-            let _ = self
-                .timers
-                .toggle_flyout(&self.device, &mon, pos, dock_rect, cx, cy);
+            let bd = self
+                .backdrop_for_monitor(&mon.id)
+                .or_else(|| self.backdrop_for_rect(mon.x, mon.y, mon.width, mon.height))
+                .cloned();
+            let _ = self.timers.toggle_flyout(
+                &self.device,
+                &mon,
+                pos,
+                dock_rect,
+                cx,
+                cy,
+                bd.as_ref(),
+            );
         }
         if let Some((mon, pos, dock_rect, cx, cy)) = toggle_tray_flyout_req {
             self.timers.close_immediately();
             self.widget_popup.close_immediately();
-            let _ = self
-                .tray_flyout
-                .toggle_flyout(&self.device, &mon, pos, dock_rect, cx, cy);
+            let bd = self
+                .backdrop_for_monitor(&mon.id)
+                .or_else(|| self.backdrop_for_rect(mon.x, mon.y, mon.width, mon.height))
+                .cloned();
+            let _ = self.tray_flyout.toggle_flyout(
+                &self.device,
+                &mon,
+                pos,
+                dock_rect,
+                cx,
+                cy,
+                bd.as_ref(),
+            );
         }
         if let Some((kind, mon, pos, dock_rect, cx, cy)) = toggle_widget_popup_req {
             self.timers.close_immediately();
             self.tray_flyout.close_immediately();
-            let _ = self
-                .widget_popup
-                .toggle_popup(&self.device, kind, &mon, pos, dock_rect, cx, cy);
+            let bd = self
+                .backdrop_for_monitor(&mon.id)
+                .or_else(|| self.backdrop_for_rect(mon.x, mon.y, mon.width, mon.height))
+                .cloned();
+            let _ = self.widget_popup.toggle_popup(
+                &self.device,
+                kind,
+                &mon,
+                pos,
+                dock_rect,
+                cx,
+                cy,
+                bd.as_ref(),
+            );
         }
 
         out
@@ -1994,31 +2052,61 @@ impl DockController {
                 continue;
             }
 
-            let settled_visible = inst.hide_spring.value < 0.02
-                && !mon_fullscreen
-                && (inst.width_spring.value - target_rect.width as f32).abs() < 2.0;
-            if settled_visible {
-                let resting_arr = [
-                    base_rect.x,
-                    base_rect.y,
-                    base_rect.width,
-                    base_rect.height,
+            let cached_bd = self
+                .cached_backdrops
+                .iter()
+                .find(|(m, _)| m.id == inst.monitor.id)
+                .or_else(|| {
+                    let cx = base_rect.x + base_rect.width / 2;
+                    let cy = base_rect.y + base_rect.height / 2;
+                    self.cached_backdrops
+                        .iter()
+                        .find(|(m, _)| m.contains_point(cx, cy))
+                })
+                .map(|(_, bd)| bd);
+            if let Some(bd) = cached_bd {
+                // Keep UV refraction synced with clean wallpaper on every resize/slide frame at zero cost.
+                inst.surface.set_shared_backdrop(
+                    bd,
+                    rect.x,
+                    rect.y,
+                    rect.width,
+                    rect.height,
+                );
+                inst.last_backdrop_rect = [
+                    rect.x,
+                    rect.y,
+                    rect.width,
+                    rect.height,
                 ];
-                let shifted = rect_shifted_significantly(resting_arr, inst.last_backdrop_rect);
-                if inst.backdrop_dirty
-                    || (shifted
-                        && inst.last_backdrop_refresh.elapsed() >= Duration::from_millis(350))
-                {
-                    inst.surface.refresh_backdrop_blur_rect(
+                inst.backdrop_dirty = false;
+            } else {
+                let settled_visible = inst.hide_spring.value < 0.02
+                    && !mon_fullscreen
+                    && (inst.width_spring.value - target_rect.width as f32).abs() < 2.0;
+                if settled_visible {
+                    let resting_arr = [
                         base_rect.x,
                         base_rect.y,
                         base_rect.width,
                         base_rect.height,
-                        2,
-                    );
-                    inst.last_backdrop_rect = resting_arr;
-                    inst.last_backdrop_refresh = Instant::now();
-                    inst.backdrop_dirty = false;
+                    ];
+                    let shifted = rect_shifted_significantly(resting_arr, inst.last_backdrop_rect);
+                    if inst.backdrop_dirty
+                        || (shifted
+                            && inst.last_backdrop_refresh.elapsed() >= Duration::from_millis(350))
+                    {
+                        inst.surface.refresh_backdrop_blur_rect(
+                            base_rect.x,
+                            base_rect.y,
+                            base_rect.width,
+                            base_rect.height,
+                            2,
+                        );
+                        inst.last_backdrop_rect = resting_arr;
+                        inst.last_backdrop_refresh = Instant::now();
+                        inst.backdrop_dirty = false;
+                    }
                 }
             }
 

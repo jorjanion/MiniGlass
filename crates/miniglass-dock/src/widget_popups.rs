@@ -295,6 +295,7 @@ impl DockWidgetPopup {
         dock_rect: DockRect,
         anchor_x_dip: f32,
         anchor_y_dip: f32,
+        initial_backdrop: Option<&SharedBackdrop>,
     ) -> Result<()> {
         if self.open_kind == Some(kind) && !self.transition.closing && self.monitor_id == monitor.id
         {
@@ -335,7 +336,11 @@ impl DockWidgetPopup {
             monitor.scale_factor,
             Some(make_deactivate_callback(self.deactivated_flag.clone())),
         )?;
-        surface.refresh_backdrop_blur_rect(pl.x, pl.y, pl.width, pl.height, 2);
+        if let Some(bd) = initial_backdrop {
+            surface.set_shared_backdrop(bd, pl.x, pl.y, pl.width, pl.height);
+        } else {
+            surface.refresh_backdrop_blur_rect(pl.x, pl.y, pl.width, pl.height, 2);
+        }
         surface.show();
         force_foreground(surface.hwnd);
         self.deactivated_flag.store(false, Ordering::Release);

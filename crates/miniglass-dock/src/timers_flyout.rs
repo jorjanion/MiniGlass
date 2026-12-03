@@ -189,6 +189,7 @@ impl DockTimerState {
         false
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn toggle_flyout(
         &mut self,
         device: &Arc<RenderDevice>,
@@ -197,6 +198,7 @@ impl DockTimerState {
         dock_rect: DockRect,
         pill_center_x_dip: f32,
         pill_center_y_dip: f32,
+        initial_backdrop: Option<&SharedBackdrop>,
     ) -> Result<()> {
         if self.flyout_open && !self.transition.closing && self.flyout_monitor_id == monitor.id {
             self.close_flyout();
@@ -232,7 +234,11 @@ impl DockTimerState {
             monitor.scale_factor,
             Some(make_deactivate_callback(self.deactivated_flag.clone())),
         )?;
-        surface.refresh_backdrop_blur_rect(pl.x, pl.y, pl.width, pl.height, 2);
+        if let Some(bd) = initial_backdrop {
+            surface.set_shared_backdrop(bd, pl.x, pl.y, pl.width, pl.height);
+        } else {
+            surface.refresh_backdrop_blur_rect(pl.x, pl.y, pl.width, pl.height, 2);
+        }
         surface.show();
         force_foreground(surface.hwnd);
         self.deactivated_flag.store(false, Ordering::Release);

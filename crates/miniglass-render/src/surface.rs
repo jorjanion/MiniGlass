@@ -29,7 +29,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowLongPtrW, SetWindowPos, ShowWindow, CREATESTRUCTW, GWLP_USERDATA, HWND_BOTTOM,
     HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNA, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_DISPLAY_AFFINITY,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNA, SPI_GETDESKWALLPAPER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SystemParametersInfoW, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_DISPLAY_AFFINITY,
     WM_NCCREATE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
@@ -827,6 +828,130 @@ pub fn capture_shared_desktop_backdrop(
     }
 }
 
+pub fn crop_aspect_fill_rect(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> (u32, u32, u32, u32) {
+    let sw = src_w.max(1);
+    let sh = src_h.max(1);
+    let dw = dst_w.max(1);
+    let dh = dst_h.max(1);
+    let src_aspect = sw as f64 / sh as f64;
+    let dst_aspect = dw as f64 / dh as f64;
+    if src_aspect > dst_aspect {
+        let crop_w = ((sh as f64 * dst_aspect).round() as u32).clamp(1, sw);
+        let crop_x = (sw - crop_w) / 2;
+        (crop_x, 0, crop_w, sh)
+    } else if dst_aspect > src_aspect {
+        let crop_h = ((sw as f64 / dst_aspect).round() as u32).clamp(1, sh);
+        let crop_y = (sh - crop_h) / 2;
+        (0, crop_y, sw, crop_h)
+    } else {
+        (0, 0, sw, sh)
+    }
+}
+
+fn load_active_windows_wallpaper_rgba() -> Option<image::RgbaImage> {
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let transcoded =
+            std::path::PathBuf::from(appdata).join(r"Microsoft\Windows\Themes\TranscodedWallpaper");
+        if transcoded.is_file() {
+            candidates.push(transcoded);
+        }
+    }
+    let mut buf = [0u16; 520];
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETDESKWALLPAPER,
+            buf.len() as u32,
+            Some(buf.as_mut_ptr() as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+    };
+    if ok {
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let raw = String::from_utf16_lossy(&buf[..end]);
+        if !raw.is_empty() {
+            let p = std::path::PathBuf::from(raw);
+            if p.is_file() {
+                candidates.push(p);
+            }
+        }
+    }
+    for path in candidates {
+        if let Ok(reader) = image::ImageReader::open(&path) {
+            if let Ok(guessed) = reader.with_guessed_format() {
+                if let Ok(img) = guessed.decode() {
+                    return Some(img.to_rgba8());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Loads and Dual-Kawase blurs the active Windows desktop wallpaper directly from disk per monitor,
+/// avoiding GDI screen captures that would ghost open application windows (e.g. Brave) into glass surfaces.
+pub fn load_native_wallpaper_backdrops(
+    device: &RenderDevice,
+    monitors: &[miniglass_core::MonitorInfo],
+) -> Vec<(miniglass_core::MonitorInfo, SharedBackdrop)> {
+    if monitors.is_empty() {
+        return Vec::new();
+    }
+    let Some(img) = load_active_windows_wallpaper_rgba() else {
+        return Vec::new();
+    };
+    let (src_w, src_h) = img.dimensions();
+    if src_w == 0 || src_h == 0 {
+        return Vec::new();
+    }
+
+    let mut out = Vec::with_capacity(monitors.len());
+    for mon in monitors {
+        let bw = (mon.width / 4).max(64) as u32;
+        let bh = (mon.height / 4).max(64) as u32;
+        let (cx, cy, cw, ch) = crop_aspect_fill_rect(src_w, src_h, bw, bh);
+        let cropped = image::imageops::crop_imm(&img, cx, cy, cw, ch).to_image();
+        let resized =
+            image::imageops::resize(&cropped, bw, bh, image::imageops::FilterType::Triangle);
+
+        let mut bgra = vec![0u8; (bw * bh * 4) as usize];
+        for (src, dst) in resized
+            .as_raw()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(bgra.as_chunks_mut::<4>().0.iter_mut())
+        {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = 255;
+        }
+
+        let _guard = device.lock.lock();
+        let Ok(raw_srv) =
+            (unsafe { RenderDevice::create_srv_from_bgra(&device.d3d_device, bw, bh, &bgra) })
+        else {
+            continue;
+        };
+        let Ok(blurred) = device.blur_backdrop(&raw_srv, bw, bh, 1) else {
+            continue;
+        };
+        out.push((
+            mon.clone(),
+            SharedBackdrop {
+                srv: blurred,
+                origin_x: mon.x,
+                origin_y: mon.y,
+                width: mon.width,
+                height: mon.height,
+            },
+        ));
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn make_glass_uniforms_from_theme(
     tokens: &miniglass_core::ThemeTokens,
@@ -994,5 +1119,22 @@ mod tests {
         surf.render_frame(&[uni], |_ctx, _w, _h| {}).expect("render live drag frame");
         surf.clear_live_drag_backdrop();
         assert!(surf.compute_live_uv_rect().is_none());
+    }
+
+    #[test]
+    fn crop_aspect_fill_centers_for_landscape_and_portrait() {
+        // 16:9 image cropped for 9:16 portrait monitor -> crops width centered
+        let (x, y, w, h) = crop_aspect_fill_rect(1920, 1080, 1080, 1920);
+        assert_eq!(y, 0);
+        assert_eq!(h, 1080);
+        assert_eq!(w, 608);
+        assert_eq!(x, (1920 - 608) / 2);
+
+        // Square image cropped for 16:9 landscape monitor -> crops height centered
+        let (x2, y2, w2, h2) = crop_aspect_fill_rect(1000, 1000, 1920, 1080);
+        assert_eq!(x2, 0);
+        assert_eq!(w2, 1000);
+        assert_eq!(h2, 563);
+        assert_eq!(y2, (1000 - 563) / 2);
     }
 }

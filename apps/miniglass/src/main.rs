@@ -38,7 +38,7 @@ use miniglass_launcher::win_hook::WinHotkeyGuard;
 use miniglass_launcher::{LauncherAction, LauncherController};
 use miniglass_render::{
     capture_shared_desktop_backdrop, composite_premul_bgra_over_rgba, create_blurred_backdrop_srv,
-    create_realistic_desktop_backdrop, save_rgba_png, RenderDevice,
+    create_realistic_desktop_backdrop, load_native_wallpaper_backdrops, save_rgba_png, RenderDevice,
 };
 use miniglass_screensaver::ScreensaverController;
 use miniglass_updater::{
@@ -235,6 +235,15 @@ fn run_app() -> Result<()> {
 
     let mut screensaver = ScreensaverController::new(device.clone());
     let mut settings = SettingsWindow::new(device.clone());
+    let _ = apply_clean_backdrops(
+        &cfg,
+        &device,
+        &monitors,
+        &wallpaper,
+        &mut dock,
+        &mut widgets,
+        &mut settings,
+    );
     tracing::info!(
         "MiniGlass started: desktop={}, monitors={}, hide_native={}, fullscreen_at_boot={}",
         current_desktop_name(),
@@ -338,6 +347,17 @@ fn run_app() -> Result<()> {
                                     &mut widgets,
                                     &mut wallpaper,
                                 );
+                                if !apply_clean_backdrops(
+                                    &cfg,
+                                    &device,
+                                    &monitors,
+                                    &wallpaper,
+                                    &mut dock,
+                                    &mut widgets,
+                                    &mut settings,
+                                ) {
+                                    schedule_backdrop_refresh(&mut pending_backdrop_refreshes, now, false);
+                                }
                             }
                             SettingsEvent::RestoreTaskbarNow => {
                                 cfg.taskbar.hide_native = false;
@@ -356,6 +376,17 @@ fn run_app() -> Result<()> {
                                 let _ = widgets.sync_widgets(&cfg, &monitors);
                                 let _ = wallpaper.sync_monitors(&cfg, &monitors);
                                 let _ = cfg.save(&cfg_path);
+                                if !apply_clean_backdrops(
+                                    &cfg,
+                                    &device,
+                                    &monitors,
+                                    &wallpaper,
+                                    &mut dock,
+                                    &mut widgets,
+                                    &mut settings,
+                                ) {
+                                    schedule_backdrop_refresh(&mut pending_backdrop_refreshes, now, false);
+                                }
                             }
                             SettingsEvent::CheckUpdatesNow => {
                                 settings.status_banner = "Checking GitHub Releases...".into();
@@ -851,17 +882,38 @@ fn run_app() -> Result<()> {
                 widgets.apply_monitor_backdrops(&mbs);
                 settings.apply_monitor_backdrops(&mbs);
             }
-            if wallpaper.take_backdrop_invalidated() {
+            if wallpaper.take_backdrop_invalidated()
+                && !apply_clean_backdrops(
+                    &cfg,
+                    &device,
+                    &monitors,
+                    &wallpaper,
+                    &mut dock,
+                    &mut widgets,
+                    &mut settings,
+                )
+            {
                 schedule_backdrop_refresh(&mut pending_backdrop_refreshes, now, false);
             }
-            if due_backdrop_refresh {
+            if due_backdrop_refresh
+                && !apply_clean_backdrops(
+                    &cfg,
+                    &device,
+                    &monitors,
+                    &wallpaper,
+                    &mut dock,
+                    &mut widgets,
+                    &mut settings,
+                )
+            {
                 let mut overlay_hwnds = Vec::new();
                 dock.collect_overlay_hwnds(&mut overlay_hwnds);
                 widgets.collect_overlay_hwnds(&mut overlay_hwnds);
                 if let Some(sh) = settings.hwnd() {
                     overlay_hwnds.push(sh);
                 }
-                if let Some(shared) = capture_shared_desktop_backdrop(&device, &overlay_hwnds, 2) {
+                if let Some(shared) = capture_shared_desktop_backdrop(&device, &overlay_hwnds, 2)
+                {
                     dock.apply_shared_backdrop(&cfg, &shared);
                     widgets.apply_shared_backdrop(&shared);
                     settings.apply_shared_backdrop(&shared);
@@ -1840,6 +1892,29 @@ fn native_wallpaper_signature() -> NativeWallpaperSig {
         file_stamp: file_stamp_val,
         transcoded_stamp,
     }
+}
+
+fn apply_clean_backdrops(
+    cfg: &MiniGlassConfig,
+    device: &RenderDevice,
+    monitors: &[MonitorInfo],
+    wallpaper: &WallpaperController,
+    dock: &mut DockController,
+    widgets: &mut WidgetsController,
+    settings: &mut SettingsWindow,
+) -> bool {
+    let mbs = if cfg.wallpaper.enabled {
+        wallpaper.monitor_backdrops()
+    } else {
+        load_native_wallpaper_backdrops(device, monitors)
+    };
+    if mbs.is_empty() {
+        return false;
+    }
+    dock.apply_monitor_backdrops(cfg, &mbs);
+    widgets.apply_monitor_backdrops(&mbs);
+    settings.apply_monitor_backdrops(&mbs);
+    true
 }
 
 fn schedule_backdrop_refresh(
