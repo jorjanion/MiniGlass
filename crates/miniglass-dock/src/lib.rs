@@ -2515,7 +2515,7 @@ fn draw_app_slot(
     let icon_rect = [icon_x, icon_y, sz, sz];
 
     if h_t > 0.01 {
-        let aura_sz = (sz + 6.0).min(42.0);
+        let aura_sz = (sz + 6.0).min(slot[2].min(slot[3]) + 2.0).min(42.0);
         let aura_cx = icon_x + sz * 0.5;
         let aura_cy = icon_y + sz * 0.5;
         draw_glass_pill(
@@ -2987,7 +2987,7 @@ fn draw_widget_h(
                     widget_id: w.id.clone(),
                 },
             });
-            let ctrl_x = if media.active && !media.title.is_empty() {
+            let ctrl_x = if media.active && !media.title.is_empty() && r[2] >= 135.0 {
                 let art_sz = 22.0;
                 let art_r = [r[0] + 2.0, center_y - art_sz * 0.5, art_sz, art_sz];
                 draw_rounded_album_art(
@@ -3681,6 +3681,26 @@ fn draw_widget_v(
     }
 }
 
+fn compute_apps_strip_layout(
+    apps_avail: f32,
+    total_apps: usize,
+    is_vertical: bool,
+) -> (usize, f32, f32) {
+    let default_step = 42.0f32;
+    let min_step = if is_vertical { 32.0 } else { 30.0 };
+    if total_apps == 0 || apps_avail < 16.0 {
+        return (0, default_step, 1.0);
+    }
+    if (total_apps as f32) * default_step <= apps_avail + 1.0 {
+        return (total_apps, default_step, 1.0);
+    }
+    let max_fit = ((apps_avail + 1.0) / min_step).floor().max(1.0) as usize;
+    let visible_apps = total_apps.min(max_fit);
+    let slot_step = (apps_avail / visible_apps as f32).clamp(min_step, default_step);
+    let icon_scale = (slot_step / default_step).clamp(0.72, 1.0);
+    (visible_apps, slot_step, icon_scale)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_apps_strip(
     ctx: &ID2D1DeviceContext,
@@ -3706,29 +3726,39 @@ fn draw_apps_strip(
     hover_weights: &mut HashMap<String, f32>,
     any_animating: &mut bool,
 ) -> f32 {
-    let slot_step = 42.0f32;
+    let apps_avail = (apps_limit - cur).max(0.0);
+    let total_apps = pinned.len()
+        + if mcfg.show_running_apps {
+            unpinned_running.len()
+        } else {
+            0
+        };
+    let (visible_apps, slot_step, icon_scale) =
+        compute_apps_strip_layout(apps_avail, total_apps, is_vertical);
+    let slot_len = (slot_step - 2.0).max(20.0);
     let text_sec = tokens.text_secondary;
     let hover_bg = surface_fill(tokens, 0.14);
     let [cap_x, cap_y, cap_w, cap_h] = cap_bounds;
 
     let apps_strip_rect = if is_vertical {
-        [cap_x, cur, cap_w, (apps_limit - cur).max(0.0)]
+        [cap_x, cur, cap_w, apps_avail]
     } else {
-        [cur, cap_y, (apps_limit - cur).max(0.0), cap_h]
+        [cur, cap_y, apps_avail, cap_h]
     };
     let strip_active = drag_state.is_none_or(|d| !d.active) && pt_in_rect(cursor_dip, apps_strip_rect);
 
     let active_drag = drag_state.filter(|d| d.active);
     let mut deferred_drag_draw: Option<(usize, &PinnedApp, [f32; 4])> = None;
+    let mut drawn = 0usize;
 
     for (idx, app) in pinned.iter().enumerate() {
-        if cur + slot_step - 2.0 > apps_limit + 2.0 {
+        if drawn >= visible_apps {
             break;
         }
         let base_slot = if is_vertical {
-            [cap_x + 4.0, cur, cap_w - 8.0, 40.0]
+            [cap_x + 4.0, cur, cap_w - 8.0, slot_len]
         } else {
-            [cur, cap_y + 3.0, slot_step - 2.0, cap_h - 6.0]
+            [cur, cap_y + 3.0, slot_len, cap_h - 6.0]
         };
         last_pinned_slots.push(base_slot);
 
@@ -3736,6 +3766,7 @@ fn draw_apps_strip(
             if idx == ds.from_index {
                 deferred_drag_draw = Some((idx, app, base_slot));
                 cur += slot_step;
+                drawn += 1;
                 continue;
             }
             if ds.from_index < ds.current_index && idx > ds.from_index && idx <= ds.current_index {
@@ -3785,7 +3816,7 @@ fn draw_apps_strip(
             position,
             cap_bounds,
             slot,
-            if is_vertical { 29.0 } else { 29.5 },
+            (if is_vertical { 29.0 } else { 29.5 }) * icon_scale,
             strip_active,
             cursor_dip,
             max_mag,
@@ -3820,17 +3851,18 @@ fn draw_apps_strip(
             },
         });
         cur += slot_step;
+        drawn += 1;
     }
 
     if mcfg.show_running_apps {
         for w in unpinned_running {
-            if cur + slot_step - 2.0 > apps_limit + 2.0 {
+            if drawn >= visible_apps {
                 break;
             }
             let slot = if is_vertical {
-                [cap_x + 4.0, cur, cap_w - 8.0, 40.0]
+                [cap_x + 4.0, cur, cap_w - 8.0, slot_len]
             } else {
-                [cur, cap_y + 3.0, slot_step - 2.0, cap_h - 6.0]
+                [cur, cap_y + 3.0, slot_len, cap_h - 6.0]
             };
             let cache_key = format!("hwnd:{}", w.hwnd_raw);
 
@@ -3840,7 +3872,7 @@ fn draw_apps_strip(
                 position,
                 cap_bounds,
                 slot,
-                28.5,
+                28.5 * icon_scale,
                 strip_active,
                 cursor_dip,
                 max_mag,
@@ -3870,6 +3902,7 @@ fn draw_apps_strip(
                 },
             });
             cur += slot_step;
+            drawn += 1;
         }
     }
 
@@ -3889,7 +3922,7 @@ fn draw_apps_strip(
             position,
             cap_bounds,
             drag_slot,
-            if is_vertical { 29.0 } else { 29.5 },
+            (if is_vertical { 29.0 } else { 29.5 }) * icon_scale,
             false,
             cursor_dip,
             max_mag,
@@ -4170,17 +4203,36 @@ fn draw_dock_d2d(
         cur += 9.0;
     }
 
+    let total_apps = pinned.len()
+        + if mcfg.show_running_apps {
+            unpinned_running.len()
+        } else {
+            0
+        };
+    let min_apps_reserve = (total_apps.min(8) as f32) * 32.0;
+    let full_right_w: f32 = right_widgets
+        .iter()
+        .enumerate()
+        .map(|(i, w)| {
+            horizontal_widget_width_dip(w, clock_is_wide, media, lyric, weather, alarm_lbl)
+                + if i > 0 { 14.0 } else { 0.0 }
+        })
+        .sum();
+    let compact_media = media.active
+        && !media.title.is_empty()
+        && right_widgets
+            .iter()
+            .any(|w| w.kind == DockWidgetKind::MediaLyrics)
+        && ((cap_x + cap_w - 12.0 - full_right_w - 17.0) - cur) < min_apps_reserve;
+
     let mut right = cap_x + cap_w - 12.0;
     let mut has_right = false;
     for w in right_widgets.iter().rev() {
-        let ww = horizontal_widget_width_dip(
-            w,
-            clock_is_wide,
-            media,
-            lyric,
-            weather,
-            alarm_lbl,
-        );
+        let ww = if compact_media && w.kind == DockWidgetKind::MediaLyrics {
+            76.0
+        } else {
+            horizontal_widget_width_dip(w, clock_is_wide, media, lyric, weather, alarm_lbl)
+        };
         let sep_cost = if has_right { 14.0 } else { 0.0 };
         if right - cur < ww + sep_cost + 24.0 {
             continue;
@@ -4849,5 +4901,28 @@ mod tests {
         mcfg.auto_hide_show_on_desktop = true;
         mcfg.visibility = DockVisibilityMode::ReserveWorkArea;
         assert!(!is_desktop_auto_hide_pinned(&mcfg, false, false));
+    }
+
+    #[test]
+    fn narrow_dock_compacts_apps_strip_without_leaving_gap() {
+        // Plenty of room keeps full 42 dip spacing
+        assert_eq!(compute_apps_strip_layout(400.0, 8, false), (8, 42.0, 1.0));
+
+        // 9 apps in 370 dip compacts slightly so all 9 fit and fill the full width
+        let (vis9, step9, scale9) = compute_apps_strip_layout(370.0, 9, false);
+        assert_eq!(vis9, 9);
+        assert!((step9 * vis9 as f32 - 370.0).abs() < 0.5);
+        assert!(scale9 < 1.0 && scale9 > 0.9);
+
+        // 12 apps in 370 dip compacts cleanly
+        let (vis12, step12, scale12) = compute_apps_strip_layout(370.0, 12, false);
+        assert_eq!(vis12, 12);
+        assert!((step12 * vis12 as f32 - 370.0).abs() < 0.5);
+        assert!((0.72..0.8).contains(&scale12));
+
+        // 16 apps in 370 dip caps at 12 and fills 370 dip without a trailing gap
+        let (vis16, step16, _) = compute_apps_strip_layout(370.0, 16, false);
+        assert_eq!(vis16, 12);
+        assert!((step16 * vis16 as f32 - 370.0).abs() < 0.5);
     }
 }
