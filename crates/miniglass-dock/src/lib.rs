@@ -62,8 +62,8 @@ use crate::widgets_render::{
     draw_rounded_album_art, draw_tray_chevron_icon, draw_weather_pill_h, draw_weather_pill_v,
 };
 use crate::windows_enum::{
-    activate_or_toggle_window, app_matches_window, close_window, enumerate_running_windows,
-    extract_window_hicon, launch_app, RunningWindow,
+    activate_or_toggle_window, app_matches_window, close_window, enumerate_monitors_with_open_windows,
+    enumerate_running_windows, extract_window_hicon, launch_app, RunningWindow,
 };
 
 const SHADOW_PAD_DIP: f32 = 10.0;
@@ -519,10 +519,22 @@ fn compute_should_hide(
     !near_edge && !inside_revealed_dock
 }
 
+fn is_desktop_auto_hide_pinned(
+    mcfg: &DockMonitorConfig,
+    mon_fullscreen: bool,
+    monitor_has_open_window: bool,
+) -> bool {
+    !mon_fullscreen
+        && matches!(mcfg.visibility, DockVisibilityMode::AutoHide)
+        && mcfg.auto_hide_show_on_desktop
+        && !monitor_has_open_window
+}
+
 pub struct DockController {
     device: Arc<RenderDevice>,
     instances: Vec<DockMonitorInstance>,
     running_windows: Vec<RunningWindow>,
+    monitors_with_windows: HashSet<isize>,
     audio: AudioStatus,
     last_applied_work_area: HashMap<String, [i32; 4]>,
     any_work_reserved: bool,
@@ -552,6 +564,7 @@ impl DockController {
             device,
             instances: Vec::new(),
             running_windows: Vec::new(),
+            monitors_with_windows: HashSet::new(),
             audio: get_master_volume(),
             last_applied_work_area: HashMap::new(),
             any_work_reserved: false,
@@ -797,6 +810,32 @@ impl DockController {
                 .any(|inst| inst.hide_spring.target > 0.5 || inst.leave_started_at.is_some())
     }
 
+    pub fn needs_desktop_window_poll(&self, cfg: &MiniGlassConfig) -> bool {
+        cfg.dock.enabled
+            && self.instances.iter().any(|inst| {
+                let mcfg = cfg.dock.config_for_monitor(&inst.monitor.id);
+                matches!(mcfg.visibility, DockVisibilityMode::AutoHide)
+                    && mcfg.auto_hide_show_on_desktop
+            })
+    }
+
+    pub fn refresh_desktop_window_presence(&mut self, cfg: &MiniGlassConfig) -> bool {
+        if !self.needs_desktop_window_poll(cfg) {
+            if self.monitors_with_windows.is_empty() {
+                return false;
+            }
+            self.monitors_with_windows.clear();
+            return false;
+        }
+        let next = enumerate_monitors_with_open_windows();
+        if next != self.monitors_with_windows {
+            self.monitors_with_windows = next;
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn poll_cursor_state_changed(
         &self,
         cfg: &MiniGlassConfig,
@@ -821,8 +860,14 @@ impl DockController {
             let mon_fullscreen = fullscreen.is_fullscreen_on_monitor(inst.monitor.hmonitor_raw);
             let was_hiding = inst.hide_spring.target > 0.5;
             let popup_pinned = !mon_fullscreen && popup_mon == Some(inst.monitor.id.as_str());
+            let desktop_pinned = is_desktop_auto_hide_pinned(
+                &mcfg,
+                mon_fullscreen,
+                self.monitors_with_windows
+                    .contains(&inst.monitor.hmonitor_raw),
+            );
             if matches!(mcfg.visibility, DockVisibilityMode::AutoHide) || mon_fullscreen {
-                let should_hide = if popup_pinned {
+                let should_hide = if popup_pinned || desktop_pinned {
                     false
                 } else {
                     compute_should_hide(
@@ -1536,9 +1581,15 @@ impl DockController {
             );
             let mon_fullscreen = fullscreen.is_fullscreen_on_monitor(inst.monitor.hmonitor_raw);
             let popup_pinned = !mon_fullscreen && popup_mon.as_deref() == Some(inst.monitor.id.as_str());
+            let desktop_pinned = is_desktop_auto_hide_pinned(
+                &mcfg,
+                mon_fullscreen,
+                self.monitors_with_windows
+                    .contains(&inst.monitor.hmonitor_raw),
+            );
             if matches!(mcfg.visibility, DockVisibilityMode::AutoHide) || mon_fullscreen {
                 let was_hidden = inst.hide_spring.target > 0.5;
-                let should_hide = if popup_pinned {
+                let should_hide = if popup_pinned || desktop_pinned {
                     false
                 } else {
                     compute_should_hide(
@@ -1588,7 +1639,7 @@ impl DockController {
                         inst.backdrop_dirty = true;
                     }
                     inst.leave_started_at = None;
-                    inst.revealed_by_cursor = true;
+                    inst.revealed_by_cursor = !desktop_pinned && !popup_pinned;
                     inst.hide_spring.set_target(0.0);
                     update_cursor_hover(inst, base_rect, cursor_screen);
                 }
@@ -4779,5 +4830,24 @@ mod tests {
         .expect("vertical portrait snapshot");
         assert!(rect_v.width == 74 && rect_v.height > 400 && rect_v.height < 800);
         assert_eq!(bgra_v.len(), (rect_v.width * rect_v.height * 4) as usize);
+    }
+
+    #[test]
+    fn desktop_auto_hide_pinning_respects_mode_windows_and_fullscreen() {
+        let mut mcfg = DockMonitorConfig {
+            visibility: DockVisibilityMode::AutoHide,
+            auto_hide_show_on_desktop: true,
+            ..Default::default()
+        };
+        assert!(is_desktop_auto_hide_pinned(&mcfg, false, false));
+        assert!(!is_desktop_auto_hide_pinned(&mcfg, false, true));
+        assert!(!is_desktop_auto_hide_pinned(&mcfg, true, false));
+
+        mcfg.auto_hide_show_on_desktop = false;
+        assert!(!is_desktop_auto_hide_pinned(&mcfg, false, false));
+
+        mcfg.auto_hide_show_on_desktop = true;
+        mcfg.visibility = DockVisibilityMode::ReserveWorkArea;
+        assert!(!is_desktop_auto_hide_pinned(&mcfg, false, false));
     }
 }

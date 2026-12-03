@@ -2,16 +2,18 @@ use miniglass_core::{
     extract_aumid_from_exec_path, extract_clean_hicon, query_process_aumid, ExtractedIconHandle,
 };
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GetClassNameW, GetForegroundWindow, GetWindow,
-    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-    IsWindowVisible, PostMessageW, SetForegroundWindow, ShowWindow, GWL_EXSTYLE, GW_OWNER,
-    SW_MINIMIZE, SW_RESTORE, WM_CLOSE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW, SetForegroundWindow,
+    ShowWindow, GWL_EXSTYLE, GW_OWNER, SW_MINIMIZE, SW_RESTORE, WM_CLOSE, WS_EX_APPWINDOW,
+    WS_EX_TOOLWINDOW,
 };
 
 #[derive(Debug, Clone)]
@@ -35,6 +37,81 @@ pub fn enumerate_running_windows() -> Vec<RunningWindow> {
         w.is_foreground = w.hwnd_raw == fg.0 as isize;
     }
     list
+}
+
+/// Returns the set of `HMONITOR` raw handles that currently have at least one visible,
+/// non-minimized desktop application window on them.
+pub fn enumerate_monitors_with_open_windows() -> std::collections::HashSet<isize> {
+    let mut monitors = std::collections::HashSet::new();
+    let ptr = &mut monitors as *mut std::collections::HashSet<isize> as isize;
+    unsafe {
+        let _ = EnumWindows(Some(open_monitor_enum_proc), LPARAM(ptr));
+    }
+    monitors
+}
+
+unsafe extern "system" fn open_monitor_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let monitors = &mut *(lparam.0 as *mut std::collections::HashSet<isize>);
+    if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+        return BOOL(1);
+    }
+
+    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+    if (ex & WS_EX_TOOLWINDOW.0) != 0 && (ex & WS_EX_APPWINDOW.0) == 0 {
+        return BOOL(1);
+    }
+
+    let owner = GetWindow(hwnd, GW_OWNER).unwrap_or_default();
+    if !owner.0.is_null() && (ex & WS_EX_APPWINDOW.0) == 0 {
+        return BOOL(1);
+    }
+
+    let mut class_buf = [0u16; 128];
+    let clen = GetClassNameW(hwnd, &mut class_buf);
+    let class_name = String::from_utf16_lossy(&class_buf[..clen as usize]);
+    if matches!(
+        class_name.as_str(),
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "Windows.UI.Core.CoreWindow"
+            | "ApplicationManager_ImmersiveShellWindow"
+    ) || class_name.starts_with("MiniGlass")
+    {
+        return BOOL(1);
+    }
+
+    let mut cloaked = 0u32;
+    if DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_CLOAKED,
+        &mut cloaked as *mut u32 as *mut _,
+        std::mem::size_of::<u32>() as u32,
+    )
+    .is_ok()
+        && cloaked != 0
+    {
+        return BOOL(1);
+    }
+
+    if GetWindowTextLengthW(hwnd) <= 0 {
+        return BOOL(1);
+    }
+
+    let mut rect = RECT::default();
+    if GetWindowRect(hwnd, &mut rect).is_err()
+        || (rect.right - rect.left) <= 1
+        || (rect.bottom - rect.top) <= 1
+    {
+        return BOOL(1);
+    }
+
+    let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    if !hmon.0.is_null() {
+        monitors.insert(hmon.0 as isize);
+    }
+    BOOL(1)
 }
 
 unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {

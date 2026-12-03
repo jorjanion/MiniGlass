@@ -220,6 +220,7 @@ fn run_app() -> Result<()> {
         enforce_native_taskbars_hidden();
     }
     dock.refresh_running_windows();
+    dock.refresh_desktop_window_presence(&cfg);
 
     let mut launcher = LauncherController::new(device.clone());
     let (win_tx, win_rx) = mpsc::channel::<()>();
@@ -567,6 +568,7 @@ fn run_app() -> Result<()> {
                             }
                             DockEvent::CloseAppWindow { .. } => {
                                 dock.refresh_running_windows();
+    dock.refresh_desktop_window_presence(&cfg);
                             }
                             DockEvent::OpenContextMenu
                                 if last_tray_menu_closed.elapsed() >= Duration::from_millis(180) =>
@@ -738,6 +740,7 @@ fn run_app() -> Result<()> {
             last_smtc_rev = smtc_snapshot_revision();
             dock.refresh_audio();
             dock.refresh_running_windows();
+    dock.refresh_desktop_window_presence(&cfg);
             dock.active_alarm_label = widgets.active_timer_badge();
             let wp_sig = native_wallpaper_signature();
             if wp_sig != last_native_wp_sig {
@@ -780,6 +783,9 @@ fn run_app() -> Result<()> {
             let next_fullscreen = query_fullscreen_report();
             if next_fullscreen != fullscreen_report {
                 fullscreen_report = next_fullscreen;
+                needs_redraw = true;
+            }
+            if dock.refresh_desktop_window_presence(&cfg) {
                 needs_redraw = true;
             }
             let smtc_rev = smtc_snapshot_revision();
@@ -1445,6 +1451,7 @@ fn apply_config_changes(
     if dock.sync_monitors(cfg, monitors).unwrap_or(false) {
         *monitors = enumerate_monitors();
     }
+    dock.refresh_desktop_window_presence(cfg);
     let _ = widgets.sync_widgets(cfg, monitors);
     let _ = wallpaper.sync_monitors(cfg, monitors);
     if cfg.taskbar.hide_native {
