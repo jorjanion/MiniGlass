@@ -45,11 +45,12 @@ use miniglass_render::d2d_helpers::{
 };
 use miniglass_render::surface::make_glass_uniforms_from_theme;
 use miniglass_render::{
-    create_bitmap_from_bgra, create_bitmap_from_hicon, create_bitmap_from_rgba, draw_gear_icon,
-    draw_glass_pill, draw_hairline_h, draw_hairline_v, draw_media_glyph, draw_speaker_icon,
-    draw_text, draw_text_centered, draw_timer_icon, draw_win11_logo, hairline_color,
-    render_offscreen_glass_bgra, surface_fill, CompositionSurface, GlassUniforms, MediaGlyph,
-    RenderDevice, SharedBackdrop, SpringValue, WindowPlacement,
+    apply_surface_opacity, create_bitmap_from_bgra, create_bitmap_from_hicon,
+    create_bitmap_from_rgba, draw_gear_icon, draw_glass_pill, draw_hairline_h, draw_hairline_v,
+    draw_media_glyph, draw_speaker_icon, draw_text, draw_text_centered, draw_timer_icon,
+    draw_win11_logo, hairline_color, render_offscreen_glass_bgra, surface_fill,
+    CompositionSurface, GlassUniforms, MediaGlyph, RenderDevice, SharedBackdrop, SpringValue,
+    WindowPlacement,
 };
 
 use crate::context_menu::{
@@ -1839,11 +1840,16 @@ impl DockController {
         let (timer_badge, timer_active) =
             self.timers.pill_badge(self.active_alarm_label.as_deref());
 
+        let popup_opacity = cfg.glass.effective_popups();
         if self.timers.is_visible() {
-            any_animating |= self.timers.render_flyout(tokens, accent, time_sec, dt)?;
+            any_animating |=
+                self.timers
+                    .render_flyout(tokens, accent, popup_opacity, time_sec, dt)?;
         }
         if self.tray_flyout.is_visible() {
-            any_animating |= self.tray_flyout.render_flyout(tokens, accent, time_sec, dt)?;
+            any_animating |=
+                self.tray_flyout
+                    .render_flyout(tokens, accent, popup_opacity, time_sec, dt)?;
         }
         if self.widget_popup.is_visible() {
             any_animating |= self.widget_popup.render_popup(&PopupRenderContext {
@@ -2115,6 +2121,7 @@ impl DockController {
             let glass = make_dock_glass_uniform(
                 tokens,
                 accent,
+                cfg.glass.effective_dock(),
                 sw,
                 sh,
                 inst.monitor.scale_factor,
@@ -2229,6 +2236,7 @@ impl DockController {
         let glass = make_dock_glass_uniform(
             tokens,
             accent,
+            cfg.glass.effective_dock(),
             sw,
             sh,
             monitor.scale_factor,
@@ -2506,6 +2514,7 @@ fn compute_dock_length_dip(
 fn make_dock_glass_uniform(
     tokens: &ThemeTokens,
     accent: [f32; 4],
+    dock_opacity: f32,
     sw: f32,
     sh: f32,
     scale_factor: f32,
@@ -2521,7 +2530,7 @@ fn make_dock_glass_uniform(
         .map(|[x, y]| [x * scale_factor, y * scale_factor])
         .unwrap_or([sw * 0.5, sh * 0.5]);
 
-    make_glass_uniforms_from_theme(
+    let mut uni = make_glass_uniforms_from_theme(
         tokens,
         accent,
         sw,
@@ -2531,7 +2540,9 @@ fn make_dock_glass_uniform(
         time_sec,
         hover,
         cursor_px,
-    )
+    );
+    apply_surface_opacity(&mut uni, tokens, dock_opacity);
+    uni
 }
 
 fn measure_text_width(dwrite: &IDWriteFactory, text: &str, size: f32, weight: u16) -> f32 {

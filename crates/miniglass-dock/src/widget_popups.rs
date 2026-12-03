@@ -20,9 +20,9 @@ use miniglass_core::{
 };
 use miniglass_render::surface::make_glass_uniforms_from_theme;
 use miniglass_render::{
-    create_bitmap_from_rgba, draw_glass_pill, draw_hairline_h, draw_media_glyph, draw_speaker_icon,
-    draw_text, draw_text_centered, hairline_color, surface_fill, CompositionSurface, MediaGlyph,
-    RenderDevice, SharedBackdrop, WindowPlacement,
+    apply_surface_opacity, create_bitmap_from_rgba, draw_glass_pill, draw_hairline_h,
+    draw_media_glyph, draw_speaker_icon, draw_text, draw_text_centered, hairline_color,
+    surface_fill, CompositionSurface, MediaGlyph, RenderDevice, SharedBackdrop, WindowPlacement,
 };
 
 use crate::layout::DockRect;
@@ -655,9 +655,7 @@ impl DockWidgetPopup {
             if self.cursor_local.is_some() { 0.22 } else { 0.08 },
             cursor_px,
         );
-        glass.tint_color[3] =
-            glass.tint_color[3].max(if input.tokens.oled_pure { 0.94 } else { 0.84 });
-        glass.blur_mix = 0.95;
+        apply_surface_opacity(&mut glass, input.tokens, input.cfg.glass.effective_popups());
 
         let (animating, fade, finished_closing) =
             self.transition

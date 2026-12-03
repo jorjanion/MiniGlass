@@ -34,12 +34,12 @@ use miniglass_core::{
 };
 use miniglass_render::surface::make_glass_uniforms_from_theme;
 use miniglass_render::{
-    d2d_color, draw_brand_mark, draw_checkbox_icon, draw_close_icon, draw_glass_pill,
-    draw_hairline_h, draw_hairline_v, draw_music_icon, draw_search_icon, draw_telemetry_icon,
-    draw_text, draw_text_centered, draw_timer_icon, draw_toggle_switch_animated,
-    draw_widget_icon, hairline_color, render_offscreen_glass_bgra, surface_fill,
-    CompositionSurface, GlassUniforms, RenderDevice, SharedBackdrop, SpringValue, UiTokens,
-    WindowPlacement,
+    apply_surface_opacity, d2d_color, draw_brand_mark, draw_checkbox_icon, draw_close_icon,
+    draw_glass_pill, draw_hairline_h, draw_hairline_v, draw_music_icon, draw_search_icon,
+    draw_telemetry_icon, draw_text, draw_text_centered, draw_timer_icon,
+    draw_toggle_switch_animated, draw_widget_icon, hairline_color, render_offscreen_glass_bgra,
+    surface_fill, CompositionSurface, GlassUniforms, RenderDevice, SharedBackdrop, SpringValue,
+    UiTokens, WindowPlacement,
 };
 use miniglass_widgets::{centered_widget_origin_dip, next_unique_widget_id};
 
@@ -68,6 +68,16 @@ pub enum SettingsEvent {
     QuitApp,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GlassSliderKind {
+    Master,
+    Dock,
+    Widgets,
+    Launcher,
+    Popups,
+    Settings,
+}
+
 #[derive(Debug, Clone)]
 enum HitBtn {
     Close,
@@ -86,6 +96,12 @@ enum HitBtn {
     SetTheme(ThemeId),
     SetAccentMode(AccentMode),
     SetManualAccent(String),
+    ToggleGlassSyncAll,
+    GlassSlider {
+        kind: GlassSliderKind,
+        track_x: f32,
+        track_w: f32,
+    },
     SelectAllMonitors,
     SelectMonitor(usize),
     CycleDockPos,
@@ -172,6 +188,7 @@ pub struct SettingsWindow {
     highlighted_launcher_tile_id: Option<String>,
     highlighted_desktop_widget_id: Option<String>,
     cached_backdrops: Vec<(MonitorInfo, SharedBackdrop)>,
+    active_slider: Option<(GlassSliderKind, f32, f32)>,
     pub status_banner: String,
 }
 
@@ -203,7 +220,32 @@ impl SettingsWindow {
             highlighted_launcher_tile_id: None,
             highlighted_desktop_widget_id: None,
             cached_backdrops: Vec::new(),
+            active_slider: None,
             status_banner: String::new(),
+        }
+    }
+
+    fn glass_slider_value_from_x(dip_x: f32, track_x: f32, track_w: f32) -> f32 {
+        let t = ((dip_x - track_x) / track_w.max(1.0)).clamp(0.0, 1.0);
+        let raw = 0.15 + t * 0.85;
+        ((raw * 100.0).round() / 100.0).clamp(0.15, 1.0)
+    }
+
+    fn set_glass_slider(
+        cfg: &mut MiniGlassConfig,
+        kind: GlassSliderKind,
+        dip_x: f32,
+        track_x: f32,
+        track_w: f32,
+    ) {
+        let val = Self::glass_slider_value_from_x(dip_x, track_x, track_w);
+        match kind {
+            GlassSliderKind::Master => cfg.glass.master = val,
+            GlassSliderKind::Dock => cfg.glass.dock = val,
+            GlassSliderKind::Widgets => cfg.glass.widgets = val,
+            GlassSliderKind::Launcher => cfg.glass.launcher = val,
+            GlassSliderKind::Popups => cfg.glass.popups = val,
+            GlassSliderKind::Settings => cfg.glass.settings = val,
         }
     }
 
@@ -398,6 +440,7 @@ impl SettingsWindow {
     pub fn open_tab(&mut self, tab: SettingsTab, monitors: &[MonitorInfo]) -> Result<()> {
         if self.tab != tab {
             self.tab = tab;
+            self.active_slider = None;
             self.scroll_y = 0.0;
             self.target_scroll_y = 0.0;
             self.max_scroll_y = 0.0;
@@ -440,8 +483,9 @@ impl SettingsWindow {
         if !self.is_open || self.is_closing {
             return;
         }
-        if self.dragging {
+        if self.dragging || self.active_slider.is_some() {
             self.dragging = false;
+            self.active_slider = None;
             unsafe {
                 let _ = ReleaseCapture();
             }
@@ -459,6 +503,7 @@ impl SettingsWindow {
     fn finish_close(&mut self) {
         self.is_open = false;
         self.is_closing = false;
+        self.active_slider = None;
         self.open_spring.snap(0.0);
         if let Some(s) = &mut self.surface {
             s.clear_live_drag_backdrop();
@@ -483,6 +528,23 @@ impl SettingsWindow {
             self.cursor_dip = Some([dip_x, dip_y]);
         }
 
+        if msg == WM_MOUSEMOVE {
+            if let Some((kind, track_x, track_w)) = self.active_slider {
+                Self::set_glass_slider(cfg, kind, dip_x, track_x, track_w);
+                return SettingsEvent::None;
+            }
+        } else if msg == WM_LBUTTONUP || msg == WM_CAPTURECHANGED {
+            if let Some((kind, track_x, track_w)) = self.active_slider.take() {
+                if msg == WM_LBUTTONUP {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                    Self::set_glass_slider(cfg, kind, dip_x, track_x, track_w);
+                }
+                return SettingsEvent::ConfigChanged;
+            }
+        }
+
         if msg == WM_LBUTTONDOWN {
             for h in self.hits.iter().rev() {
                 if dip_x >= h.rect[0]
@@ -490,6 +552,21 @@ impl SettingsWindow {
                     && dip_y >= h.rect[1]
                     && dip_y <= h.rect[1] + h.rect[3]
                 {
+                    if let HitBtn::GlassSlider {
+                        kind,
+                        track_x,
+                        track_w,
+                    } = h.btn
+                    {
+                        self.active_slider = Some((kind, track_x, track_w));
+                        if let Some(s) = &self.surface {
+                            unsafe {
+                                SetCapture(s.hwnd);
+                            }
+                        }
+                        Self::set_glass_slider(cfg, kind, dip_x, track_x, track_w);
+                        return SettingsEvent::None;
+                    }
                     return self.apply_btn(h.btn.clone(), cfg, monitors);
                 }
             }
@@ -589,6 +666,7 @@ impl SettingsWindow {
             HitBtn::Tab(t) => {
                 if self.tab != t {
                     self.tab = t;
+                    self.active_slider = None;
                     self.scroll_y = 0.0;
                     self.target_scroll_y = 0.0;
                     self.max_scroll_y = 0.0;
@@ -648,6 +726,11 @@ impl SettingsWindow {
                 cfg.manual_accent_hex = hex;
                 SettingsEvent::ConfigChanged
             }
+            HitBtn::ToggleGlassSyncAll => {
+                cfg.glass.sync_all = !cfg.glass.sync_all;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::GlassSlider { .. } => SettingsEvent::ConfigChanged,
             HitBtn::SelectAllMonitors => {
                 self.selected_monitor = None;
                 SettingsEvent::None
@@ -1270,7 +1353,15 @@ impl SettingsWindow {
         let surf = self.surface.as_mut().expect("checked is_some");
         let sw = surf.width as f32;
         let sh = surf.height as f32;
-        let mut glass = make_settings_glass_uniform(tokens, accent, sw, sh, self.scale, time_sec);
+        let mut glass = make_settings_glass_uniform(
+            tokens,
+            accent,
+            cfg.glass.effective_settings(),
+            sw,
+            sh,
+            self.scale,
+            time_sec,
+        );
         if animated_transform {
             let cx_px = sw * 0.5;
             let cy_px = sh * 0.5;
@@ -1402,6 +1493,7 @@ impl SettingsWindow {
         let glass = make_settings_glass_uniform(
             tokens,
             accent,
+            cfg.glass.effective_settings(),
             w_px as f32,
             h_px as f32,
             scale_factor,
@@ -1655,6 +1747,7 @@ fn step_toggle(
 fn make_settings_glass_uniform(
     tokens: &ThemeTokens,
     accent: [f32; 4],
+    opacity: f32,
     sw: f32,
     sh: f32,
     scale: f32,
@@ -1672,16 +1765,101 @@ fn make_settings_glass_uniform(
         0.10,
         [sw * 0.3, sh * 0.2],
     );
-    // Higher backdrop opacity keeps Settings controls highly legible over busy windows/wallpapers.
-    if tokens.oled_pure {
-        uni.tint_color[3] = uni.tint_color[3].max(0.94);
-    } else if tokens.dark {
-        uni.tint_color[3] = uni.tint_color[3].max(0.84);
-    } else {
-        uni.tint_color[3] = uni.tint_color[3].max(0.86);
-    }
-    uni.blur_mix = 0.96;
+    apply_surface_opacity(&mut uni, tokens, opacity);
     uni
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_glass_opacity_slider_row(
+    ctx: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    hits: &mut Vec<HitZone>,
+    row_rect: [f32; 4],
+    label: &str,
+    value: f32,
+    kind: GlassSliderKind,
+    tokens: &ThemeTokens,
+    accent: [f32; 4],
+    cursor_dip: Option<[f32; 2]>,
+    vp_top: f32,
+    vp_bottom: f32,
+) {
+    let [rx, ry, rw, _rh] = row_rect;
+    let clamped = value.clamp(0.15, 1.0);
+    let pct = (clamped * 100.0).round() as u32;
+    draw_text(
+        ctx,
+        dwrite,
+        label,
+        [rx + 16.0, ry + 8.0, rw - 92.0, 18.0],
+        12.4,
+        600,
+        tokens.text_primary,
+        false,
+        false,
+    );
+    let pct_str = format!("{pct}%");
+    draw_text(
+        ctx,
+        dwrite,
+        &pct_str,
+        [rx + rw - 72.0, ry + 8.0, 56.0, 18.0],
+        12.0,
+        600,
+        accent,
+        true,
+        false,
+    );
+
+    let track_x = rx + 16.0;
+    let track_w = (rw - 32.0).max(40.0);
+    let track_y = ry + 33.0;
+    let track_h = 6.0;
+    let t = ((clamped - 0.15) / 0.85).clamp(0.0, 1.0);
+
+    draw_glass_pill(
+        ctx,
+        [track_x, track_y, track_w, track_h],
+        3.0,
+        surface_fill(tokens, 0.14),
+        hairline_color(tokens, 0.12),
+        0.5,
+    );
+    let fill_w = (track_w * t).max(track_h);
+    draw_glass_pill(
+        ctx,
+        [track_x, track_y, fill_w, track_h],
+        3.0,
+        accent,
+        [0.0; 4],
+        0.0,
+    );
+
+    let hit_r = [track_x - 4.0, track_y - 10.0, track_w + 8.0, 26.0];
+    let hov = pt_in(cursor_dip, hit_r);
+    let knob = if hov { 15.0 } else { 13.0 };
+    let kx = (track_x + track_w * t - knob * 0.5).clamp(track_x, track_x + track_w - knob);
+    let ky = track_y + (track_h - knob) * 0.5;
+    draw_glass_pill(
+        ctx,
+        [kx, ky, knob, knob],
+        knob * 0.5,
+        [0.98, 0.99, 1.0, 0.98],
+        hairline_color(tokens, 0.30),
+        0.9,
+    );
+
+    push_clipped_hit(
+        hits,
+        hit_r,
+        HitBtn::GlassSlider {
+            kind,
+            track_x,
+            track_w,
+        },
+        vp_top,
+        vp_bottom,
+    );
 }
 
 fn sidebar_version_label() -> String {
@@ -2588,7 +2766,103 @@ fn draw_settings_d2d(
             let badge_r = [cx + cw - 196.0, cy + 3.0, 196.0, 28.0];
             draw_glass_pill(ctx, badge_r, 9.0, soft_group, card_border, 0.75);
             draw_text_centered(ctx, dwrite, &badge_txt, badge_r, 11.5, 600, sec);
-            cy += 44.0;
+            cy += 48.0;
+
+            draw_section_label(ctx, dwrite, "Glass Opacity & Transparency", cx, cy, cw, sec);
+            cy += 22.0;
+
+            let toggle_h = 48.0;
+            let slider_h = 50.0;
+            let slider_specs: Vec<(&str, f32, GlassSliderKind)> = if cfg.glass.sync_all {
+                vec![(
+                    "Master Glass Opacity (All Surfaces)",
+                    cfg.glass.master,
+                    GlassSliderKind::Master,
+                )]
+            } else {
+                vec![
+                    ("Dock", cfg.glass.dock, GlassSliderKind::Dock),
+                    ("Desktop Widgets", cfg.glass.widgets, GlassSliderKind::Widgets),
+                    (
+                        "Launcher & Spotlight",
+                        cfg.glass.launcher,
+                        GlassSliderKind::Launcher,
+                    ),
+                    (
+                        "Tray & Dock Popups",
+                        cfg.glass.popups,
+                        GlassSliderKind::Popups,
+                    ),
+                    ("Settings Window", cfg.glass.settings, GlassSliderKind::Settings),
+                ]
+            };
+            let card_h = toggle_h + slider_specs.len() as f32 * slider_h;
+            draw_glass_pill(ctx, [cx, cy, cw, card_h], 14.0, soft_group, card_border, 0.75);
+
+            let sync_r = [cx, cy, cw, toggle_h];
+            if pt_in(cursor_dip, sync_r) {
+                draw_glass_pill(
+                    ctx,
+                    [sync_r[0] + 4.0, sync_r[1] + 3.0, sync_r[2] - 8.0, sync_r[3] - 6.0],
+                    10.0,
+                    surface_fill(tokens, 0.045),
+                    [0.0; 4],
+                    0.0,
+                );
+            }
+            draw_text(
+                ctx,
+                dwrite,
+                "Sync All Surfaces",
+                [sync_r[0] + 16.0, sync_r[1] + 7.5, cw - 92.0, 18.0],
+                12.8,
+                600,
+                pri,
+                false,
+                false,
+            );
+            draw_text(
+                ctx,
+                dwrite,
+                "Share one master glass opacity across Dock, Widgets, Launcher, and Popups",
+                [sync_r[0] + 16.0, sync_r[1] + 25.5, cw - 92.0, 15.0],
+                10.6,
+                400,
+                sec,
+                false,
+                false,
+            );
+            let sw_anim = step_toggle(toggle_anim, "glass_sync_all", cfg.glass.sync_all, dt, any_anim);
+            draw_toggle_switch_animated(
+                ctx,
+                [sync_r[0] + cw - 58.0, sync_r[1] + 13.0, 42.0, 22.0],
+                sw_anim,
+                accent,
+                tokens,
+            );
+            push_clipped_hit(hits, sync_r, HitBtn::ToggleGlassSyncAll, vp.top, vp.bottom);
+            cy += toggle_h;
+
+            for (label, val, kind) in &slider_specs {
+                draw_hairline_h(ctx, cx + 16.0, cy, cw - 32.0, row_divider);
+                let s_rect = [cx, cy, cw, slider_h];
+                draw_glass_opacity_slider_row(
+                    ctx,
+                    dwrite,
+                    hits,
+                    s_rect,
+                    label,
+                    *val,
+                    *kind,
+                    tokens,
+                    accent,
+                    cursor_dip,
+                    vp.top,
+                    vp.bottom,
+                );
+                cy += slider_h;
+            }
+            cy += 12.0;
         }
         SettingsTab::Dock => {
             draw_section_label(ctx, dwrite, "Display Target", cx, cy, cw, sec);
@@ -4366,5 +4640,45 @@ mod tests {
         assert!(win.is_open());
         assert!(!win.is_closing);
         win.close();
+    }
+
+    #[test]
+    fn glass_opacity_toggle_and_slider_update_config() {
+        let dev = RenderDevice::new().expect("render device");
+        let mut win = SettingsWindow::new(dev);
+        let monitors = vec![MonitorInfo {
+            id: "DISPLAY1".into(),
+            is_primary: true,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            work_x: 0,
+            work_y: 0,
+            work_width: 1920,
+            work_height: 1040,
+            dpi_x: 96,
+            dpi_y: 96,
+            scale_factor: 1.0,
+            refresh_hz: 60,
+            is_portrait: false,
+            hmonitor_raw: 0,
+        }];
+        let mut cfg = MiniGlassConfig::default();
+        assert!(!cfg.glass.sync_all);
+
+        assert!(matches!(
+            win.apply_btn(HitBtn::ToggleGlassSyncAll, &mut cfg, &monitors),
+            SettingsEvent::ConfigChanged
+        ));
+        assert!(cfg.glass.sync_all);
+
+        let before = SettingsWindow::glass_slider_value_from_x(100.0, 100.0, 200.0);
+        assert!((before - 0.15).abs() < 1e-6);
+        let end = SettingsWindow::glass_slider_value_from_x(300.0, 100.0, 200.0);
+        assert!((end - 1.0).abs() < 1e-6);
+
+        SettingsWindow::set_glass_slider(&mut cfg, GlassSliderKind::Launcher, 200.0, 100.0, 200.0);
+        assert!((cfg.glass.launcher - 0.58).abs() < 1e-6);
     }
 }

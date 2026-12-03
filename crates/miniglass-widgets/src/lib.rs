@@ -34,10 +34,11 @@ use miniglass_core::{
 };
 use miniglass_render::surface::make_glass_uniforms_from_theme;
 use miniglass_render::{
-    create_bitmap_from_rgba, d2d_color, draw_checkbox_icon, draw_close_icon, draw_glass_pill,
-    draw_hairline_h, draw_media_glyph, draw_music_icon, draw_text, draw_text_centered,
-    hairline_color, render_offscreen_glass_bgra, surface_fill, CompositionSurface, GlassUniforms,
-    MediaGlyph, RenderDevice, SharedBackdrop, UiTokens, WindowPlacement,
+    apply_surface_opacity, create_bitmap_from_rgba, d2d_color, draw_checkbox_icon, draw_close_icon,
+    draw_glass_pill, draw_hairline_h, draw_media_glyph, draw_music_icon, draw_text,
+    draw_text_centered, hairline_color, render_offscreen_glass_bgra, surface_fill,
+    CompositionSurface, GlassUniforms, MediaGlyph, RenderDevice, SharedBackdrop, UiTokens,
+    WindowPlacement,
 };
 
 use crate::context_menu::{show_widget_context_menu, WidgetContextChoice};
@@ -937,9 +938,12 @@ impl WidgetsController {
 
             let sw = win.surface.width as f32;
             let sh = win.surface.height as f32;
+            let widget_opacity =
+                (cfg.glass.effective_widgets() * inst.opacity.clamp(0.2, 1.0)).clamp(0.15, 1.0);
             let glass = make_widget_glass_uniform(
                 &tokens,
                 accent,
+                widget_opacity,
                 sw,
                 sh,
                 win.monitor.scale_factor,
@@ -1022,6 +1026,7 @@ impl WidgetsController {
         let glass = make_widget_glass_uniform(
             tokens,
             accent,
+            cfg.glass.effective_widgets(),
             w_px as f32,
             h_px as f32,
             scale_factor,
@@ -1118,9 +1123,11 @@ pub fn clamp_widget_dip(
     (x.clamp(min_x, max_x), y.clamp(min_y, max_y), cw, ch)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_widget_glass_uniform(
     tokens: &ThemeTokens,
     accent: [f32; 4],
+    opacity: f32,
     sw: f32,
     sh: f32,
     scale_factor: f32,
@@ -1128,7 +1135,7 @@ fn make_widget_glass_uniform(
     edit_mode: bool,
 ) -> GlassUniforms {
     let pad = UiTokens::SHADOW_PAD * scale_factor;
-    make_glass_uniforms_from_theme(
+    let mut uni = make_glass_uniforms_from_theme(
         tokens,
         accent,
         sw,
@@ -1138,7 +1145,9 @@ fn make_widget_glass_uniform(
         time_sec,
         if edit_mode { 0.35 } else { 0.0 },
         [sw * 0.5, sh * 0.5],
-    )
+    );
+    apply_surface_opacity(&mut uni, tokens, opacity);
+    uni
 }
 
 #[allow(clippy::too_many_arguments)]

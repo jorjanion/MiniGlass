@@ -24,9 +24,9 @@ use miniglass_core::{
 use miniglass_render::d2d_helpers::draw_app_icon_fallback;
 use miniglass_render::surface::make_glass_uniforms_from_theme;
 use miniglass_render::{
-    create_bitmap_from_bgra, create_bitmap_from_hicon, draw_glass_pill, draw_hairline_h,
-    draw_text, draw_text_centered, hairline_color, surface_fill, CompositionSurface,
-    RenderDevice, SharedBackdrop, WindowPlacement,
+    apply_surface_opacity, create_bitmap_from_bgra, create_bitmap_from_hicon, draw_glass_pill,
+    draw_hairline_h, draw_text, draw_text_centered, hairline_color, surface_fill,
+    CompositionSurface, RenderDevice, SharedBackdrop, WindowPlacement,
 };
 
 use crate::layout::DockRect;
@@ -366,6 +366,7 @@ impl DockTrayFlyout {
         &mut self,
         tokens: &ThemeTokens,
         accent: [f32; 4],
+        popup_opacity: f32,
         time_sec: f32,
         dt: f32,
     ) -> Result<bool> {
@@ -400,8 +401,7 @@ impl DockTrayFlyout {
             0.12,
             [sw * 0.5, sh * 0.25],
         );
-        glass.tint_color[3] = glass.tint_color[3].max(if tokens.oled_pure { 0.94 } else { 0.84 });
-        glass.blur_mix = 0.95;
+        apply_surface_opacity(&mut glass, tokens, popup_opacity);
 
         let (animating, fade, finished_closing) =
             self.transition.step_and_apply(surf, scale, dt, &mut glass);

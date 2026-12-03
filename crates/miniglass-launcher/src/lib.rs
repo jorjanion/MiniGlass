@@ -46,12 +46,12 @@ use miniglass_core::{
 use miniglass_render::d2d_helpers::create_text_format;
 use miniglass_render::surface::make_glass_uniforms_from_theme;
 use miniglass_render::{
-    create_bitmap_from_rgba, d2d_color, draw_app_icon_fallback, draw_brand_mark, draw_close_icon,
-    draw_external_icon, draw_folder_icon, draw_gear_icon, draw_glass_pill, draw_music_icon,
-    draw_progress_bar, draw_search_icon, draw_telemetry_icon, draw_terminal_vector_icon,
-    draw_text, draw_text_centered, draw_timer_icon, draw_widget_icon, hairline_color,
-    render_offscreen_glass_bgra, surface_fill, CompositionSurface, GlassUniforms, RenderDevice,
-    SpringValue, WindowPlacement,
+    apply_surface_opacity, create_bitmap_from_rgba, d2d_color, draw_app_icon_fallback,
+    draw_brand_mark, draw_close_icon, draw_external_icon, draw_folder_icon, draw_gear_icon,
+    draw_glass_pill, draw_music_icon, draw_progress_bar, draw_search_icon, draw_telemetry_icon,
+    draw_terminal_vector_icon, draw_text, draw_text_centered, draw_timer_icon, draw_widget_icon,
+    hairline_color, render_offscreen_glass_bgra, surface_fill, CompositionSurface, GlassUniforms,
+    RenderDevice, SpringValue, WindowPlacement,
 };
 
 use crate::apps_index::{index_installed_apps, AppIconCache, IndexedApp};
@@ -1086,6 +1086,7 @@ impl LauncherController {
             sw,
             sh,
             scale,
+            cfg.glass.effective_launcher(),
             alpha,
             panel_scale,
             panel_slide_y,
@@ -1203,6 +1204,7 @@ impl LauncherController {
             width_px as f32,
             height_px as f32,
             scale_factor,
+            cfg.glass.effective_launcher(),
             1.0,
             1.0,
             0.0,
@@ -1283,12 +1285,9 @@ fn apply_glass_opacity(u: &mut GlassUniforms, alpha: f32) {
     u.noise_dither *= a;
 }
 
-fn boost_launcher_panel_opacity(g: &mut GlassUniforms, tokens: &ThemeTokens, _alpha: f32) {
-    if !tokens.oled_pure {
-        let min_tint = if tokens.dark { 0.58 } else { 0.64 };
-        g.tint_color[3] = (g.tint_color[3] * 1.45).clamp(min_tint, 0.88);
-        g.blur_mix = g.blur_mix.max(0.90);
-    }
+fn apply_launcher_panel_opacity(g: &mut GlassUniforms, tokens: &ThemeTokens, launcher_opacity: f32) {
+    let op = (launcher_opacity.clamp(0.15, 1.0) + 0.08).clamp(0.20, 0.98);
+    apply_surface_opacity(g, tokens, op);
 }
 
 fn modal_rect_dip(dip_w: f32, dip_h: f32, modal: &LaunchpadModal) -> [f32; 4] {
@@ -1307,6 +1306,7 @@ fn make_launcher_glass_panels(
     sw: f32,
     sh: f32,
     scale_factor: f32,
+    launcher_opacity: f32,
     alpha: f32,
     panel_scale: f32,
     panel_slide_y: f32,
@@ -1327,6 +1327,7 @@ fn make_launcher_glass_panels(
     let dip_h = sh / scale;
     let origin_cx = dip_w * 0.5;
     let origin_cy = dip_h * 0.36;
+    let launcher_op = launcher_opacity.clamp(0.15, 1.0);
 
     let mut backdrop_glass = make_glass_uniforms_from_theme(
         tokens,
@@ -1340,13 +1341,13 @@ fn make_launcher_glass_panels(
         cursor_px,
     );
     backdrop_glass.tint_color = if tokens.oled_pure {
-        [0.0, 0.0, 0.0, 0.76 * alpha]
+        [0.0, 0.0, 0.0, (0.35 + 0.60 * launcher_op).clamp(0.35, 0.96) * alpha]
     } else if tokens.dark {
-        [0.03, 0.05, 0.10, 0.64 * alpha]
+        [0.03, 0.05, 0.10, (0.25 + 0.68 * launcher_op).clamp(0.25, 0.96) * alpha]
     } else {
-        [0.92, 0.95, 0.99, 0.54 * alpha]
+        [0.92, 0.95, 0.99, (0.25 + 0.62 * launcher_op).clamp(0.25, 0.90) * alpha]
     };
-    backdrop_glass.blur_mix *= alpha;
+    backdrop_glass.blur_mix = (0.45 + 0.55 * launcher_op).clamp(0.45, 1.0) * alpha;
     backdrop_glass.refraction_strength = 0.0;
     backdrop_glass.chromatic_strength = 0.0;
     backdrop_glass.specular_color = [0.0; 4];
@@ -1368,7 +1369,7 @@ fn make_launcher_glass_panels(
         search_hover,
         cursor_px,
     );
-    boost_launcher_panel_opacity(&mut search_glass, tokens, alpha);
+    apply_launcher_panel_opacity(&mut search_glass, tokens, launcher_op);
     apply_glass_opacity(&mut search_glass, alpha);
 
     let mut panels = vec![backdrop_glass, search_glass];
@@ -1393,7 +1394,7 @@ fn make_launcher_glass_panels(
             0.22 * alpha * res_t,
             cursor_px,
         );
-        boost_launcher_panel_opacity(&mut drop_glass, tokens, alpha * res_t);
+        apply_launcher_panel_opacity(&mut drop_glass, tokens, launcher_op);
         apply_glass_opacity(&mut drop_glass, alpha * res_t);
         panels.push(drop_glass);
     }
@@ -1431,7 +1432,7 @@ fn make_launcher_glass_panels(
                             0.10 * alpha * lp_t,
                             cursor_px,
                         );
-                        boost_launcher_panel_opacity(&mut card_glass, tokens, alpha * lp_t);
+                        apply_launcher_panel_opacity(&mut card_glass, tokens, launcher_op);
                         apply_glass_opacity(&mut card_glass, alpha * lp_t);
                         panels.push(card_glass);
                     }
@@ -1462,7 +1463,7 @@ fn make_launcher_glass_panels(
                             0.08 * alpha * lp_t,
                             cursor_px,
                         );
-                        boost_launcher_panel_opacity(&mut chip_glass, tokens, alpha * lp_t);
+                        apply_launcher_panel_opacity(&mut chip_glass, tokens, launcher_op);
                         apply_glass_opacity(&mut chip_glass, alpha * lp_t);
                         panels.push(chip_glass);
                     }
@@ -1484,7 +1485,7 @@ fn make_launcher_glass_panels(
             0.30 * alpha,
             cursor_px,
         );
-        boost_launcher_panel_opacity(&mut m_glass, tokens, alpha);
+        apply_launcher_panel_opacity(&mut m_glass, tokens, launcher_op);
         apply_glass_opacity(&mut m_glass, alpha);
         panels.push(m_glass);
     }
@@ -3676,6 +3677,7 @@ mod tests {
             1440.0,
             900.0,
             1.0,
+            0.84,
             0.0,
             0.94,
             18.0,
@@ -3697,6 +3699,7 @@ mod tests {
             1440.0,
             900.0,
             1.0,
+            0.84,
             0.5,
             0.97,
             9.0,
@@ -3715,6 +3718,7 @@ mod tests {
             1440.0,
             900.0,
             1.0,
+            0.84,
             1.0,
             1.0,
             0.0,
@@ -3801,7 +3805,7 @@ mod tests {
 
     #[test]
     fn liquid_glass_panel_opacity_boost_preserves_oled_pure() {
-        use super::boost_launcher_panel_opacity;
+        use super::apply_launcher_panel_opacity;
         use miniglass_render::surface::make_glass_uniforms_from_theme;
 
         let lg_tokens = ThemeTokens::from_preset(miniglass_core::ThemeId::LiquidGlass);
@@ -3816,8 +3820,8 @@ mod tests {
             0.2,
             [0.0, 0.0],
         );
-        boost_launcher_panel_opacity(&mut lg_glass, &lg_tokens, 1.0);
-        assert!(lg_glass.tint_color[3] >= 0.58);
+        apply_launcher_panel_opacity(&mut lg_glass, &lg_tokens, 0.84);
+        assert!(lg_glass.tint_color[3] >= 0.84);
         assert!(lg_glass.blur_mix >= 0.90);
 
         let oled_tokens = ThemeTokens::from_preset(miniglass_core::ThemeId::OledPure);
@@ -3832,8 +3836,7 @@ mod tests {
             0.2,
             [0.0, 0.0],
         );
-        let orig_alpha = oled_glass.tint_color[3];
-        boost_launcher_panel_opacity(&mut oled_glass, &oled_tokens, 1.0);
-        assert_eq!(oled_glass.tint_color[3], orig_alpha);
+        apply_launcher_panel_opacity(&mut oled_glass, &oled_tokens, 0.84);
+        assert!(oled_glass.tint_color[3] >= 0.90);
     }
 }

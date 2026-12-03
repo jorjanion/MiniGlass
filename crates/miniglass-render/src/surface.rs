@@ -984,6 +984,25 @@ pub fn make_glass_uniforms_from_theme(
     }
 }
 
+pub fn apply_surface_opacity(
+    u: &mut GlassUniforms,
+    tokens: &miniglass_core::ThemeTokens,
+    opacity: f32,
+) {
+    let op = if opacity.is_finite() {
+        opacity.clamp(0.15, 1.0)
+    } else {
+        0.74
+    };
+    if tokens.oled_pure {
+        u.tint_color[3] = (0.35 + 0.65 * op).clamp(0.35, 1.0);
+        u.blur_mix = (0.35 + 0.65 * op).clamp(0.35, 1.0);
+    } else {
+        u.tint_color[3] = op;
+        u.blur_mix = (0.35 + 0.65 * op).clamp(0.35, 1.0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1136,5 +1155,23 @@ mod tests {
         assert_eq!(w2, 1000);
         assert_eq!(h2, 563);
         assert_eq!(y2, (1000 - 563) / 2);
+    }
+
+    #[test]
+    fn apply_surface_opacity_scales_monotonically_and_clamps() {
+        let dark = miniglass_core::ThemeTokens::from_preset(miniglass_core::ThemeId::LiquidGlass);
+        let oled = miniglass_core::ThemeTokens::from_preset(miniglass_core::ThemeId::OledPure);
+
+        let mut u_low = GlassUniforms::default();
+        let mut u_high = GlassUniforms::default();
+        apply_surface_opacity(&mut u_low, &dark, 0.01);
+        apply_surface_opacity(&mut u_high, &dark, 0.90);
+        assert!((u_low.tint_color[3] - 0.15).abs() < 1e-6);
+        assert!((u_high.tint_color[3] - 0.90).abs() < 1e-6);
+        assert!(u_low.blur_mix < u_high.blur_mix);
+
+        let mut u_oled = GlassUniforms::default();
+        apply_surface_opacity(&mut u_oled, &oled, 0.20);
+        assert!(u_oled.tint_color[3] >= 0.35 && u_oled.tint_color[3] <= 1.0);
     }
 }

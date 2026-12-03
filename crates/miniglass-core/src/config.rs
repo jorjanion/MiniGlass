@@ -1294,6 +1294,70 @@ impl Default for TaskbarConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
+pub struct GlassOpacityConfig {
+    pub sync_all: bool,
+    pub master: f32,
+    pub dock: f32,
+    pub widgets: f32,
+    pub launcher: f32,
+    pub popups: f32,
+    pub settings: f32,
+}
+
+impl Default for GlassOpacityConfig {
+    fn default() -> Self {
+        Self {
+            sync_all: false,
+            master: 0.74,
+            dock: 0.62,
+            widgets: 0.62,
+            launcher: 0.84,
+            popups: 0.84,
+            settings: 0.86,
+        }
+    }
+}
+
+impl GlassOpacityConfig {
+    pub fn clamp_opacity(v: f32) -> f32 {
+        if v.is_finite() {
+            v.clamp(0.15, 1.0)
+        } else {
+            0.74
+        }
+    }
+
+    pub fn effective_dock(&self) -> f32 {
+        Self::clamp_opacity(if self.sync_all { self.master } else { self.dock })
+    }
+
+    pub fn effective_widgets(&self) -> f32 {
+        Self::clamp_opacity(if self.sync_all { self.master } else { self.widgets })
+    }
+
+    pub fn effective_launcher(&self) -> f32 {
+        Self::clamp_opacity(if self.sync_all {
+            self.master
+        } else {
+            self.launcher
+        })
+    }
+
+    pub fn effective_popups(&self) -> f32 {
+        Self::clamp_opacity(if self.sync_all { self.master } else { self.popups })
+    }
+
+    pub fn effective_settings(&self) -> f32 {
+        Self::clamp_opacity(if self.sync_all {
+            self.master
+        } else {
+            self.settings
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct MiniGlassConfig {
     pub schema_version: u32,
     pub theme: ThemeId,
@@ -1301,6 +1365,7 @@ pub struct MiniGlassConfig {
     pub manual_accent_hex: String,
     pub glass_opacity: f32,
     pub blur_strength: f32,
+    pub glass: GlassOpacityConfig,
     pub enable_nvidia_nvml: bool,
     pub external_telemetry_url: Option<String>,
     pub taskbar: TaskbarConfig,
@@ -1321,6 +1386,7 @@ impl Default for MiniGlassConfig {
             manual_accent_hex: "#6BB8FF".into(),
             glass_opacity: 1.0,
             blur_strength: 1.0,
+            glass: GlassOpacityConfig::default(),
             enable_nvidia_nvml: true,
             external_telemetry_url: None,
             taskbar: TaskbarConfig::default(),
@@ -1454,5 +1520,31 @@ mod tests {
         assert!(!cfg.widgets.enabled);
         assert!(!cfg.wallpaper.enabled);
         assert!(!cfg.screensaver.enabled);
+    }
+
+    #[test]
+    fn glass_opacity_config_sync_all_clamping_and_compat_work() {
+        let mut g = GlassOpacityConfig::default();
+        assert!(!g.sync_all);
+        assert!(g.effective_launcher() >= 0.80);
+        assert!((g.effective_dock() - 0.62).abs() < 1e-6);
+
+        g.sync_all = true;
+        g.master = 0.90;
+        assert!((g.effective_dock() - 0.90).abs() < 1e-6);
+        assert!((g.effective_widgets() - 0.90).abs() < 1e-6);
+        assert!((g.effective_launcher() - 0.90).abs() < 1e-6);
+        assert!((g.effective_popups() - 0.90).abs() < 1e-6);
+        assert!((g.effective_settings() - 0.90).abs() < 1e-6);
+
+        g.master = 0.02;
+        assert!((g.effective_dock() - 0.15).abs() < 1e-6);
+        g.master = 2.5;
+        assert!((g.effective_dock() - 1.0).abs() < 1e-6);
+
+        let parsed: MiniGlassConfig =
+            toml::from_str("schema_version = 3\nmanual_accent_hex = \"#6BB8FF\"\n")
+                .expect("legacy config without [glass] parses");
+        assert_eq!(parsed.glass, GlassOpacityConfig::default());
     }
 }

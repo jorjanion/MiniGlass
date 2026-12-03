@@ -21,8 +21,8 @@ pub use audio::{
 pub use config::{
     default_dock_widgets, AccentMode, CustomDockButton, DockAlarmItem, DockConfig,
     DockMonitorConfig, DockPosition, DockVisibilityMode, DockWidgetConfig, DockWidgetKind,
-    DockZone, LauncherConfig, MiniGlassConfig, PinnedApp, ScreensaverConfig, ThemeId,
-    UpdaterConfig, WallpaperConfig, WallpaperTransition, WidgetInstanceConfig, WidgetKind,
+    DockZone, GlassOpacityConfig, LauncherConfig, MiniGlassConfig, PinnedApp, ScreensaverConfig,
+    ThemeId, UpdaterConfig, WallpaperConfig, WallpaperTransition, WidgetInstanceConfig, WidgetKind,
     WidgetsConfig, WorldClockEntry,
 };
 pub use fullscreen::{

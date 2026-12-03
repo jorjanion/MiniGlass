@@ -10,8 +10,9 @@ use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, WM_LBUTTONUP, WM_MO
 use miniglass_core::{DockAlarmItem, DockPosition, MonitorInfo, ThemeTokens};
 use miniglass_render::surface::make_glass_uniforms_from_theme;
 use miniglass_render::{
-    draw_glass_pill, draw_hairline_h, draw_text, draw_text_centered, hairline_color, surface_fill,
-    CompositionSurface, RenderDevice, SharedBackdrop, WindowPlacement,
+    apply_surface_opacity, draw_glass_pill, draw_hairline_h, draw_text, draw_text_centered,
+    hairline_color, surface_fill, CompositionSurface, RenderDevice, SharedBackdrop,
+    WindowPlacement,
 };
 
 use crate::layout::DockRect;
@@ -418,6 +419,7 @@ impl DockTimerState {
         &mut self,
         tokens: &ThemeTokens,
         accent: [f32; 4],
+        popup_opacity: f32,
         time_sec: f32,
         dt: f32,
     ) -> Result<bool> {
@@ -454,6 +456,7 @@ impl DockTimerState {
             if self.cursor_local.is_some() { 0.4 } else { 0.0 },
             cursor_px,
         );
+        apply_surface_opacity(&mut glass, tokens, popup_opacity);
         let (animating, fade, finished_closing) =
             self.transition
                 .step_and_apply(surface, mon.scale_factor, dt, &mut glass);
