@@ -891,7 +891,7 @@ fn run_app() -> Result<()> {
                 elapsed,
                 any_fullscreen,
             )?;
-            if settings.is_open() {
+            if settings.needs_render() {
                 animating |= settings.render(&cfg, &monitors, &tokens, accent, elapsed, dt)?;
             }
             needs_redraw = animating || launcher.needs_redraw();

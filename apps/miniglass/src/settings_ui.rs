@@ -2,13 +2,15 @@ use anyhow::Result;
 use std::collections::HashMap;
 use std::sync::Arc;
 use windows::core::w;
+use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN, D2D_POINT_2F, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
     ID2D1DeviceContext, ID2D1Factory1, ID2D1StrokeStyle1, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-    D2D1_CAP_STYLE_ROUND, D2D1_ELLIPSE, D2D1_LINE_JOIN_ROUND, D2D1_STROKE_STYLE_PROPERTIES1,
+    D2D1_CAP_STYLE_ROUND, D2D1_ELLIPSE, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
+    D2D1_LINE_JOIN_ROUND, D2D1_STROKE_STYLE_PROPERTIES1,
 };
 use windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView;
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
@@ -36,7 +38,7 @@ use miniglass_render::{
     draw_hairline_h, draw_hairline_v, draw_music_icon, draw_search_icon, draw_telemetry_icon,
     draw_text, draw_text_centered, draw_timer_icon, draw_toggle_switch_animated,
     draw_widget_icon, hairline_color, render_offscreen_glass_bgra, surface_fill,
-    CompositionSurface, GlassUniforms, RenderDevice, UiTokens, WindowPlacement,
+    CompositionSurface, GlassUniforms, RenderDevice, SpringValue, UiTokens, WindowPlacement,
 };
 use miniglass_widgets::{centered_widget_origin_dip, next_unique_widget_id};
 
@@ -147,6 +149,8 @@ pub struct SettingsWindow {
     device: Arc<RenderDevice>,
     surface: Option<CompositionSurface>,
     is_open: bool,
+    is_closing: bool,
+    open_spring: SpringValue,
     tab: SettingsTab,
     selected_monitor: Option<usize>,
     hits: Vec<HitZone>,
@@ -175,6 +179,8 @@ impl SettingsWindow {
             device,
             surface: None,
             is_open: false,
+            is_closing: false,
+            open_spring: SpringValue::with_params(0.0, 380.0, 27.0),
             tab: SettingsTab::Modules,
             selected_monitor: None,
             hits: Vec::new(),
@@ -199,6 +205,10 @@ impl SettingsWindow {
     }
 
     pub fn is_open(&self) -> bool {
+        self.is_open && !self.is_closing
+    }
+
+    pub fn needs_render(&self) -> bool {
         self.is_open
     }
 
@@ -218,6 +228,15 @@ impl SettingsWindow {
     }
 
     pub fn open(&mut self, monitors: &[MonitorInfo]) -> Result<()> {
+        if self.is_open && !self.is_closing {
+            if let Some(surf) = &self.surface {
+                unsafe {
+                    let _ = SetForegroundWindow(surf.hwnd);
+                }
+            }
+            return Ok(());
+        }
+
         let cur_mon = cursor_monitor();
         let mon = cur_mon.as_ref().or_else(|| monitors.first());
         self.scale = mon.map(|m| m.scale_factor).unwrap_or(1.0);
@@ -230,9 +249,23 @@ impl SettingsWindow {
             ];
         }
 
+        let resuming = self.is_open && self.is_closing;
+        if !resuming {
+            self.open_spring = SpringValue::with_params(0.0, 380.0, 27.0);
+        } else {
+            self.open_spring.stiffness = 380.0;
+            self.open_spring.damping = 27.0;
+        }
+        self.is_closing = false;
+        self.is_open = true;
+        self.open_spring.set_target(1.0);
+
         if let Some(surf) = &mut self.surface {
             surf.set_bounds(self.win_pos[0], self.win_pos[1], w, h, self.scale)?;
-            surf.refresh_backdrop_blur(2);
+            if !resuming {
+                let _ = surf.render_frame(&[], |_, _, _| {});
+                surf.refresh_backdrop_blur(2);
+            }
             surf.show();
             unsafe {
                 let _ = SetForegroundWindow(surf.hwnd);
@@ -254,6 +287,7 @@ impl SettingsWindow {
                 self.scale,
                 None,
             )?;
+            let _ = surf.render_frame(&[], |_, _, _| {});
             surf.refresh_backdrop_blur(2);
             surf.show();
             unsafe {
@@ -262,7 +296,6 @@ impl SettingsWindow {
             self.surface = Some(surf);
         }
         self.autostart_enabled = is_autostart_enabled();
-        self.is_open = true;
         Ok(())
     }
 
@@ -300,7 +333,7 @@ impl SettingsWindow {
     }
 
     pub fn handle_mouse_wheel(&mut self, delta: i16) {
-        if !self.is_open {
+        if !self.is_open || self.is_closing {
             return;
         }
         let step = -(delta as f32 / 120.0) * 64.0;
@@ -308,7 +341,9 @@ impl SettingsWindow {
     }
 
     pub fn close(&mut self) {
-        self.is_open = false;
+        if !self.is_open || self.is_closing {
+            return;
+        }
         if self.dragging {
             self.dragging = false;
             unsafe {
@@ -316,6 +351,19 @@ impl SettingsWindow {
             }
         }
         self.cursor_dip = None;
+        if let Some(s) = &mut self.surface {
+            s.clear_live_drag_backdrop();
+        }
+        self.is_closing = true;
+        self.open_spring.stiffness = 460.0;
+        self.open_spring.damping = 42.0;
+        self.open_spring.set_target(0.0);
+    }
+
+    fn finish_close(&mut self) {
+        self.is_open = false;
+        self.is_closing = false;
+        self.open_spring.snap(0.0);
         if let Some(s) = &mut self.surface {
             s.clear_live_drag_backdrop();
             s.hide();
@@ -330,7 +378,7 @@ impl SettingsWindow {
         cfg: &mut MiniGlassConfig,
         monitors: &[MonitorInfo],
     ) -> SettingsEvent {
-        if !self.is_open {
+        if !self.is_open || self.is_closing {
             return SettingsEvent::None;
         }
         let dip_x = x_px as f32 / self.scale.max(0.5);
@@ -1058,7 +1106,23 @@ impl SettingsWindow {
             return Ok(false);
         }
 
-        let mut any_anim = false;
+        let mut any_anim = self.open_spring.step(dt);
+        if self.is_closing && self.open_spring.value <= 0.02 {
+            self.finish_close();
+            return Ok(false);
+        }
+        if self.is_closing {
+            any_anim = true;
+        }
+
+        let raw_t = self.open_spring.value;
+        let alpha_t = raw_t.clamp(0.0, 1.0);
+        let scale_anim = (0.91 + 0.09 * raw_t).clamp(0.86, 1.008);
+        let y_shift_dip = (1.0 - raw_t) * 16.0;
+        let animated_transform = (scale_anim - 1.0).abs() > 0.0005
+            || y_shift_dip.abs() > 0.05
+            || alpha_t < 0.995;
+
         self.target_scroll_y = self.target_scroll_y.clamp(0.0, self.max_scroll_y);
         if (self.scroll_y - self.target_scroll_y).abs() > 0.35 && dt > 0.0 {
             let rate = 1.0 - (-18.0 * dt.clamp(0.001, 0.05)).exp();
@@ -1076,7 +1140,31 @@ impl SettingsWindow {
         let surf = self.surface.as_mut().expect("checked is_some");
         let sw = surf.width as f32;
         let sh = surf.height as f32;
-        let glass = make_settings_glass_uniform(tokens, accent, sw, sh, self.scale, time_sec);
+        let mut glass = make_settings_glass_uniform(tokens, accent, sw, sh, self.scale, time_sec);
+        if animated_transform {
+            let cx_px = sw * 0.5;
+            let cy_px = sh * 0.5;
+            let orig_cx = glass.panel_origin[0] + glass.panel_size[0] * 0.5;
+            let orig_cy = glass.panel_origin[1] + glass.panel_size[1] * 0.5;
+            let new_w = (glass.panel_size[0] * scale_anim).max(16.0);
+            let new_h = (glass.panel_size[1] * scale_anim).max(16.0);
+            let new_cx = cx_px + (orig_cx - cx_px) * scale_anim;
+            let new_cy = cy_px + (orig_cy - cy_px) * scale_anim + y_shift_dip * self.scale;
+            glass.panel_origin = [new_cx - new_w * 0.5, new_cy - new_h * 0.5];
+            glass.panel_size = [new_w, new_h];
+            glass.corner_radius *= scale_anim;
+            glass.tint_color[3] *= alpha_t;
+            glass.specular_color[3] *= alpha_t;
+            glass.accent_color[3] *= alpha_t;
+            glass.blur_mix *= alpha_t;
+            glass.refraction_strength *= alpha_t;
+            glass.chromatic_strength *= alpha_t;
+            glass.noise_dither *= alpha_t;
+            if !self.is_closing && alpha_t < 0.99 {
+                glass.cursor_pos = [sw * alpha_t, sh * (0.15 + 0.55 * alpha_t)];
+                glass.hover_progress = 0.10 + 0.50 * (1.0 - alpha_t);
+            }
+        }
 
         let dwrite = surf.device.dwrite_factory.clone();
         let d2d_factory = surf.device.d2d_factory.clone();
@@ -1104,6 +1192,35 @@ impl SettingsWindow {
         let mut next_max_scroll = 0.0f32;
 
         surf.render_frame(&[glass], |ctx, dip_w, dip_h| {
+            if animated_transform {
+                unsafe {
+                    let mat = Matrix3x2 {
+                        M11: scale_anim,
+                        M12: 0.0,
+                        M21: 0.0,
+                        M22: scale_anim,
+                        M31: dip_w * 0.5 * (1.0 - scale_anim),
+                        M32: dip_h * 0.5 * (1.0 - scale_anim) + y_shift_dip,
+                    };
+                    ctx.SetTransform(&mat);
+                    if alpha_t < 0.995 {
+                        let params = D2D1_LAYER_PARAMETERS1 {
+                            contentBounds: D2D_RECT_F {
+                                left: -4000.0,
+                                top: -4000.0,
+                                right: 4000.0,
+                                bottom: 4000.0,
+                            },
+                            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                            maskTransform: Matrix3x2::identity(),
+                            opacity: alpha_t,
+                            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                            ..Default::default()
+                        };
+                        ctx.PushLayer(&params, None);
+                    }
+                }
+            }
             draw_settings_d2d(
                 ctx,
                 &dwrite,
@@ -1121,6 +1238,14 @@ impl SettingsWindow {
                 &mut next_max_scroll,
                 hits,
             );
+            if animated_transform {
+                unsafe {
+                    if alpha_t < 0.995 {
+                        ctx.PopLayer();
+                    }
+                    ctx.SetTransform(&Matrix3x2::identity());
+                }
+            }
         })?;
         self.max_scroll_y = next_max_scroll;
         self.target_scroll_y = self.target_scroll_y.clamp(0.0, self.max_scroll_y);
@@ -4045,5 +4170,60 @@ mod tests {
         }
 
         win.close();
+    }
+
+    #[test]
+    fn settings_open_and_close_spring_animations_converge() {
+        let dev = RenderDevice::new().expect("render device");
+        let mut win = SettingsWindow::new(dev);
+        let monitors = vec![MonitorInfo {
+            id: "DISPLAY1".into(),
+            is_primary: true,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            work_x: 0,
+            work_y: 0,
+            work_width: 1920,
+            work_height: 1040,
+            dpi_x: 96,
+            dpi_y: 96,
+            scale_factor: 1.0,
+            refresh_hz: 60,
+            is_portrait: false,
+            hmonitor_raw: 0,
+        }];
+        let cfg = MiniGlassConfig::default();
+        let tokens = ThemeTokens::from_preset(cfg.theme);
+
+        win.open(&monitors).expect("open settings");
+        assert!(win.is_open());
+        assert!(win.needs_render());
+
+        let mut anim = false;
+        for i in 0..80 {
+            anim = win
+                .render(&cfg, &monitors, &tokens, tokens.default_accent, i as f32 * 0.016, 0.016)
+                .expect("render open frame");
+            if !anim {
+                break;
+            }
+        }
+        assert!(!anim, "open animation should settle");
+        assert!((win.open_spring.value - 1.0).abs() < 0.01);
+
+        win.close();
+        assert!(!win.is_open());
+        assert!(win.needs_render());
+        for i in 0..80 {
+            if !win
+                .render(&cfg, &monitors, &tokens, tokens.default_accent, i as f32 * 0.016, 0.016)
+                .expect("render close frame")
+            {
+                break;
+            }
+        }
+        assert!(!win.needs_render(), "close animation should hide and stop rendering");
     }
 }
