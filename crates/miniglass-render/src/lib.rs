@@ -1,4 +1,5 @@
 pub mod animation;
+pub mod battery_icons;
 pub mod d2d_helpers;
 pub mod device;
 pub mod shaders;
@@ -6,6 +7,10 @@ pub mod surface;
 pub mod tokens;
 
 pub use animation::{ease_in_out_cubic, ease_out_cubic, SpringValue};
+pub use battery_icons::{
+    battery_status_color, draw_battery_meter, draw_battery_sparkline, draw_charging_bolt_icon,
+    draw_peripheral_icon,
+};
 pub use d2d_helpers::{
     create_bitmap_from_bgra, create_bitmap_from_hicon, create_bitmap_from_ico_bytes,
     create_bitmap_from_rgba, d2d_color, draw_app_icon_fallback, draw_brand_mark,
