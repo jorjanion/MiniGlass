@@ -1,5 +1,8 @@
 use libloading::Library;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Storage::FileSystem::{
@@ -258,7 +261,7 @@ impl Drop for NvmlBridge {
     }
 }
 
-pub struct TelemetryCollector {
+struct TelemetryInner {
     pdh_query: isize,
     cpu_counter: isize,
     disk_counter: isize,
@@ -269,8 +272,8 @@ pub struct TelemetryCollector {
     last_disk_scan: Option<Instant>,
 }
 
-impl TelemetryCollector {
-    pub fn new(enable_nvml: bool) -> Self {
+impl TelemetryInner {
+    fn new(enable_nvml: bool, initial_disks: Vec<DiskVolumeInfo>) -> Self {
         let mut pdh_query = 0isize;
         let mut cpu_counter = 0isize;
         let mut disk_counter = 0isize;
@@ -313,27 +316,16 @@ impl TelemetryCollector {
             net_counter,
             nvml,
             warmed_up: false,
-            cached_disks: enumerate_disk_volumes(),
+            cached_disks: initial_disks,
             last_disk_scan: Some(Instant::now()),
         }
     }
 
-    pub fn sample(&mut self) -> HardwareSnapshot {
+    fn collect(&mut self) -> HardwareSnapshot {
         let mut snap = HardwareSnapshot::default();
+        sample_memory(&mut snap);
 
         unsafe {
-            let mut mem = MEMORYSTATUSEX {
-                dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
-                ..Default::default()
-            };
-            if GlobalMemoryStatusEx(&mut mem).is_ok() {
-                let total = mem.ullTotalPhys as f64 / (1024.0 * 1024.0 * 1024.0);
-                let avail = mem.ullAvailPhys as f64 / (1024.0 * 1024.0 * 1024.0);
-                snap.ram_total_gb = total as f32;
-                snap.ram_used_gb = (total - avail).max(0.0) as f32;
-                snap.ram_percent = mem.dwMemoryLoad as f32;
-            }
-
             if self.pdh_query != 0 && PdhCollectQueryData(self.pdh_query) == 0 {
                 if self.warmed_up {
                     snap.cpu_percent = read_pdh_double(self.cpu_counter).clamp(0.0, 100.0) as f32;
@@ -357,7 +349,7 @@ impl TelemetryCollector {
 
         if self
             .last_disk_scan
-            .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
         {
             self.cached_disks = enumerate_disk_volumes();
             self.last_disk_scan = Some(Instant::now());
@@ -365,6 +357,117 @@ impl TelemetryCollector {
         snap.disks = self.cached_disks.clone();
 
         snap
+    }
+}
+
+impl Drop for TelemetryInner {
+    fn drop(&mut self) {
+        if self.pdh_query != 0 {
+            unsafe {
+                let _ = PdhCloseQuery(self.pdh_query);
+            }
+        }
+    }
+}
+
+fn sample_memory(snap: &mut HardwareSnapshot) {
+    unsafe {
+        let mut mem = MEMORYSTATUSEX {
+            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        if GlobalMemoryStatusEx(&mut mem).is_ok() {
+            let total = mem.ullTotalPhys as f64 / (1024.0 * 1024.0 * 1024.0);
+            let avail = mem.ullAvailPhys as f64 / (1024.0 * 1024.0 * 1024.0);
+            snap.ram_total_gb = total as f32;
+            snap.ram_used_gb = (total - avail).max(0.0) as f32;
+            snap.ram_percent = mem.dwMemoryLoad as f32;
+        }
+    }
+}
+
+fn telemetry_display_changed(a: &HardwareSnapshot, b: &HardwareSnapshot) -> bool {
+    a.cpu_percent.round() != b.cpu_percent.round()
+        || a.ram_percent.round() != b.ram_percent.round()
+        || a.disk_percent.round() != b.disk_percent.round()
+        || (a.net_kb_per_sec / 10.0).round() != (b.net_kb_per_sec / 10.0).round()
+        || a.gpu_percent.map(f32::round) != b.gpu_percent.map(f32::round)
+        || a.gpu_temp_c != b.gpu_temp_c
+        || a.disks.len() != b.disks.len()
+        || (a.gpu_vram_used_gb.unwrap_or(0.0) * 10.0).round()
+            != (b.gpu_vram_used_gb.unwrap_or(0.0) * 10.0).round()
+}
+
+pub struct TelemetryCollector {
+    latest: Arc<Mutex<HardwareSnapshot>>,
+    revision: Arc<AtomicU64>,
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl TelemetryCollector {
+    pub fn new(enable_nvml: bool) -> Self {
+        let mut initial = HardwareSnapshot::default();
+        sample_memory(&mut initial);
+        let initial_disks = enumerate_disk_volumes();
+        initial.disks = initial_disks.clone();
+
+        let latest = Arc::new(Mutex::new(initial));
+        let revision = Arc::new(AtomicU64::new(1));
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let latest_bg = Arc::clone(&latest);
+        let revision_bg = Arc::clone(&revision);
+        let stop_bg = Arc::clone(&stop);
+
+        let worker = std::thread::Builder::new()
+            .name("miniglass-telemetry".to_string())
+            .spawn(move || {
+                let mut inner = TelemetryInner::new(enable_nvml, initial_disks);
+                loop {
+                    let snap = inner.collect();
+                    let changed = {
+                        let mut guard = latest_bg.lock().unwrap_or_else(|e| e.into_inner());
+                        let diff = telemetry_display_changed(&guard, &snap);
+                        *guard = snap;
+                        diff
+                    };
+                    if changed {
+                        revision_bg.fetch_add(1, Ordering::Relaxed);
+                    }
+
+                    let (lock, cvar) = &*stop_bg;
+                    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if *guard {
+                        break;
+                    }
+                    let (guard, _) = cvar
+                        .wait_timeout(guard, Duration::from_secs(2))
+                        .unwrap_or_else(|e| e.into_inner());
+                    if *guard {
+                        break;
+                    }
+                }
+            })
+            .ok();
+
+        Self {
+            latest,
+            revision,
+            stop,
+            worker,
+        }
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Relaxed)
+    }
+
+    pub fn sample(&mut self) -> HardwareSnapshot {
+        self.latest
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 }
 
@@ -382,10 +485,13 @@ unsafe fn read_pdh_double(counter: isize) -> f64 {
 
 impl Drop for TelemetryCollector {
     fn drop(&mut self) {
-        if self.pdh_query != 0 {
-            unsafe {
-                let _ = PdhCloseQuery(self.pdh_query);
-            }
+        let (lock, cvar) = &*self.stop;
+        if let Ok(mut guard) = lock.lock() {
+            *guard = true;
+        }
+        cvar.notify_all();
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
         }
     }
 }

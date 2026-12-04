@@ -2,7 +2,9 @@ pub mod context_menu;
 pub mod snap;
 
 use anyhow::Result;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use windows::core::w;
 use windows::Foundation::Numerics::Matrix3x2;
@@ -210,6 +212,9 @@ struct WidgetWindow {
     last_album_sig: String,
     calc: CalcState,
     timer: TimerState,
+    backdrop_version: u64,
+    last_render_hash: u64,
+    force_redraw: bool,
 }
 
 pub struct WidgetsController {
@@ -261,6 +266,8 @@ impl WidgetsController {
                 continue;
             }
             w.surface.refresh_backdrop_blur(2);
+            w.backdrop_version = w.backdrop_version.wrapping_add(1);
+            w.force_redraw = true;
         }
     }
 
@@ -284,6 +291,8 @@ impl WidgetsController {
                     rect.right - rect.left,
                     rect.bottom - rect.top,
                 );
+                w.backdrop_version = w.backdrop_version.wrapping_add(1);
+                w.force_redraw = true;
             }
         }
     }
@@ -314,6 +323,8 @@ impl WidgetsController {
                     continue;
                 };
                 w.surface.set_shared_backdrop(bd, rect.left, rect.top, rw, rh);
+                w.backdrop_version = w.backdrop_version.wrapping_add(1);
+                w.force_redraw = true;
             }
         }
     }
@@ -366,10 +377,14 @@ impl WidgetsController {
             if let Some(existing) = self.windows.get_mut(&inst.id) {
                 existing.monitor = mon.clone();
                 if !existing.dragging && !existing.resizing {
-                    let _ = existing.surface.set_bounds(gx, gy, gw, gh, mon.scale_factor);
+                    if existing.surface.set_bounds(gx, gy, gw, gh, mon.scale_factor).is_ok() {
+                        existing.force_redraw = true;
+                    }
                     if let Some(bd) = Self::backdrop_for_rect(&self.cached_backdrops, gx, gy, gw, gh)
                     {
                         existing.surface.set_shared_backdrop(bd, gx, gy, gw, gh);
+                        existing.backdrop_version = existing.backdrop_version.wrapping_add(1);
+                        existing.force_redraw = true;
                     }
                 }
                 if cfg.widgets.edit_mode {
@@ -425,6 +440,9 @@ impl WidgetsController {
                     last_album_sig: String::new(),
                     calc: CalcState::default(),
                     timer: TimerState::default(),
+                    backdrop_version: 0,
+                    last_render_hash: 0,
+                    force_redraw: true,
                 },
             );
         }
@@ -789,6 +807,7 @@ impl WidgetsController {
                 }
                 win.dragging = false;
                 win.resizing = false;
+                win.force_redraw = true;
                 if !cfg.widgets.edit_mode && self.focused_note_widget.as_deref() != Some(&id) {
                     win.surface.set_topmost(false);
                     win.surface.send_to_bottom();
@@ -911,6 +930,7 @@ impl WidgetsController {
             };
 
             if edit_changed {
+                win.force_redraw = true;
                 if edit_mode {
                     win.surface.set_topmost(true);
                 } else {
@@ -965,10 +985,6 @@ impl WidgetsController {
                 }
             }
 
-            let dwrite = win.surface.device.dwrite_factory.clone();
-            let d2d_factory = win.surface.device.d2d_factory.clone();
-            let hits = &mut win.hits;
-            hits.clear();
             let todos = &cfg.widgets.todos;
             let note = &cfg.widgets.quick_note;
             let note_focused = self.focused_note_widget.as_deref() == Some(inst.id.as_str());
@@ -976,6 +992,107 @@ impl WidgetsController {
             let timer = &win.timer;
             let album_bmp = win.album_art_bmp.as_ref();
             let seek_preview = win.seek_preview_sec;
+
+            let render_hash = {
+                let mut h = DefaultHasher::new();
+                for c in glass.tint_color {
+                    c.to_bits().hash(&mut h);
+                }
+                for c in glass.accent_color {
+                    c.to_bits().hash(&mut h);
+                }
+                for c in glass.specular_color {
+                    c.to_bits().hash(&mut h);
+                }
+                glass.blur_mix.to_bits().hash(&mut h);
+                glass.refraction_strength.to_bits().hash(&mut h);
+                glass.chromatic_strength.to_bits().hash(&mut h);
+                glass.corner_radius.to_bits().hash(&mut h);
+                glass.is_oled_pure.to_bits().hash(&mut h);
+                glass.resolution[0].to_bits().hash(&mut h);
+                glass.resolution[1].to_bits().hash(&mut h);
+                glass.panel_size[0].to_bits().hash(&mut h);
+                glass.panel_size[1].to_bits().hash(&mut h);
+                win.monitor.scale_factor.to_bits().hash(&mut h);
+                win.backdrop_version.hash(&mut h);
+                edit_mode.hash(&mut h);
+                std::mem::discriminant(&inst.kind).hash(&mut h);
+                match inst.kind {
+                    WidgetKind::MediaPlayer => {
+                        media.active.hash(&mut h);
+                        media.is_playing.hash(&mut h);
+                        win.last_album_sig.hash(&mut h);
+                        seek_preview.map(|s| (s * 10.0).round() as i64).hash(&mut h);
+                        if media.active {
+                            let pos_q = if media.is_playing {
+                                media.live_position_sec().floor() as i64
+                            } else {
+                                media.position_sec.floor() as i64
+                            };
+                            pos_q.hash(&mut h);
+                            (media.duration_sec.round() as i64).hash(&mut h);
+                        }
+                    }
+                    WidgetKind::ClockCalendar => {
+                        let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+                        st.wYear.hash(&mut h);
+                        st.wMonth.hash(&mut h);
+                        st.wDay.hash(&mut h);
+                        st.wHour.hash(&mut h);
+                        st.wMinute.hash(&mut h);
+                    }
+                    WidgetKind::TodoNotes => {
+                        note.hash(&mut h);
+                        note_focused.hash(&mut h);
+                        todos.len().hash(&mut h);
+                        for t in todos {
+                            t.id.hash(&mut h);
+                            t.text.hash(&mut h);
+                            t.done.hash(&mut h);
+                        }
+                    }
+                    WidgetKind::Calculator => {
+                        calc.display.hash(&mut h);
+                        calc.acc.map(|v| v.to_bits()).hash(&mut h);
+                        calc.pending_op.hash(&mut h);
+                        calc.clear_next.hash(&mut h);
+                    }
+                    WidgetKind::AlarmStopwatch => {
+                        timer.running.hash(&mut h);
+                        timer.is_stopwatch.hash(&mut h);
+                        let disp_secs = if timer.is_stopwatch {
+                            timer.elapsed_secs as u64
+                        } else {
+                            timer.remaining_secs.ceil() as u64
+                        };
+                        disp_secs.hash(&mut h);
+                    }
+                    WidgetKind::SystemMonitor => {
+                        (hw.cpu_percent.round() as i32).hash(&mut h);
+                        (hw.ram_percent.round() as i32).hash(&mut h);
+                        (hw.disk_percent.round() as i32).hash(&mut h);
+                        ((hw.net_kb_per_sec / 10.0).round() as i64).hash(&mut h);
+                        hw.gpu_percent.map(|g| g.round() as i32).hash(&mut h);
+                        hw.gpu_temp_c.hash(&mut h);
+                        hw.disks.len().hash(&mut h);
+                    }
+                }
+                h.finish()
+            };
+
+            if !win.force_redraw
+                && !win.dragging
+                && !win.resizing
+                && win.seeking_media.is_none()
+                && render_hash == win.last_render_hash
+            {
+                continue;
+            }
+
+            let dwrite = win.surface.device.dwrite_factory.clone();
+            let d2d_factory = win.surface.device.d2d_factory.clone();
+            let hits = &mut win.hits;
+            hits.clear();
 
             win.surface.render_frame(&[glass], |ctx, dip_w, dip_h| {
                 draw_widget_d2d(
@@ -1000,6 +1117,8 @@ impl WidgetsController {
                     hits,
                 );
             })?;
+            win.last_render_hash = render_hash;
+            win.force_redraw = false;
         }
 
         Ok(any_animating)

@@ -58,6 +58,12 @@ impl SpringValue {
     /// Advances the spring by `dt` seconds (sub-stepped for stability at any refresh rate).
     /// Returns `true` if still animating.
     pub fn step(&mut self, dt: f32) -> bool {
+        self.step_with_epsilon(dt, 0.0008, 0.002)
+    }
+
+    /// Advances the spring by `dt` seconds and snaps to `target` once within the given
+    /// position and velocity thresholds.
+    pub fn step_with_epsilon(&mut self, dt: f32, pos_eps: f32, vel_eps: f32) -> bool {
         let mut remaining = dt.clamp(0.0, 0.05);
         while remaining > 0.0 {
             let sub = remaining.min(1.0 / 240.0);
@@ -68,7 +74,7 @@ impl SpringValue {
             remaining -= sub;
         }
 
-        if (self.target - self.value).abs() < 0.0008 && self.velocity.abs() < 0.002 {
+        if (self.target - self.value).abs() < pos_eps && self.velocity.abs() < vel_eps {
             self.value = self.target;
             self.velocity = 0.0;
             false

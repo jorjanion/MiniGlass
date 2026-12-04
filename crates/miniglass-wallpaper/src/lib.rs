@@ -6,13 +6,14 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    GetSystemMetrics, PostMessageW, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WM_NULL,
 };
 
 use miniglass_core::config::WallpaperPackMode;
@@ -21,7 +22,8 @@ use miniglass_core::{
 };
 use miniglass_render::shaders::TransitionUniforms;
 use miniglass_render::{
-    ease_in_out_cubic, CompositionSurface, RenderDevice, SharedBackdrop, WindowPlacement,
+    ease_in_out_cubic, BlurScratch, CompositionSurface, RenderDevice, SharedBackdrop,
+    WindowPlacement,
 };
 
 pub use packs::{
@@ -69,9 +71,127 @@ struct MonitorWallpaper {
         u32,
         u32,
     )>,
+    blur_scratch: Option<BlurScratch>,
     blurred_backdrop: Option<ID3D11ShaderResourceView>,
+    last_blur_update: Option<Instant>,
     transition_progress: f32,
     needs_present: bool,
+}
+
+struct WallpaperLoadItem {
+    monitor_id: String,
+    path: PathBuf,
+    compute_palette: bool,
+}
+
+struct WallpaperLoadBatch {
+    generation: u64,
+    wake_hwnd_raw: Option<isize>,
+    items: Vec<WallpaperLoadItem>,
+}
+
+struct DecodedWallpaperAsset {
+    width: u32,
+    height: u32,
+    bgra: Vec<u8>,
+    palette: Option<AdaptivePalette>,
+}
+
+struct WallpaperLoadBatchResult {
+    generation: u64,
+    decoded: HashMap<PathBuf, DecodedWallpaperAsset>,
+    assignments: Vec<(String, PathBuf)>,
+}
+
+fn decode_wallpaper_file(path: &Path, compute_palette: bool) -> Result<DecodedWallpaperAsset> {
+    let img = image::open(path)?.to_rgba8();
+    let (w, h) = img.dimensions();
+    let palette = if compute_palette {
+        Some(extract_adaptive_palette(img.as_raw(), w, h))
+    } else {
+        None
+    };
+
+    let mut bgra = vec![0u8; (w * h * 4) as usize];
+    for (src, dst) in img
+        .as_raw()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(bgra.as_chunks_mut::<4>().0.iter_mut())
+    {
+        dst[0] = src[2];
+        dst[1] = src[1];
+        dst[2] = src[0];
+        dst[3] = 255;
+    }
+    Ok(DecodedWallpaperAsset {
+        width: w,
+        height: h,
+        bgra,
+        palette,
+    })
+}
+
+fn spawn_wallpaper_loader() -> (
+    mpsc::Sender<WallpaperLoadBatch>,
+    mpsc::Receiver<WallpaperLoadBatchResult>,
+) {
+    let (req_tx, req_rx) = mpsc::channel::<WallpaperLoadBatch>();
+    let (res_tx, res_rx) = mpsc::channel::<WallpaperLoadBatchResult>();
+    let _ = std::thread::Builder::new()
+        .name("miniglass-wallpaper-loader".to_string())
+        .spawn(move || {
+            while let Ok(mut batch) = req_rx.recv() {
+                // Skip superseded batches if the user cycled through wallpapers rapidly.
+                while let Ok(newer) = req_rx.try_recv() {
+                    batch = newer;
+                }
+
+                let mut want_palette: HashMap<PathBuf, bool> = HashMap::new();
+                let mut assignments = Vec::with_capacity(batch.items.len());
+                for item in &batch.items {
+                    want_palette
+                        .entry(item.path.clone())
+                        .and_modify(|p| *p |= item.compute_palette)
+                        .or_insert(item.compute_palette);
+                    assignments.push((item.monitor_id.clone(), item.path.clone()));
+                }
+
+                let mut decoded = HashMap::new();
+                for (path, compute_palette) in want_palette {
+                    match decode_wallpaper_file(&path, compute_palette) {
+                        Ok(asset) => {
+                            decoded.insert(path, asset);
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "failed to decode wallpaper '{}': {err:?}",
+                                path.display()
+                            );
+                        }
+                    }
+                }
+
+                let wake_hwnd = batch.wake_hwnd_raw;
+                if res_tx
+                    .send(WallpaperLoadBatchResult {
+                        generation: batch.generation,
+                        decoded,
+                        assignments,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                if let Some(raw) = wake_hwnd {
+                    unsafe {
+                        let _ = PostMessageW(HWND(raw as *mut _), WM_NULL, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }
+        });
+    (req_tx, res_rx)
 }
 
 pub struct WallpaperController {
@@ -89,12 +209,16 @@ pub struct WallpaperController {
     sync_refresh_flag: Arc<AtomicBool>,
     backdrop_invalidated: bool,
     live_backdrops_updated: bool,
+    load_tx: mpsc::Sender<WallpaperLoadBatch>,
+    load_rx: mpsc::Receiver<WallpaperLoadBatchResult>,
+    pending_generation: u64,
     pub current_palette: AdaptivePalette,
 }
 
 impl WallpaperController {
     pub fn new(device: Arc<RenderDevice>) -> Self {
         ensure_starter_packs_installed();
+        let (load_tx, load_rx) = spawn_wallpaper_loader();
         Self {
             device,
             surfaces: Vec::new(),
@@ -110,6 +234,9 @@ impl WallpaperController {
             sync_refresh_flag: Arc::new(AtomicBool::new(false)),
             backdrop_invalidated: false,
             live_backdrops_updated: false,
+            load_tx,
+            load_rx,
+            pending_generation: 0,
             current_palette: AdaptivePalette::default(),
         }
     }
@@ -270,7 +397,9 @@ impl WallpaperController {
                     old_aspect: 16.0 / 9.0,
                     new_aspect: 16.0 / 9.0,
                     blur_src_rt: None,
+                    blur_scratch: None,
                     blurred_backdrop: None,
+                    last_blur_update: None,
                     transition_progress: 1.0,
                     needs_present: false,
                 });
@@ -372,89 +501,129 @@ impl WallpaperController {
         self.current_index = self.play_order.first().copied().unwrap_or(0);
     }
 
-    fn load_srv_for_index(
-        &self,
-        index: usize,
-        update_palette: bool,
-    ) -> Result<(ID3D11ShaderResourceView, f32, Option<AdaptivePalette>)> {
-        let path = self
-            .image_paths
-            .get(index)
-            .ok_or_else(|| anyhow::anyhow!("wallpaper index out of bounds"))?;
-        let img = image::open(path)?.to_rgba8();
-        let (w, h) = img.dimensions();
-        let tex_aspect = w as f32 / h.max(1) as f32;
-        let palette = if update_palette {
-            Some(extract_adaptive_palette(img.as_raw(), w, h))
-        } else {
-            None
-        };
-
-        let mut bgra = vec![0u8; (w * h * 4) as usize];
-        for (src, dst) in img
-            .as_raw()
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(bgra.as_chunks_mut::<4>().0.iter_mut())
-        {
-            dst[0] = src[2];
-            dst[1] = src[1];
-            dst[2] = src[0];
-            dst[3] = 255;
-        }
-        let srv = unsafe {
-            RenderDevice::create_srv_from_bgra(&self.device.d3d_device, w, h, &bgra)?
-        };
-        Ok((srv, tex_aspect, palette))
-    }
-
     fn apply_current_wallpaper(&mut self) -> Result<()> {
         if self.image_paths.is_empty() || self.surfaces.is_empty() {
             return Ok(());
         }
 
+        self.pending_generation = self.pending_generation.wrapping_add(1);
         let per_monitor = !self.last_sync_across_monitors && self.image_paths.len() > 1;
-        let mut cache: HashMap<usize, (ID3D11ShaderResourceView, f32)> = HashMap::new();
+        let mut items = Vec::with_capacity(self.surfaces.len());
 
-        for m_idx in 0..self.surfaces.len() {
+        for (m_idx, mw) in self.surfaces.iter().enumerate() {
             let img_idx = if per_monitor && !self.play_order.is_empty() {
                 let slot = (self.order_cursor + m_idx) % self.play_order.len();
                 self.play_order[slot]
             } else {
                 self.current_index
             };
-
-            let (srv, tex_aspect) = if let Some((existing, asp)) = cache.get(&img_idx) {
-                (existing.clone(), *asp)
-            } else {
-                let (loaded, asp, palette) = self.load_srv_for_index(img_idx, m_idx == 0)?;
-                if let Some(pal) = palette {
-                    self.current_palette = pal;
-                }
-                cache.insert(img_idx, (loaded.clone(), asp));
-                (loaded, asp)
+            let Some(path) = self.image_paths.get(img_idx) else {
+                continue;
             };
+            items.push(WallpaperLoadItem {
+                monitor_id: mw.monitor.id.clone(),
+                path: path.clone(),
+                compute_palette: m_idx == 0,
+            });
+        }
 
-            let mw = &mut self.surfaces[m_idx];
+        if !items.is_empty() {
+            let wake_hwnd_raw = self.surfaces.first().map(|mw| mw.surface.hwnd.0 as isize);
+            let _ = self.load_tx.send(WallpaperLoadBatch {
+                generation: self.pending_generation,
+                wake_hwnd_raw,
+                items,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn poll_loaded_wallpapers(&mut self) -> bool {
+        let mut latest_batch: Option<WallpaperLoadBatchResult> = None;
+        while let Ok(res) = self.load_rx.try_recv() {
+            if res.generation == self.pending_generation {
+                latest_batch = Some(res);
+            }
+        }
+        let Some(res) = latest_batch else {
+            return false;
+        };
+
+        let mut uploaded: HashMap<PathBuf, (ID3D11ShaderResourceView, f32)> = HashMap::new();
+        for (path, asset) in res.decoded {
+            if let Some(pal) = asset.palette {
+                self.current_palette = pal;
+            }
+            let srv = unsafe {
+                RenderDevice::create_srv_from_bgra(
+                    &self.device.d3d_device,
+                    asset.width,
+                    asset.height,
+                    &asset.bgra,
+                )
+            };
+            if let Ok(srv) = srv {
+                let tex_aspect = asset.width as f32 / asset.height.max(1) as f32;
+                uploaded.insert(path, (srv, tex_aspect));
+            }
+        }
+
+        let mut applied_any = false;
+        for (monitor_id, path) in res.assignments {
+            let Some((srv, tex_aspect)) = uploaded.get(&path) else {
+                continue;
+            };
+            let Some(mw) = self.surfaces.iter_mut().find(|m| m.monitor.id == monitor_id) else {
+                continue;
+            };
             if let Some(prev) = mw.new_srv.take() {
                 mw.old_srv = Some(prev);
                 mw.old_aspect = mw.new_aspect;
-                mw.new_srv = Some(srv);
-                mw.new_aspect = tex_aspect;
+                mw.new_srv = Some(srv.clone());
+                mw.new_aspect = *tex_aspect;
                 mw.transition_progress = 0.0;
                 mw.needs_present = true;
+                mw.last_blur_update = None;
             } else {
                 // First presentation: display immediately without crossfading from itself.
                 mw.old_srv = Some(srv.clone());
-                mw.old_aspect = tex_aspect;
-                mw.new_srv = Some(srv);
-                mw.new_aspect = tex_aspect;
+                mw.old_aspect = *tex_aspect;
+                mw.new_srv = Some(srv.clone());
+                mw.new_aspect = *tex_aspect;
                 mw.transition_progress = 1.0;
                 mw.needs_present = true;
+                mw.last_blur_update = None;
             }
+            applied_any = true;
         }
-        Ok(())
+
+        applied_any
+    }
+
+    pub fn poll_pending_loads(&mut self) -> bool {
+        self.poll_loaded_wallpapers()
+    }
+
+    pub fn tick_idle_rotation(
+        &mut self,
+        cfg: &MiniGlassConfig,
+        dt: f32,
+        fullscreen_active: bool,
+    ) -> bool {
+        if !cfg.wallpaper.enabled
+            || self.surfaces.is_empty()
+            || self.image_paths.len() <= 1
+            || (cfg.wallpaper.pause_in_fullscreen && fullscreen_active)
+        {
+            return false;
+        }
+        let interval_sec = cfg.wallpaper.effective_rotate_interval_seconds() as f32;
+        self.elapsed_since_rotate += dt.max(0.0);
+        if self.elapsed_since_rotate >= interval_sec {
+            self.next_wallpaper();
+            return true;
+        }
+        false
     }
 
     pub fn update_and_render(
@@ -463,6 +632,7 @@ impl WallpaperController {
         dt: f32,
         fullscreen_active: bool,
     ) -> Result<bool> {
+        self.poll_loaded_wallpapers();
         if !cfg.wallpaper.enabled {
             if !self.surfaces.is_empty() {
                 self.surfaces.clear();
@@ -587,44 +757,58 @@ impl WallpaperController {
                     .Present(0, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0));
                 let _ = self.device.dcomp_device.Commit();
 
-                let qw = (mw.surface.width / 4).max(64);
-                let qh = (mw.surface.height / 4).max(64);
-                let need_new_rt = mw
-                    .blur_src_rt
-                    .as_ref()
-                    .is_none_or(|(_, _, _, rw, rh)| *rw != qw || *rh != qh);
-                if need_new_rt {
-                    mw.blur_src_rt = self
-                        .device
-                        .create_rt_pair(qw, qh)
-                        .ok()
-                        .map(|(t, r, s)| (t, r, s, qw, qh));
-                }
-                if let Some((_, q_rtv, q_srv, _, _)) = &mw.blur_src_rt {
-                    let mut uni_q = uni;
-                    uni_q.resolution = [qw as f32, qh as f32];
-                    let qvp = windows::Win32::Graphics::Direct3D11::D3D11_VIEWPORT {
-                        TopLeftX: 0.0,
-                        TopLeftY: 0.0,
-                        Width: qw as f32,
-                        Height: qh as f32,
-                        MinDepth: 0.0,
-                        MaxDepth: 1.0,
-                    };
-                    self.device
-                        .update_constant_buffer(&self.device.shaders.transition_cb, &uni_q);
-                    ctx.OMSetRenderTargets(Some(&[Some(q_rtv.clone())]), None);
-                    ctx.RSSetViewports(Some(&[qvp]));
-                    ctx.PSSetShaderResources(
-                        0,
-                        Some(&[Some(old_srv.clone()), Some(new_srv.clone())]),
-                    );
-                    ctx.Draw(3, 0);
-                    ctx.PSSetShaderResources(0, Some(&[None, None]));
-                    ctx.OMSetRenderTargets(None, None);
-                    if let Ok(blurred) = self.device.blur_backdrop(q_srv, qw, qh, 1) {
-                        mw.blurred_backdrop = Some(blurred);
-                        self.live_backdrops_updated = true;
+                let should_update_blur = mw.transition_progress >= 1.0
+                    || mw.blurred_backdrop.is_none()
+                    || mw
+                        .last_blur_update
+                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(100));
+                if should_update_blur {
+                    let qw = (mw.surface.width / 4).max(64);
+                    let qh = (mw.surface.height / 4).max(64);
+                    let need_new_rt = mw
+                        .blur_src_rt
+                        .as_ref()
+                        .is_none_or(|(_, _, _, rw, rh)| *rw != qw || *rh != qh);
+                    if need_new_rt {
+                        mw.blur_src_rt = self
+                            .device
+                            .create_rt_pair(qw, qh)
+                            .ok()
+                            .map(|(t, r, s)| (t, r, s, qw, qh));
+                    }
+                    if let Some((_, q_rtv, q_srv, _, _)) = &mw.blur_src_rt {
+                        let mut uni_q = uni;
+                        uni_q.resolution = [qw as f32, qh as f32];
+                        let qvp = windows::Win32::Graphics::Direct3D11::D3D11_VIEWPORT {
+                            TopLeftX: 0.0,
+                            TopLeftY: 0.0,
+                            Width: qw as f32,
+                            Height: qh as f32,
+                            MinDepth: 0.0,
+                            MaxDepth: 1.0,
+                        };
+                        self.device
+                            .update_constant_buffer(&self.device.shaders.transition_cb, &uni_q);
+                        ctx.OMSetRenderTargets(Some(&[Some(q_rtv.clone())]), None);
+                        ctx.RSSetViewports(Some(&[qvp]));
+                        ctx.PSSetShaderResources(
+                            0,
+                            Some(&[Some(old_srv.clone()), Some(new_srv.clone())]),
+                        );
+                        ctx.Draw(3, 0);
+                        ctx.PSSetShaderResources(0, Some(&[None, None]));
+                        ctx.OMSetRenderTargets(None, None);
+                        if let Ok(blurred) = self.device.blur_backdrop_into(
+                            q_srv,
+                            qw,
+                            qh,
+                            1,
+                            &mut mw.blur_scratch,
+                        ) {
+                            mw.blurred_backdrop = Some(blurred);
+                            mw.last_blur_update = Some(Instant::now());
+                            self.live_backdrops_updated = true;
+                        }
                     }
                 }
             }

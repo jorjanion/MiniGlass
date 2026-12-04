@@ -9,6 +9,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::StationsAndDesktops::{
     GetUserObjectInformationW, UOI_NAME,
@@ -16,10 +17,10 @@ use windows::Win32::System::StationsAndDesktops::{
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetCursorPos,
-    GetWindowLongPtrW, MessageBoxW, MsgWaitForMultipleObjects, PeekMessageW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetWindowLongPtrW,
+    GetForegroundWindow, GetWindowLongPtrW, MessageBoxW, MsgWaitForMultipleObjects, PeekMessageW,
+    PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetWindowLongPtrW,
     SystemParametersInfoW, TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, MB_ICONERROR, MB_OK,
-    MSG, PM_REMOVE, QS_ALLINPUT, SPI_GETDESKWALLPAPER, SPI_SETDESKWALLPAPER,
+    MSG, PM_NOREMOVE, PM_REMOVE, QS_ALLINPUT, SPI_GETDESKWALLPAPER, SPI_SETDESKWALLPAPER,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
     WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_RBUTTONUP,
@@ -265,7 +266,8 @@ fn run_app() -> Result<()> {
 
     let start_time = Instant::now();
     let mut last_frame = Instant::now();
-    let mut last_1hz = Instant::now();
+    let mut last_2s = Instant::now();
+    let mut last_windows_check = Instant::now();
     let mut last_fullscreen_check = Instant::now();
     let mut last_tray_menu_closed = Instant::now() - Duration::from_secs(10);
     let mut last_hide_native = cfg.taskbar.hide_native;
@@ -275,6 +277,11 @@ fn run_app() -> Result<()> {
     let mut fullscreen_report: FullscreenReport = query_fullscreen_report();
     let mut last_wp_sync_state = wallpaper.sync_status();
     let mut last_smtc_rev = smtc_snapshot_revision();
+    let mut last_telemetry_rev = telemetry.revision();
+    let mut last_clock_sig = current_clock_signature(cfg.dock.clock_24h, cfg.dock.clock_show_seconds);
+    let mut last_fg_hwnd = unsafe { GetForegroundWindow().0 as isize };
+    let mut last_cursor_screen: Option<[i32; 2]> = None;
+    let mut last_alarm_badge: Option<String> = None;
     let mut pending_backdrop_refreshes: Vec<Instant> = Vec::new();
     let mut last_native_wp_sig = native_wallpaper_signature();
     let mut needs_redraw = true;
@@ -768,22 +775,48 @@ fn run_app() -> Result<()> {
             }
         }
 
-        // 1 Hz low-overhead telemetry, SMTC, taskbar enforcement, and running window list refresh
-        if now - last_1hz >= Duration::from_secs(1) {
-            last_1hz = now;
+        if wallpaper.poll_pending_loads() {
+            needs_redraw = true;
+        }
+
+        // Foreground window transition triggers immediate running-app & taskbar checks
+        let fg_hwnd = unsafe { GetForegroundWindow().0 as isize };
+        let fg_changed = fg_hwnd != last_fg_hwnd;
+        if fg_changed {
+            last_fg_hwnd = fg_hwnd;
+        }
+
+        // 2-second low-overhead telemetry, audio, tray, wallpaper sync, and clock checks
+        if now - last_2s >= Duration::from_secs(2) {
+            last_2s = now;
             if !tray.is_added() {
                 tray.readd();
             }
             if cfg.taskbar.hide_native {
                 enforce_native_taskbars_hidden();
             }
-            hw = telemetry.sample();
-            media = query_smtc_snapshot(cfg.widgets.enabled || cfg.dock.enabled);
-            last_smtc_rev = smtc_snapshot_revision();
-            dock.refresh_audio();
-            dock.refresh_running_windows();
-            dock.refresh_desktop_window_presence(&cfg);
-            dock.active_alarm_label = widgets.active_timer_badge();
+            let tel_rev = telemetry.revision();
+            if tel_rev != last_telemetry_rev {
+                last_telemetry_rev = tel_rev;
+                hw = telemetry.sample();
+                needs_redraw = true;
+            }
+            if dock.refresh_audio() {
+                needs_redraw = true;
+            }
+            let next_alarm = widgets.active_timer_badge();
+            if next_alarm != last_alarm_badge {
+                last_alarm_badge = next_alarm.clone();
+                dock.active_alarm_label = next_alarm;
+                needs_redraw = true;
+            }
+            if !cfg.wallpaper.enabled {
+                let wp_sig = native_wallpaper_signature();
+                if wp_sig != last_native_wp_sig {
+                    last_native_wp_sig = wp_sig;
+                    schedule_backdrop_refresh(&mut pending_backdrop_refreshes, now, true);
+                }
+            }
             let wp_sync = wallpaper.sync_status();
             if wp_sync != last_wp_sync_state {
                 last_wp_sync_state = wp_sync.clone();
@@ -809,26 +842,35 @@ fn run_app() -> Result<()> {
                     ThemeSyncState::Idle | ThemeSyncState::Syncing(_) => {}
                 }
             }
-            needs_redraw = true;
         }
 
-        if now - last_fullscreen_check >= Duration::from_millis(200) {
-            last_fullscreen_check = now;
-            if cfg.taskbar.hide_native {
+        // Refresh running windows on foreground change or every 1.5s
+        if fg_changed || now - last_windows_check >= Duration::from_millis(1500) {
+            last_windows_check = now;
+            if fg_changed && cfg.taskbar.hide_native {
                 enforce_native_taskbars_hidden();
             }
-            let next_fullscreen = query_fullscreen_report();
-            if next_fullscreen != fullscreen_report {
-                fullscreen_report = next_fullscreen;
+            if dock.refresh_running_windows() {
                 needs_redraw = true;
             }
             if dock.refresh_desktop_window_presence(&cfg) {
                 needs_redraw = true;
             }
-            let wp_sig = native_wallpaper_signature();
-            if wp_sig != last_native_wp_sig {
-                last_native_wp_sig = wp_sig;
-                schedule_backdrop_refresh(&mut pending_backdrop_refreshes, now, true);
+        }
+
+        // 500ms fullscreen, SMTC, and clock-display checks
+        if now - last_fullscreen_check >= Duration::from_millis(500) {
+            last_fullscreen_check = now;
+            let next_fullscreen = query_fullscreen_report();
+            if next_fullscreen != fullscreen_report {
+                fullscreen_report = next_fullscreen;
+                needs_redraw = true;
+            }
+            let clock_sig =
+                current_clock_signature(cfg.dock.clock_24h, cfg.dock.clock_show_seconds);
+            if clock_sig != last_clock_sig {
+                last_clock_sig = clock_sig;
+                needs_redraw = true;
             }
             let smtc_rev = smtc_snapshot_revision();
             if smtc_rev != last_smtc_rev {
@@ -845,13 +887,24 @@ fn run_app() -> Result<()> {
 
         if !needs_redraw && dock.needs_cursor_poll(&cfg) {
             let cursor_pt = get_cursor_screen();
-            if dock.poll_cursor_state_changed(&cfg, cursor_pt, &fullscreen_report) {
-                last_fullscreen_check = now;
-                fullscreen_report = query_fullscreen_report();
+            if cursor_pt != last_cursor_screen {
+                last_cursor_screen = cursor_pt;
                 if dock.poll_cursor_state_changed(&cfg, cursor_pt, &fullscreen_report) {
-                    needs_redraw = true;
+                    last_fullscreen_check = now;
+                    fullscreen_report = query_fullscreen_report();
+                    if dock.poll_cursor_state_changed(&cfg, cursor_pt, &fullscreen_report) {
+                        needs_redraw = true;
+                    }
                 }
             }
+        } else if !needs_redraw && !dock.needs_cursor_poll(&cfg) {
+            last_cursor_screen = None;
+        }
+
+        if !needs_redraw
+            && wallpaper.tick_idle_rotation(&cfg, dt, fullscreen_report.is_any_fullscreen())
+        {
+            needs_redraw = true;
         }
 
         if launcher.needs_redraw() {
@@ -969,23 +1022,29 @@ fn run_app() -> Result<()> {
             needs_redraw = animating || launcher.needs_redraw();
         }
 
-        // Event-driven wait: ~0% CPU when idle, immediate wakeup on input or next frame
-        let mut wait_ms = if animating || launcher.needs_redraw() {
-            1
-        } else if dock.needs_cursor_poll(&cfg) {
-            33
+        // Pace active animations to VSync with DwmFlush; sleep event-driven when idle (~0% CPU)
+        if animating || launcher.needs_redraw() {
+            let mut msg = MSG::default();
+            let has_msg = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE).as_bool() };
+            if !has_msg && unsafe { DwmFlush().is_err() } {
+                std::thread::sleep(Duration::from_millis(8));
+            }
         } else {
-            250
-        };
-        if let Some(&next_t) = pending_backdrop_refreshes.first() {
-            let rem = next_t
-                .saturating_duration_since(Instant::now())
-                .as_millis()
-                .clamp(1, u128::from(wait_ms)) as u32;
-            wait_ms = wait_ms.min(rem);
-        }
-        unsafe {
-            let _ = MsgWaitForMultipleObjects(None, false, wait_ms, QS_ALLINPUT);
+            let mut wait_ms = if dock.needs_cursor_poll(&cfg) {
+                60
+            } else {
+                500
+            };
+            if let Some(&next_t) = pending_backdrop_refreshes.first() {
+                let rem = next_t
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .clamp(1, u128::from(wait_ms)) as u32;
+                wait_ms = wait_ms.min(rem);
+            }
+            unsafe {
+                let _ = MsgWaitForMultipleObjects(None, false, wait_ms, QS_ALLINPUT);
+            }
         }
     }
 
@@ -1507,6 +1566,12 @@ fn get_cursor_screen() -> Option<[i32; 2]> {
         }
     }
     None
+}
+
+fn current_clock_signature(use_24h: bool, show_seconds: bool) -> (u16, u16, u16, u16) {
+    let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    let sec = if use_24h && show_seconds { st.wSecond } else { 0 };
+    (st.wDay, st.wHour, st.wMinute, sec)
 }
 
 #[allow(clippy::too_many_arguments)]

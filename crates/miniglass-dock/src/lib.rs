@@ -7,7 +7,9 @@ pub mod widgets_render;
 pub mod windows_enum;
 
 use anyhow::Result;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, POINT};
@@ -432,6 +434,10 @@ struct DockMonitorInstance {
     album_art_bmp: Option<ID2D1Bitmap1>,
     last_album_sig: String,
     app_overlap_blend: f32,
+    backdrop_version: u64,
+    last_render_hash: u64,
+    force_redraw: bool,
+    was_internal_animating: bool,
 }
 
 fn rect_intersects_dock(win_rect: [i32; 4], dock_rect: DockRect) -> bool {
@@ -620,8 +626,14 @@ impl DockController {
             .map(|(_, bd)| bd)
     }
 
-    pub fn refresh_audio(&mut self) {
-        self.audio = get_master_volume();
+    pub fn refresh_audio(&mut self) -> bool {
+        let next = get_master_volume();
+        let changed = (next.volume_percent - self.audio.volume_percent).abs() >= 0.4
+            || next.muted != self.audio.muted;
+        if changed {
+            self.audio = next;
+        }
+        changed
     }
 
     pub fn sync_monitors(&mut self, cfg: &MiniGlassConfig, monitors: &[MonitorInfo]) -> Result<bool> {
@@ -748,6 +760,10 @@ impl DockController {
                 album_art_bmp: None,
                 last_album_sig: String::new(),
                 app_overlap_blend: 0.0,
+                backdrop_version: 0,
+                last_render_hash: 0,
+                force_redraw: true,
+                was_internal_animating: false,
             });
         }
 
@@ -785,6 +801,8 @@ impl DockController {
                 base_rect.height,
                 2,
             );
+            inst.backdrop_version = inst.backdrop_version.wrapping_add(1);
+            inst.force_redraw = true;
             inst.last_backdrop_rect = [
                 base_rect.x,
                 base_rect.y,
@@ -837,6 +855,8 @@ impl DockController {
                 base_rect.width,
                 base_rect.height,
             );
+            inst.backdrop_version = inst.backdrop_version.wrapping_add(1);
+            inst.force_redraw = true;
             inst.last_backdrop_rect = [
                 base_rect.x,
                 base_rect.y,
@@ -885,6 +905,8 @@ impl DockController {
                 base_rect.width,
                 base_rect.height,
             );
+            inst.backdrop_version = inst.backdrop_version.wrapping_add(1);
+            inst.force_redraw = true;
             inst.last_backdrop_rect = [
                 base_rect.x,
                 base_rect.y,
@@ -1188,8 +1210,17 @@ impl DockController {
         false
     }
 
-    pub fn refresh_running_windows(&mut self) {
-        self.running_windows = enumerate_running_windows();
+    pub fn refresh_running_windows(&mut self) -> bool {
+        let next = enumerate_running_windows();
+        let changed = next.len() != self.running_windows.len()
+            || next.iter().zip(&self.running_windows).any(|(a, b)| {
+                a.hwnd_raw != b.hwnd_raw
+                    || a.is_foreground != b.is_foreground
+                    || a.is_minimized != b.is_minimized
+                    || a.title != b.title
+                    || a.rect != b.rect
+            });
+        self.running_windows = next;
         let active_keys: HashSet<String> = self
             .running_windows
             .iter()
@@ -1203,6 +1234,7 @@ impl DockController {
                 !raw_key.starts_with("hwnd:") || active_keys.contains(raw_key)
             });
         }
+        changed
     }
 
     pub fn handle_mouse_input(
@@ -1923,6 +1955,9 @@ impl DockController {
                 });
             }
             let mcfg = cfg.dock.config_for_monitor(&inst.monitor.id);
+            if inst.cached_mcfg != mcfg {
+                inst.force_redraw = true;
+            }
             inst.cached_mcfg = mcfg.clone();
             let scfg = surface_cfg(&mcfg);
             let is_vertical = matches!(mcfg.position, DockPosition::Left | DockPosition::Right);
@@ -2071,10 +2106,10 @@ impl DockController {
             inst.height_spring.set_target(target_rect.height as f32);
 
             let mut bounds_animating = false;
-            bounds_animating |= inst.pos_x_spring.step(dt);
-            bounds_animating |= inst.pos_y_spring.step(dt);
-            bounds_animating |= inst.width_spring.step(dt);
-            bounds_animating |= inst.height_spring.step(dt);
+            bounds_animating |= inst.pos_x_spring.step_with_epsilon(dt, 0.35, 1.5);
+            bounds_animating |= inst.pos_y_spring.step_with_epsilon(dt, 0.35, 1.5);
+            bounds_animating |= inst.width_spring.step_with_epsilon(dt, 0.35, 1.5);
+            bounds_animating |= inst.height_spring.step_with_epsilon(dt, 0.35, 1.5);
             if bounds_animating {
                 any_animating = true;
             }
@@ -2094,6 +2129,7 @@ impl DockController {
                     inst.monitor.scale_factor,
                 )?;
                 inst.last_rect = Some(rect);
+                inst.force_redraw = true;
             }
 
             // Skip GPU rendering when auto-hide has completely slid offscreen to avoid idle work.
@@ -2114,21 +2150,21 @@ impl DockController {
                 })
                 .map(|(_, bd)| bd);
             if let Some(bd) = cached_bd {
-                // Keep UV refraction synced with clean wallpaper on every resize/slide frame at zero cost.
-                inst.surface.set_shared_backdrop(
-                    bd,
-                    rect.x,
-                    rect.y,
-                    rect.width,
-                    rect.height,
-                );
-                inst.last_backdrop_rect = [
-                    rect.x,
-                    rect.y,
-                    rect.width,
-                    rect.height,
-                ];
-                inst.backdrop_dirty = false;
+                let target_arr = [rect.x, rect.y, rect.width, rect.height];
+                if inst.backdrop_dirty || inst.last_backdrop_rect != target_arr {
+                    // Keep UV refraction synced with clean wallpaper on resize/slide frames at zero cost.
+                    inst.surface.set_shared_backdrop(
+                        bd,
+                        rect.x,
+                        rect.y,
+                        rect.width,
+                        rect.height,
+                    );
+                    inst.last_backdrop_rect = target_arr;
+                    inst.backdrop_version = inst.backdrop_version.wrapping_add(1);
+                    inst.force_redraw = true;
+                    inst.backdrop_dirty = false;
+                }
             } else {
                 let settled_visible = inst.hide_spring.value < 0.02
                     && !mon_fullscreen
@@ -2155,6 +2191,8 @@ impl DockController {
                         inst.last_backdrop_rect = resting_arr;
                         inst.last_backdrop_refresh = Instant::now();
                         inst.backdrop_dirty = false;
+                        inst.backdrop_version = inst.backdrop_version.wrapping_add(1);
+                        inst.force_redraw = true;
                     }
                 }
             }
@@ -2194,29 +2232,141 @@ impl DockController {
             glass.refraction_strength *= backdrop_vis;
             glass.chromatic_strength *= backdrop_vis;
 
-            let dwrite = inst.surface.device.dwrite_factory.clone();
-            let d2d_factory = inst.surface.device.d2d_factory.clone();
-            let cursor_dip = inst.cursor_local;
             let pinned = &cfg.dock.pinned_apps;
             let all_running = &self.running_windows;
             let max_mag = cfg.dock.hover_magnification.clamp(1.0, 1.22);
+            let drag_ref = inst.drag_state.as_ref();
+            let weather_snap = &self.last_weather;
+            let tray_open = self.tray_flyout.is_open_active();
+            let popup_active_here = popup_mon.as_deref() == Some(inst.monitor.id.as_str());
+
+            let render_hash = {
+                let mut h = DefaultHasher::new();
+                for c in glass.tint_color {
+                    c.to_bits().hash(&mut h);
+                }
+                for c in glass.accent_color {
+                    c.to_bits().hash(&mut h);
+                }
+                for c in glass.specular_color {
+                    c.to_bits().hash(&mut h);
+                }
+                glass.blur_mix.to_bits().hash(&mut h);
+                glass.refraction_strength.to_bits().hash(&mut h);
+                glass.chromatic_strength.to_bits().hash(&mut h);
+                glass.corner_radius.to_bits().hash(&mut h);
+                glass.is_oled_pure.to_bits().hash(&mut h);
+                glass.resolution[0].to_bits().hash(&mut h);
+                glass.resolution[1].to_bits().hash(&mut h);
+                glass.panel_size[0].to_bits().hash(&mut h);
+                glass.panel_size[1].to_bits().hash(&mut h);
+                inst.monitor.scale_factor.to_bits().hash(&mut h);
+                inst.hide_spring.value.to_bits().hash(&mut h);
+                inst.hover_spring.value.to_bits().hash(&mut h);
+                inst.pos_x_spring.value.to_bits().hash(&mut h);
+                inst.pos_y_spring.value.to_bits().hash(&mut h);
+                inst.width_spring.value.to_bits().hash(&mut h);
+                inst.height_spring.value.to_bits().hash(&mut h);
+                inst.app_overlap_blend.to_bits().hash(&mut h);
+                inst.backdrop_version.hash(&mut h);
+                cfg.dock.icon_size.to_bits().hash(&mut h);
+                cfg.dock.clock_24h.hash(&mut h);
+                cfg.dock.clock_show_seconds.hash(&mut h);
+                cfg.dock.show_lyrics_in_dock.hash(&mut h);
+                cfg.dock.weather_fahrenheit.hash(&mut h);
+                max_mag.to_bits().hash(&mut h);
+                now_str.0.hash(&mut h);
+                now_str.1.hash(&mut h);
+                (hw.cpu_percent.round() as i32).hash(&mut h);
+                (hw.ram_percent.round() as i32).hash(&mut h);
+                (hw.disk_percent.round() as i32).hash(&mut h);
+                ((hw.net_kb_per_sec / 10.0).round() as i64).hash(&mut h);
+                hw.gpu_percent.map(|g| g.round() as i32).hash(&mut h);
+                hw.gpu_temp_c.hash(&mut h);
+                media.active.hash(&mut h);
+                media.is_playing.hash(&mut h);
+                inst.last_album_sig.hash(&mut h);
+                if media.active {
+                    let pos_q = if media.is_playing {
+                        media.live_position_sec().floor() as i64
+                    } else {
+                        media.position_sec.floor() as i64
+                    };
+                    pos_q.hash(&mut h);
+                    (media.duration_sec.round() as i64).hash(&mut h);
+                }
+                active_lyric.hash(&mut h);
+                weather_snap.available.hash(&mut h);
+                (weather_snap.temperature.round() as i32).hash(&mut h);
+                weather_snap.fetched_epoch_secs.hash(&mut h);
+                (audio.volume_percent.round() as i32).hash(&mut h);
+                audio.muted.hash(&mut h);
+                timer_badge.hash(&mut h);
+                timer_active.hash(&mut h);
+                pinned.len().hash(&mut h);
+                for p in pinned {
+                    p.id.hash(&mut h);
+                    p.name.hash(&mut h);
+                    p.exec_path.hash(&mut h);
+                    p.icon_path.hash(&mut h);
+                }
+                all_running.len().hash(&mut h);
+                for w in all_running {
+                    w.hwnd_raw.hash(&mut h);
+                    w.is_foreground.hash(&mut h);
+                    w.is_minimized.hash(&mut h);
+                    w.title.hash(&mut h);
+                }
+                effective_widgets.len().hash(&mut h);
+                for ew in &effective_widgets {
+                    std::mem::discriminant(&ew.kind).hash(&mut h);
+                    std::mem::discriminant(&ew.zone).hash(&mut h);
+                    ew.visible.hash(&mut h);
+                    ew.label.hash(&mut h);
+                    ew.icon_path.hash(&mut h);
+                }
+                inst.cursor_local
+                    .map(|[x, y]| [(x * 2.0).round() as i32, (y * 2.0).round() as i32])
+                    .hash(&mut h);
+                if let Some(d) = drag_ref {
+                    true.hash(&mut h);
+                    d.from_index.hash(&mut h);
+                    d.current_index.hash(&mut h);
+                    d.active.hash(&mut h);
+                    (d.current_dip[0].round() as i32).hash(&mut h);
+                    (d.current_dip[1].round() as i32).hash(&mut h);
+                } else {
+                    false.hash(&mut h);
+                }
+                tray_open.hash(&mut h);
+                popup_active_here.hash(&mut h);
+                h.finish()
+            };
+
+            if !inst.force_redraw
+                && !inst.was_internal_animating
+                && !bounds_animating
+                && drag_ref.is_none()
+                && render_hash == inst.last_render_hash
+            {
+                continue;
+            }
+
+            let dwrite = inst.surface.device.dwrite_factory.clone();
+            let d2d_factory = inst.surface.device.d2d_factory.clone();
+            let cursor_dip = inst.cursor_local;
             let hits = &mut inst.hits;
             hits.clear();
             let icon_cache = &mut inst.icon_cache;
             let hover_weights = &mut inst.hover_weights;
             hover_weights.insert(
                 "_tray_flyout_open".into(),
-                if self.tray_flyout.is_open_active() {
-                    1.0
-                } else {
-                    0.0
-                },
+                if tray_open { 1.0 } else { 0.0 },
             );
-            let drag_ref = inst.drag_state.as_ref();
             let last_pinned_slots = &mut inst.last_pinned_slots;
             last_pinned_slots.clear();
-            let weather_snap = &self.last_weather;
             let album_bmp = inst.album_art_bmp.as_ref();
+            let mut frame_animating = false;
 
             inst.surface.render_frame(&[glass], |ctx, dip_w, dip_h| {
                 draw_dock_d2d(
@@ -2250,9 +2400,13 @@ impl DockController {
                     hits,
                     icon_cache,
                     hover_weights,
-                    &mut any_animating,
+                    &mut frame_animating,
                 );
             })?;
+            inst.was_internal_animating = frame_animating;
+            any_animating |= frame_animating;
+            inst.last_render_hash = render_hash;
+            inst.force_redraw = false;
         }
 
         Ok(any_animating)

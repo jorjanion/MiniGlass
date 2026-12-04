@@ -25,6 +25,18 @@ use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGIFactory2, IDXGIAdapter};
 
 use crate::shaders::{CompiledGlassShaders, GlassUniforms, KawaseUniforms};
 
+/// Reusable offscreen ping-pong render targets for `RenderDevice::blur_backdrop_into`.
+pub struct BlurScratch {
+    width: u32,
+    height: u32,
+    _tex_a: ID3D11Texture2D,
+    rtv_a: ID3D11RenderTargetView,
+    srv_a: ID3D11ShaderResourceView,
+    _tex_b: ID3D11Texture2D,
+    rtv_b: ID3D11RenderTargetView,
+    srv_b: ID3D11ShaderResourceView,
+}
+
 pub struct RenderDevice {
     pub d3d_device: ID3D11Device,
     pub d3d_context: ID3D11DeviceContext,
@@ -216,12 +228,42 @@ impl RenderDevice {
         height: u32,
         passes: u32,
     ) -> Result<ID3D11ShaderResourceView> {
+        let mut scratch = None;
+        self.blur_backdrop_into(source_srv, width, height, passes, &mut scratch)
+    }
+
+    /// Runs a Dual-Kawase blur pass chain on `source_srv`, reusing ping-pong render targets
+    /// in `scratch` whenever `(width, height)` match.
+    pub fn blur_backdrop_into(
+        &self,
+        source_srv: &ID3D11ShaderResourceView,
+        width: u32,
+        height: u32,
+        passes: u32,
+        scratch: &mut Option<BlurScratch>,
+    ) -> Result<ID3D11ShaderResourceView> {
         let w = (width / 2).max(32);
         let h = (height / 2).max(32);
         unsafe {
-            let (tex_a, rtv_a, srv_a) = self.create_rt_pair(w, h)?;
-            let (tex_b, rtv_b, srv_b) = self.create_rt_pair(w, h)?;
-            let _ = (&tex_a, &tex_b);
+            let needs_alloc = match scratch {
+                Some(s) => s.width != w || s.height != h,
+                None => true,
+            };
+            if needs_alloc {
+                let (tex_a, rtv_a, srv_a) = self.create_rt_pair(w, h)?;
+                let (tex_b, rtv_b, srv_b) = self.create_rt_pair(w, h)?;
+                *scratch = Some(BlurScratch {
+                    width: w,
+                    height: h,
+                    _tex_a: tex_a,
+                    rtv_a,
+                    srv_a,
+                    _tex_b: tex_b,
+                    rtv_b,
+                    srv_b,
+                });
+            }
+            let buf = scratch.as_ref().expect("scratch initialized above");
 
             let ctx = &self.d3d_context;
             let vp = windows::Win32::Graphics::Direct3D11::D3D11_VIEWPORT {
@@ -243,9 +285,9 @@ impl RenderDevice {
             let count = passes.clamp(1, 4);
             for i in 0..count {
                 let (dst_rtv, next_srv) = if i % 2 == 0 {
-                    (&rtv_a, srv_a.clone())
+                    (&buf.rtv_a, buf.srv_a.clone())
                 } else {
-                    (&rtv_b, srv_b.clone())
+                    (&buf.rtv_b, buf.srv_b.clone())
                 };
                 let uni = KawaseUniforms {
                     texel_size: [1.0 / w as f32, 1.0 / h as f32],
@@ -263,9 +305,9 @@ impl RenderDevice {
             for i in 0..count {
                 let use_a = (count + i).is_multiple_of(2);
                 let (dst_rtv, next_srv) = if use_a {
-                    (&rtv_a, srv_a.clone())
+                    (&buf.rtv_a, buf.srv_a.clone())
                 } else {
-                    (&rtv_b, srv_b.clone())
+                    (&buf.rtv_b, buf.srv_b.clone())
                 };
                 let uni = KawaseUniforms {
                     texel_size: [1.0 / w as f32, 1.0 / h as f32],

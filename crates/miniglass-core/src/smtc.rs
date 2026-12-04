@@ -222,7 +222,8 @@ fn smtc_worker_loop(
     poll_once(&mut cached_mgr, &latest, &want_thumbnail, &mut thumb_cache);
 
     loop {
-        match cmd_rx.recv_timeout(Duration::from_millis(850)) {
+        let timeout_ms = if latest.lock().is_playing { 850 } else { 2_000 };
+        match cmd_rx.recv_timeout(Duration::from_millis(timeout_ms)) {
             Ok(first_cmd) => {
                 let mut do_refresh = false;
                 let mut actions = Vec::new();
@@ -402,10 +403,36 @@ fn collect_sessions(
     extracted
 }
 
+fn snapshot_visually_changed(a: &MediaSnapshot, b: &MediaSnapshot) -> bool {
+    if !a.active && !b.active {
+        return false;
+    }
+    if a.active != b.active
+        || a.is_playing != b.is_playing
+        || a.title != b.title
+        || a.artist != b.artist
+        || a.album != b.album
+        || (a.duration_sec - b.duration_sec).abs() >= 0.5
+        || a.thumbnail_bytes != b.thumbnail_bytes
+    {
+        return true;
+    }
+    if b.is_playing {
+        (a.position_sec.floor() as i64) != (b.position_sec.floor() as i64)
+            || (a.position_sec - b.position_sec).abs() >= 1.5
+    } else {
+        (a.position_sec - b.position_sec).abs() >= 0.5
+    }
+}
+
 fn publish_snapshot(latest: &Arc<Mutex<MediaSnapshot>>, next: MediaSnapshot) {
     let mut guard = latest.lock();
-    if *guard != next {
-        *guard = next;
+    if !guard.active && !next.active {
+        return;
+    }
+    let visual_changed = snapshot_visually_changed(&guard, &next);
+    *guard = next;
+    if visual_changed {
         SMTC_REVISION.fetch_add(1, Ordering::Relaxed);
     }
 }

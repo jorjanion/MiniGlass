@@ -81,6 +81,9 @@ windows = { version = "0.58", features = [
     "Foundation_Numerics",
 ] }
 
+[profile.dev.package."*"]
+opt-level = 2
+
 [profile.release]
 opt-level = 3
 lto = "thin"

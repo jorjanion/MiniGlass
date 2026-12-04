@@ -1,6 +1,8 @@
 use miniglass_core::{
     extract_aumid_from_exec_path, extract_clean_hicon, query_process_aumid, ExtractedIconHandle,
 };
+use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, OnceLock};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
@@ -27,17 +29,53 @@ pub struct RunningWindow {
     pub rect: [i32; 4],
 }
 
+struct EnumWindowsState {
+    list: Vec<RunningWindow>,
+    seen_pids: HashSet<u32>,
+}
+
+type PidProcessCache = Mutex<HashMap<u32, (String, Option<String>)>>;
+
+fn pid_process_cache() -> &'static PidProcessCache {
+    static CACHE: OnceLock<PidProcessCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+unsafe fn cached_pid_exe_and_aumid(pid: u32, seen_pids: &mut HashSet<u32>) -> (String, Option<String>) {
+    if pid == 0 {
+        return (String::new(), None);
+    }
+    seen_pids.insert(pid);
+    if let Ok(guard) = pid_process_cache().lock() {
+        if let Some(entry) = guard.get(&pid) {
+            return entry.clone();
+        }
+    }
+    let exe = query_pid_exe(pid).unwrap_or_default();
+    let aumid = query_process_aumid(pid);
+    if let Ok(mut guard) = pid_process_cache().lock() {
+        guard.insert(pid, (exe.clone(), aumid.clone()));
+    }
+    (exe, aumid)
+}
+
 pub fn enumerate_running_windows() -> Vec<RunningWindow> {
     let fg = unsafe { GetForegroundWindow() };
-    let mut list: Vec<RunningWindow> = Vec::new();
-    let ptr = &mut list as *mut Vec<RunningWindow> as isize;
+    let mut state = EnumWindowsState {
+        list: Vec::new(),
+        seen_pids: HashSet::new(),
+    };
+    let ptr = &mut state as *mut EnumWindowsState as isize;
     unsafe {
         let _ = EnumWindows(Some(enum_proc), LPARAM(ptr));
     }
-    for w in &mut list {
+    for w in &mut state.list {
         w.is_foreground = w.hwnd_raw == fg.0 as isize;
     }
-    list
+    if let Ok(mut guard) = pid_process_cache().lock() {
+        guard.retain(|pid, _| state.seen_pids.contains(pid));
+    }
+    state.list
 }
 
 /// Returns the set of `HMONITOR` raw handles that currently have at least one visible,
@@ -116,7 +154,7 @@ unsafe extern "system" fn open_monitor_enum_proc(hwnd: HWND, lparam: LPARAM) -> 
 }
 
 unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    let list = &mut *(lparam.0 as *mut Vec<RunningWindow>);
+    let state = &mut *(lparam.0 as *mut EnumWindowsState);
     if !IsWindowVisible(hwnd).as_bool() {
         return BOOL(1);
     }
@@ -170,7 +208,7 @@ unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         return BOOL(1);
     }
 
-    let (exe_path, aumid) = query_hwnd_exe_and_aumid(hwnd);
+    let (exe_path, aumid) = query_hwnd_exe_and_aumid(hwnd, &mut state.seen_pids);
     let mut win_rect = RECT::default();
     let rect = if GetWindowRect(hwnd, &mut win_rect).is_ok() {
         [win_rect.left, win_rect.top, win_rect.right, win_rect.bottom]
@@ -178,7 +216,7 @@ unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         [0; 4]
     };
 
-    list.push(RunningWindow {
+    state.list.push(RunningWindow {
         hwnd_raw: hwnd.0 as isize,
         title,
         exe_path,
@@ -236,21 +274,23 @@ unsafe fn find_hosted_uwp_child_pid(parent: HWND, host_pid: u32) -> Option<u32> 
     st.child_pid
 }
 
-unsafe fn query_hwnd_exe_and_aumid(hwnd: HWND) -> (String, Option<String>) {
+unsafe fn query_hwnd_exe_and_aumid(
+    hwnd: HWND,
+    seen_pids: &mut HashSet<u32>,
+) -> (String, Option<String>) {
     let mut pid = 0u32;
     GetWindowThreadProcessId(hwnd, Some(&mut pid));
     if pid == 0 {
         return (String::new(), None);
     }
-    let exe = query_pid_exe(pid).unwrap_or_default();
+    let (exe, aumid) = cached_pid_exe_and_aumid(pid, seen_pids);
     if exe.to_ascii_lowercase().ends_with("applicationframehost.exe") {
         if let Some(child_pid) = find_hosted_uwp_child_pid(hwnd, pid) {
-            let child_exe = query_pid_exe(child_pid).unwrap_or_else(|| exe.clone());
-            let child_aumid = query_process_aumid(child_pid);
-            return (child_exe, child_aumid);
+            let (child_exe, child_aumid) = cached_pid_exe_and_aumid(child_pid, seen_pids);
+            let resolved_exe = if child_exe.is_empty() { exe } else { child_exe };
+            return (resolved_exe, child_aumid);
         }
     }
-    let aumid = query_process_aumid(pid);
     (exe, aumid)
 }
 

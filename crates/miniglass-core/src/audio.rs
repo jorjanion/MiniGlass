@@ -24,17 +24,49 @@ pub struct AudioOutputDevice {
     pub is_default: bool,
 }
 
-fn with_endpoint_volume<T, F: FnOnce(&IAudioEndpointVolume) -> anyhow::Result<T>>(
-    f: F,
-) -> Option<T> {
+use std::cell::RefCell;
+
+struct CachedEndpointAudio {
+    _enumerator: IMMDeviceEnumerator,
+    volume: IAudioEndpointVolume,
+}
+
+thread_local! {
+    static CACHED_AUDIO_ENDPOINT: RefCell<Option<CachedEndpointAudio>> = const { RefCell::new(None) };
+}
+
+fn acquire_endpoint_volume() -> Option<CachedEndpointAudio> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
         let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
-        let vol: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None).ok()?;
-        f(&vol).ok()
+        let volume: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None).ok()?;
+        Some(CachedEndpointAudio {
+            _enumerator: enumerator,
+            volume,
+        })
     }
+}
+
+fn with_endpoint_volume<T, F: Fn(&IAudioEndpointVolume) -> anyhow::Result<T>>(
+    f: F,
+) -> Option<T> {
+    CACHED_AUDIO_ENDPOINT.with(|slot| {
+        if slot.borrow().is_none() {
+            *slot.borrow_mut() = acquire_endpoint_volume();
+        }
+        if let Some(cached) = slot.borrow().as_ref() {
+            if let Ok(val) = f(&cached.volume) {
+                return Some(val);
+            }
+        }
+        // Retry once after dropping stale COM endpoint (e.g., default output device changed).
+        *slot.borrow_mut() = acquire_endpoint_volume();
+        slot.borrow()
+            .as_ref()
+            .and_then(|cached| f(&cached.volume).ok())
+    })
 }
 
 pub fn get_master_volume() -> AudioStatus {
