@@ -2043,7 +2043,7 @@ fn draw_widget_kind_icon(
         WidgetKind::ClockCalendar | WidgetKind::AlarmStopwatch => {
             draw_timer_icon(ctx, d2d_factory, rect, color);
         }
-        WidgetKind::SystemMonitor => draw_telemetry_icon(ctx, rect, color),
+        WidgetKind::SystemMonitor | WidgetKind::Battery => draw_telemetry_icon(ctx, rect, color),
         WidgetKind::TodoNotes => {
             let x0 = rect[0] + rect[2] * 0.22;
             let w = rect[2] * 0.56;

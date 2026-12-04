@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod autostart;
+pub mod battery;
 pub mod config;
 pub mod fullscreen;
 pub mod icon_extract;
@@ -18,12 +19,15 @@ pub use audio::{
     set_default_audio_output_device, set_master_volume, toggle_master_mute, AudioOutputDevice,
     AudioStatus,
 };
+pub use battery::{
+    format_estimated_time, BatteryPoint, BatterySnapshot, BatterySource, DeviceBattery, DeviceType,
+};
 pub use config::{
-    default_dock_widgets, AccentMode, CustomDockButton, DockAlarmItem, DockConfig,
-    DockMonitorConfig, DockPosition, DockVisibilityMode, DockWidgetConfig, DockWidgetKind,
-    DockZone, GlassOpacityConfig, LauncherConfig, MiniGlassConfig, PinnedApp, ScreensaverConfig,
-    ThemeId, UpdaterConfig, WallpaperConfig, WallpaperTransition, WidgetInstanceConfig, WidgetKind,
-    WidgetsConfig, WorldClockEntry,
+    default_dock_widgets, AccentMode, BatteryConfig, BatteryDeviceConfig, CustomDockButton,
+    DockAlarmItem, DockConfig, DockMonitorConfig, DockPosition, DockVisibilityMode,
+    DockWidgetConfig, DockWidgetKind, DockZone, GlassOpacityConfig, LauncherConfig,
+    MiniGlassConfig, PinnedApp, ScreensaverConfig, ThemeId, UpdaterConfig, WallpaperConfig,
+    WallpaperTransition, WidgetInstanceConfig, WidgetKind, WidgetsConfig, WorldClockEntry,
 };
 pub use fullscreen::{
     is_any_monitor_fullscreen, is_fullscreen_or_busy, query_fullscreen_report, FullscreenReport,

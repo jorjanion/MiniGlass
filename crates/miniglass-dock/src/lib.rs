@@ -2521,6 +2521,7 @@ fn horizontal_widget_width_dip(
             }
         }
         DockWidgetKind::HardwareStats => 138.0,
+        DockWidgetKind::Battery => 0.0,
         DockWidgetKind::QuickControls => 60.0,
         DockWidgetKind::Clock => {
             if clock_is_wide {
@@ -2555,6 +2556,7 @@ fn vertical_widget_height_dip(w: &DockWidgetConfig, alarm_lbl: Option<&str>) -> 
             }
         }
         DockWidgetKind::HardwareStats => 32.0,
+        DockWidgetKind::Battery => 0.0,
         DockWidgetKind::QuickControls => 34.0,
         DockWidgetKind::Clock => 31.0,
         DockWidgetKind::TrayOverflow => 28.0,
@@ -3338,6 +3340,7 @@ fn draw_widget_h(
                 },
             });
         }
+        DockWidgetKind::Battery => {}
         DockWidgetKind::HardwareStats => {
             let font_sz = 10.5;
             let cpu_val = format!("{:.0}%", hw.cpu_percent);
@@ -3946,6 +3949,7 @@ fn draw_widget_v(
                 },
             });
         }
+        DockWidgetKind::Battery => {}
         DockWidgetKind::HardwareStats => {
             let row1 = [cap_x + 7.0, top, cap_w - 14.0, 15.0];
             let row2 = [cap_x + 7.0, top + 16.0, cap_w - 14.0, 15.0];

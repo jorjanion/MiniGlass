@@ -1074,6 +1074,7 @@ impl WidgetsController {
                         hw.gpu_temp_c.hash(&mut h);
                         hw.disks.len().hash(&mut h);
                     }
+                    WidgetKind::Battery => {}
                 }
                 h.finish()
             };
@@ -1261,6 +1262,7 @@ fn draw_widget_d2d(
         WidgetKind::SystemMonitor => {
             draw_system_monitor_widget(ctx, dwrite, inner, tokens, accent, hw);
         }
+        WidgetKind::Battery => {}
     }
 
     if edit_mode {

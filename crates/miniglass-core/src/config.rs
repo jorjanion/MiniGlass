@@ -88,6 +88,7 @@ pub enum DockWidgetKind {
     Weather,
     AlarmsTimers,
     HardwareStats,
+    Battery,
     QuickControls,
     Clock,
     TrayOverflow,
@@ -104,6 +105,7 @@ impl DockWidgetKind {
             Self::Weather => "Weather",
             Self::AlarmsTimers => "Alarms, Stopwatch & Timers",
             Self::HardwareStats => "System Telemetry",
+            Self::Battery => "Peripheral Batteries",
             Self::QuickControls => "Volume Control",
             Self::Clock => "Clock & Date",
             Self::TrayOverflow => "System Tray (^)",
@@ -120,6 +122,7 @@ impl DockWidgetKind {
             Self::Weather => "weather",
             Self::AlarmsTimers => "alarms_timers",
             Self::HardwareStats => "hardware_stats",
+            Self::Battery => "battery",
             Self::QuickControls => "quick_controls",
             Self::Clock => "clock",
             Self::TrayOverflow => "tray_overflow",
@@ -136,12 +139,13 @@ impl DockWidgetKind {
         }
     }
 
-    pub fn toggleable_modules() -> [Self; 8] {
+    pub fn toggleable_modules() -> [Self; 9] {
         [
             Self::MediaLyrics,
             Self::Weather,
             Self::AlarmsTimers,
             Self::HardwareStats,
+            Self::Battery,
             Self::QuickControls,
             Self::Clock,
             Self::TrayOverflow,
@@ -234,6 +238,7 @@ pub fn default_dock_widgets() -> Vec<DockWidgetConfig> {
         DockWidgetKind::Weather,
         DockWidgetKind::AlarmsTimers,
         DockWidgetKind::HardwareStats,
+        DockWidgetKind::Battery,
         DockWidgetKind::QuickControls,
         DockWidgetKind::Clock,
         DockWidgetKind::TrayOverflow,
@@ -266,6 +271,7 @@ pub struct DockMonitorConfig {
     pub show_running_apps: bool,
     pub show_clock: bool,
     pub show_hardware_stats: bool,
+    pub show_battery: bool,
     pub show_media_controls: bool,
     pub show_quick_controls: bool,
     pub show_alarms_badge: bool,
@@ -289,6 +295,7 @@ impl Default for DockMonitorConfig {
             show_running_apps: true,
             show_clock: true,
             show_hardware_stats: true,
+            show_battery: true,
             show_media_controls: true,
             show_quick_controls: true,
             show_alarms_badge: true,
@@ -308,6 +315,7 @@ impl DockMonitorConfig {
             DockWidgetKind::Weather => self.show_weather,
             DockWidgetKind::AlarmsTimers => self.show_alarms_badge,
             DockWidgetKind::HardwareStats => self.show_hardware_stats,
+            DockWidgetKind::Battery => self.show_battery,
             DockWidgetKind::QuickControls => self.show_quick_controls,
             DockWidgetKind::Clock => self.show_clock,
             DockWidgetKind::TrayOverflow => self.show_tray_overflow,
@@ -324,6 +332,7 @@ impl DockMonitorConfig {
             DockWidgetKind::Weather => self.show_weather = visible,
             DockWidgetKind::AlarmsTimers => self.show_alarms_badge = visible,
             DockWidgetKind::HardwareStats => self.show_hardware_stats = visible,
+            DockWidgetKind::Battery => self.show_battery = visible,
             DockWidgetKind::QuickControls => self.show_quick_controls = visible,
             DockWidgetKind::Clock => self.show_clock = visible,
             DockWidgetKind::TrayOverflow => self.show_tray_overflow = visible,
@@ -335,29 +344,53 @@ impl DockMonitorConfig {
     pub fn ensure_widgets_initialized(&mut self) {
         if self.widgets.is_empty() {
             self.widgets = default_dock_widgets();
-        } else if !self
-            .widgets
-            .iter()
-            .any(|w| w.kind == DockWidgetKind::TrayOverflow)
-        {
-            let pos = self
+        } else {
+            if !self.widgets.iter().any(|w| w.kind == DockWidgetKind::Battery) {
+                let pos = self
+                    .widgets
+                    .iter()
+                    .position(|w| {
+                        matches!(w.kind, DockWidgetKind::QuickControls | DockWidgetKind::Clock)
+                    })
+                    .unwrap_or(self.widgets.len());
+                self.widgets.insert(
+                    pos,
+                    DockWidgetConfig {
+                        id: DockWidgetKind::Battery.default_id().into(),
+                        kind: DockWidgetKind::Battery,
+                        zone: DockWidgetKind::Battery.default_zone(),
+                        visible: self.show_battery,
+                        label: String::new(),
+                        command: String::new(),
+                        args: String::new(),
+                        icon_path: String::new(),
+                    },
+                );
+            }
+            if !self
                 .widgets
                 .iter()
-                .position(|w| w.kind == DockWidgetKind::TraySettings)
-                .unwrap_or(self.widgets.len());
-            self.widgets.insert(
-                pos,
-                DockWidgetConfig {
-                    id: DockWidgetKind::TrayOverflow.default_id().into(),
-                    kind: DockWidgetKind::TrayOverflow,
-                    zone: DockWidgetKind::TrayOverflow.default_zone(),
-                    visible: self.show_tray_overflow,
-                    label: String::new(),
-                    command: String::new(),
-                    args: String::new(),
-                    icon_path: String::new(),
-                },
-            );
+                .any(|w| w.kind == DockWidgetKind::TrayOverflow)
+            {
+                let pos = self
+                    .widgets
+                    .iter()
+                    .position(|w| w.kind == DockWidgetKind::TraySettings)
+                    .unwrap_or(self.widgets.len());
+                self.widgets.insert(
+                    pos,
+                    DockWidgetConfig {
+                        id: DockWidgetKind::TrayOverflow.default_id().into(),
+                        kind: DockWidgetKind::TrayOverflow,
+                        zone: DockWidgetKind::TrayOverflow.default_zone(),
+                        visible: self.show_tray_overflow,
+                        label: String::new(),
+                        command: String::new(),
+                        args: String::new(),
+                        icon_path: String::new(),
+                    },
+                );
+            }
         }
     }
 
@@ -367,6 +400,27 @@ impl DockMonitorConfig {
         } else {
             self.widgets.clone()
         };
+        if !out.iter().any(|w| w.kind == DockWidgetKind::Battery) {
+            let pos = out
+                .iter()
+                .position(|w| {
+                    matches!(w.kind, DockWidgetKind::QuickControls | DockWidgetKind::Clock)
+                })
+                .unwrap_or(out.len());
+            out.insert(
+                pos,
+                DockWidgetConfig {
+                    id: DockWidgetKind::Battery.default_id().into(),
+                    kind: DockWidgetKind::Battery,
+                    zone: DockWidgetKind::Battery.default_zone(),
+                    visible: self.show_battery,
+                    label: String::new(),
+                    command: String::new(),
+                    args: String::new(),
+                    icon_path: String::new(),
+                },
+            );
+        }
         if !out.iter().any(|w| w.kind == DockWidgetKind::TrayOverflow) {
             let pos = out
                 .iter()
@@ -970,6 +1024,7 @@ pub enum WidgetKind {
     Calculator,
     AlarmStopwatch,
     SystemMonitor,
+    Battery,
 }
 
 impl WidgetKind {
@@ -981,6 +1036,7 @@ impl WidgetKind {
             Self::Calculator => "Calculator",
             Self::AlarmStopwatch => "Alarms & Stopwatch",
             Self::SystemMonitor => "System Monitor",
+            Self::Battery => "Peripheral Batteries",
         }
     }
 
@@ -992,6 +1048,7 @@ impl WidgetKind {
             Self::Calculator => (260, 330),
             Self::AlarmStopwatch => (290, 220),
             Self::SystemMonitor => (310, 210),
+            Self::Battery => (310, 230),
         }
     }
 }
@@ -1356,6 +1413,155 @@ impl GlassOpacityConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct BatteryDeviceConfig {
+    pub low_threshold: Option<u8>,
+    pub critical_threshold: Option<u8>,
+    pub mute_alerts: bool,
+    pub custom_name: Option<String>,
+    pub hidden: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct BatteryConfig {
+    pub enabled: bool,
+    pub poll_interval_secs: u64,
+    pub low_battery_threshold: u8,
+    pub critical_battery_threshold: u8,
+    pub audio_alert_enabled: bool,
+    pub visual_alert_enabled: bool,
+    pub full_charge_alert_enabled: bool,
+    pub defer_alerts_in_fullscreen: bool,
+    pub show_percentage_text: bool,
+    pub auto_compact_when_crowded: bool,
+    pub hide_when_empty: bool,
+    pub device_order: Vec<String>,
+    pub device_configs: BTreeMap<String, BatteryDeviceConfig>,
+}
+
+impl Default for BatteryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            poll_interval_secs: 4,
+            low_battery_threshold: 20,
+            critical_battery_threshold: 10,
+            audio_alert_enabled: true,
+            visual_alert_enabled: true,
+            full_charge_alert_enabled: false,
+            defer_alerts_in_fullscreen: false,
+            show_percentage_text: true,
+            auto_compact_when_crowded: true,
+            hide_when_empty: true,
+            device_order: Vec::new(),
+            device_configs: BTreeMap::new(),
+        }
+    }
+}
+
+impl BatteryConfig {
+    pub fn get_device_thresholds(&self, device_id: &str) -> (u8, u8) {
+        if let Some(cfg) = self.device_configs.get(device_id) {
+            let low = cfg.low_threshold.unwrap_or(self.low_battery_threshold);
+            let crit = cfg
+                .critical_threshold
+                .unwrap_or(self.critical_battery_threshold)
+                .min(low);
+            (low, crit)
+        } else {
+            (self.low_battery_threshold, self.critical_battery_threshold)
+        }
+    }
+
+    pub fn is_device_muted(&self, device_id: &str) -> bool {
+        self.device_configs
+            .get(device_id)
+            .map(|c| c.mute_alerts)
+            .unwrap_or(false)
+    }
+
+    pub fn is_device_hidden(&self, device_id: &str) -> bool {
+        self.device_configs
+            .get(device_id)
+            .map(|c| c.hidden)
+            .unwrap_or(false)
+    }
+
+    pub fn get_device_display_name<'a>(
+        &'a self,
+        device_id: &str,
+        fallback_name: &'a str,
+    ) -> &'a str {
+        if let Some(cfg) = self.device_configs.get(device_id) {
+            if let Some(ref custom) = cfg.custom_name {
+                let trimmed = custom.trim();
+                if !trimmed.is_empty() {
+                    return trimmed;
+                }
+            }
+        }
+        fallback_name
+    }
+
+    pub fn device_sort_key(&self, device_id: &str) -> usize {
+        self.device_order
+            .iter()
+            .position(|id| id == device_id)
+            .unwrap_or(usize::MAX)
+    }
+
+    pub fn move_device_order(
+        &mut self,
+        current_ids: &[String],
+        device_id: &str,
+        delta: isize,
+    ) -> bool {
+        let Some(pos) = current_ids.iter().position(|id| id == device_id) else {
+            return false;
+        };
+        let target_isize = pos as isize + delta;
+        if target_isize < 0 || (target_isize as usize) >= current_ids.len() {
+            return false;
+        }
+        let target_pos = target_isize as usize;
+
+        for id in current_ids {
+            if !self.device_order.iter().any(|existing| existing == id) {
+                self.device_order.push(id.clone());
+            }
+        }
+
+        let id_a = &current_ids[pos];
+        let id_b = &current_ids[target_pos];
+        if let (Some(idx_a), Some(idx_b)) = (
+            self.device_order.iter().position(|x| x == id_a),
+            self.device_order.iter().position(|x| x == id_b),
+        ) {
+            self.device_order.swap(idx_a, idx_b);
+            return true;
+        }
+        false
+    }
+
+    pub fn visible_sorted_devices<'a>(
+        &self,
+        devices: &'a [crate::battery::DeviceBattery],
+    ) -> Vec<&'a crate::battery::DeviceBattery> {
+        let mut out: Vec<&'a crate::battery::DeviceBattery> = devices
+            .iter()
+            .filter(|d| !self.is_device_hidden(&d.id))
+            .collect();
+        out.sort_by(|a, b| {
+            self.device_sort_key(&a.id)
+                .cmp(&self.device_sort_key(&b.id))
+                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+        });
+        out
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct MiniGlassConfig {
@@ -1375,6 +1581,7 @@ pub struct MiniGlassConfig {
     pub wallpaper: WallpaperConfig,
     pub screensaver: ScreensaverConfig,
     pub updater: UpdaterConfig,
+    pub battery: BatteryConfig,
 }
 
 impl Default for MiniGlassConfig {
@@ -1396,6 +1603,7 @@ impl Default for MiniGlassConfig {
             wallpaper: WallpaperConfig::default(),
             screensaver: ScreensaverConfig::default(),
             updater: UpdaterConfig::default(),
+            battery: BatteryConfig::default(),
         }
     }
 }
@@ -1480,6 +1688,7 @@ impl MiniGlassConfig {
         self.widgets.enabled = false;
         self.wallpaper.enabled = false;
         self.screensaver.enabled = false;
+        self.battery.enabled = false;
     }
 }
 
@@ -1489,9 +1698,11 @@ mod tests {
 
     #[test]
     fn config_roundtrip_toml() {
-        let mut cfg = MiniGlassConfig::default();
-        cfg.theme = ThemeId::OledPure;
-        cfg.manual_accent_hex = "#FF5588".into();
+        let mut cfg = MiniGlassConfig {
+            theme: ThemeId::OledPure,
+            manual_accent_hex: "#FF5588".into(),
+            ..Default::default()
+        };
         cfg.dock.per_monitor.insert(
             "DISPLAY1".into(),
             DockMonitorConfig {
@@ -1520,6 +1731,82 @@ mod tests {
         assert!(!cfg.widgets.enabled);
         assert!(!cfg.wallpaper.enabled);
         assert!(!cfg.screensaver.enabled);
+        assert!(!cfg.battery.enabled);
+    }
+
+    #[test]
+    fn battery_config_defaults_order_and_legacy_dock_injection_work() {
+        use crate::battery::{BatterySource, DeviceBattery, DeviceType};
+
+        let mut cfg = MiniGlassConfig::default();
+        assert!(cfg.battery.enabled);
+        assert!(cfg.battery.hide_when_empty);
+        assert_eq!(cfg.battery.low_battery_threshold, 20);
+        assert_eq!(cfg.battery.critical_battery_threshold, 10);
+
+        let d1 = DeviceBattery::new(
+            "dev_b",
+            "B Mouse",
+            DeviceType::Mouse,
+            70,
+            false,
+            true,
+            BatterySource::LogitechHidpp,
+        );
+        let d2 = DeviceBattery::new(
+            "dev_a",
+            "A Headset",
+            DeviceType::Headset,
+            40,
+            false,
+            true,
+            BatterySource::AudioHeadsetHid,
+        );
+        let d3 = DeviceBattery::new(
+            "dev_hidden",
+            "Hidden Pad",
+            DeviceType::Gamepad,
+            90,
+            false,
+            true,
+            BatterySource::XInput,
+        );
+        cfg.battery.device_configs.insert(
+            "dev_hidden".into(),
+            BatteryDeviceConfig {
+                hidden: true,
+                ..Default::default()
+            },
+        );
+        let devices = vec![d1, d2, d3];
+        let ids: Vec<String> = vec!["dev_a".into(), "dev_b".into()];
+        assert!(cfg.battery.move_device_order(&ids, "dev_b", -1));
+        let vis = cfg.battery.visible_sorted_devices(&devices);
+        assert_eq!(vis.len(), 2);
+        assert_eq!(vis[0].id, "dev_b");
+        assert_eq!(vis[1].id, "dev_a");
+
+        // Legacy TOML without [battery] parses cleanly with defaults
+        let legacy: MiniGlassConfig =
+            toml::from_str("schema_version = 3\n").expect("legacy config without battery");
+        assert!(legacy.battery.enabled);
+
+        // Legacy DockMonitorConfig without Battery widget injects it automatically
+        let mut legacy_mon = DockMonitorConfig {
+            widgets: vec![DockWidgetConfig {
+                id: "clock".into(),
+                kind: DockWidgetKind::Clock,
+                zone: DockZone::Right,
+                visible: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        legacy_mon.ensure_widgets_initialized();
+        assert!(legacy_mon
+            .widgets
+            .iter()
+            .any(|w| w.kind == DockWidgetKind::Battery));
     }
 
     #[test]
