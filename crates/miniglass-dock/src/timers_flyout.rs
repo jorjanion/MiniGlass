@@ -68,6 +68,8 @@ pub struct DockTimerState {
     last_alarm_minute_checked: Option<(u16, u16)>,
     deactivated_flag: Arc<AtomicBool>,
     opened_at: Instant,
+    closed_at: Option<Instant>,
+    closed_monitor_id: String,
     transition: FlyoutTransition,
 }
 
@@ -91,6 +93,8 @@ impl Default for DockTimerState {
             last_alarm_minute_checked: None,
             deactivated_flag: Arc::new(AtomicBool::new(false)),
             opened_at: Instant::now(),
+            closed_at: None,
+            closed_monitor_id: String::new(),
             transition: FlyoutTransition::default(),
         }
     }
@@ -159,6 +163,10 @@ impl DockTimerState {
     }
 
     pub fn close_flyout(&mut self) {
+        if !self.flyout_monitor_id.is_empty() {
+            self.closed_monitor_id = self.flyout_monitor_id.clone();
+        }
+        self.closed_at = Some(Instant::now());
         if self.flyout_open && self.surface.is_some() {
             self.transition.start_close();
             self.hits.clear();
@@ -169,6 +177,12 @@ impl DockTimerState {
     }
 
     pub fn close_immediately(&mut self) {
+        if !self.flyout_monitor_id.is_empty() {
+            self.closed_monitor_id = self.flyout_monitor_id.clone();
+        }
+        if self.flyout_open || self.transition.closing {
+            self.closed_at = Some(Instant::now());
+        }
         self.flyout_open = false;
         self.transition.closing = false;
         self.surface = None;
@@ -190,6 +204,16 @@ impl DockTimerState {
         false
     }
 
+    fn should_suppress_reopen(&self, monitor_id: &str) -> bool {
+        if self.flyout_open && self.flyout_monitor_id == monitor_id {
+            return true;
+        }
+        self.closed_monitor_id == monitor_id
+            && self
+                .closed_at
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(280))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn toggle_flyout(
         &mut self,
@@ -201,10 +225,16 @@ impl DockTimerState {
         pill_center_y_dip: f32,
         initial_backdrop: Option<&SharedBackdrop>,
     ) -> Result<()> {
-        if self.flyout_open && !self.transition.closing && self.flyout_monitor_id == monitor.id {
-            self.close_flyout();
+        if self.flyout_open && self.flyout_monitor_id == monitor.id {
+            if !self.transition.closing {
+                self.close_flyout();
+            }
             return Ok(());
         }
+        if self.should_suppress_reopen(&monitor.id) {
+            return Ok(());
+        }
+        self.closed_at = None;
 
         let pl = compute_flyout_placement(
             monitor,
@@ -783,4 +813,26 @@ fn draw_flyout_d2d(
 
 fn in_rect(pt: Option<[f32; 2]>, r: [f32; 4]) -> bool {
     pt.is_some_and(|[x, y]| x >= r[0] && x <= r[0] + r[2] && y >= r[1] && y <= r[1] + r[3])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timer_flyout_suppresses_immediate_reopen_after_close() {
+        let mut timers = DockTimerState {
+            flyout_open: true,
+            flyout_monitor_id: "DISPLAY1".into(),
+            ..Default::default()
+        };
+        timers.close_flyout();
+
+        assert!(!timers.flyout_open);
+        assert!(timers.should_suppress_reopen("DISPLAY1"));
+        assert!(!timers.should_suppress_reopen("DISPLAY2"));
+
+        timers.closed_at = Some(Instant::now() - Duration::from_millis(320));
+        assert!(!timers.should_suppress_reopen("DISPLAY1"));
+    }
 }

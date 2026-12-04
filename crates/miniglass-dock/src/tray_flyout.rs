@@ -68,6 +68,8 @@ pub struct DockTrayFlyout {
     menu_open: bool,
     deactivated_flag: Arc<AtomicBool>,
     opened_at: Instant,
+    closed_at: Option<Instant>,
+    closed_monitor_id: String,
     transition: FlyoutTransition,
 }
 
@@ -88,6 +90,8 @@ impl Default for DockTrayFlyout {
             menu_open: false,
             deactivated_flag: Arc::new(AtomicBool::new(false)),
             opened_at: Instant::now(),
+            closed_at: None,
+            closed_monitor_id: String::new(),
             transition: FlyoutTransition::default(),
         }
     }
@@ -154,6 +158,10 @@ impl DockTrayFlyout {
     }
 
     pub fn close_flyout(&mut self) {
+        if !self.flyout_monitor_id.is_empty() {
+            self.closed_monitor_id = self.flyout_monitor_id.clone();
+        }
+        self.closed_at = Some(Instant::now());
         if self.flyout_open && self.surface.is_some() {
             self.transition.start_close();
             self.hits.clear();
@@ -165,6 +173,12 @@ impl DockTrayFlyout {
     }
 
     pub fn close_immediately(&mut self) {
+        if !self.flyout_monitor_id.is_empty() {
+            self.closed_monitor_id = self.flyout_monitor_id.clone();
+        }
+        if self.flyout_open || self.transition.closing {
+            self.closed_at = Some(Instant::now());
+        }
         self.flyout_open = false;
         self.transition.closing = false;
         self.surface = None;
@@ -196,6 +210,16 @@ impl DockTrayFlyout {
         self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
     }
 
+    fn should_suppress_reopen(&self, monitor_id: &str) -> bool {
+        if self.flyout_open && self.flyout_monitor_id == monitor_id {
+            return true;
+        }
+        self.closed_monitor_id == monitor_id
+            && self
+                .closed_at
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(280))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn toggle_flyout(
         &mut self,
@@ -207,10 +231,16 @@ impl DockTrayFlyout {
         pill_center_y_dip: f32,
         initial_backdrop: Option<&SharedBackdrop>,
     ) -> Result<()> {
-        if self.flyout_open && !self.transition.closing && self.flyout_monitor_id == monitor.id {
-            self.close_flyout();
+        if self.flyout_open && self.flyout_monitor_id == monitor.id {
+            if !self.transition.closing {
+                self.close_flyout();
+            }
             return Ok(());
         }
+        if self.should_suppress_reopen(&monitor.id) {
+            return Ok(());
+        }
+        self.closed_at = None;
 
         let scale = monitor.scale_factor.max(0.5);
         let anchor_gx = dock_rect.x + (pill_center_x_dip * scale).round() as i32;
@@ -720,4 +750,26 @@ fn draw_tray_flyout_d2d(
 
 fn pt_in(pt: Option<[f32; 2]>, r: [f32; 4]) -> bool {
     pt.is_some_and(|[x, y]| x >= r[0] && x <= r[0] + r[2] && y >= r[1] && y <= r[1] + r[3])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_flyout_suppresses_immediate_reopen_after_close() {
+        let mut flyout = DockTrayFlyout {
+            flyout_open: true,
+            flyout_monitor_id: "DISPLAY1".into(),
+            ..Default::default()
+        };
+        flyout.close_flyout();
+
+        assert!(!flyout.flyout_open);
+        assert!(flyout.should_suppress_reopen("DISPLAY1"));
+        assert!(!flyout.should_suppress_reopen("DISPLAY2"));
+
+        flyout.closed_at = Some(Instant::now() - Duration::from_millis(320));
+        assert!(!flyout.should_suppress_reopen("DISPLAY1"));
+    }
 }

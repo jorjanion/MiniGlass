@@ -918,6 +918,21 @@ impl DockController {
     }
 
     pub fn handle_flyout_deactivate(&mut self, hwnd_raw: isize) {
+        let mouse_down_on_dock = unsafe {
+            (GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 || GetAsyncKeyState(VK_RBUTTON.0 as i32) < 0)
+                && {
+                    let mut pt = POINT::default();
+                    GetCursorPos(&mut pt).is_ok()
+                        && self
+                            .instances
+                            .iter()
+                            .filter_map(|inst| inst.last_rect)
+                            .any(|r| point_in_dock_rect(pt.x, pt.y, r))
+                }
+        };
+        if mouse_down_on_dock {
+            return;
+        }
         self.tray_flyout.handle_deactivate(hwnd_raw);
         self.timers.handle_deactivate(hwnd_raw);
         self.widget_popup.handle_deactivate(hwnd_raw);
@@ -945,17 +960,31 @@ impl DockController {
         }
 
         let mut dismissed = false;
-        if self.tray_flyout.take_deactivated() {
-            self.tray_flyout.close_flyout();
-            dismissed = true;
-        }
-        if self.timers.take_deactivated() {
-            self.timers.close_flyout();
-            dismissed = true;
-        }
-        if self.widget_popup.take_deactivated() {
-            self.widget_popup.close_popup();
-            dismissed = true;
+        let mouse_down_on_dock = unsafe {
+            (GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 || GetAsyncKeyState(VK_RBUTTON.0 as i32) < 0)
+                && {
+                    let mut pt = POINT::default();
+                    GetCursorPos(&mut pt).is_ok()
+                        && self
+                            .instances
+                            .iter()
+                            .filter_map(|inst| inst.last_rect)
+                            .any(|r| point_in_dock_rect(pt.x, pt.y, r))
+                }
+        };
+        if !mouse_down_on_dock {
+            if self.tray_flyout.take_deactivated() {
+                self.tray_flyout.close_flyout();
+                dismissed = true;
+            }
+            if self.timers.take_deactivated() {
+                self.timers.close_flyout();
+                dismissed = true;
+            }
+            if self.widget_popup.take_deactivated() {
+                self.widget_popup.close_popup();
+                dismissed = true;
+            }
         }
         if dismissed {
             return true;
@@ -2142,7 +2171,7 @@ impl DockController {
             let hover_weights = &mut inst.hover_weights;
             hover_weights.insert(
                 "_tray_flyout_open".into(),
-                if self.tray_flyout.flyout_open {
+                if self.tray_flyout.is_open_active() {
                     1.0
                 } else {
                     0.0

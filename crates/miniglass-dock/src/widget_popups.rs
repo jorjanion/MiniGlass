@@ -146,6 +146,9 @@ pub struct DockWidgetPopup {
     adding_world_clock: bool,
     deactivated_flag: Arc<AtomicBool>,
     opened_at: Instant,
+    closed_at: Option<Instant>,
+    closed_kind: Option<WidgetPopupKind>,
+    closed_monitor_id: String,
     transition: FlyoutTransition,
 }
 
@@ -176,6 +179,9 @@ impl Default for DockWidgetPopup {
             adding_world_clock: false,
             deactivated_flag: Arc::new(AtomicBool::new(false)),
             opened_at: Instant::now(),
+            closed_at: None,
+            closed_kind: None,
+            closed_monitor_id: String::new(),
             transition: FlyoutTransition::default(),
         }
     }
@@ -259,6 +265,13 @@ impl DockWidgetPopup {
     }
 
     pub fn close_popup(&mut self) {
+        if self.open_kind.is_some() {
+            self.closed_kind = self.open_kind;
+            if !self.monitor_id.is_empty() {
+                self.closed_monitor_id = self.monitor_id.clone();
+            }
+            self.closed_at = Some(Instant::now());
+        }
         if self.open_kind.is_some() && self.surface.is_some() {
             self.transition.start_close();
             self.hits.clear();
@@ -272,6 +285,15 @@ impl DockWidgetPopup {
     }
 
     pub fn close_immediately(&mut self) {
+        if self.open_kind.is_some() || self.transition.closing {
+            if self.open_kind.is_some() {
+                self.closed_kind = self.open_kind;
+            }
+            if !self.monitor_id.is_empty() {
+                self.closed_monitor_id = self.monitor_id.clone();
+            }
+            self.closed_at = Some(Instant::now());
+        }
         self.open_kind = None;
         self.transition.closing = false;
         self.surface = None;
@@ -304,6 +326,17 @@ impl DockWidgetPopup {
         false
     }
 
+    fn should_suppress_reopen(&self, kind: WidgetPopupKind, monitor_id: &str) -> bool {
+        if self.open_kind == Some(kind) && self.monitor_id == monitor_id {
+            return true;
+        }
+        self.closed_kind == Some(kind)
+            && self.closed_monitor_id == monitor_id
+            && self
+                .closed_at
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(280))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn toggle_popup(
         &mut self,
@@ -316,11 +349,17 @@ impl DockWidgetPopup {
         anchor_y_dip: f32,
         initial_backdrop: Option<&SharedBackdrop>,
     ) -> Result<()> {
-        if self.open_kind == Some(kind) && !self.transition.closing && self.monitor_id == monitor.id
-        {
-            self.close_popup();
+        if self.open_kind == Some(kind) && self.monitor_id == monitor.id {
+            if !self.transition.closing {
+                self.close_popup();
+            }
             return Ok(());
         }
+        if self.should_suppress_reopen(kind, &monitor.id) {
+            return Ok(());
+        }
+        self.closed_at = None;
+        self.closed_kind = None;
 
         // Destroy any previous popup surface cleanly before creating the new kind.
         self.close_immediately();
@@ -2359,5 +2398,22 @@ mod tests {
         assert!(pl.x + pl.width <= mon.x + mon.width - 8);
         assert!(pl.y >= mon.y + 8);
         assert!(pl.y + pl.height <= mon.y + mon.height);
+    }
+
+    #[test]
+    fn widget_popup_suppresses_immediate_reopen_for_same_kind_only() {
+        let mut popup = DockWidgetPopup {
+            open_kind: Some(WidgetPopupKind::Volume),
+            monitor_id: "DISPLAY1".into(),
+            ..Default::default()
+        };
+        popup.close_popup();
+
+        assert!(popup.should_suppress_reopen(WidgetPopupKind::Volume, "DISPLAY1"));
+        assert!(!popup.should_suppress_reopen(WidgetPopupKind::Clock, "DISPLAY1"));
+        assert!(!popup.should_suppress_reopen(WidgetPopupKind::Volume, "DISPLAY2"));
+
+        popup.closed_at = Some(Instant::now() - Duration::from_millis(320));
+        assert!(!popup.should_suppress_reopen(WidgetPopupKind::Volume, "DISPLAY1"));
     }
 }
