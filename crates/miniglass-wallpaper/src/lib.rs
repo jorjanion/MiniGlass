@@ -60,6 +60,8 @@ struct MonitorWallpaper {
     surface: CompositionSurface,
     old_srv: Option<ID3D11ShaderResourceView>,
     new_srv: Option<ID3D11ShaderResourceView>,
+    old_aspect: f32,
+    new_aspect: f32,
     blur_src_rt: Option<(
         ID3D11Texture2D,
         ID3D11RenderTargetView,
@@ -265,6 +267,8 @@ impl WallpaperController {
                     surface: surf,
                     old_srv: None,
                     new_srv: None,
+                    old_aspect: 16.0 / 9.0,
+                    new_aspect: 16.0 / 9.0,
                     blur_src_rt: None,
                     blurred_backdrop: None,
                     transition_progress: 1.0,
@@ -372,13 +376,14 @@ impl WallpaperController {
         &self,
         index: usize,
         update_palette: bool,
-    ) -> Result<(ID3D11ShaderResourceView, Option<AdaptivePalette>)> {
+    ) -> Result<(ID3D11ShaderResourceView, f32, Option<AdaptivePalette>)> {
         let path = self
             .image_paths
             .get(index)
             .ok_or_else(|| anyhow::anyhow!("wallpaper index out of bounds"))?;
         let img = image::open(path)?.to_rgba8();
         let (w, h) = img.dimensions();
+        let tex_aspect = w as f32 / h.max(1) as f32;
         let palette = if update_palette {
             Some(extract_adaptive_palette(img.as_raw(), w, h))
         } else {
@@ -401,7 +406,7 @@ impl WallpaperController {
         let srv = unsafe {
             RenderDevice::create_srv_from_bgra(&self.device.d3d_device, w, h, &bgra)?
         };
-        Ok((srv, palette))
+        Ok((srv, tex_aspect, palette))
     }
 
     fn apply_current_wallpaper(&mut self) -> Result<()> {
@@ -410,7 +415,7 @@ impl WallpaperController {
         }
 
         let per_monitor = !self.last_sync_across_monitors && self.image_paths.len() > 1;
-        let mut cache: HashMap<usize, ID3D11ShaderResourceView> = HashMap::new();
+        let mut cache: HashMap<usize, (ID3D11ShaderResourceView, f32)> = HashMap::new();
 
         for m_idx in 0..self.surfaces.len() {
             let img_idx = if per_monitor && !self.play_order.is_empty() {
@@ -420,27 +425,31 @@ impl WallpaperController {
                 self.current_index
             };
 
-            let srv = if let Some(existing) = cache.get(&img_idx) {
-                existing.clone()
+            let (srv, tex_aspect) = if let Some((existing, asp)) = cache.get(&img_idx) {
+                (existing.clone(), *asp)
             } else {
-                let (loaded, palette) = self.load_srv_for_index(img_idx, m_idx == 0)?;
+                let (loaded, asp, palette) = self.load_srv_for_index(img_idx, m_idx == 0)?;
                 if let Some(pal) = palette {
                     self.current_palette = pal;
                 }
-                cache.insert(img_idx, loaded.clone());
-                loaded
+                cache.insert(img_idx, (loaded.clone(), asp));
+                (loaded, asp)
             };
 
             let mw = &mut self.surfaces[m_idx];
             if let Some(prev) = mw.new_srv.take() {
                 mw.old_srv = Some(prev);
+                mw.old_aspect = mw.new_aspect;
                 mw.new_srv = Some(srv);
+                mw.new_aspect = tex_aspect;
                 mw.transition_progress = 0.0;
                 mw.needs_present = true;
             } else {
                 // First presentation: display immediately without crossfading from itself.
                 mw.old_srv = Some(srv.clone());
+                mw.old_aspect = tex_aspect;
                 mw.new_srv = Some(srv);
+                mw.new_aspect = tex_aspect;
                 mw.transition_progress = 1.0;
                 mw.needs_present = true;
             }
@@ -532,6 +541,9 @@ impl WallpaperController {
                 mode,
                 aspect: w / h.max(1.0),
                 dither_amp: 1.0 / 255.0,
+                old_tex_aspect: mw.old_aspect,
+                new_tex_aspect: mw.new_aspect,
+                _pad: [0.0, 0.0],
             };
 
             let _guard = self.device.lock.lock();
@@ -620,6 +632,7 @@ impl WallpaperController {
             if mw.transition_progress >= 1.0 {
                 // Release previous texture reference once transition completes.
                 mw.old_srv = Some(new_srv.clone());
+                mw.old_aspect = mw.new_aspect;
                 any_finished = true;
             }
         }

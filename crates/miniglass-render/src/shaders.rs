@@ -79,6 +79,9 @@ pub struct TransitionUniforms {
     pub mode: u32,
     pub aspect: f32,
     pub dither_amp: f32,
+    pub old_tex_aspect: f32,
+    pub new_tex_aspect: f32,
+    pub _pad: [f32; 2],
 }
 
 impl Default for TransitionUniforms {
@@ -90,6 +93,9 @@ impl Default for TransitionUniforms {
             mode: 1,
             aspect: 16.0 / 9.0,
             dither_amp: 1.0 / 255.0,
+            old_tex_aspect: 16.0 / 9.0,
+            new_tex_aspect: 16.0 / 9.0,
+            _pad: [0.0, 0.0],
         }
     }
 }
