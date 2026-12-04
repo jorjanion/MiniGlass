@@ -12,7 +12,6 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_CAP_STYLE_ROUND, D2D1_ELLIPSE, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
     D2D1_LINE_JOIN_ROUND, D2D1_STROKE_STYLE_PROPERTIES1,
 };
-use windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView;
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::Shell::{BROWSEINFOW, SHBrowseForFolderW, SHGetPathFromIDListW};
@@ -37,9 +36,9 @@ use miniglass_render::{
     apply_surface_opacity, d2d_color, draw_brand_mark, draw_checkbox_icon, draw_close_icon,
     draw_glass_pill, draw_hairline_h, draw_hairline_v, draw_music_icon, draw_search_icon,
     draw_telemetry_icon, draw_text, draw_text_centered, draw_timer_icon,
-    draw_toggle_switch_animated, draw_widget_icon, hairline_color, render_offscreen_glass_bgra,
-    surface_fill, CompositionSurface, GlassUniforms, RenderDevice, SharedBackdrop, SpringValue,
-    UiTokens, WindowPlacement,
+    draw_toggle_switch_animated, draw_widget_icon, hairline_color, surface_fill,
+    CompositionSurface, GlassUniforms, RenderDevice, SharedBackdrop, SpringValue, UiTokens,
+    WindowPlacement,
 };
 use miniglass_widgets::{centered_widget_origin_dip, next_unique_widget_id};
 
@@ -1471,79 +1470,6 @@ impl SettingsWindow {
         self.target_scroll_y = self.target_scroll_y.clamp(0.0, self.max_scroll_y);
         self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
         Ok(any_anim)
-    }
-
-    /// Renders Settings Control Center offscreen on the real GPU pipeline for `--render-snapshot`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn render_snapshot(
-        device: &RenderDevice,
-        width_dip: u32,
-        height_dip: u32,
-        scale_factor: f32,
-        cfg: &MiniGlassConfig,
-        monitors: &[MonitorInfo],
-        tokens: &ThemeTokens,
-        accent: [f32; 4],
-        tab: SettingsTab,
-        backdrop_srv: Option<&ID3D11ShaderResourceView>,
-    ) -> Result<Vec<u8>> {
-        let w_px = (width_dip as f32 * scale_factor).round().max(16.0) as u32;
-        let h_px = (height_dip as f32 * scale_factor).round().max(16.0) as u32;
-        let glass = make_settings_glass_uniform(
-            tokens,
-            accent,
-            cfg.glass.effective_settings(),
-            w_px as f32,
-            h_px as f32,
-            scale_factor,
-            0.0,
-        );
-        let dwrite = device.dwrite_factory.clone();
-        let d2d_factory = device.d2d_factory.clone();
-        let mut hits = Vec::new();
-        let mut toggle_anim = HashMap::new();
-        let mut anim = false;
-        let mut max_scroll = 0.0f32;
-        let view = SettingsViewState {
-            tab,
-            sel_mon: None,
-            banner: "",
-            autostart: false,
-            cursor_dip: None,
-            scroll_y: 0.0,
-            highlighted_pinned_idx: None,
-            highlighted_dock_widget_id: None,
-            highlighted_launcher_section_id: None,
-            highlighted_launcher_tile_id: None,
-            highlighted_desktop_widget_id: None,
-        };
-        render_offscreen_glass_bgra(
-            device,
-            w_px,
-            h_px,
-            scale_factor,
-            backdrop_srv,
-            &[glass],
-            |ctx, dip_w, dip_h| {
-                draw_settings_d2d(
-                    ctx,
-                    &dwrite,
-                    &d2d_factory,
-                    dip_w,
-                    dip_h,
-                    cfg,
-                    monitors,
-                    tokens,
-                    accent,
-                    &view,
-                    0.0,
-                    &mut toggle_anim,
-                    &mut anim,
-                    &mut max_scroll,
-                    &mut hits,
-                );
-            },
-        )
     }
 }
 
@@ -4467,28 +4393,11 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_version_label_uses_pkg_version_and_snapshot_renders() {
+    fn sidebar_version_label_uses_pkg_version() {
         assert_eq!(
             sidebar_version_label(),
             format!("v{}", env!("CARGO_PKG_VERSION"))
         );
-        let dev = RenderDevice::new().expect("render device");
-        let cfg = MiniGlassConfig::default();
-        let tokens = ThemeTokens::from_preset(cfg.theme);
-        let bgra = SettingsWindow::render_snapshot(
-            &dev,
-            860,
-            580,
-            1.0,
-            &cfg,
-            &[],
-            &tokens,
-            [0.35, 0.65, 1.0, 1.0],
-            SettingsTab::Modules,
-            None,
-        )
-        .expect("render settings snapshot");
-        assert_eq!(bgra.len(), 860 * 580 * 4);
     }
 
     #[test]

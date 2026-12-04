@@ -2,7 +2,6 @@ pub mod animation;
 pub mod d2d_helpers;
 pub mod device;
 pub mod shaders;
-pub mod snapshot;
 pub mod surface;
 pub mod tokens;
 
@@ -17,10 +16,6 @@ pub use d2d_helpers::{
 };
 pub use device::{BlurScratch, RenderDevice};
 pub use shaders::{CompiledGlassShaders, GlassUniforms, KawaseUniforms, TransitionUniforms};
-pub use snapshot::{
-    composite_premul_bgra_over_rgba, create_blurred_backdrop_srv,
-    create_realistic_desktop_backdrop, render_offscreen_glass_bgra, save_rgba_png,
-};
 pub use surface::{
     apply_surface_opacity, capture_shared_desktop_backdrop, load_native_wallpaper_backdrops,
     CompositionSurface, SharedBackdrop, WindowPlacement,

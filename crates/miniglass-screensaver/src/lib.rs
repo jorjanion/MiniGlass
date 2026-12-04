@@ -3,7 +3,6 @@ mod renderer;
 use anyhow::Result;
 use std::sync::Arc;
 use windows::Win32::Foundation::SYSTEMTIME;
-use windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView;
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -11,7 +10,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use miniglass_core::{MediaSnapshot, MiniGlassConfig, MonitorInfo};
-use miniglass_render::{ease_in_out_cubic, render_offscreen_glass_bgra, CompositionSurface, RenderDevice, WindowPlacement};
+use miniglass_render::{ease_in_out_cubic, CompositionSurface, RenderDevice, WindowPlacement};
 
 pub use renderer::cap_oled_color;
 use renderer::{draw_screensaver_d2d, make_screensaver_panels};
@@ -281,78 +280,6 @@ impl ScreensaverController {
 
         Ok(animating)
     }
-
-    /// Renders the OLED Screensaver offscreen on the real GPU pipeline for `--render-snapshot`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn render_snapshot(
-        device: &RenderDevice,
-        width_dip: u32,
-        height_dip: u32,
-        scale_factor: f32,
-        cfg: &MiniGlassConfig,
-        accent: [f32; 4],
-        media: &MediaSnapshot,
-        time_sec: f32,
-        progress: f32,
-        clock_str: &str,
-        date_str: &str,
-        backdrop_srv: Option<&ID3D11ShaderResourceView>,
-    ) -> Result<Vec<u8>> {
-        let w_px = (width_dip as f32 * scale_factor).round().max(16.0) as u32;
-        let h_px = (height_dip as f32 * scale_factor).round().max(16.0) as u32;
-        let clamped_p = progress.clamp(0.0, 1.0);
-        let eased = ease_in_out_cubic(clamped_p);
-        let orbit = if cfg.screensaver.oled_pixel_shift {
-            compute_oled_orbit(time_sec, width_dip as f32 * 0.06, height_dip as f32 * 0.05)
-        } else {
-            [0.0, 0.0]
-        };
-        let seconds_frac = if time_sec > 0.05 {
-            (time_sec % 60.0) / 60.0
-        } else {
-            0.70
-        };
-        let panels = make_screensaver_panels(
-            w_px as f32,
-            h_px as f32,
-            scale_factor,
-            cfg,
-            accent,
-            media,
-            orbit,
-            time_sec,
-            clamped_p,
-            eased,
-        );
-        let dwrite = device.dwrite_factory.clone();
-        let d2d_factory = device.d2d_factory.clone();
-        render_offscreen_glass_bgra(
-            device,
-            w_px,
-            h_px,
-            scale_factor,
-            backdrop_srv,
-            &panels,
-            |ctx, dip_w, dip_h| {
-                draw_screensaver_d2d(
-                    ctx,
-                    &dwrite,
-                    &d2d_factory,
-                    dip_w,
-                    dip_h,
-                    cfg,
-                    accent,
-                    media,
-                    orbit,
-                    time_sec,
-                    seconds_frac,
-                    eased,
-                    clock_str,
-                    date_str,
-                );
-            },
-        )
-    }
 }
 
 pub fn format_oled_date(st: &SYSTEMTIME) -> String {
@@ -376,7 +303,6 @@ pub fn format_oled_date(st: &SYSTEMTIME) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use miniglass_core::config::ScreensaverStyle;
 
     #[test]
     fn oled_orbit_stays_bounded_and_moves_over_time() {
@@ -404,59 +330,5 @@ mod tests {
         let c = cap_oled_color([1.0, 0.8, 0.5], 0.4, 0.9);
         assert!(c[0] <= 0.401 && c[1] <= 0.321 && c[2] <= 0.201);
         assert!((c[3] - 0.9).abs() < 1e-4);
-    }
-
-    #[test]
-    fn all_screensaver_styles_render_oled_safe_snapshots() {
-        let dev = RenderDevice::new().expect("render device");
-        let media = MediaSnapshot {
-            active: true,
-            is_playing: true,
-            title: "Midnight City".into(),
-            artist: "M83".into(),
-            position_sec: 72.0,
-            duration_sec: 243.0,
-            ..Default::default()
-        };
-
-        for style in ScreensaverStyle::all() {
-            let mut cfg = MiniGlassConfig::default();
-            cfg.screensaver.style = style;
-            cfg.screensaver.max_brightness = 0.68;
-
-            let bgra = ScreensaverController::render_snapshot(
-                &dev,
-                640,
-                360,
-                1.0,
-                &cfg,
-                [0.38, 0.74, 1.0, 0.92],
-                &media,
-                12.5,
-                1.0,
-                "21:42",
-                "Tue, 01 Dec",
-                None,
-            )
-            .expect("render style snapshot");
-
-            assert_eq!(bgra.len(), 640 * 360 * 4);
-            let true_black_px = bgra
-                .chunks_exact(4)
-                .filter(|px| px[0] <= 2 && px[1] <= 2 && px[2] <= 2)
-                .count();
-            let total_px = 640 * 360;
-            assert!(
-                true_black_px * 100 / total_px >= 60,
-                "style {:?} must keep majority of screen true black for OLED safety (got {}%)",
-                style,
-                true_black_px * 100 / total_px
-            );
-            let lit_px = bgra
-                .chunks_exact(4)
-                .filter(|px| px[0] > 18 || px[1] > 18 || px[2] > 18)
-                .count();
-            assert!(lit_px > 100, "style {:?} should render visible elements", style);
-        }
     }
 }

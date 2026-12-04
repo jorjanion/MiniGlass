@@ -19,7 +19,6 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_LINE_JOIN_ROUND,
     D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1,
 };
-use windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView;
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_METRICS,
@@ -38,9 +37,8 @@ use miniglass_render::surface::make_glass_uniforms_from_theme;
 use miniglass_render::{
     apply_surface_opacity, create_bitmap_from_rgba, d2d_color, draw_checkbox_icon, draw_close_icon,
     draw_glass_pill, draw_hairline_h, draw_media_glyph, draw_music_icon, draw_text,
-    draw_text_centered, hairline_color, render_offscreen_glass_bgra, surface_fill,
-    CompositionSurface, GlassUniforms, MediaGlyph, RenderDevice, SharedBackdrop, UiTokens,
-    WindowPlacement,
+    draw_text_centered, hairline_color, surface_fill, CompositionSurface, GlassUniforms,
+    MediaGlyph, RenderDevice, SharedBackdrop, UiTokens, WindowPlacement,
 };
 
 use crate::context_menu::{show_widget_context_menu, WidgetContextChoice};
@@ -1122,73 +1120,6 @@ impl WidgetsController {
         }
 
         Ok(any_animating)
-    }
-
-    /// Renders a single widget offscreen on the real GPU pipeline for `--render-snapshot`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn render_widget_snapshot(
-        device: &RenderDevice,
-        kind: WidgetKind,
-        width_dip: i32,
-        height_dip: i32,
-        scale_factor: f32,
-        cfg: &MiniGlassConfig,
-        tokens: &ThemeTokens,
-        accent: [f32; 4],
-        hw: &HardwareSnapshot,
-        media: &MediaSnapshot,
-        edit_mode: bool,
-        backdrop_srv: Option<&ID3D11ShaderResourceView>,
-    ) -> Result<Vec<u8>> {
-        let w_px = (width_dip as f32 * scale_factor).round().max(16.0) as u32;
-        let h_px = (height_dip as f32 * scale_factor).round().max(16.0) as u32;
-        let glass = make_widget_glass_uniform(
-            tokens,
-            accent,
-            cfg.glass.effective_widgets(),
-            w_px as f32,
-            h_px as f32,
-            scale_factor,
-            0.0,
-            edit_mode,
-        );
-        let dwrite = device.dwrite_factory.clone();
-        let d2d_factory = device.d2d_factory.clone();
-        let calc = CalcState::default();
-        let timer = TimerState::default();
-        let mut hits = Vec::new();
-
-        render_offscreen_glass_bgra(
-            device,
-            w_px,
-            h_px,
-            scale_factor,
-            backdrop_srv,
-            &[glass],
-            |ctx, dip_w, dip_h| {
-                draw_widget_d2d(
-                    ctx,
-                    &dwrite,
-                    &d2d_factory,
-                    dip_w,
-                    dip_h,
-                    kind,
-                    tokens,
-                    accent,
-                    hw,
-                    media,
-                    None,
-                    &cfg.widgets.todos,
-                    &cfg.widgets.quick_note,
-                    false,
-                    &calc,
-                    &timer,
-                    None,
-                    edit_mode,
-                    &mut hits,
-                );
-            },
-        )
     }
 }
 

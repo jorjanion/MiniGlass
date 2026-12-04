@@ -16,7 +16,6 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
     D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
 };
-use windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView;
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS,
@@ -50,8 +49,8 @@ use miniglass_render::{
     draw_brand_mark, draw_close_icon, draw_external_icon, draw_folder_icon, draw_gear_icon,
     draw_glass_pill, draw_music_icon, draw_progress_bar, draw_search_icon, draw_telemetry_icon,
     draw_terminal_vector_icon, draw_text, draw_text_centered, draw_timer_icon, draw_widget_icon,
-    hairline_color, render_offscreen_glass_bgra, surface_fill, CompositionSurface, GlassUniforms,
-    RenderDevice, SpringValue, WindowPlacement,
+    hairline_color, surface_fill, CompositionSurface, GlassUniforms, RenderDevice, SpringValue,
+    WindowPlacement,
 };
 
 use crate::apps_index::{index_installed_apps, AppIconCache, IndexedApp};
@@ -1180,109 +1179,6 @@ impl LauncherController {
         }
 
         Ok(open_anim || res_anim || drop_anim)
-    }
-
-    /// Renders a Launcher preview offscreen on the real GPU pipeline for `--render-snapshot`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn render_snapshot(
-        device: &RenderDevice,
-        width_px: u32,
-        height_px: u32,
-        scale_factor: f32,
-        cfg: &MiniGlassConfig,
-        tokens: &ThemeTokens,
-        accent: [f32; 4],
-        hw: &HardwareSnapshot,
-        media: &MediaSnapshot,
-        sample_query: &str,
-        backdrop_srv: Option<&ID3D11ShaderResourceView>,
-    ) -> Result<Vec<u8>> {
-        let apps = index_installed_apps();
-        let results = if sample_query.is_empty() {
-            Vec::new()
-        } else {
-            build_spotlight_results(sample_query, &apps)
-        };
-        let cols = cfg.launcher.columns.max(3);
-        let dip_w = width_px as f32 / scale_factor.max(0.5);
-        let dip_h = height_px as f32 / scale_factor.max(0.5);
-        let target_layout =
-            LauncherLayout::compute(dip_w, dip_h, results.len(), cfg.launcher.tiles.len(), cols);
-        let sections = cfg.launcher.resolved_sections();
-        let plan = compute_launchpad_plan(
-            dip_w,
-            dip_h,
-            target_layout.search_rect,
-            cols,
-            &sections,
-            false,
-            0.0,
-        );
-        let res_t = if results.is_empty() { 0.0 } else { 1.0 };
-        let panels = make_launcher_glass_panels(
-            tokens,
-            accent,
-            width_px as f32,
-            height_px as f32,
-            scale_factor,
-            cfg.glass.effective_launcher(),
-            1.0,
-            1.0,
-            0.0,
-            res_t,
-            target_layout.drop_rect[3],
-            0.0,
-            [width_px as f32 * 0.5, height_px as f32 * 0.22],
-            true,
-            &target_layout,
-            &plan,
-            None,
-        );
-        let dwrite = device.dwrite_factory.clone();
-        let d2d_factory = device.d2d_factory.clone();
-        let mut hits = Vec::new();
-        let mut snap_rgba_cache = AppIconCache::default();
-        let mut snap_bmp_cache = HashMap::new();
-        render_offscreen_glass_bgra(
-            device,
-            width_px,
-            height_px,
-            scale_factor,
-            backdrop_srv,
-            &panels,
-            |ctx, dip_w, dip_h| {
-                draw_launcher_d2d(
-                    ctx,
-                    &dwrite,
-                    &d2d_factory,
-                    dip_w,
-                    dip_h,
-                    1.0,
-                    1.0,
-                    0.0,
-                    res_t,
-                    target_layout.drop_rect[3],
-                    tokens,
-                    accent,
-                    hw,
-                    media,
-                    sample_query,
-                    true,
-                    true,
-                    &results,
-                    0,
-                    &target_layout,
-                    &plan,
-                    false,
-                    None,
-                    None,
-                    None,
-                    &mut snap_rgba_cache,
-                    &mut snap_bmp_cache,
-                    &mut hits,
-                );
-            },
-        )
     }
 }
 
@@ -3640,13 +3536,8 @@ fn copy_to_clipboard(text: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{LauncherController, LauncherLayout};
-    use miniglass_core::{HardwareSnapshot, MediaSnapshot, MiniGlassConfig, ThemeTokens};
-    use miniglass_render::{
-        composite_premul_bgra_over_rgba, create_blurred_backdrop_srv,
-        create_realistic_desktop_backdrop, save_rgba_png, RenderDevice,
-    };
-    use std::path::Path;
+    use super::LauncherLayout;
+    use miniglass_core::{MiniGlassConfig, ThemeTokens};
 
     #[test]
     fn launcher_layout_stays_within_bounds_across_viewports() {
@@ -3765,63 +3656,6 @@ mod tests {
         let phase_on =
             (reset_epoch.elapsed().as_millis() / CARET_BLINK_INTERVAL_MS as u128).is_multiple_of(2);
         assert!(phase_on);
-    }
-
-    #[test]
-    fn launcher_snapshot_env() {
-        let Ok(out_dir) = std::env::var("MINIGLASS_LAUNCHER_SNAP_DIR") else {
-            return;
-        };
-        let out_dir = Path::new(&out_dir);
-        std::fs::create_dir_all(out_dir).expect("create out dir");
-        let device = RenderDevice::new().expect("render device");
-        let cfg = MiniGlassConfig::default();
-        let tokens = ThemeTokens::from_preset(cfg.theme);
-        let accent = tokens.default_accent;
-        let hw = HardwareSnapshot {
-            cpu_percent: 24.0,
-            ram_percent: 42.0,
-            ram_used_gb: 13.4,
-            ram_total_gb: 32.0,
-            gpu_percent: Some(38.0),
-            gpu_temp_c: Some(54),
-            gpu_name: Some("NVIDIA RTX".into()),
-            disk_percent: 12.0,
-            net_kb_per_sec: 148.0,
-            ..Default::default()
-        };
-        let media = MediaSnapshot {
-            active: true,
-            is_playing: true,
-            title: "Midnight Aurora".into(),
-            artist: "Solaris Collective".into(),
-            album: "Liquid Glass".into(),
-            position_sec: 68.0,
-            duration_sec: 162.0,
-            thumbnail_bytes: None,
-            ..Default::default()
-        };
-        let lw = 1440u32;
-        let lh = 900u32;
-        let bg = create_realistic_desktop_backdrop(lw, lh);
-        let srv = create_blurred_backdrop_srv(&device, &bg, lw, lh, 0, 0, lw, lh, 3).expect("srv");
-
-        let mut c1 = bg.clone();
-        let fg1 = LauncherController::render_snapshot(
-            &device, lw, lh, 1.0, &cfg, &tokens, accent, &hw, &media, "", Some(&srv),
-        )
-        .expect("render launcher");
-        composite_premul_bgra_over_rgba(&mut c1, lw, lh, &fg1, lw, lh, 0, 0);
-        save_rgba_png(&out_dir.join("launcher.png"), lw, lh, &c1).expect("save launcher.png");
-
-        let mut c2 = bg;
-        let fg2 = LauncherController::render_snapshot(
-            &device, lw, lh, 1.0, &cfg, &tokens, accent, &hw, &media, "settings", Some(&srv),
-        )
-        .expect("render launcher_search");
-        composite_premul_bgra_over_rgba(&mut c2, lw, lh, &fg2, lw, lh, 0, 0);
-        save_rgba_png(&out_dir.join("launcher_search.png"), lw, lh, &c2)
-            .expect("save launcher_search.png");
     }
 
     #[test]

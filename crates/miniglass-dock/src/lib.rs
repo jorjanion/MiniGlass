@@ -20,7 +20,6 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_LINE_JOIN_ROUND,
     D2D1_STROKE_STYLE_PROPERTIES1,
 };
-use windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView;
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
@@ -50,9 +49,8 @@ use miniglass_render::{
     apply_surface_opacity, create_bitmap_from_bgra, create_bitmap_from_hicon,
     create_bitmap_from_rgba, draw_gear_icon, draw_glass_pill, draw_hairline_h, draw_hairline_v,
     draw_media_glyph, draw_speaker_icon, draw_text, draw_text_centered, draw_timer_icon,
-    draw_win11_logo, hairline_color, render_offscreen_glass_bgra, surface_fill,
-    CompositionSurface, GlassUniforms, MediaGlyph, RenderDevice, SharedBackdrop, SpringValue,
-    WindowPlacement,
+    draw_win11_logo, hairline_color, surface_fill, CompositionSurface, GlassUniforms, MediaGlyph,
+    RenderDevice, SharedBackdrop, SpringValue, WindowPlacement,
 };
 
 use crate::context_menu::{
@@ -2410,114 +2408,6 @@ impl DockController {
         }
 
         Ok(any_animating)
-    }
-
-    /// Renders a Dock preview offscreen on the real GPU pipeline for `--render-snapshot`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn render_snapshot(
-        device: &RenderDevice,
-        monitor: &MonitorInfo,
-        cfg: &MiniGlassConfig,
-        tokens: &ThemeTokens,
-        accent: [f32; 4],
-        hw: &HardwareSnapshot,
-        media: &MediaSnapshot,
-        audio: &AudioStatus,
-        clock_str: (&str, &str),
-        alarm_lbl: Option<&str>,
-        backdrop_srv: Option<&ID3D11ShaderResourceView>,
-    ) -> Result<(DockRect, Vec<u8>)> {
-        let mcfg = cfg.dock.config_for_monitor(&monitor.id);
-        let scfg = surface_cfg(&mcfg);
-        let is_vertical = matches!(mcfg.position, DockPosition::Left | DockPosition::Right);
-        let effective_widgets = mcfg.effective_widgets(&cfg.dock.custom_buttons);
-        let weather_snap = WeatherSnapshot::default();
-        let len_dip = compute_dock_length_dip(
-            cfg,
-            &mcfg,
-            &effective_widgets,
-            0,
-            media,
-            None,
-            &weather_snap,
-            alarm_lbl,
-        );
-        let rect = compute_dock_rect(
-            monitor,
-            &scfg,
-            len_dip,
-            surface_thick_dip(is_vertical),
-            0.0,
-        );
-        let sw = rect.width.max(16) as f32;
-        let sh = rect.height.max(16) as f32;
-        let glass = make_dock_glass_uniform(
-            tokens,
-            accent,
-            cfg.glass.effective_dock(),
-            sw,
-            sh,
-            monitor.scale_factor,
-            0.0,
-            0.0,
-            None,
-        );
-
-        let dwrite = device.dwrite_factory.clone();
-        let d2d_factory = device.d2d_factory.clone();
-        let mut hits = Vec::new();
-        let mut pinned_slots = Vec::new();
-        let mut icon_cache = HashMap::new();
-        let mut hover_weights = HashMap::new();
-        let mut anim = false;
-        let now_str = (clock_str.0.to_string(), clock_str.1.to_string());
-        let empty_all: Vec<RunningWindow> = Vec::new();
-        let empty_running: Vec<&RunningWindow> = Vec::new();
-
-        let bgra = render_offscreen_glass_bgra(
-            device,
-            rect.width.max(16) as u32,
-            rect.height.max(16) as u32,
-            monitor.scale_factor,
-            backdrop_srv,
-            &[glass],
-            |ctx, dip_w, dip_h| {
-                draw_dock_d2d(
-                    ctx,
-                    &dwrite,
-                    &d2d_factory,
-                    dip_w,
-                    dip_h,
-                    mcfg.position,
-                    &mcfg,
-                    &effective_widgets,
-                    tokens,
-                    accent,
-                    hw,
-                    media,
-                    None,
-                    None,
-                    &weather_snap,
-                    audio,
-                    &now_str,
-                    &cfg.dock.pinned_apps,
-                    &empty_all,
-                    &empty_running,
-                    alarm_lbl,
-                    alarm_lbl.is_some(),
-                    None,
-                    cfg.dock.hover_magnification.clamp(1.0, 1.22),
-                    0.016,
-                    None,
-                    &mut pinned_slots,
-                    &mut hits,
-                    &mut icon_cache,
-                    &mut hover_weights,
-                    &mut anim,
-                );
-            },
-        )?;
-        Ok((rect, bgra))
     }
 }
 
@@ -5368,86 +5258,6 @@ mod tests {
             }
         ));
         assert!(!cfg.dock.default_monitor.show_weather);
-    }
-
-    #[test]
-    fn horizontal_and_vertical_portrait_snapshots_render_cleanly() {
-        let dev = RenderDevice::new().expect("render device");
-        let cfg = MiniGlassConfig::default();
-        let tokens = ThemeTokens::from_preset(cfg.theme);
-        let hw = HardwareSnapshot {
-            cpu_percent: 24.0,
-            gpu_percent: Some(38.0),
-            gpu_temp_c: Some(54),
-            ..Default::default()
-        };
-        let media = MediaSnapshot {
-            active: true,
-            is_playing: true,
-            title: "Midnight Aurora".into(),
-            ..Default::default()
-        };
-        let audio = AudioStatus {
-            volume_percent: 68.0,
-            muted: false,
-        };
-
-        let mon_h = sample_monitor();
-        let (rect_h, bgra_h) = DockController::render_snapshot(
-            &dev,
-            &mon_h,
-            &cfg,
-            &tokens,
-            tokens.default_accent,
-            &hw,
-            &media,
-            &audio,
-            ("21:42", "01 Dec"),
-            Some("14:52"),
-            None,
-        )
-        .expect("horizontal snapshot");
-        assert!(rect_h.width > 700 && rect_h.height == 72);
-        assert_eq!(bgra_h.len(), (rect_h.width * rect_h.height * 4) as usize);
-
-        let mon_v = MonitorInfo {
-            id: "DISPLAY3".into(),
-            is_primary: false,
-            x: 0,
-            y: 0,
-            width: 1080,
-            height: 1920,
-            work_x: 0,
-            work_y: 0,
-            work_width: 1080,
-            work_height: 1920,
-            dpi_x: 96,
-            dpi_y: 96,
-            scale_factor: 1.0,
-            refresh_hz: 75,
-            is_portrait: true,
-            hmonitor_raw: 0,
-        };
-        let mut vcfg = cfg.clone();
-        let mut vm = vcfg.dock.default_monitor.clone();
-        vm.position = DockPosition::Left;
-        vcfg.dock.per_monitor.insert("DISPLAY3".into(), vm);
-        let (rect_v, bgra_v) = DockController::render_snapshot(
-            &dev,
-            &mon_v,
-            &vcfg,
-            &tokens,
-            tokens.default_accent,
-            &hw,
-            &media,
-            &audio,
-            ("21:42", "01 Dec"),
-            Some("14:52"),
-            None,
-        )
-        .expect("vertical portrait snapshot");
-        assert!(rect_v.width == 74 && rect_v.height > 400 && rect_v.height < 800);
-        assert_eq!(bgra_v.len(), (rect_v.width * rect_v.height * 4) as usize);
     }
 
     #[test]
