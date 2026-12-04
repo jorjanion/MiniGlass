@@ -26,17 +26,18 @@ use miniglass_core::config::{
 };
 use miniglass_core::{
     autostart::{is_autostart_enabled, set_autostart},
-    cursor_monitor, import_windows_pinned_taskbar_apps, AccentMode, CustomDockButton,
-    DockMonitorConfig, DockPosition, DockVisibilityMode, DockWidgetConfig, DockWidgetKind,
-    DockZone, MiniGlassConfig, MonitorInfo, ThemeId, ThemeTokens, WallpaperTransition,
-    WidgetInstanceConfig, WidgetKind,
+    cursor_monitor, import_windows_pinned_taskbar_apps, AccentMode, BatterySnapshot,
+    CustomDockButton, DockMonitorConfig, DockPosition, DockVisibilityMode, DockWidgetConfig,
+    DockWidgetKind, DockZone, MiniGlassConfig, MonitorInfo, ThemeId, ThemeTokens,
+    WallpaperTransition, WidgetInstanceConfig, WidgetKind,
 };
 use miniglass_render::surface::make_glass_uniforms_from_theme;
 use miniglass_render::{
-    apply_surface_opacity, d2d_color, draw_brand_mark, draw_checkbox_icon, draw_close_icon,
-    draw_glass_pill, draw_hairline_h, draw_hairline_v, draw_music_icon, draw_search_icon,
-    draw_telemetry_icon, draw_text, draw_text_centered, draw_timer_icon,
-    draw_toggle_switch_animated, draw_widget_icon, hairline_color, surface_fill,
+    apply_surface_opacity, battery_status_color, d2d_color, draw_battery_meter, draw_brand_mark,
+    draw_checkbox_icon,
+    draw_close_icon, draw_glass_pill, draw_hairline_h, draw_hairline_v, draw_music_icon,
+    draw_peripheral_icon, draw_search_icon, draw_telemetry_icon, draw_text, draw_text_centered,
+    draw_timer_icon, draw_toggle_switch_animated, draw_widget_icon, hairline_color, surface_fill,
     CompositionSurface, GlassUniforms, RenderDevice, SharedBackdrop, SpringValue, UiTokens,
     WindowPlacement,
 };
@@ -49,6 +50,7 @@ pub enum SettingsTab {
     Dock,
     Launcher,
     Widgets,
+    Battery,
     WallpaperOled,
     Updates,
 }
@@ -64,6 +66,8 @@ pub enum SettingsEvent {
     PrevWallpaper,
     NextWallpaper,
     SyncOnlineWallpaperPack,
+    RefreshBattery,
+    ExportBatteryDiagnostics,
     QuitApp,
 }
 
@@ -87,6 +91,7 @@ enum HitBtn {
     ToggleWidgets,
     ToggleWallpaper,
     ToggleScreensaver,
+    ToggleBatteryModule,
     ToggleAutostart,
     ToggleUpdater,
     RestoreTaskbarNow,
@@ -154,6 +159,41 @@ enum HitBtn {
     CycleSaverBrightness,
     ToggleDeferFullscreen,
     CheckUpdatesNow,
+    ToggleBatteryHideWhenEmpty,
+    ToggleBatteryShowPct,
+    ToggleBatteryAutoCompact,
+    CycleBatteryPollInterval,
+    RefreshBatteryNow,
+    ExportBatteryDiagnostics,
+    AdjustBatteryLowThreshold(i8),
+    AdjustBatteryCriticalThreshold(i8),
+    ToggleBatteryVisualAlert,
+    ToggleBatteryAudioAlert,
+    ToggleBatteryFullChargeAlert,
+    ToggleBatteryDeferFullscreen,
+    StartEditBatteryName {
+        device_id: String,
+        current_name: String,
+    },
+    ClearBatteryCustomName {
+        device_id: String,
+    },
+    MoveBatteryDevice {
+        device_id: String,
+        delta: isize,
+    },
+    ToggleBatteryDeviceHidden {
+        device_id: String,
+    },
+    ToggleBatteryDeviceMute {
+        device_id: String,
+    },
+    CycleBatteryDeviceLow {
+        device_id: String,
+    },
+    CycleBatteryDeviceCritical {
+        device_id: String,
+    },
 }
 
 struct HitZone {
@@ -188,6 +228,8 @@ pub struct SettingsWindow {
     highlighted_desktop_widget_id: Option<String>,
     cached_backdrops: Vec<(MonitorInfo, SharedBackdrop)>,
     active_slider: Option<(GlassSliderKind, f32, f32)>,
+    editing_battery_device_id: Option<String>,
+    editing_battery_name_buf: String,
     pub status_banner: String,
 }
 
@@ -220,6 +262,8 @@ impl SettingsWindow {
             highlighted_desktop_widget_id: None,
             cached_backdrops: Vec::new(),
             active_slider: None,
+            editing_battery_device_id: None,
+            editing_battery_name_buf: String::new(),
             status_banner: String::new(),
         }
     }
@@ -439,6 +483,8 @@ impl SettingsWindow {
         if self.tab != tab {
             self.tab = tab;
             self.active_slider = None;
+            self.editing_battery_device_id = None;
+            self.editing_battery_name_buf.clear();
             self.scroll_y = 0.0;
             self.target_scroll_y = 0.0;
             self.max_scroll_y = 0.0;
@@ -481,6 +527,8 @@ impl SettingsWindow {
         if !self.is_open || self.is_closing {
             return;
         }
+        self.editing_battery_device_id = None;
+        self.editing_battery_name_buf.clear();
         if self.dragging || self.active_slider.is_some() {
             self.dragging = false;
             self.active_slider = None;
@@ -507,6 +555,59 @@ impl SettingsWindow {
             s.clear_live_drag_backdrop();
             s.hide();
         }
+    }
+
+    pub fn handle_char(&mut self, ch: char, cfg: &mut MiniGlassConfig) -> SettingsEvent {
+        if !self.is_open || self.is_closing || self.editing_battery_device_id.is_none() {
+            return SettingsEvent::None;
+        }
+        if ch == '\x08' {
+            self.editing_battery_name_buf.pop();
+            return SettingsEvent::None;
+        }
+        if ch == '\r' || ch == '\n' {
+            return self.commit_battery_name_edit(cfg);
+        }
+        if !ch.is_control() && self.editing_battery_name_buf.chars().count() < 36 {
+            self.editing_battery_name_buf.push(ch);
+        }
+        SettingsEvent::None
+    }
+
+    pub fn handle_key(&mut self, vk: u16, cfg: &mut MiniGlassConfig) -> SettingsEvent {
+        if !self.is_open || self.is_closing {
+            return SettingsEvent::None;
+        }
+        if self.editing_battery_device_id.is_some() {
+            match vk {
+                0x0D => return self.commit_battery_name_edit(cfg), // VK_RETURN
+                0x1B => {
+                    // VK_ESCAPE
+                    self.editing_battery_device_id = None;
+                    self.editing_battery_name_buf.clear();
+                    return SettingsEvent::None;
+                }
+                _ => {}
+            }
+        } else if vk == 0x1B {
+            self.close();
+        }
+        SettingsEvent::None
+    }
+
+    fn commit_battery_name_edit(&mut self, cfg: &mut MiniGlassConfig) -> SettingsEvent {
+        let Some(dev_id) = self.editing_battery_device_id.take() else {
+            return SettingsEvent::None;
+        };
+        let trimmed = self.editing_battery_name_buf.trim().to_string();
+        self.editing_battery_name_buf.clear();
+        let entry = cfg.battery.device_configs.entry(dev_id).or_default();
+        entry.custom_name = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        };
+        SettingsEvent::ConfigChanged
     }
 
     pub fn handle_mouse(
@@ -665,6 +766,8 @@ impl SettingsWindow {
                 if self.tab != t {
                     self.tab = t;
                     self.active_slider = None;
+                    self.editing_battery_device_id = None;
+                    self.editing_battery_name_buf.clear();
                     self.scroll_y = 0.0;
                     self.target_scroll_y = 0.0;
                     self.max_scroll_y = 0.0;
@@ -693,6 +796,10 @@ impl SettingsWindow {
             }
             HitBtn::ToggleScreensaver => {
                 cfg.screensaver.enabled = !cfg.screensaver.enabled;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::ToggleBatteryModule => {
+                cfg.battery.enabled = !cfg.battery.enabled;
                 SettingsEvent::ConfigChanged
             }
             HitBtn::ToggleAutostart => {
@@ -1298,13 +1405,154 @@ impl SettingsWindow {
                 SettingsEvent::ConfigChanged
             }
             HitBtn::CheckUpdatesNow => SettingsEvent::CheckUpdatesNow,
+            HitBtn::ToggleBatteryHideWhenEmpty => {
+                cfg.battery.hide_when_empty = !cfg.battery.hide_when_empty;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::ToggleBatteryShowPct => {
+                cfg.battery.show_percentage_text = !cfg.battery.show_percentage_text;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::ToggleBatteryAutoCompact => {
+                cfg.battery.auto_compact_when_crowded = !cfg.battery.auto_compact_when_crowded;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::CycleBatteryPollInterval => {
+                cfg.battery.poll_interval_secs = match cfg.battery.poll_interval_secs {
+                    2 => 4,
+                    4 => 8,
+                    8 => 15,
+                    15 => 30,
+                    _ => 2,
+                };
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::RefreshBatteryNow => SettingsEvent::RefreshBattery,
+            HitBtn::ExportBatteryDiagnostics => SettingsEvent::ExportBatteryDiagnostics,
+            HitBtn::AdjustBatteryLowThreshold(delta) => {
+                let next = (cfg.battery.low_battery_threshold as i16 + delta as i16).clamp(5, 50) as u8;
+                cfg.battery.low_battery_threshold = next;
+                if cfg.battery.critical_battery_threshold > next {
+                    cfg.battery.critical_battery_threshold = next;
+                }
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::AdjustBatteryCriticalThreshold(delta) => {
+                let max_crit = cfg.battery.low_battery_threshold.min(30) as i16;
+                let next = (cfg.battery.critical_battery_threshold as i16 + delta as i16)
+                    .clamp(3, max_crit.max(3)) as u8;
+                cfg.battery.critical_battery_threshold = next;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::ToggleBatteryVisualAlert => {
+                cfg.battery.visual_alert_enabled = !cfg.battery.visual_alert_enabled;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::ToggleBatteryAudioAlert => {
+                cfg.battery.audio_alert_enabled = !cfg.battery.audio_alert_enabled;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::ToggleBatteryFullChargeAlert => {
+                cfg.battery.full_charge_alert_enabled = !cfg.battery.full_charge_alert_enabled;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::ToggleBatteryDeferFullscreen => {
+                cfg.battery.defer_alerts_in_fullscreen = !cfg.battery.defer_alerts_in_fullscreen;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::StartEditBatteryName {
+                device_id,
+                current_name,
+            } => {
+                if self.editing_battery_device_id.as_deref() == Some(device_id.as_str()) {
+                    self.commit_battery_name_edit(cfg)
+                } else {
+                    self.editing_battery_device_id = Some(device_id);
+                    self.editing_battery_name_buf = current_name;
+                    SettingsEvent::None
+                }
+            }
+            HitBtn::ClearBatteryCustomName { device_id } => {
+                if self.editing_battery_device_id.as_deref() == Some(device_id.as_str()) {
+                    self.editing_battery_device_id = None;
+                    self.editing_battery_name_buf.clear();
+                }
+                if let Some(entry) = cfg.battery.device_configs.get_mut(&device_id) {
+                    entry.custom_name = None;
+                }
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::MoveBatteryDevice { device_id, delta } => {
+                let mut ids: Vec<String> = cfg
+                    .battery
+                    .device_order
+                    .iter()
+                    .cloned()
+                    .chain(
+                        cfg.battery
+                            .device_configs
+                            .keys()
+                            .filter(|id| !cfg.battery.device_order.contains(*id))
+                            .cloned(),
+                    )
+                    .collect();
+                if !ids.iter().any(|id| id == &device_id) {
+                    ids.push(device_id.clone());
+                }
+                if cfg.battery.move_device_order(&ids, &device_id, delta) {
+                    SettingsEvent::ConfigChanged
+                } else {
+                    SettingsEvent::None
+                }
+            }
+            HitBtn::ToggleBatteryDeviceHidden { device_id } => {
+                let entry = cfg.battery.device_configs.entry(device_id).or_default();
+                entry.hidden = !entry.hidden;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::ToggleBatteryDeviceMute { device_id } => {
+                let entry = cfg.battery.device_configs.entry(device_id).or_default();
+                entry.mute_alerts = !entry.mute_alerts;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::CycleBatteryDeviceLow { device_id } => {
+                let entry = cfg.battery.device_configs.entry(device_id).or_default();
+                entry.low_threshold = match entry.low_threshold {
+                    None => Some(30),
+                    Some(30) => Some(25),
+                    Some(25) => Some(20),
+                    Some(20) => Some(15),
+                    Some(15) => Some(10),
+                    Some(_) => None,
+                };
+                if let (Some(low), Some(crit)) = (entry.low_threshold, entry.critical_threshold) {
+                    if crit > low {
+                        entry.critical_threshold = Some(low);
+                    }
+                }
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::CycleBatteryDeviceCritical { device_id } => {
+                let global_low = cfg.battery.low_battery_threshold;
+                let entry = cfg.battery.device_configs.entry(device_id).or_default();
+                let low_cap = entry.low_threshold.unwrap_or(global_low);
+                entry.critical_threshold = match entry.critical_threshold {
+                    None => Some(15.min(low_cap)),
+                    Some(15) => Some(10.min(low_cap)),
+                    Some(10) => Some(5.min(low_cap)),
+                    Some(_) => None,
+                };
+                SettingsEvent::ConfigChanged
+            }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
         cfg: &MiniGlassConfig,
         monitors: &[MonitorInfo],
+        battery: &BatterySnapshot,
         tokens: &ThemeTokens,
         accent: [f32; 4],
         time_sec: f32,
@@ -1392,6 +1640,8 @@ impl SettingsWindow {
         let hl_l_sec = self.highlighted_launcher_section_id.clone();
         let hl_l_tile = self.highlighted_launcher_tile_id.clone();
         let hl_desk_wid = self.highlighted_desktop_widget_id.clone();
+        let edit_batt_id = self.editing_battery_device_id.clone();
+        let edit_batt_buf = self.editing_battery_name_buf.clone();
         let view = SettingsViewState {
             tab: self.tab,
             sel_mon: self.selected_monitor,
@@ -1404,6 +1654,8 @@ impl SettingsWindow {
             highlighted_launcher_section_id: hl_l_sec.as_deref(),
             highlighted_launcher_tile_id: hl_l_tile.as_deref(),
             highlighted_desktop_widget_id: hl_desk_wid.as_deref(),
+            editing_battery_device_id: edit_batt_id.as_deref(),
+            editing_battery_name_buf: &edit_batt_buf,
         };
         let toggle_anim = &mut self.toggle_anim;
         let hits = &mut self.hits;
@@ -1448,6 +1700,7 @@ impl SettingsWindow {
                 dip_h,
                 cfg,
                 monitors,
+                battery,
                 tokens,
                 accent,
                 &view,
@@ -1485,6 +1738,8 @@ struct SettingsViewState<'a> {
     highlighted_launcher_section_id: Option<&'a str>,
     highlighted_launcher_tile_id: Option<&'a str>,
     highlighted_desktop_widget_id: Option<&'a str>,
+    editing_battery_device_id: Option<&'a str>,
+    editing_battery_name_buf: &'a str,
 }
 
 fn active_dock_monitor_cfg(
@@ -1916,6 +2171,15 @@ fn draw_tab_icon(
         SettingsTab::Widgets => {
             draw_widget_icon(ctx, [rect[0] - 2.0, rect[1] - 2.0, rect[2] + 4.0, rect[3] + 4.0], color);
         }
+        SettingsTab::Battery => {
+            let bw = s * 0.72;
+            let bh = s * 0.48;
+            let bx = cx - bw * 0.5 - 1.0;
+            let by = cy - bh * 0.5;
+            draw_glass_pill(ctx, [bx, by, bw, bh], 2.5, [0.0; 4], color, 1.35);
+            draw_glass_pill(ctx, [bx + bw + 1.0, cy - bh * 0.24, 2.0, bh * 0.48], 0.9, color, [0.0; 4], 0.0);
+            draw_glass_pill(ctx, [bx + 2.4, by + 2.4, (bw - 4.8) * 0.65, bh - 4.8], 1.2, color, [0.0; 4], 0.0);
+        }
         SettingsTab::WallpaperOled => {
             // Framed horizon / OLED glow
             let w = s * 0.76;
@@ -2043,7 +2307,30 @@ fn draw_widget_kind_icon(
         WidgetKind::ClockCalendar | WidgetKind::AlarmStopwatch => {
             draw_timer_icon(ctx, d2d_factory, rect, color);
         }
-        WidgetKind::SystemMonitor | WidgetKind::Battery => draw_telemetry_icon(ctx, rect, color),
+        WidgetKind::SystemMonitor => draw_telemetry_icon(ctx, rect, color),
+        WidgetKind::Battery => {
+            let bw = rect[2] * 0.78;
+            let bh = rect[3] * 0.48;
+            let bx = rect[0] + (rect[2] - bw) * 0.5 - 1.0;
+            let by = rect[1] + (rect[3] - bh) * 0.5;
+            draw_glass_pill(ctx, [bx, by, bw, bh], 2.5, [0.0; 4], color, 1.35);
+            draw_glass_pill(
+                ctx,
+                [bx + bw + 1.0, by + bh * 0.26, 2.0, bh * 0.48],
+                0.9,
+                color,
+                [0.0; 4],
+                0.0,
+            );
+            draw_glass_pill(
+                ctx,
+                [bx + 2.5, by + 2.5, (bw - 5.0) * 0.68, bh - 5.0],
+                1.2,
+                color,
+                [0.0; 4],
+                0.0,
+            );
+        }
         WidgetKind::TodoNotes => {
             let x0 = rect[0] + rect[2] * 0.22;
             let w = rect[2] * 0.56;
@@ -2168,6 +2455,7 @@ fn draw_settings_d2d(
     dip_h: f32,
     cfg: &MiniGlassConfig,
     monitors: &[MonitorInfo],
+    battery: &BatterySnapshot,
     tokens: &ThemeTokens,
     accent: [f32; 4],
     view: &SettingsViewState<'_>,
@@ -2272,6 +2560,7 @@ fn draw_settings_d2d(
         (SettingsTab::Dock, "Dock & Monitors"),
         (SettingsTab::Launcher, "Launcher & Win Key"),
         (SettingsTab::Widgets, "Widgets & Snap"),
+        (SettingsTab::Battery, "Peripherals & Battery"),
         (SettingsTab::WallpaperOled, "Wallpaper & OLED"),
         (SettingsTab::Updates, "Updates & About"),
     ];
@@ -2377,6 +2666,10 @@ fn draw_settings_d2d(
             "Widgets & Snap",
             "Floating glass desktop widgets with magnetic grid alignment",
         ),
+        SettingsTab::Battery => (
+            "Peripherals & Battery",
+            "Wireless mice, headsets, keyboards, and gamepads battery monitor",
+        ),
         SettingsTab::WallpaperOled => (
             "Wallpaper & OLED",
             "Theme wallpaper packs, shader transitions, and OLED screensaver",
@@ -2419,6 +2712,7 @@ fn draw_settings_d2d(
                 ("mod_widgets", "Desktop Glass Widgets", cfg.widgets.enabled, HitBtn::ToggleWidgets),
                 ("mod_wallpaper", "Wallpaper Shader Manager", cfg.wallpaper.enabled, HitBtn::ToggleWallpaper),
                 ("mod_saver", "OLED Animated Screensaver", cfg.screensaver.enabled, HitBtn::ToggleScreensaver),
+                ("mod_battery", "Peripheral Batteries Engine", cfg.battery.enabled, HitBtn::ToggleBatteryModule),
             ];
             let row_h = 43.0;
             let group_h = items.len() as f32 * row_h;
@@ -3766,6 +4060,7 @@ fn draw_settings_d2d(
                 WidgetKind::Calculator,
                 WidgetKind::AlarmStopwatch,
                 WidgetKind::SystemMonitor,
+                WidgetKind::Battery,
             ];
             let bw = (cw - 12.0) * 0.5;
             for (i, k) in kinds.iter().enumerate() {
@@ -4175,6 +4470,224 @@ fn draw_settings_d2d(
             push_clipped_hit(hits, s4, HitBtn::PreviewScreensaver, vp.top, vp.bottom);
             cy += row_h + 12.0;
         }
+        SettingsTab::Battery => {
+            draw_section_label(ctx, dwrite, "Engine & Dock Display", cx, cy, cw, sec);
+            cy += 22.0;
+            let row_h = 42.0;
+            let engine_rows: [(&str, &str, bool, HitBtn); 4] = [
+                ("batt_enabled", "Enable Peripheral Batteries Engine", cfg.battery.enabled, HitBtn::ToggleBatteryModule),
+                ("batt_hide_empty", "Hide Dock Pill When No Devices Connected", cfg.battery.hide_when_empty, HitBtn::ToggleBatteryHideWhenEmpty),
+                ("batt_pct", "Show Percentage Text in Dock", cfg.battery.show_percentage_text, HitBtn::ToggleBatteryShowPct),
+                ("batt_compact", "Auto-Compact Dock Pills When Crowded", cfg.battery.auto_compact_when_crowded, HitBtn::ToggleBatteryAutoCompact),
+            ];
+            let card1_h = engine_rows.len() as f32 * row_h + row_h + 46.0;
+            draw_glass_pill(ctx, [cx, cy, cw, card1_h], 14.0, soft_group, card_border, 0.75);
+            for (tkey, lbl, on, act) in engine_rows {
+                let r = [cx, cy, cw, row_h];
+                draw_text(ctx, dwrite, lbl, [r[0] + 16.0, r[1] + 12.0, cw - 92.0, 20.0], 12.8, 500, pri, false, false);
+                let prog = step_toggle(toggle_anim, tkey, on, dt, any_anim);
+                draw_toggle_switch_animated(ctx, [r[0] + cw - 58.0, r[1] + 10.0, 42.0, 22.0], prog, accent, tokens);
+                draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
+                push_clipped_hit(hits, r, act, vp.top, vp.bottom);
+                cy += row_h;
+            }
+            let poll_r = [cx, cy, cw, row_h];
+            draw_text(ctx, dwrite, "Hardware Poll Interval", [poll_r[0] + 16.0, poll_r[1] + 12.0, cw * 0.56, 20.0], 12.8, 500, pri, false, false);
+            draw_value_pill(ctx, dwrite, poll_r, &format!("{}s", cfg.battery.poll_interval_secs), tokens, accent, true);
+            draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
+            push_clipped_hit(hits, poll_r, HitBtn::CycleBatteryPollInterval, vp.top, vp.bottom);
+            cy += row_h;
+
+            let btn_w = (cw - 36.0) * 0.5;
+            let scan_r = [cx + 12.0, cy + 8.0, btn_w, 30.0];
+            let diag_r = [cx + 24.0 + btn_w, cy + 8.0, btn_w, 30.0];
+            draw_glass_pill(ctx, scan_r, 8.0, [accent[0], accent[1], accent[2], if tokens.dark { 0.22 } else { 0.16 }], [accent[0], accent[1], accent[2], 0.36], 0.75);
+            draw_text_centered(ctx, dwrite, "Scan Devices Now", scan_r, 11.8, 600, pri);
+            push_clipped_hit(hits, scan_r, HitBtn::RefreshBatteryNow, vp.top, vp.bottom);
+
+            draw_glass_pill(ctx, diag_r, 8.0, surface_fill(tokens, 0.08), card_border, 0.75);
+            draw_text_centered(ctx, dwrite, "Export Diagnostics", diag_r, 11.8, 600, pri);
+            push_clipped_hit(hits, diag_r, HitBtn::ExportBatteryDiagnostics, vp.top, vp.bottom);
+            cy += 58.0;
+
+            draw_section_label(ctx, dwrite, "Alerts & Global Thresholds", cx, cy, cw, sec);
+            cy += 22.0;
+            let card2_h = 6.0 * row_h;
+            draw_glass_pill(ctx, [cx, cy, cw, card2_h], 14.0, soft_group, card_border, 0.75);
+
+            // Low battery threshold stepper
+            let low_r = [cx, cy, cw, row_h];
+            draw_text(ctx, dwrite, "Low Battery Alert Threshold", [low_r[0] + 16.0, low_r[1] + 12.0, cw - 170.0, 20.0], 12.8, 500, pri, false, false);
+            draw_compact_btn(ctx, dwrite, hits, [cx + cw - 134.0, cy + 9.0, 28.0, 24.0], "-", HitBtn::AdjustBatteryLowThreshold(-5), tokens, accent, false, false, cursor_dip, vp.top, vp.bottom);
+            draw_text_centered(ctx, dwrite, &format!("{}%", cfg.battery.low_battery_threshold), [cx + cw - 102.0, cy + 9.0, 52.0, 24.0], 12.2, 600, pri);
+            draw_compact_btn(ctx, dwrite, hits, [cx + cw - 46.0, cy + 9.0, 28.0, 24.0], "+", HitBtn::AdjustBatteryLowThreshold(5), tokens, accent, false, false, cursor_dip, vp.top, vp.bottom);
+            draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
+            cy += row_h;
+
+            // Critical battery threshold stepper
+            let crit_r = [cx, cy, cw, row_h];
+            draw_text(ctx, dwrite, "Critical Battery Alert Threshold", [crit_r[0] + 16.0, crit_r[1] + 12.0, cw - 170.0, 20.0], 12.8, 500, pri, false, false);
+            draw_compact_btn(ctx, dwrite, hits, [cx + cw - 134.0, cy + 9.0, 28.0, 24.0], "-", HitBtn::AdjustBatteryCriticalThreshold(-2), tokens, accent, false, false, cursor_dip, vp.top, vp.bottom);
+            draw_text_centered(ctx, dwrite, &format!("{}%", cfg.battery.critical_battery_threshold), [cx + cw - 102.0, cy + 9.0, 52.0, 24.0], 12.2, 600, pri);
+            draw_compact_btn(ctx, dwrite, hits, [cx + cw - 46.0, cy + 9.0, 28.0, 24.0], "+", HitBtn::AdjustBatteryCriticalThreshold(2), tokens, accent, false, false, cursor_dip, vp.top, vp.bottom);
+            draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
+            cy += row_h;
+
+            let alert_rows: [(&str, &str, bool, HitBtn); 4] = [
+                ("batt_vis_alert", "Visual Desktop Toast Alerts", cfg.battery.visual_alert_enabled, HitBtn::ToggleBatteryVisualAlert),
+                ("batt_aud_alert", "Gentle Audio Chime on Low/Critical", cfg.battery.audio_alert_enabled, HitBtn::ToggleBatteryAudioAlert),
+                ("batt_full_alert", "Alert When Fully Charged (100%)", cfg.battery.full_charge_alert_enabled, HitBtn::ToggleBatteryFullChargeAlert),
+                ("batt_defer_fs", "Defer Alerts During Fullscreen Apps/Games", cfg.battery.defer_alerts_in_fullscreen, HitBtn::ToggleBatteryDeferFullscreen),
+            ];
+            for (idx, (tkey, lbl, on, act)) in alert_rows.iter().enumerate() {
+                let r = [cx, cy, cw, row_h];
+                draw_text(ctx, dwrite, lbl, [r[0] + 16.0, r[1] + 12.0, cw - 92.0, 20.0], 12.8, 500, pri, false, false);
+                let prog = step_toggle(toggle_anim, tkey, *on, dt, any_anim);
+                draw_toggle_switch_animated(ctx, [r[0] + cw - 58.0, r[1] + 10.0, 42.0, 22.0], prog, accent, tokens);
+                if idx + 1 < alert_rows.len() {
+                    draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
+                }
+                push_clipped_hit(hits, r, act.clone(), vp.top, vp.bottom);
+                cy += row_h;
+            }
+
+            cy += 16.0;
+            draw_section_label(ctx, dwrite, "Devices (Connected & Saved Overrides)", cx, cy, cw, sec);
+            cy += 22.0;
+
+            let mut ordered_devices: Vec<(String, String, Option<&miniglass_core::DeviceBattery>)> =
+                Vec::new();
+            let mut sorted_live: Vec<&miniglass_core::DeviceBattery> = battery.devices.iter().collect();
+            sorted_live.sort_by(|a, b| {
+                cfg.battery
+                    .device_sort_key(&a.id)
+                    .cmp(&cfg.battery.device_sort_key(&b.id))
+                    .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            });
+            for d in sorted_live {
+                ordered_devices.push((d.id.clone(), d.name.clone(), Some(d)));
+            }
+            let mut offline_ids: Vec<String> = cfg
+                .battery
+                .device_configs
+                .keys()
+                .filter(|id| !ordered_devices.iter().any(|(oid, _, _)| oid == *id))
+                .cloned()
+                .collect();
+            offline_ids.sort_by_key(|id| cfg.battery.device_sort_key(id));
+            for oid in offline_ids {
+                ordered_devices.push((oid.clone(), oid, None));
+            }
+
+            if ordered_devices.is_empty() {
+                draw_glass_pill(ctx, [cx, cy, cw, 64.0], 14.0, soft_group, card_border, 0.75);
+                draw_text_centered(
+                    ctx,
+                    dwrite,
+                    "No wireless peripherals detected yet. Connect a device and click Scan Devices Now.",
+                    [cx + 16.0, cy + 12.0, cw - 32.0, 40.0],
+                    11.8,
+                    400,
+                    sec,
+                );
+                cy += 76.0;
+            } else {
+                let d_card_h = 98.0;
+                for (d_idx, (dev_id, raw_name, live_opt)) in ordered_devices.iter().enumerate() {
+                    let dr = [cx, cy, cw, d_card_h];
+                    draw_glass_pill(ctx, dr, 13.0, soft_group, card_border, 0.75);
+                    let dev_cfg = cfg.battery.device_configs.get(dev_id);
+                    let hidden = dev_cfg.is_some_and(|c| c.hidden);
+                    let muted = dev_cfg.is_some_and(|c| c.mute_alerts);
+                    let custom_name = dev_cfg.and_then(|c| c.custom_name.as_deref()).unwrap_or("");
+                    let display_name = cfg.battery.get_device_display_name(dev_id, raw_name);
+                    let is_editing = view.editing_battery_device_id == Some(dev_id.as_str());
+
+                    let (dev_type, pct, chg, asleep, status_sub, st_col) = if let Some(live) = live_opt {
+                        let (lth, cth) = cfg.battery.get_device_thresholds(dev_id);
+                        let col = battery_status_color(live.percentage, live.is_charging, live.is_asleep, lth, cth, tokens, accent, 0.5);
+                        (
+                            live.device_type,
+                            live.percentage,
+                            live.is_charging,
+                            live.is_asleep,
+                            format!("{}% · {}", live.percentage, live.source.display_name()),
+                            col,
+                        )
+                    } else {
+                        (
+                            miniglass_core::DeviceType::guess_from_name(display_name),
+                            0,
+                            false,
+                            true,
+                            "Offline (saved configuration)".to_string(),
+                            sec,
+                        )
+                    };
+
+                    draw_peripheral_icon(ctx, d2d_factory, [cx + 14.0, cy + 14.0, 20.0, 20.0], dev_type, pri);
+                    draw_text(ctx, dwrite, display_name, [cx + 42.0, cy + 10.0, cw - 240.0, 18.0], 12.6, 600, pri, false, true);
+                    draw_text(ctx, dwrite, &status_sub, [cx + 42.0, cy + 28.0, cw - 240.0, 15.0], 10.2, 400, st_col, false, true);
+
+                    if live_opt.is_some() {
+                        let (lth, cth) = cfg.battery.get_device_thresholds(dev_id);
+                        draw_battery_meter(ctx, d2d_factory, [cx + cw - 190.0, cy + 16.0, 24.0, 12.0], pct, chg, asleep, lth, cth, tokens, accent, 0.5);
+                    }
+
+                    // Order, Visible, Mute pills on top right
+                    let up_r = [cx + cw - 154.0, cy + 10.0, 24.0, 22.0];
+                    let dn_r = [cx + cw - 126.0, cy + 10.0, 24.0, 22.0];
+                    let vis_r = [cx + cw - 98.0, cy + 10.0, 44.0, 22.0];
+                    let mute_r = [cx + cw - 50.0, cy + 10.0, 40.0, 22.0];
+                    draw_compact_btn(ctx, dwrite, hits, up_r, "▲", HitBtn::MoveBatteryDevice { device_id: dev_id.clone(), delta: -1 }, tokens, accent, false, d_idx == 0, cursor_dip, vp.top, vp.bottom);
+                    draw_compact_btn(ctx, dwrite, hits, dn_r, "▼", HitBtn::MoveBatteryDevice { device_id: dev_id.clone(), delta: 1 }, tokens, accent, false, d_idx + 1 >= ordered_devices.len(), cursor_dip, vp.top, vp.bottom);
+                    draw_compact_btn(ctx, dwrite, hits, vis_r, if hidden { "Hidden" } else { "Shown" }, HitBtn::ToggleBatteryDeviceHidden { device_id: dev_id.clone() }, tokens, accent, !hidden, false, cursor_dip, vp.top, vp.bottom);
+                    draw_compact_btn(ctx, dwrite, hits, mute_r, if muted { "Muted" } else { "Alert" }, HitBtn::ToggleBatteryDeviceMute { device_id: dev_id.clone() }, tokens, accent, !muted, false, cursor_dip, vp.top, vp.bottom);
+
+                    // Bottom row: Inline nickname input + Clear + Low/Crit override pills
+                    let name_box = [cx + 14.0, cy + 54.0, (cw - 246.0).max(140.0), 28.0];
+                    let name_border = if is_editing { [accent[0], accent[1], accent[2], 0.72] } else { card_border };
+                    draw_glass_pill(ctx, name_box, 7.0, surface_fill(tokens, if is_editing { 0.14 } else { 0.06 }), name_border, if is_editing { 1.2 } else { 0.7 });
+                    let box_text = if is_editing {
+                        format!("{}|", view.editing_battery_name_buf)
+                    } else if !custom_name.is_empty() {
+                        custom_name.to_string()
+                    } else {
+                        "Click to set custom name...".to_string()
+                    };
+                    let box_col = if is_editing || !custom_name.is_empty() { pri } else { sec };
+                    draw_text(ctx, dwrite, &box_text, [name_box[0] + 8.0, name_box[1] + 6.0, name_box[2] - 16.0, 16.0], 11.0, 500, box_col, false, true);
+                    push_clipped_hit(
+                        hits,
+                        name_box,
+                        HitBtn::StartEditBatteryName {
+                            device_id: dev_id.clone(),
+                            current_name: custom_name.to_string(),
+                        },
+                        vp.top,
+                        vp.bottom,
+                    );
+
+                    let clr_r = [name_box[0] + name_box[2] + 6.0, cy + 56.0, 44.0, 24.0];
+                    draw_compact_btn(ctx, dwrite, hits, clr_r, "Clear", HitBtn::ClearBatteryCustomName { device_id: dev_id.clone() }, tokens, accent, false, custom_name.is_empty() && !is_editing, cursor_dip, vp.top, vp.bottom);
+
+                    let low_lbl = match dev_cfg.and_then(|c| c.low_threshold) {
+                        Some(v) => format!("Low {v}%"),
+                        None => "Low: Glob".to_string(),
+                    };
+                    let crit_lbl = match dev_cfg.and_then(|c| c.critical_threshold) {
+                        Some(v) => format!("Crit {v}%"),
+                        None => "Crit: Glob".to_string(),
+                    };
+                    let low_pill = [cx + cw - 172.0, cy + 56.0, 78.0, 24.0];
+                    let crit_pill = [cx + cw - 90.0, cy + 56.0, 78.0, 24.0];
+                    draw_compact_btn(ctx, dwrite, hits, low_pill, &low_lbl, HitBtn::CycleBatteryDeviceLow { device_id: dev_id.clone() }, tokens, accent, dev_cfg.and_then(|c| c.low_threshold).is_some(), false, cursor_dip, vp.top, vp.bottom);
+                    draw_compact_btn(ctx, dwrite, hits, crit_pill, &crit_lbl, HitBtn::CycleBatteryDeviceCritical { device_id: dev_id.clone() }, tokens, accent, dev_cfg.and_then(|c| c.critical_threshold).is_some(), false, cursor_dip, vp.top, vp.bottom);
+
+                    cy += d_card_h + 10.0;
+                }
+            }
+        }
         SettingsTab::Updates => {
             let mode = if miniglass_updater::is_portable_mode() {
                 "Portable ZIP"
@@ -4427,7 +4940,7 @@ mod tests {
 
         win.open_tab(SettingsTab::Dock, &monitors).expect("open dock tab");
         let tokens = ThemeTokens::from_preset(cfg.theme);
-        let _ = win.render(&cfg, &monitors, &tokens, tokens.default_accent, 0.0, 0.016).expect("render dock");
+        let _ = win.render(&cfg, &monitors, &BatterySnapshot::default(), &tokens, tokens.default_accent, 0.0, 0.016).expect("render dock");
         assert!(win.max_scroll_y > 0.0);
         win.handle_mouse_wheel(-120);
         assert!(win.target_scroll_y > 0.0);
@@ -4516,7 +5029,7 @@ mod tests {
         let mut anim = false;
         for i in 0..80 {
             anim = win
-                .render(&cfg, &monitors, &tokens, tokens.default_accent, i as f32 * 0.016, 0.016)
+                .render(&cfg, &monitors, &BatterySnapshot::default(), &tokens, tokens.default_accent, i as f32 * 0.016, 0.016)
                 .expect("render open frame");
             if !anim {
                 break;
@@ -4530,7 +5043,7 @@ mod tests {
         assert!(win.needs_render());
         for i in 0..80 {
             if !win
-                .render(&cfg, &monitors, &tokens, tokens.default_accent, i as f32 * 0.016, 0.016)
+                .render(&cfg, &monitors, &BatterySnapshot::default(), &tokens, tokens.default_accent, i as f32 * 0.016, 0.016)
                 .expect("render close frame")
             {
                 break;
@@ -4588,5 +5101,73 @@ mod tests {
 
         SettingsWindow::set_glass_slider(&mut cfg, GlassSliderKind::Launcher, 200.0, 100.0, 200.0);
         assert!((cfg.glass.launcher - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn battery_settings_tab_renders_and_inline_nickname_edit_saves() {
+        use miniglass_core::{BatterySource, DeviceBattery, DeviceType};
+
+        let dev = RenderDevice::new().expect("render device");
+        let mut win = SettingsWindow::new(dev);
+        let monitors = vec![MonitorInfo {
+            id: "DISPLAY1".into(),
+            is_primary: true,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            work_x: 0,
+            work_y: 0,
+            work_width: 1920,
+            work_height: 1040,
+            dpi_x: 96,
+            dpi_y: 96,
+            scale_factor: 1.0,
+            refresh_hz: 60,
+            is_portrait: false,
+            hmonitor_raw: 0,
+        }];
+        let mut cfg = MiniGlassConfig::default();
+        let snap = BatterySnapshot {
+            devices: vec![DeviceBattery::new(
+                "mouse_1",
+                "Superlight",
+                DeviceType::Mouse,
+                74,
+                false,
+                true,
+                BatterySource::LogitechHidpp,
+            )],
+            engine_running: true,
+            ..Default::default()
+        };
+        let tokens = ThemeTokens::from_preset(cfg.theme);
+
+        win.open_tab(SettingsTab::Battery, &monitors).expect("open battery tab");
+        let _ = win
+            .render(&cfg, &monitors, &snap, &tokens, tokens.default_accent, 0.0, 0.016)
+            .expect("render battery tab");
+        assert!(win.max_scroll_y > 0.0);
+
+        let _ = win.apply_btn(
+            HitBtn::StartEditBatteryName {
+                device_id: "mouse_1".into(),
+                current_name: String::new(),
+            },
+            &mut cfg,
+            &monitors,
+        );
+        for c in "Main Mouse".chars() {
+            win.handle_char(c, &mut cfg);
+        }
+        assert!(matches!(
+            win.handle_key(0x0D, &mut cfg),
+            SettingsEvent::ConfigChanged
+        ));
+        assert_eq!(
+            cfg.battery.get_device_display_name("mouse_1", "Superlight"),
+            "Main Mouse"
+        );
+        win.close();
     }
 }

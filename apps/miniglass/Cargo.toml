@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 miniglass-core = { path = "../../crates/miniglass-core" }
+miniglass-battery = { path = "../../crates/miniglass-battery" }
 miniglass-render = { path = "../../crates/miniglass-render" }
 miniglass-dock = { path = "../../crates/miniglass-dock" }
 miniglass-launcher = { path = "../../crates/miniglass-launcher" }

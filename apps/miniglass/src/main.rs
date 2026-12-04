@@ -27,12 +27,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_SETTINGCHANGE, WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW,
 };
 
+use miniglass_battery::{build_hardware_diagnostics_report, BatteryEngine};
 use miniglass_core::{
     enable_per_monitor_dpi_v2, enforce_native_taskbars_hidden, ensure_taskbar_recovered_on_startup,
     enumerate_monitors, hide_native_taskbar, is_system_audio_playing, query_fullscreen_report,
     query_smtc_snapshot, restore_native_taskbar, smtc_snapshot_revision, AccentMode,
-    FullscreenReport, MiniGlassConfig, MonitorInfo, Rgba, TelemetryCollector, ThemeId,
-    ThemeTokens, WidgetInstanceConfig, WidgetKind,
+    BatterySnapshot, DockWidgetKind, FullscreenReport, MiniGlassConfig, MonitorInfo, Rgba,
+    TelemetryCollector, ThemeId, ThemeTokens, WidgetInstanceConfig, WidgetKind,
 };
 use miniglass_dock::{DockController, DockEvent};
 use miniglass_launcher::win_hook::WinHotkeyGuard;
@@ -204,6 +205,16 @@ fn run_app() -> Result<()> {
     let mut telemetry = TelemetryCollector::new(cfg.enable_nvidia_nvml);
     let mut hw = telemetry.sample();
     let mut media = query_smtc_snapshot(cfg.widgets.enabled || cfg.dock.enabled);
+    let mut battery_engine: Option<BatteryEngine> = if cfg.battery.enabled {
+        Some(BatteryEngine::start(cfg.battery.clone()))
+    } else {
+        None
+    };
+    let mut battery_snap = battery_engine
+        .as_ref()
+        .map(BatteryEngine::snapshot)
+        .unwrap_or_default();
+    let mut last_battery_rev = battery_snap.revision;
 
     let mut dock = DockController::new(device.clone());
     if dock.sync_monitors(&cfg, &monitors)? {
@@ -347,7 +358,13 @@ fn run_app() -> Result<()> {
                                     &mut dock,
                                     &mut widgets,
                                     &mut wallpaper,
+                                    &mut battery_engine,
+                                    fullscreen_report.is_any_fullscreen(),
                                 );
+                                if !cfg.battery.enabled {
+                                    battery_snap = BatterySnapshot::default();
+                                    last_battery_rev = 0;
+                                }
                                 if !apply_clean_backdrops(
                                     &cfg,
                                     &device,
@@ -372,6 +389,9 @@ fn run_app() -> Result<()> {
                                 last_hide_native = false;
                                 restore_native_taskbar();
                                 hotkey_guard.set_enabled(false, cfg.launcher.hotkey_mode);
+                                sync_battery_engine(&mut battery_engine, &cfg, false);
+                                battery_snap = BatterySnapshot::default();
+                                last_battery_rev = 0;
                                 if dock.sync_monitors(&cfg, &monitors).unwrap_or(false) {
                                     monitors = enumerate_monitors();
                                 }
@@ -415,11 +435,61 @@ fn run_app() -> Result<()> {
                                     pack_theme.display_name()
                                 );
                             }
+                            SettingsEvent::RefreshBattery => {
+                                if let Some(engine) = &battery_engine {
+                                    engine.trigger_refresh();
+                                    settings.status_banner = "Scanning wireless peripherals...".into();
+                                } else {
+                                    settings.status_banner =
+                                        "Enable Peripheral Batteries engine first".into();
+                                }
+                            }
+                            SettingsEvent::ExportBatteryDiagnostics => {
+                                let report =
+                                    build_hardware_diagnostics_report(&battery_snap.devices);
+                                let diag_path =
+                                    MiniGlassConfig::config_dir().join("battery_diagnostics.md");
+                                match std::fs::write(&diag_path, report) {
+                                    Ok(()) => {
+                                        settings.status_banner =
+                                            format!("Saved {}", diag_path.display());
+                                    }
+                                    Err(err) => {
+                                        settings.status_banner =
+                                            format!("Diagnostics export failed: {err}");
+                                    }
+                                }
+                            }
                             SettingsEvent::QuitApp => {
                                 running = false;
                             }
                             SettingsEvent::None => {}
                         }
+                    }
+                    needs_redraw = true;
+                } else if settings.owns_hwnd(hwnd_raw)
+                    && matches!(msg.message, WM_CHAR | WM_KEYDOWN)
+                {
+                    let ev = match msg.message {
+                        WM_CHAR => char::from_u32(msg.wParam.0 as u32)
+                            .map(|ch| settings.handle_char(ch, &mut cfg))
+                            .unwrap_or(SettingsEvent::None),
+                        WM_KEYDOWN => settings.handle_key(msg.wParam.0 as u16, &mut cfg),
+                        _ => SettingsEvent::None,
+                    };
+                    if matches!(ev, SettingsEvent::ConfigChanged) {
+                        apply_config_changes(
+                            &cfg,
+                            &cfg_path,
+                            &mut monitors,
+                            &mut last_hide_native,
+                            &hotkey_guard,
+                            &mut dock,
+                            &mut widgets,
+                            &mut wallpaper,
+                            &mut battery_engine,
+                            fullscreen_report.is_any_fullscreen(),
+                        );
                     }
                     needs_redraw = true;
                 } else if launcher.hwnd_raw() == Some(hwnd_raw) {
@@ -517,6 +587,7 @@ fn run_app() -> Result<()> {
                         &mut settings,
                         &mut dock,
                         &mut widgets,
+                        battery_engine.as_ref(),
                     );
                     if widgets.config_dirty {
                         widgets.config_dirty = false;
@@ -589,14 +660,18 @@ fn run_app() -> Result<()> {
                                 widget_id,
                                 kind,
                             } => {
-                                settings.select_monitor_by_id(&monitor_id, &monitors);
-                                settings.focus_dock_widget(&widget_id);
-                                settings.status_banner = format!(
-                                    "Configuring {} on {}",
-                                    kind.display_name(),
-                                    monitor_id
-                                );
-                                let _ = settings.open_tab(SettingsTab::Dock, &monitors);
+                                if kind == DockWidgetKind::Battery {
+                                    let _ = settings.open_tab(SettingsTab::Battery, &monitors);
+                                } else {
+                                    settings.select_monitor_by_id(&monitor_id, &monitors);
+                                    settings.focus_dock_widget(&widget_id);
+                                    settings.status_banner = format!(
+                                        "Configuring {} on {}",
+                                        kind.display_name(),
+                                        monitor_id
+                                    );
+                                    let _ = settings.open_tab(SettingsTab::Dock, &monitors);
+                                }
                             }
                             DockEvent::AddCustomDockButton { monitor_id } => {
                                 settings.select_monitor_by_id(&monitor_id, &monitors);
@@ -628,9 +703,14 @@ fn run_app() -> Result<()> {
                                         &mut wallpaper,
                                         &mut screensaver,
                                         &mut settings,
+                                        &mut battery_engine,
                                         &upd_tx,
                                         &mut running,
                                     );
+                                    if !cfg.battery.enabled && battery_snap.engine_running {
+                                        battery_snap = BatterySnapshot::default();
+                                        last_battery_rev = 0;
+                                    }
                                 }
                                 last_tray_menu_closed = Instant::now();
                             }
@@ -652,13 +732,26 @@ fn run_app() -> Result<()> {
                             | DockEvent::UpdateDockAlarms { .. }
                             | DockEvent::ToggleClockSeconds
                             | DockEvent::UpdateWorldClocks { .. }
-                            | DockEvent::ToggleDesktopWidgetsEdit
-                            | DockEvent::RefreshBattery
-                            | DockEvent::OpenBatterySettings
-                            | DockEvent::MoveBatteryDevice { .. }
+                            | DockEvent::ToggleDesktopWidgetsEdit => {}
+                            DockEvent::RefreshBattery => {
+                                if let Some(engine) = &battery_engine {
+                                    engine.trigger_refresh();
+                                }
+                            }
+                            DockEvent::OpenBatterySettings => {
+                                dock.close_all_popups();
+                                let _ = settings.open_tab(SettingsTab::Battery, &monitors);
+                            }
+                            DockEvent::MoveBatteryDevice { .. }
                             | DockEvent::ToggleBatteryDeviceMute { .. }
                             | DockEvent::ToggleBatteryDeviceHidden { .. }
-                            | DockEvent::UnhideAllBatteryDevices => {}
+                            | DockEvent::UnhideAllBatteryDevices => {
+                                sync_battery_engine(
+                                    &mut battery_engine,
+                                    &cfg,
+                                    fullscreen_report.is_any_fullscreen(),
+                                );
+                            }
                         }
                     }
                     needs_redraw = true;
@@ -721,9 +814,14 @@ fn run_app() -> Result<()> {
                                 &mut wallpaper,
                                 &mut screensaver,
                                 &mut settings,
+                                &mut battery_engine,
                                 &upd_tx,
                                 &mut running,
                             );
+                            if !cfg.battery.enabled && battery_snap.engine_running {
+                                battery_snap = BatterySnapshot::default();
+                                last_battery_rev = 0;
+                            }
                             needs_redraw = true;
                         }
                         last_tray_menu_closed = Instant::now();
@@ -882,6 +980,21 @@ fn run_app() -> Result<()> {
             let next_fullscreen = query_fullscreen_report();
             if next_fullscreen != fullscreen_report {
                 fullscreen_report = next_fullscreen;
+                if let Some(engine) = &battery_engine {
+                    engine.set_fullscreen(fullscreen_report.is_any_fullscreen());
+                }
+                needs_redraw = true;
+            }
+            if let Some(engine) = &battery_engine {
+                let rev = engine.revision();
+                if rev != last_battery_rev {
+                    last_battery_rev = rev;
+                    battery_snap = engine.snapshot();
+                    needs_redraw = true;
+                }
+            } else if battery_snap.engine_running {
+                battery_snap = BatterySnapshot::default();
+                last_battery_rev = 0;
                 needs_redraw = true;
             }
             let clock_sig =
@@ -1002,7 +1115,7 @@ fn run_app() -> Result<()> {
                 accent,
                 &hw,
                 &media,
-                &miniglass_core::BatterySnapshot::default(),
+                &battery_snap,
                 dt,
                 elapsed,
                 cursor_pt,
@@ -1014,7 +1127,7 @@ fn run_app() -> Result<()> {
                 accent,
                 &hw,
                 &media,
-                &miniglass_core::BatterySnapshot::default(),
+                &battery_snap,
                 dt,
                 elapsed,
             )?;
@@ -1038,7 +1151,15 @@ fn run_app() -> Result<()> {
                 audio_playing,
             )?;
             if settings.needs_render() {
-                animating |= settings.render(&cfg, &monitors, &tokens, accent, elapsed, dt)?;
+                animating |= settings.render(
+                    &cfg,
+                    &monitors,
+                    &battery_snap,
+                    &tokens,
+                    accent,
+                    elapsed,
+                    dt,
+                )?;
             }
             needs_redraw = animating || launcher.needs_redraw();
         }
@@ -1070,6 +1191,9 @@ fn run_app() -> Result<()> {
     }
 
     // Guaranteed clean restoration on exit
+    if let Some(mut engine) = battery_engine.take() {
+        engine.stop();
+    }
     drop(tray);
     drop(hotkey_guard);
     drop(dock);
@@ -1099,6 +1223,7 @@ fn apply_tray_command(
     wallpaper: &mut WallpaperController,
     screensaver: &mut ScreensaverController,
     settings: &mut SettingsWindow,
+    battery_engine: &mut Option<BatteryEngine>,
     upd_tx: &mpsc::Sender<BgUpdateMsg>,
     running: &mut bool,
 ) {
@@ -1138,6 +1263,7 @@ fn apply_tray_command(
             *last_hide_native = false;
             restore_native_taskbar();
             hotkey_guard.set_enabled(false, cfg.launcher.hotkey_mode);
+            sync_battery_engine(battery_engine, cfg, false);
             if dock.sync_monitors(cfg, monitors).unwrap_or(false) {
                 *monitors = enumerate_monitors();
             }
@@ -1245,6 +1371,25 @@ fn current_clock_signature(use_24h: bool, show_seconds: bool) -> (u16, u16, u16,
     (st.wDay, st.wHour, st.wMinute, sec)
 }
 
+fn sync_battery_engine(
+    engine: &mut Option<BatteryEngine>,
+    cfg: &MiniGlassConfig,
+    is_fullscreen: bool,
+) {
+    if cfg.battery.enabled {
+        if let Some(existing) = engine.as_ref() {
+            existing.update_config(cfg.battery.clone());
+            existing.set_fullscreen(is_fullscreen);
+        } else {
+            let started = BatteryEngine::start(cfg.battery.clone());
+            started.set_fullscreen(is_fullscreen);
+            *engine = Some(started);
+        }
+    } else if let Some(mut running) = engine.take() {
+        running.stop();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_config_changes(
     cfg: &MiniGlassConfig,
@@ -1255,6 +1400,8 @@ fn apply_config_changes(
     dock: &mut DockController,
     widgets: &mut WidgetsController,
     wallpaper: &mut WallpaperController,
+    battery_engine: &mut Option<BatteryEngine>,
+    is_fullscreen: bool,
 ) {
     if cfg.taskbar.hide_native != *last_hide_native {
         *last_hide_native = cfg.taskbar.hide_native;
@@ -1265,6 +1412,7 @@ fn apply_config_changes(
         }
     }
     hotkey_guard.set_enabled(cfg.launcher.enabled, cfg.launcher.hotkey_mode);
+    sync_battery_engine(battery_engine, cfg, is_fullscreen);
     if dock.sync_monitors(cfg, monitors).unwrap_or(false) {
         *monitors = enumerate_monitors();
     }
@@ -1277,6 +1425,7 @@ fn apply_config_changes(
     let _ = cfg.save(cfg_path);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_widget_events(
     events: Vec<WidgetEvent>,
     cfg: &mut MiniGlassConfig,
@@ -1285,6 +1434,7 @@ fn handle_widget_events(
     settings: &mut SettingsWindow,
     dock: &mut DockController,
     widgets: &mut WidgetsController,
+    battery_engine: Option<&BatteryEngine>,
 ) {
     let mut dirty = false;
     for ev in events {
@@ -1314,7 +1464,11 @@ fn handle_widget_events(
                 let _ = widgets.sync_widgets(cfg, monitors);
                 dirty = true;
             }
-            WidgetEvent::RefreshBattery => {}
+            WidgetEvent::RefreshBattery => {
+                if let Some(engine) = battery_engine {
+                    engine.trigger_refresh();
+                }
+            }
         }
     }
     if dirty {
@@ -1373,6 +1527,7 @@ fn handle_launcher_action(
                 "widget:todo_notes" => Some(WidgetKind::TodoNotes),
                 "widget:calculator" => Some(WidgetKind::Calculator),
                 "widget:alarm_stopwatch" => Some(WidgetKind::AlarmStopwatch),
+                "widget:battery" => Some(WidgetKind::Battery),
                 _ => None,
             };
             if let Some(k) = kind {
