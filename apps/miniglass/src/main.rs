@@ -29,10 +29,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use miniglass_core::{
     enable_per_monitor_dpi_v2, enforce_native_taskbars_hidden, ensure_taskbar_recovered_on_startup,
-    enumerate_monitors, hide_native_taskbar, query_fullscreen_report, query_smtc_snapshot,
-    restore_native_taskbar, smtc_snapshot_revision, AccentMode, FullscreenReport,
-    MiniGlassConfig, MonitorInfo, Rgba, TelemetryCollector, ThemeId, ThemeTokens,
-    WidgetInstanceConfig, WidgetKind,
+    enumerate_monitors, hide_native_taskbar, is_system_audio_playing, query_fullscreen_report,
+    query_smtc_snapshot, restore_native_taskbar, smtc_snapshot_revision, AccentMode,
+    FullscreenReport, MiniGlassConfig, MonitorInfo, Rgba, TelemetryCollector, ThemeId,
+    ThemeTokens, WidgetInstanceConfig, WidgetKind,
 };
 use miniglass_dock::{DockController, DockEvent};
 use miniglass_launcher::win_hook::WinHotkeyGuard;
@@ -275,6 +275,7 @@ fn run_app() -> Result<()> {
     let mut last_fg_hwnd = unsafe { GetForegroundWindow().0 as isize };
     let mut last_cursor_screen: Option<[i32; 2]> = None;
     let mut last_alarm_badge: Option<String> = None;
+    let mut audio_playing = false;
     let mut pending_backdrop_refreshes: Vec<Instant> = Vec::new();
     let mut last_native_wp_sig = native_wallpaper_signature();
     let mut needs_redraw = true;
@@ -813,6 +814,21 @@ fn run_app() -> Result<()> {
                     schedule_backdrop_refresh(&mut pending_backdrop_refreshes, now, true);
                 }
             }
+            if cfg.screensaver.enabled {
+                audio_playing =
+                    cfg.screensaver.block_on_media_playback && is_system_audio_playing();
+                if screensaver.poll_idle_trigger(
+                    &cfg,
+                    &monitors,
+                    &media,
+                    fullscreen_report.is_any_fullscreen(),
+                    audio_playing,
+                )? {
+                    needs_redraw = true;
+                }
+            } else {
+                audio_playing = false;
+            }
             let wp_sync = wallpaper.sync_status();
             if wp_sync != last_wp_sync_state {
                 last_wp_sync_state = wp_sync.clone();
@@ -1011,6 +1027,7 @@ fn run_app() -> Result<()> {
                 dt,
                 elapsed,
                 any_fullscreen,
+                audio_playing,
             )?;
             if settings.needs_render() {
                 animating |= settings.render(&cfg, &monitors, &tokens, accent, elapsed, dt)?;

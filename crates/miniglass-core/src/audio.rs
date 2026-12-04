@@ -1,5 +1,5 @@
 use windows::core::{GUID, HRESULT, IUnknown, Interface, PCWSTR, PWSTR};
-use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+use windows::Win32::Media::Audio::Endpoints::{IAudioEndpointVolume, IAudioMeterInformation};
 use windows::Win32::Media::Audio::{
     eCommunications, eConsole, eMultimedia, eRender, ERole, IMMDeviceEnumerator, MMDeviceEnumerator,
     DEVICE_STATE_ACTIVE,
@@ -29,6 +29,7 @@ use std::cell::RefCell;
 struct CachedEndpointAudio {
     _enumerator: IMMDeviceEnumerator,
     volume: IAudioEndpointVolume,
+    meter: Option<IAudioMeterInformation>,
 }
 
 thread_local! {
@@ -42,11 +43,38 @@ fn acquire_endpoint_volume() -> Option<CachedEndpointAudio> {
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
         let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
         let volume: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None).ok()?;
+        let meter: Option<IAudioMeterInformation> = device.Activate(CLSCTX_ALL, None).ok();
         Some(CachedEndpointAudio {
             _enumerator: enumerator,
             volume,
+            meter,
         })
     }
+}
+
+/// Returns `true` when any audio stream is actively outputting a non-silent signal
+/// on the default Windows render endpoint.
+pub fn is_system_audio_playing() -> bool {
+    CACHED_AUDIO_ENDPOINT.with(|slot| {
+        if slot.borrow().is_none() {
+            *slot.borrow_mut() = acquire_endpoint_volume();
+        }
+        if let Some(cached) = slot.borrow().as_ref() {
+            if let Some(meter) = &cached.meter {
+                if let Ok(peak) = unsafe { meter.GetPeakValue() } {
+                    return peak > 0.0005;
+                }
+            } else {
+                return false;
+            }
+        }
+        *slot.borrow_mut() = acquire_endpoint_volume();
+        slot.borrow()
+            .as_ref()
+            .and_then(|cached| cached.meter.as_ref())
+            .and_then(|meter| unsafe { meter.GetPeakValue().ok() })
+            .is_some_and(|peak| peak > 0.0005)
+    })
 }
 
 fn with_endpoint_volume<T, F: Fn(&IAudioEndpointVolume) -> anyhow::Result<T>>(

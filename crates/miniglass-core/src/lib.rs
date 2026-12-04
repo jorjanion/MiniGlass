@@ -14,7 +14,7 @@ pub mod tray_apps;
 pub mod weather;
 
 pub use audio::{
-    adjust_master_volume, get_master_volume, list_audio_output_devices,
+    adjust_master_volume, get_master_volume, is_system_audio_playing, list_audio_output_devices,
     set_default_audio_output_device, set_master_volume, toggle_master_mute, AudioOutputDevice,
     AudioStatus,
 };
@@ -26,7 +26,8 @@ pub use config::{
     WidgetsConfig, WorldClockEntry,
 };
 pub use fullscreen::{
-    is_fullscreen_or_busy, query_fullscreen_report, FullscreenReport, FullscreenState,
+    is_any_monitor_fullscreen, is_fullscreen_or_busy, query_fullscreen_report, FullscreenReport,
+    FullscreenState,
 };
 pub use icon_extract::{
     expand_env_vars, extract_aumid_from_exec_path, extract_clean_hicon, extract_clean_icon_bgra,

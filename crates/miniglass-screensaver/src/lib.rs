@@ -2,6 +2,7 @@ mod renderer;
 
 use anyhow::Result;
 use std::sync::Arc;
+use std::time::Instant;
 use windows::Win32::Foundation::SYSTEMTIME;
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
@@ -9,7 +10,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_RBUTTONDOWN,
 };
 
-use miniglass_core::{MediaSnapshot, MiniGlassConfig, MonitorInfo};
+use miniglass_core::{is_any_monitor_fullscreen, MediaSnapshot, MiniGlassConfig, MonitorInfo};
 use miniglass_render::{ease_in_out_cubic, CompositionSurface, RenderDevice, WindowPlacement};
 
 pub use renderer::cap_oled_color;
@@ -46,6 +47,10 @@ pub fn system_idle_seconds() -> f32 {
     0.0
 }
 
+pub fn effective_idle_seconds(input_idle_secs: f32, secs_since_last_block: Option<f32>) -> f32 {
+    secs_since_last_block.map_or(input_idle_secs, |b| input_idle_secs.min(b))
+}
+
 struct SaverSurface {
     monitor: MonitorInfo,
     surface: CompositionSurface,
@@ -58,6 +63,7 @@ pub struct ScreensaverController {
     progress: f32, // 0.0 = live desktop, 1.0 = pure OLED screensaver
     last_cursor: Option<[i32; 2]>,
     manual_trigger: bool,
+    last_block_at: Option<Instant>,
 }
 
 impl ScreensaverController {
@@ -69,6 +75,7 @@ impl ScreensaverController {
             progress: 0.0,
             last_cursor: None,
             manual_trigger: false,
+            last_block_at: None,
         }
     }
 
@@ -172,6 +179,48 @@ impl ScreensaverController {
         }
     }
 
+    pub fn poll_idle_trigger(
+        &mut self,
+        cfg: &MiniGlassConfig,
+        monitors: &[MonitorInfo],
+        media: &MediaSnapshot,
+        fullscreen_active: bool,
+        audio_playing: bool,
+    ) -> Result<bool> {
+        if !cfg.screensaver.enabled && !self.manual_trigger {
+            if self.is_active() {
+                self.surfaces.clear();
+                self.state = ScreensaverState::Inactive;
+            }
+            return Ok(false);
+        }
+
+        let blocked_fs = cfg.screensaver.block_on_fullscreen && fullscreen_active;
+        let blocked_media =
+            cfg.screensaver.block_on_media_playback && (media.is_playing || audio_playing);
+        if blocked_fs || blocked_media {
+            self.last_block_at = Some(Instant::now());
+            if !self.manual_trigger && self.state == ScreensaverState::FadingIn {
+                self.wake_up();
+            }
+            return Ok(false);
+        }
+
+        if self.state == ScreensaverState::Inactive {
+            let secs_since_block = self.last_block_at.map(|t| t.elapsed().as_secs_f32());
+            let effective_idle = effective_idle_seconds(system_idle_seconds(), secs_since_block);
+            if effective_idle >= cfg.screensaver.idle_timeout_seconds.max(15) as f32 {
+                if cfg.screensaver.block_on_fullscreen && is_any_monitor_fullscreen() {
+                    self.last_block_at = Some(Instant::now());
+                    return Ok(false);
+                }
+                self.enter(cfg, monitors)?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn update_and_render(
         &mut self,
@@ -182,25 +231,9 @@ impl ScreensaverController {
         dt: f32,
         time_sec: f32,
         fullscreen_active: bool,
+        audio_playing: bool,
     ) -> Result<bool> {
-        if !cfg.screensaver.enabled && !self.manual_trigger {
-            if self.is_active() {
-                self.surfaces.clear();
-                self.state = ScreensaverState::Inactive;
-            }
-            return Ok(false);
-        }
-
-        if self.state == ScreensaverState::Inactive {
-            let blocked_fs = cfg.screensaver.block_on_fullscreen && fullscreen_active;
-            let blocked_media = cfg.screensaver.block_on_media_playback && media.is_playing;
-            if !blocked_fs && !blocked_media {
-                let idle = system_idle_seconds();
-                if idle >= cfg.screensaver.idle_timeout_seconds.max(15) as f32 {
-                    self.enter(cfg, monitors)?;
-                }
-            }
-        }
+        self.poll_idle_trigger(cfg, monitors, media, fullscreen_active, audio_playing)?;
 
         if self.state == ScreensaverState::Inactive {
             return Ok(false);
@@ -323,6 +356,17 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(format_oled_date(&st), "Tue, 01 Dec");
+    }
+
+    #[test]
+    fn effective_idle_resets_after_media_or_fullscreen_block() {
+        // Without any prior media/fullscreen block, input idle passes through unchanged
+        assert_eq!(effective_idle_seconds(420.0, None), 420.0);
+        // Active block or block lifted 5s ago caps effective idle even if no mouse/keyboard input occurred for 10m
+        assert_eq!(effective_idle_seconds(600.0, Some(0.0)), 0.0);
+        assert_eq!(effective_idle_seconds(600.0, Some(5.0)), 5.0);
+        // Recent user input wins when smaller than time elapsed since block ended
+        assert_eq!(effective_idle_seconds(12.0, Some(300.0)), 12.0);
     }
 
     #[test]

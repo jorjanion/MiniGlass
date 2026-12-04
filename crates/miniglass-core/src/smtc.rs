@@ -615,6 +615,9 @@ fn read_stream_ref_bytes(stream_ref: &IRandomAccessStreamReference) -> Option<Ve
 }
 
 pub fn smtc_snapshot_revision() -> u64 {
+    SMTC_WORKER
+        .last_poll_req_ms
+        .store(now_ms(), Ordering::Relaxed);
     SMTC_REVISION.load(Ordering::Relaxed)
 }
 

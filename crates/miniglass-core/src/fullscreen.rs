@@ -1,5 +1,7 @@
-use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
@@ -7,8 +9,8 @@ use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect, IsIconic, IsWindowVisible,
-    IsZoomed, GWL_STYLE, WS_CAPTION, WS_DLGFRAME, WS_THICKFRAME,
+    EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect, IsIconic,
+    IsWindowVisible, IsZoomed, GWL_STYLE, WS_CAPTION, WS_DLGFRAME, WS_THICKFRAME,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,6 +182,74 @@ pub fn query_fullscreen_report() -> FullscreenReport {
 
 pub fn is_fullscreen_or_busy() -> FullscreenState {
     query_fullscreen_report().state
+}
+
+unsafe extern "system" fn any_monitor_fullscreen_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let found = &mut *(lparam.0 as *mut bool);
+    if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+        return BOOL(1);
+    }
+
+    let class_name = window_class_name(hwnd);
+    if is_ignored_shell_or_overlay_class(&class_name) {
+        return BOOL(1);
+    }
+
+    let mut cloaked = 0u32;
+    if DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_CLOAKED,
+        &mut cloaked as *mut u32 as *mut std::ffi::c_void,
+        std::mem::size_of::<u32>() as u32,
+    )
+    .is_ok()
+        && cloaked != 0
+    {
+        return BOOL(1);
+    }
+
+    let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+    let zoomed = IsZoomed(hwnd).as_bool();
+    if !is_borderless_fullscreen_style(style, zoomed) {
+        return BOOL(1);
+    }
+
+    if let Some(win_rect) = query_window_bounds(hwnd) {
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            let mr = mi.rcMonitor;
+            if win_rect.left <= mr.left + 1
+                && win_rect.top <= mr.top + 1
+                && win_rect.right >= mr.right - 1
+                && win_rect.bottom >= mr.bottom - 1
+            {
+                *found = true;
+                return BOOL(0);
+            }
+        }
+    }
+
+    BOOL(1)
+}
+
+/// Returns `true` when any monitor has a fullscreen application or borderless fullscreen window
+/// (e.g. a fullscreen video player on a secondary monitor).
+pub fn is_any_monitor_fullscreen() -> bool {
+    if query_fullscreen_report().is_any_fullscreen() {
+        return true;
+    }
+    let mut found = false;
+    unsafe {
+        let _ = EnumWindows(
+            Some(any_monitor_fullscreen_proc),
+            LPARAM(&mut found as *mut bool as isize),
+        );
+    }
+    found
 }
 
 #[cfg(test)]
