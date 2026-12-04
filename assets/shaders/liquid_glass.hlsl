@@ -68,13 +68,14 @@ float4 PSMain(VSOut input) : SV_TARGET
     float dist = sdRoundedBox(rel, halfSize, radius);
 
     // Soft outer ambient shadow that strictly reaches 0.0 before the window edge (no square halo!)
+    float glassPresence = saturate(max(TintColor.a, BlurMix) * 4.0);
     float aa = 1.15;
     float inside = 1.0 - smoothstep(-aa, aa, dist);
     float edgeMargin = max(min(PanelOrigin.x, PanelOrigin.y), 1.0);
     float shadowExtent = max(min(edgeMargin - 1.0, 9.5), 1.0);
     float shadowNorm = saturate(max(dist, 0.0) / shadowExtent);
     float shadowFade = (1.0 - shadowNorm) * (1.0 - shadowNorm);
-    float outerShadow = exp(-max(dist, 0.0) * 0.24) * shadowFade * step(0.0, dist) * 0.30 * (1.0 - IsOledPure * 0.85);
+    float outerShadow = exp(-max(dist, 0.0) * 0.24) * shadowFade * step(0.0, dist) * 0.30 * (1.0 - IsOledPure * 0.85) * glassPresence;
 
     if (inside <= 0.001 && outerShadow <= 0.001)
     {
@@ -103,12 +104,16 @@ float4 PSMain(VSOut input) : SV_TARGET
     bg.g = BackdropTex.Sample(LinearClamp, saturate(baseUv + refractUv)).g;
     bg.b = BackdropTex.Sample(LinearClamp, saturate(baseUv + refractUv - chromaUv)).b;
 
-    // Combine backdrop blur with glass tint
-    float3 glassBody = lerp(bg, TintColor.rgb, TintColor.a);
+    // Combine backdrop blur with glass tint without leaking wallpaper when BlurMix == 0.0
+    float bgWeight = BlurMix * (1.0 - TintColor.a);
+    float bodyWeight = bgWeight + TintColor.a;
+    float3 glassBody = bodyWeight > 1e-4
+        ? (bg * bgWeight + TintColor.rgb * TintColor.a) / bodyWeight
+        : TintColor.rgb;
 
     // Subtle cursor-following liquid specular sheen
     float cursorDist = length(px - CursorPos);
-    float cursorGlow = exp(-cursorDist * 0.012) * (0.08 + 0.09 * HoverProgress) * (1.0 - IsOledPure * 0.65);
+    float cursorGlow = exp(-cursorDist * 0.012) * (0.08 + 0.09 * HoverProgress) * (1.0 - IsOledPure * 0.65) * glassPresence;
     glassBody += AccentColor.rgb * cursorGlow * AccentColor.a;
 
     // Top-left primary light + bottom-right subtle bounce specular rim
@@ -129,7 +134,7 @@ float4 PSMain(VSOut input) : SV_TARGET
     float3 litGlass = glassBody + SpecularColor.rgb * specAmount;
 
     // Subtle ambient accent tint along bottom inner glow
-    float bottomGlow = saturate((rel.y / max(halfSize.y, 1.0)) * 0.5 + 0.5) * fresnel * 0.14 * AccentColor.a;
+    float bottomGlow = saturate((rel.y / max(halfSize.y, 1.0)) * 0.5 + 0.5) * fresnel * 0.14 * AccentColor.a * glassPresence;
     litGlass += AccentColor.rgb * bottomGlow;
 
     // Triangular OLED anti-banding dither

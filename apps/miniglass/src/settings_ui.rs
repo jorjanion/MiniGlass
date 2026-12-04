@@ -227,8 +227,7 @@ impl SettingsWindow {
 
     fn glass_slider_value_from_x(dip_x: f32, track_x: f32, track_w: f32) -> f32 {
         let t = ((dip_x - track_x) / track_w.max(1.0)).clamp(0.0, 1.0);
-        let raw = 0.15 + t * 0.85;
-        ((raw * 100.0).round() / 100.0).clamp(0.15, 1.0)
+        ((t * 100.0).round() / 100.0).clamp(0.0, 1.0)
     }
 
     fn set_glass_slider(
@@ -1785,7 +1784,7 @@ fn draw_glass_opacity_slider_row(
     vp_bottom: f32,
 ) {
     let [rx, ry, rw, _rh] = row_rect;
-    let clamped = value.clamp(0.15, 1.0);
+    let clamped = value.clamp(0.0, 1.0);
     let pct = (clamped * 100.0).round() as u32;
     draw_text(
         ctx,
@@ -1815,7 +1814,7 @@ fn draw_glass_opacity_slider_row(
     let track_w = (rw - 32.0).max(40.0);
     let track_y = ry + 33.0;
     let track_h = 6.0;
-    let t = ((clamped - 0.15) / 0.85).clamp(0.0, 1.0);
+    let t = clamped.clamp(0.0, 1.0);
 
     draw_glass_pill(
         ctx,
@@ -4674,11 +4673,11 @@ mod tests {
         assert!(cfg.glass.sync_all);
 
         let before = SettingsWindow::glass_slider_value_from_x(100.0, 100.0, 200.0);
-        assert!((before - 0.15).abs() < 1e-6);
+        assert!((before - 0.0).abs() < 1e-6);
         let end = SettingsWindow::glass_slider_value_from_x(300.0, 100.0, 200.0);
         assert!((end - 1.0).abs() < 1e-6);
 
         SettingsWindow::set_glass_slider(&mut cfg, GlassSliderKind::Launcher, 200.0, 100.0, 200.0);
-        assert!((cfg.glass.launcher - 0.58).abs() < 1e-6);
+        assert!((cfg.glass.launcher - 0.5).abs() < 1e-6);
     }
 }

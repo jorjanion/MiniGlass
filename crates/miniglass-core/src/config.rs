@@ -1321,7 +1321,7 @@ impl Default for GlassOpacityConfig {
 impl GlassOpacityConfig {
     pub fn clamp_opacity(v: f32) -> f32 {
         if v.is_finite() {
-            v.clamp(0.15, 1.0)
+            v.clamp(0.0, 1.0)
         } else {
             0.74
         }
@@ -1537,8 +1537,10 @@ mod tests {
         assert!((g.effective_popups() - 0.90).abs() < 1e-6);
         assert!((g.effective_settings() - 0.90).abs() < 1e-6);
 
-        g.master = 0.02;
-        assert!((g.effective_dock() - 0.15).abs() < 1e-6);
+        g.master = 0.0;
+        assert!((g.effective_dock() - 0.0).abs() < 1e-6);
+        g.master = -0.25;
+        assert!((g.effective_dock() - 0.0).abs() < 1e-6);
         g.master = 2.5;
         assert!((g.effective_dock() - 1.0).abs() < 1e-6);
 

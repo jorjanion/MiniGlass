@@ -990,16 +990,33 @@ pub fn apply_surface_opacity(
     opacity: f32,
 ) {
     let op = if opacity.is_finite() {
-        opacity.clamp(0.15, 1.0)
+        opacity.clamp(0.0, 1.0)
     } else {
         0.74
     };
     if tokens.oled_pure {
-        u.tint_color[3] = (0.35 + 0.65 * op).clamp(0.35, 1.0);
-        u.blur_mix = (0.35 + 0.65 * op).clamp(0.35, 1.0);
+        if op <= 0.001 {
+            u.tint_color[3] = 0.0;
+            u.blur_mix = 0.0;
+            u.specular_color[3] = 0.0;
+            u.accent_color[3] *= 0.25;
+        } else {
+            u.tint_color[3] = op;
+            u.blur_mix = (op * 0.95).clamp(0.0, 1.0);
+        }
     } else {
         u.tint_color[3] = op;
-        u.blur_mix = (0.35 + 0.65 * op).clamp(0.35, 1.0);
+        u.blur_mix = if op <= 0.001 {
+            0.0
+        } else {
+            (op * 1.15).clamp(0.0, 1.0)
+        };
+    }
+    if op < 0.12 {
+        let fade = (op / 0.12).clamp(0.0, 1.0);
+        u.specular_color[3] *= fade;
+        u.refraction_strength *= fade;
+        u.chromatic_strength *= fade;
     }
 }
 
@@ -1162,16 +1179,24 @@ mod tests {
         let dark = miniglass_core::ThemeTokens::from_preset(miniglass_core::ThemeId::LiquidGlass);
         let oled = miniglass_core::ThemeTokens::from_preset(miniglass_core::ThemeId::OledPure);
 
+        let mut u_zero = GlassUniforms::default();
         let mut u_low = GlassUniforms::default();
         let mut u_high = GlassUniforms::default();
-        apply_surface_opacity(&mut u_low, &dark, 0.01);
+        apply_surface_opacity(&mut u_zero, &dark, 0.0);
+        apply_surface_opacity(&mut u_low, &dark, 0.20);
         apply_surface_opacity(&mut u_high, &dark, 0.90);
-        assert!((u_low.tint_color[3] - 0.15).abs() < 1e-6);
+        assert!((u_zero.tint_color[3] - 0.0).abs() < 1e-6);
+        assert!((u_zero.blur_mix - 0.0).abs() < 1e-6);
+        assert!((u_low.tint_color[3] - 0.20).abs() < 1e-6);
         assert!((u_high.tint_color[3] - 0.90).abs() < 1e-6);
         assert!(u_low.blur_mix < u_high.blur_mix);
 
         let mut u_oled = GlassUniforms::default();
+        apply_surface_opacity(&mut u_oled, &oled, 0.0);
+        assert!((u_oled.tint_color[3] - 0.0).abs() < 1e-6);
+        assert!((u_oled.blur_mix - 0.0).abs() < 1e-6);
+
         apply_surface_opacity(&mut u_oled, &oled, 0.20);
-        assert!(u_oled.tint_color[3] >= 0.35 && u_oled.tint_color[3] <= 1.0);
+        assert!(u_oled.tint_color[3] > 0.15 && u_oled.tint_color[3] <= 1.0);
     }
 }

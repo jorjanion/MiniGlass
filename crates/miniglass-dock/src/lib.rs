@@ -431,6 +431,19 @@ struct DockMonitorInstance {
     last_backdrop_refresh: Instant,
     album_art_bmp: Option<ID2D1Bitmap1>,
     last_album_sig: String,
+    app_overlap_blend: f32,
+}
+
+fn rect_intersects_dock(win_rect: [i32; 4], dock_rect: DockRect) -> bool {
+    let [wl, wt, wr, wb] = win_rect;
+    if wr <= wl + 1 || wb <= wt + 1 {
+        return false;
+    }
+    let dl = dock_rect.x;
+    let dt = dock_rect.y;
+    let dr = dock_rect.x + dock_rect.width;
+    let db = dock_rect.y + dock_rect.height;
+    wl < dr && wr > dl && wt < db && wb > dt
 }
 
 fn rect_shifted_significantly(a: [i32; 4], b: [i32; 4]) -> bool {
@@ -734,6 +747,7 @@ impl DockController {
                 last_backdrop_refresh: Instant::now(),
                 album_art_bmp: None,
                 last_album_sig: String::new(),
+                app_overlap_blend: 0.0,
             });
         }
 
@@ -2145,9 +2159,26 @@ impl DockController {
                 }
             }
 
+            let overlapped_by_app = self
+                .running_windows
+                .iter()
+                .any(|w| !w.is_minimized && rect_intersects_dock(w.rect, base_rect));
+            let overlap_target = if overlapped_by_app { 1.0 } else { 0.0 };
+            if (inst.app_overlap_blend - overlap_target).abs() > 0.005 {
+                let rate = 1.0 - (-16.0 * dt).exp();
+                inst.app_overlap_blend += (overlap_target - inst.app_overlap_blend) * rate;
+                if (inst.app_overlap_blend - overlap_target).abs() <= 0.005 {
+                    inst.app_overlap_blend = overlap_target;
+                } else {
+                    any_animating = true;
+                }
+            } else {
+                inst.app_overlap_blend = overlap_target;
+            }
+
             let sw = inst.surface.width as f32;
             let sh = inst.surface.height as f32;
-            let glass = make_dock_glass_uniform(
+            let mut glass = make_dock_glass_uniform(
                 tokens,
                 accent,
                 cfg.glass.effective_dock(),
@@ -2158,6 +2189,10 @@ impl DockController {
                 inst.hover_spring.value,
                 inst.cursor_local,
             );
+            let backdrop_vis = (1.0 - inst.app_overlap_blend).clamp(0.0, 1.0);
+            glass.blur_mix *= backdrop_vis;
+            glass.refraction_strength *= backdrop_vis;
+            glass.chromatic_strength *= backdrop_vis;
 
             let dwrite = inst.surface.device.dwrite_factory.clone();
             let d2d_factory = inst.surface.device.d2d_factory.clone();

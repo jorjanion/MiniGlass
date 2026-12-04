@@ -24,6 +24,7 @@ pub struct RunningWindow {
     pub aumid: Option<String>,
     pub is_foreground: bool,
     pub is_minimized: bool,
+    pub rect: [i32; 4],
 }
 
 pub fn enumerate_running_windows() -> Vec<RunningWindow> {
@@ -170,6 +171,12 @@ unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     }
 
     let (exe_path, aumid) = query_hwnd_exe_and_aumid(hwnd);
+    let mut win_rect = RECT::default();
+    let rect = if GetWindowRect(hwnd, &mut win_rect).is_ok() {
+        [win_rect.left, win_rect.top, win_rect.right, win_rect.bottom]
+    } else {
+        [0; 4]
+    };
 
     list.push(RunningWindow {
         hwnd_raw: hwnd.0 as isize,
@@ -178,6 +185,7 @@ unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         aumid,
         is_foreground: false,
         is_minimized: IsIconic(hwnd).as_bool(),
+        rect,
     });
 
     BOOL(1)

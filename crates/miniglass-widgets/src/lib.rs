@@ -939,7 +939,7 @@ impl WidgetsController {
             let sw = win.surface.width as f32;
             let sh = win.surface.height as f32;
             let widget_opacity =
-                (cfg.glass.effective_widgets() * inst.opacity.clamp(0.2, 1.0)).clamp(0.15, 1.0);
+                (cfg.glass.effective_widgets() * inst.opacity.clamp(0.0, 1.0)).clamp(0.0, 1.0);
             let glass = make_widget_glass_uniform(
                 &tokens,
                 accent,
