@@ -355,7 +355,8 @@ fn run_app() -> Result<()> {
                                     &mut dock,
                                     &mut widgets,
                                     &mut settings,
-                                ) {
+                                ) && !cfg.wallpaper.enabled
+                                {
                                     schedule_backdrop_refresh(&mut pending_backdrop_refreshes, now, false);
                                 }
                             }
@@ -384,7 +385,8 @@ fn run_app() -> Result<()> {
                                     &mut dock,
                                     &mut widgets,
                                     &mut settings,
-                                ) {
+                                ) && !cfg.wallpaper.enabled
+                                {
                                     schedule_backdrop_refresh(&mut pending_backdrop_refreshes, now, false);
                                 }
                             }

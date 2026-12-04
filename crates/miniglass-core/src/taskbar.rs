@@ -4,7 +4,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::{mpsc, OnceLock};
 use std::time::Duration;
-use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, RECT};
+use windows::core::w;
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromRect, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
@@ -12,11 +13,11 @@ use windows::Win32::UI::Shell::{
     SHAppBarMessage, ABM_GETSTATE, ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetWindowLongPtrW, GetWindowRect, IsWindowVisible,
-    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW,
-    GWL_EXSTYLE, HWND_BOTTOM, HWND_TOPMOST, LWA_ALPHA, SPIF_SENDCHANGE, SPI_SETWORKAREA,
-    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNA,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WS_EX_LAYERED,
+    FindWindowExW, FindWindowW, GetLayeredWindowAttributes, GetWindowLongPtrW, GetWindowRect,
+    IsWindowVisible, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, GWL_EXSTYLE, HWND_BOTTOM, HWND_TOPMOST, LWA_ALPHA, SPIF_SENDCHANGE,
+    SPI_SETWORKAREA, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SW_HIDE, SW_SHOWNA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WS_EX_LAYERED,
 };
 
 use crate::config::MiniGlassConfig;
@@ -107,8 +108,10 @@ fn work_area_sender() -> &'static mpsc::Sender<WorkAreaBatch> {
                     if batch.rehide_taskbar && (updated > 0 || is_native_taskbar_visible()) {
                         enforce_native_taskbars_hidden();
                         if updated > 0 {
-                            std::thread::sleep(Duration::from_millis(90));
-                            enforce_native_taskbars_hidden();
+                            for delay_ms in [16u64, 50, 120] {
+                                std::thread::sleep(Duration::from_millis(delay_ms));
+                                enforce_native_taskbars_hidden();
+                            }
                         }
                     }
                 }
@@ -181,24 +184,23 @@ fn write_state_marker(prev_appbar_state: Option<u32>) {
     let _ = fs::write(&marker, content);
 }
 
-unsafe extern "system" fn collect_taskbar_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    let mut class_buf = [0u16; 64];
-    let len = GetClassNameW(hwnd, &mut class_buf);
-    if len > 0 {
-        let name = String::from_utf16_lossy(&class_buf[..len as usize]);
-        if name == "Shell_TrayWnd" || name == "Shell_SecondaryTrayWnd" {
-            let list = &mut *(lparam.0 as *mut Vec<(HWND, bool)>);
-            list.push((hwnd, name == "Shell_TrayWnd"));
-        }
-    }
-    BOOL(1)
-}
-
 fn find_all_taskbars() -> Vec<(HWND, bool)> {
     let mut hwnds = Vec::new();
-    let ptr = &mut hwnds as *mut Vec<(HWND, bool)> as isize;
     unsafe {
-        let _ = EnumWindows(Some(collect_taskbar_proc), LPARAM(ptr));
+        if let Ok(primary) = FindWindowW(w!("Shell_TrayWnd"), None) {
+            if !primary.0.is_null() {
+                hwnds.push((primary, true));
+            }
+        }
+        let mut prev = HWND::default();
+        while let Ok(sec) = FindWindowExW(HWND::default(), prev, w!("Shell_SecondaryTrayWnd"), None)
+        {
+            if sec.0.is_null() {
+                break;
+            }
+            hwnds.push((sec, false));
+            prev = sec;
+        }
     }
     hwnds
 }
@@ -313,8 +315,12 @@ pub fn enforce_native_taskbars_hidden() {
     for (hwnd, _) in hwnds {
         unsafe {
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let needs_cloak = (ex & WS_EX_LAYERED.0 as isize) == 0;
-            if needs_cloak || IsWindowVisible(hwnd).as_bool() {
+            let has_layered = (ex & WS_EX_LAYERED.0 as isize) != 0;
+            let mut alpha = 255u8;
+            let alpha_nonzero = !has_layered
+                || GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), None).is_err()
+                || alpha != 0;
+            if alpha_nonzero || IsWindowVisible(hwnd).as_bool() {
                 cloak_and_hide_taskbar(hwnd);
             }
         }
