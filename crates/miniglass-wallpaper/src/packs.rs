@@ -110,25 +110,27 @@ const CRYSTAL_LIGHT_PACK: &[BundledWallpaper] = &[
     },
 ];
 
+const PACK_VERSION: &str = "2";
+
 const ONLINE_LIQUID_GLASS: &[OnlineWallpaperSource] = &[
     OnlineWallpaperSource {
         filename: "online_01_deep_cobalt_wave.jpg",
-        url: "https://images.unsplash.com/photo-1557682250-33bd709cbe85?auto=format&fit=crop&w=2560&q=85",
+        url: "https://images.unsplash.com/photo-1614850523011-8f49ffc73908?auto=format&fit=crop&w=2560&q=85",
     },
     OnlineWallpaperSource {
         filename: "online_02_azure_fluid.jpg",
-        url: "https://images.unsplash.com/photo-1579546929518-9e396f3cc809?auto=format&fit=crop&w=2560&q=85",
+        url: "https://images.unsplash.com/photo-1756275539646-cd6ed909a973?auto=format&fit=crop&w=2560&q=85",
     },
 ];
 
 const ONLINE_FROSTED_MATTE: &[OnlineWallpaperSource] = &[
     OnlineWallpaperSource {
         filename: "online_01_slate_gradient.jpg",
-        url: "https://images.unsplash.com/photo-1557683316-973673baf926?auto=format&fit=crop&w=2560&q=85",
+        url: "https://images.unsplash.com/photo-1533757704860-384affeed946?auto=format&fit=crop&w=2560&q=85",
     },
     OnlineWallpaperSource {
         filename: "online_02_charcoal_mist.jpg",
-        url: "https://images.unsplash.com/photo-1508739773434-c26b3d09e071?auto=format&fit=crop&w=2560&q=85",
+        url: "https://images.unsplash.com/photo-1541681799731-44dfb98b5a80?auto=format&fit=crop&w=2560&q=85",
     },
 ];
 
@@ -146,11 +148,11 @@ const ONLINE_OLED_PURE: &[OnlineWallpaperSource] = &[
 const ONLINE_CRYSTAL_LIGHT: &[OnlineWallpaperSource] = &[
     OnlineWallpaperSource {
         filename: "online_01_pearl_sky.jpg",
-        url: "https://images.unsplash.com/photo-1507525428034-b723cf961d3e?auto=format&fit=crop&w=2560&q=85",
+        url: "https://images.unsplash.com/photo-1558591710-4b4a1ae0f04d?auto=format&fit=crop&w=2560&q=85",
     },
     OnlineWallpaperSource {
         filename: "online_02_frosted_frost.jpg",
-        url: "https://images.unsplash.com/photo-1519681393784-d120267933ba?auto=format&fit=crop&w=2560&q=85",
+        url: "https://images.unsplash.com/photo-1516541196182-6bdb0516ed27?auto=format&fit=crop&w=2560&q=85",
     },
 ];
 
@@ -196,6 +198,20 @@ pub fn theme_pack_dir(theme: ThemeId) -> PathBuf {
 pub fn ensure_theme_pack_installed_at(root: &Path, theme: ThemeId) -> Result<PathBuf> {
     let dir = root.join(theme_slug(theme));
     fs::create_dir_all(&dir)?;
+
+    let version_path = dir.join(".pack_version");
+    let current_ver = fs::read_to_string(&version_path).unwrap_or_default();
+    if current_ver.trim() != PACK_VERSION {
+        // Purge previously auto-downloaded online pack files once on pack version upgrade
+        // so stale colorful assets are refreshed, while leaving user-added files intact.
+        for src in online_sources_for_theme(theme) {
+            let p = dir.join(src.filename);
+            if p.is_file() {
+                let _ = fs::remove_file(&p);
+            }
+        }
+        let _ = fs::write(&version_path, PACK_VERSION);
+    }
 
     let exe_pack = exe_relative_pack_dir(theme);
     for item in bundled_pack_for_theme(theme) {
