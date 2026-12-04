@@ -652,7 +652,13 @@ fn run_app() -> Result<()> {
                             | DockEvent::UpdateDockAlarms { .. }
                             | DockEvent::ToggleClockSeconds
                             | DockEvent::UpdateWorldClocks { .. }
-                            | DockEvent::ToggleDesktopWidgetsEdit => {}
+                            | DockEvent::ToggleDesktopWidgetsEdit
+                            | DockEvent::RefreshBattery
+                            | DockEvent::OpenBatterySettings
+                            | DockEvent::MoveBatteryDevice { .. }
+                            | DockEvent::ToggleBatteryDeviceMute { .. }
+                            | DockEvent::ToggleBatteryDeviceHidden { .. }
+                            | DockEvent::UnhideAllBatteryDevices => {}
                         }
                     }
                     needs_redraw = true;
@@ -996,6 +1002,7 @@ fn run_app() -> Result<()> {
                 accent,
                 &hw,
                 &media,
+                &miniglass_core::BatterySnapshot::default(),
                 dt,
                 elapsed,
                 cursor_pt,

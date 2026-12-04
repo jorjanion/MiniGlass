@@ -18,10 +18,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostMessageW, SetForegroundWindow, ASFW_ANY, WM_ACTIVATE, WM_NULL,
 };
 
-use miniglass_core::{DockPosition, MonitorInfo, ThemeTokens, WeatherCondition, WeatherSnapshot};
-use miniglass_render::d2d_helpers::{d2d_color, draw_glass_pill, draw_music_icon, draw_text_centered};
+use miniglass_core::{
+    BatterySnapshot, DeviceBattery, DockPosition, MiniGlassConfig, MonitorInfo, ThemeTokens,
+    WeatherCondition, WeatherSnapshot,
+};
+use miniglass_render::d2d_helpers::{
+    d2d_color, draw_glass_pill, draw_music_icon, draw_text_centered,
+};
 use miniglass_render::surface::WindowMsgCallback;
-use miniglass_render::{hairline_color, surface_fill, CompositionSurface, GlassUniforms, SpringValue};
+use miniglass_render::{
+    battery_status_color, draw_battery_meter, draw_charging_bolt_icon, draw_hairline_v,
+    draw_peripheral_icon, hairline_color, surface_fill, CompositionSurface, GlassUniforms,
+    SpringValue,
+};
 
 use crate::layout::DockRect;
 
@@ -735,4 +744,387 @@ pub fn draw_weather_pill_v(
         600,
         tokens.text_primary,
     );
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatteryPillMode {
+    Full,
+    HidePercentages,
+    CompactSummary,
+}
+
+#[inline]
+fn battery_pct_label_width(pct: u8) -> f32 {
+    if pct >= 100 {
+        31.0
+    } else if pct >= 10 {
+        24.5
+    } else {
+        19.0
+    }
+}
+
+pub fn battery_widget_has_content(cfg: &MiniGlassConfig, battery: &BatterySnapshot) -> bool {
+    if !cfg.battery.enabled {
+        return false;
+    }
+    let visible = cfg.battery.visible_sorted_devices(&battery.devices);
+    !(visible.is_empty() && cfg.battery.hide_when_empty)
+}
+
+fn measure_full_battery_pill_width(
+    visible: &[&DeviceBattery],
+    show_pct: bool,
+) -> f32 {
+    if visible.is_empty() {
+        return 34.0;
+    }
+    let mut w = 10.0_f32;
+    for (idx, dev) in visible.iter().enumerate() {
+        if idx > 0 {
+            w += 9.0; // gap + hairline + gap
+        }
+        w += 15.0 + 3.0 + 20.0;
+        if dev.is_charging {
+            w += 2.0 + 9.0;
+        }
+        if show_pct {
+            w += 2.0 + battery_pct_label_width(dev.percentage);
+        }
+    }
+    w + 10.0
+}
+
+pub fn resolve_battery_dock_layout(
+    cfg: &MiniGlassConfig,
+    battery: &BatterySnapshot,
+    max_width_dip: f32,
+) -> (f32, BatteryPillMode) {
+    if !battery_widget_has_content(cfg, battery) {
+        return (0.0, BatteryPillMode::CompactSummary);
+    }
+    let visible = cfg.battery.visible_sorted_devices(&battery.devices);
+    if visible.is_empty() {
+        return (34.0, BatteryPillMode::CompactSummary);
+    }
+    let full_w = measure_full_battery_pill_width(&visible, cfg.battery.show_percentage_text);
+    if !cfg.battery.auto_compact_when_crowded
+        || (visible.len() <= 3 && full_w <= max_width_dip)
+    {
+        return (full_w, BatteryPillMode::Full);
+    }
+    if cfg.battery.show_percentage_text {
+        let no_pct_w = measure_full_battery_pill_width(&visible, false);
+        if visible.len() <= 4 && no_pct_w <= max_width_dip {
+            return (no_pct_w, BatteryPillMode::HidePercentages);
+        }
+    }
+    let summary_w = if visible.len() > 1 { 74.0 } else { 58.0 };
+    (summary_w, BatteryPillMode::CompactSummary)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_battery_pill_h(
+    ctx: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    d2d_factory: &ID2D1Factory1,
+    rect: [f32; 4],
+    cfg: &MiniGlassConfig,
+    battery: &BatterySnapshot,
+    mode: BatteryPillMode,
+    tokens: &ThemeTokens,
+    accent: [f32; 4],
+    hover_weight: f32,
+    pulse_alpha: f32,
+) {
+    if hover_weight > 0.01 {
+        let fill = [
+            tokens.text_primary[0],
+            tokens.text_primary[1],
+            tokens.text_primary[2],
+            0.09 * hover_weight,
+        ];
+        draw_glass_pill(ctx, rect, 10.0, fill, [0.0; 4], 0.0);
+    }
+
+    let visible = cfg.battery.visible_sorted_devices(&battery.devices);
+    if visible.is_empty() {
+        draw_battery_meter(
+            ctx,
+            d2d_factory,
+            [
+                rect[0] + (rect[2] - 20.0) * 0.5,
+                rect[1] + (rect[3] - 11.0) * 0.5,
+                20.0,
+                11.0,
+            ],
+            0,
+            false,
+            true,
+            cfg.battery.low_battery_threshold,
+            cfg.battery.critical_battery_threshold,
+            tokens,
+            accent,
+            0.0,
+        );
+        return;
+    }
+
+    let cy = rect[1] + rect[3] * 0.5;
+    let div_col = hairline_color(tokens, 0.17);
+
+    if mode == BatteryPillMode::CompactSummary {
+        let primary = visible
+            .iter()
+            .copied()
+            .min_by_key(|d| d.percentage)
+            .unwrap_or(visible[0]);
+        let (low_th, crit_th) = cfg.battery.get_device_thresholds(&primary.id);
+        let status_col = battery_status_color(
+            primary.percentage,
+            primary.is_charging,
+            primary.is_asleep,
+            low_th,
+            crit_th,
+            tokens,
+            accent,
+            pulse_alpha,
+        );
+        let icon_col = if primary.is_asleep && !primary.is_charging {
+            [tokens.text_secondary[0], tokens.text_secondary[1], tokens.text_secondary[2], 0.65]
+        } else {
+            tokens.text_primary
+        };
+        let mut x = rect[0] + 6.0;
+        draw_peripheral_icon(ctx, d2d_factory, [x, cy - 7.5, 15.0, 15.0], primary.device_type, icon_col);
+        x += 17.0;
+        let lbl = if visible.len() > 1 {
+            format!("{}% +{}", primary.percentage, visible.len() - 1)
+        } else {
+            format!("{}%", primary.percentage)
+        };
+        let lbl_col = if primary.percentage <= crit_th && !primary.is_charging {
+            status_col
+        } else {
+            tokens.text_primary
+        };
+        draw_text_centered(
+            ctx,
+            dwrite,
+            &lbl,
+            [x, rect[1], (rect[0] + rect[2] - x - 4.0).max(20.0), rect[3]],
+            10.2,
+            600,
+            lbl_col,
+        );
+        return;
+    }
+
+    let show_pct = mode == BatteryPillMode::Full && cfg.battery.show_percentage_text;
+    let mut x = rect[0] + 10.0;
+    for (idx, dev) in visible.iter().enumerate() {
+        if idx > 0 {
+            x += 4.0;
+            draw_hairline_v(ctx, x, cy - 7.5, 15.0, div_col);
+            x += 5.0;
+        }
+        let (low_th, crit_th) = cfg.battery.get_device_thresholds(&dev.id);
+        let status_col = battery_status_color(
+            dev.percentage,
+            dev.is_charging,
+            dev.is_asleep,
+            low_th,
+            crit_th,
+            tokens,
+            accent,
+            pulse_alpha,
+        );
+        let icon_col = if dev.is_asleep && !dev.is_charging {
+            [tokens.text_secondary[0], tokens.text_secondary[1], tokens.text_secondary[2], 0.60]
+        } else {
+            tokens.text_primary
+        };
+
+        draw_peripheral_icon(ctx, d2d_factory, [x, cy - 7.5, 15.0, 15.0], dev.device_type, icon_col);
+        x += 18.0;
+
+        draw_battery_meter(
+            ctx,
+            d2d_factory,
+            [x, cy - 5.5, 20.0, 11.0],
+            dev.percentage,
+            dev.is_charging,
+            dev.is_asleep,
+            low_th,
+            crit_th,
+            tokens,
+            accent,
+            pulse_alpha,
+        );
+        x += 20.0;
+
+        if dev.is_charging {
+            x += 2.0;
+            draw_charging_bolt_icon(ctx, d2d_factory, [x, cy - 5.5, 9.0, 11.0], status_col);
+            x += 9.0;
+        }
+
+        if show_pct {
+            x += 2.0;
+            let pct_w = battery_pct_label_width(dev.percentage);
+            let txt = if dev.is_asleep && !dev.is_charging {
+                "Zzz".to_string()
+            } else {
+                format!("{}%", dev.percentage)
+            };
+            let txt_col = if dev.is_asleep && !dev.is_charging {
+                tokens.text_secondary
+            } else if dev.percentage <= crit_th && !dev.is_charging {
+                status_col
+            } else {
+                tokens.text_primary
+            };
+            draw_text_centered(ctx, dwrite, &txt, [x, rect[1], pct_w, rect[3]], 10.4, 600, txt_col);
+            x += pct_w;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_battery_pill_v(
+    ctx: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    d2d_factory: &ID2D1Factory1,
+    rect: [f32; 4],
+    cfg: &MiniGlassConfig,
+    battery: &BatterySnapshot,
+    tokens: &ThemeTokens,
+    accent: [f32; 4],
+    hover_weight: f32,
+    pulse_alpha: f32,
+) {
+    if hover_weight > 0.01 {
+        let fill = [
+            tokens.text_primary[0],
+            tokens.text_primary[1],
+            tokens.text_primary[2],
+            0.09 * hover_weight,
+        ];
+        draw_glass_pill(ctx, rect, 10.0, fill, [0.0; 4], 0.0);
+    }
+
+    let visible = cfg.battery.visible_sorted_devices(&battery.devices);
+    let cx = rect[0] + rect[2] * 0.5;
+    if visible.is_empty() {
+        draw_battery_meter(
+            ctx,
+            d2d_factory,
+            [cx - 9.0, rect[1] + 10.0, 18.0, 10.0],
+            0,
+            false,
+            true,
+            cfg.battery.low_battery_threshold,
+            cfg.battery.critical_battery_threshold,
+            tokens,
+            accent,
+            0.0,
+        );
+        return;
+    }
+
+    let primary = visible
+        .iter()
+        .copied()
+        .min_by_key(|d| d.percentage)
+        .unwrap_or(visible[0]);
+    let (low_th, crit_th) = cfg.battery.get_device_thresholds(&primary.id);
+    let status_col = battery_status_color(
+        primary.percentage,
+        primary.is_charging,
+        primary.is_asleep,
+        low_th,
+        crit_th,
+        tokens,
+        accent,
+        pulse_alpha,
+    );
+
+    draw_peripheral_icon(
+        ctx,
+        d2d_factory,
+        [cx - 7.5, rect[1] + 2.0, 15.0, 15.0],
+        primary.device_type,
+        tokens.text_primary,
+    );
+    let lbl = if visible.len() > 1 {
+        format!("{}%·{}", primary.percentage, visible.len())
+    } else {
+        format!("{}%", primary.percentage)
+    };
+    let txt_col = if primary.percentage <= crit_th && !primary.is_charging {
+        status_col
+    } else {
+        tokens.text_primary
+    };
+    draw_text_centered(
+        ctx,
+        dwrite,
+        &lbl,
+        [rect[0], rect[1] + 18.0, rect[2], 14.0],
+        8.8,
+        600,
+        txt_col,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use miniglass_core::{BatteryDeviceConfig, BatterySource, DeviceType};
+
+    #[test]
+    fn battery_dock_layout_hides_when_empty_and_compacts_when_crowded() {
+        let mut cfg = MiniGlassConfig::default();
+        let mut snap = BatterySnapshot::default();
+        assert!(!battery_widget_has_content(&cfg, &snap));
+        assert_eq!(resolve_battery_dock_layout(&cfg, &snap, 260.0).0, 0.0);
+
+        cfg.battery.hide_when_empty = false;
+        assert!(battery_widget_has_content(&cfg, &snap));
+        assert_eq!(resolve_battery_dock_layout(&cfg, &snap, 260.0).0, 34.0);
+
+        cfg.battery.hide_when_empty = true;
+        for i in 0..2 {
+            snap.devices.push(DeviceBattery::new(
+                format!("d{i}"),
+                format!("Mouse {i}"),
+                DeviceType::Mouse,
+                80,
+                false,
+                true,
+                BatterySource::LogitechHidpp,
+            ));
+        }
+        let (w2, m2) = resolve_battery_dock_layout(&cfg, &snap, 320.0);
+        assert_eq!(m2, BatteryPillMode::Full);
+        assert!(w2 > 100.0);
+
+        // Constrained width forces compact mode
+        let (w_compact, m_compact) = resolve_battery_dock_layout(&cfg, &snap, 85.0);
+        assert_eq!(m_compact, BatteryPillMode::CompactSummary);
+        assert_eq!(w_compact, 74.0);
+
+        // Hiding all devices hides pill again when hide_when_empty = true
+        for i in 0..2 {
+            cfg.battery.device_configs.insert(
+                format!("d{i}"),
+                BatteryDeviceConfig {
+                    hidden: true,
+                    ..Default::default()
+                },
+            );
+        }
+        assert!(!battery_widget_has_content(&cfg, &snap));
+        assert_eq!(resolve_battery_dock_layout(&cfg, &snap, 320.0).0, 0.0);
+    }
 }

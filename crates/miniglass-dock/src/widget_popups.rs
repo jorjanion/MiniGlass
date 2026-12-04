@@ -3,7 +3,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory1};
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Direct2D::{
+    ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory1, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+};
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
@@ -12,17 +15,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use miniglass_core::{
-    get_master_volume, list_audio_output_devices, seek_media_position, send_media_action,
-    set_default_audio_output_device, set_master_volume, toggle_master_mute, AudioOutputDevice,
-    AudioStatus, DockConfig, DockPosition, HardwareSnapshot, LyricsState, LyricsStatus,
-    MediaAction, MediaSnapshot, MiniGlassConfig, MonitorInfo, ThemeTokens, WeatherSnapshot,
-    WorldClockEntry,
+    format_estimated_time, get_master_volume, list_audio_output_devices, seek_media_position,
+    send_media_action, set_default_audio_output_device, set_master_volume, toggle_master_mute,
+    AudioOutputDevice, AudioStatus, BatterySnapshot, DockConfig, DockPosition, HardwareSnapshot,
+    LyricsState, LyricsStatus, MediaAction, MediaSnapshot, MiniGlassConfig, MonitorInfo,
+    ThemeTokens, WeatherSnapshot, WorldClockEntry,
 };
 use miniglass_render::surface::make_glass_uniforms_from_theme;
 use miniglass_render::{
-    apply_surface_opacity, create_bitmap_from_rgba, draw_glass_pill, draw_hairline_h,
-    draw_media_glyph, draw_speaker_icon, draw_text, draw_text_centered, hairline_color,
-    surface_fill, CompositionSurface, MediaGlyph, RenderDevice, SharedBackdrop, WindowPlacement,
+    apply_surface_opacity, battery_status_color, create_bitmap_from_rgba, draw_battery_sparkline,
+    draw_glass_pill, draw_hairline_h, draw_media_glyph, draw_peripheral_icon, draw_speaker_icon,
+    draw_text, draw_text_centered, hairline_color, surface_fill, CompositionSurface, MediaGlyph,
+    RenderDevice, SharedBackdrop, WindowPlacement,
 };
 
 use crate::layout::DockRect;
@@ -40,6 +44,7 @@ pub enum WidgetPopupKind {
     System,
     Volume,
     Clock,
+    Battery,
 }
 
 impl WidgetPopupKind {
@@ -50,6 +55,7 @@ impl WidgetPopupKind {
             Self::System => (344.0, 392.0),
             Self::Volume => (320.0, 324.0),
             Self::Clock => (344.0, 436.0),
+            Self::Battery => (352.0, 416.0),
         }
     }
 
@@ -60,6 +66,7 @@ impl WidgetPopupKind {
             Self::System => "MiniGlass System & Disks",
             Self::Volume => "MiniGlass Audio & Output",
             Self::Clock => "MiniGlass Clock & Calendar",
+            Self::Battery => "MiniGlass Peripheral Batteries",
         }
     }
 }
@@ -72,6 +79,12 @@ pub enum PopupOutcome {
     UpdateWorldClocks(Vec<WorldClockEntry>),
     RefreshWeather,
     MediaAction(MediaAction),
+    RefreshBattery,
+    OpenBatterySettings,
+    MoveBatteryDevice { device_id: String, delta: isize },
+    ToggleBatteryDeviceMute { device_id: String },
+    ToggleBatteryDeviceHidden { device_id: String },
+    UnhideAllBatteryDevices,
 }
 
 #[derive(Debug, Clone)]
@@ -91,6 +104,12 @@ enum PopupHitKind {
     ToggleAddWorldClock,
     AddWorldClockPreset(usize),
     RemoveWorldClock(usize),
+    RefreshBattery,
+    OpenBatterySettings,
+    MoveBatteryDevice { device_id: String, delta: isize },
+    ToggleBatteryDeviceMute { device_id: String },
+    ToggleBatteryDeviceHidden { device_id: String },
+    UnhideAllBatteryDevices,
 }
 
 #[derive(Debug, Clone)]
@@ -195,6 +214,7 @@ pub(crate) struct PopupRenderContext<'a> {
     pub media: &'a MediaSnapshot,
     pub lyrics: &'a LyricsState,
     pub weather: &'a WeatherSnapshot,
+    pub battery: &'a BatterySnapshot,
     pub audio: AudioStatus,
     pub time_sec: f32,
     pub dt: f32,
@@ -618,6 +638,21 @@ impl DockWidgetPopup {
                 }
                 PopupOutcome::None
             }
+            PopupHitKind::RefreshBattery => PopupOutcome::RefreshBattery,
+            PopupHitKind::OpenBatterySettings => {
+                self.close_popup();
+                PopupOutcome::OpenBatterySettings
+            }
+            PopupHitKind::MoveBatteryDevice { device_id, delta } => {
+                PopupOutcome::MoveBatteryDevice { device_id, delta }
+            }
+            PopupHitKind::ToggleBatteryDeviceMute { device_id } => {
+                PopupOutcome::ToggleBatteryDeviceMute { device_id }
+            }
+            PopupHitKind::ToggleBatteryDeviceHidden { device_id } => {
+                PopupOutcome::ToggleBatteryDeviceHidden { device_id }
+            }
+            PopupHitKind::UnhideAllBatteryDevices => PopupOutcome::UnhideAllBatteryDevices,
         }
     }
 
@@ -745,6 +780,9 @@ impl DockWidgetPopup {
                 WidgetPopupKind::Volume => draw_volume_popup(&mut body, input, audio_devices),
                 WidgetPopupKind::Clock => {
                     draw_clock_popup(&mut body, input, cal_year, cal_month, adding_world_clock);
+                }
+                WidgetPopupKind::Battery => {
+                    draw_battery_popup(&mut body, input);
                 }
             }
             pop_opacity_layer(ctx, pushed);
@@ -2323,6 +2361,349 @@ fn draw_clock_popup(
             rect: del_r,
             kind: PopupHitKind::RemoveWorldClock(i),
         });
+    }
+}
+
+fn draw_battery_popup(s: &mut PopupDrawState<'_>, input: &PopupRenderContext<'_>) {
+    let (px, py, pw, ph) = draw_popup_header(
+        s,
+        input.tokens,
+        "Peripheral Batteries",
+        Some(("Refresh", PopupHitKind::RefreshBattery)),
+    );
+    let pri = input.tokens.text_primary;
+    let sec = input.tokens.text_secondary;
+    let soft = surface_fill(input.tokens, 0.08);
+    let line = hairline_color(input.tokens, 0.16);
+    let accent = input.accent;
+
+    let settings_btn = [px + pw - 134.0, py - 27.0, 66.0, 22.0];
+    let set_hov = s.cursor.is_some_and(|[cx, cy]| pt_in(cx, cy, settings_btn));
+    draw_glass_pill(
+        s.ctx,
+        settings_btn,
+        8.0,
+        surface_fill(input.tokens, if set_hov { 0.14 } else { 0.07 }),
+        line,
+        0.75,
+    );
+    draw_text_centered(s.ctx, s.dwrite, "Settings", settings_btn, 10.0, 600, pri);
+    s.hits.push(PopupHit {
+        rect: settings_btn,
+        kind: PopupHitKind::OpenBatterySettings,
+    });
+
+    let visible = input
+        .cfg
+        .battery
+        .visible_sorted_devices(&input.battery.devices);
+    let has_hidden = input
+        .cfg
+        .battery
+        .device_configs
+        .values()
+        .any(|c| c.hidden);
+
+    if visible.is_empty() {
+        *s.max_scroll_y = 0.0;
+        *s.scroll_y = 0.0;
+        let card_h = 152.0;
+        draw_glass_pill(s.ctx, [px, py + 8.0, pw, card_h], 14.0, soft, line, 0.8);
+        draw_text_centered(
+            s.ctx,
+            s.dwrite,
+            if !input.cfg.battery.enabled {
+                "Peripheral Batteries module is disabled"
+            } else {
+                "No wireless peripherals detected"
+            },
+            [px + 16.0, py + 30.0, pw - 32.0, 22.0],
+            12.2,
+            600,
+            pri,
+        );
+        draw_text_centered(
+            s.ctx,
+            s.dwrite,
+            "Supported: Logitech, Razer, VXE/ATK, Xbox, DualSense & Bluetooth",
+            [px + 16.0, py + 56.0, pw - 32.0, 32.0],
+            10.2,
+            400,
+            sec,
+        );
+        let scan_r = [px + pw * 0.5 - 56.0, py + 102.0, 112.0, 28.0];
+        let scan_hov = s.cursor.is_some_and(|[cx, cy]| pt_in(cx, cy, scan_r));
+        draw_glass_pill(
+            s.ctx,
+            scan_r,
+            9.0,
+            [accent[0], accent[1], accent[2], if scan_hov { 0.28 } else { 0.18 }],
+            [accent[0], accent[1], accent[2], 0.40],
+            0.8,
+        );
+        draw_text_centered(s.ctx, s.dwrite, "Scan Now", scan_r, 11.0, 600, pri);
+        s.hits.push(PopupHit {
+            rect: scan_r,
+            kind: PopupHitKind::RefreshBattery,
+        });
+
+        if has_hidden {
+            let unhide_r = [px + pw * 0.5 - 64.0, py + 174.0, 128.0, 26.0];
+            let uh_hov = s.cursor.is_some_and(|[cx, cy]| pt_in(cx, cy, unhide_r));
+            draw_glass_pill(
+                s.ctx,
+                unhide_r,
+                8.0,
+                surface_fill(input.tokens, if uh_hov { 0.14 } else { 0.08 }),
+                line,
+                0.75,
+            );
+            draw_text_centered(
+                s.ctx,
+                s.dwrite,
+                "Show Hidden Devices",
+                unhide_r,
+                10.2,
+                500,
+                pri,
+            );
+            s.hits.push(PopupHit {
+                rect: unhide_r,
+                kind: PopupHitKind::UnhideAllBatteryDevices,
+            });
+        }
+        return;
+    }
+
+    let pulse = (input.time_sec * 4.2).sin() * 0.5 + 0.5;
+    let card_gap = 10.0;
+    let card_heights: Vec<f32> = visible
+        .iter()
+        .map(|d| {
+            let has_hist = input
+                .battery
+                .history
+                .get(&d.id)
+                .is_some_and(|pts| pts.len() >= 2);
+            if has_hist { 126.0 } else { 94.0 }
+        })
+        .collect();
+    let total_h: f32 =
+        card_heights.iter().sum::<f32>() + card_gap * (visible.len().saturating_sub(1) as f32);
+    *s.max_scroll_y = (total_h - ph).max(0.0);
+    *s.scroll_y = (*s.scroll_y).clamp(0.0, *s.max_scroll_y);
+
+    let clip_rect = D2D_RECT_F {
+        left: px - 2.0,
+        top: py - 2.0,
+        right: px + pw + 2.0,
+        bottom: py + ph + 2.0,
+    };
+    unsafe {
+        s.ctx.PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    }
+
+    let mut cy = py - *s.scroll_y;
+    for (idx, dev) in visible.iter().enumerate() {
+        let ch = card_heights[idx];
+        if cy + ch >= py - 4.0 && cy <= py + ph + 4.0 {
+            let card_r = [px, cy, pw, ch];
+            draw_glass_pill(s.ctx, card_r, 13.0, soft, line, 0.75);
+
+            let (low_th, crit_th) = input.cfg.battery.get_device_thresholds(&dev.id);
+            let status_col = battery_status_color(
+                dev.percentage,
+                dev.is_charging,
+                dev.is_asleep,
+                low_th,
+                crit_th,
+                input.tokens,
+                accent,
+                pulse,
+            );
+            let muted = input.cfg.battery.is_device_muted(&dev.id);
+            let display_name = input
+                .cfg
+                .battery
+                .get_device_display_name(&dev.id, &dev.name);
+
+            draw_peripheral_icon(
+                s.ctx,
+                s.d2d_factory,
+                [px + 12.0, cy + 12.0, 22.0, 22.0],
+                dev.device_type,
+                if dev.is_asleep && !dev.is_charging { sec } else { pri },
+            );
+            draw_text(
+                s.ctx,
+                s.dwrite,
+                display_name,
+                [px + 42.0, cy + 10.0, pw - 112.0, 18.0],
+                12.2,
+                600,
+                pri,
+                false,
+                true,
+            );
+            draw_text(
+                s.ctx,
+                s.dwrite,
+                dev.source.display_name(),
+                [px + 42.0, cy + 27.0, pw - 112.0, 14.0],
+                9.6,
+                400,
+                sec,
+                false,
+                true,
+            );
+            draw_text(
+                s.ctx,
+                s.dwrite,
+                &format!("{}%", dev.percentage),
+                [px + pw - 66.0, cy + 11.0, 54.0, 20.0],
+                14.5,
+                700,
+                status_col,
+                true,
+                false,
+            );
+
+            let bx = px + 12.0;
+            let bw = pw - 24.0;
+            let by = cy + 48.0;
+            draw_glass_pill(
+                s.ctx,
+                [bx, by, bw, 5.0],
+                2.5,
+                surface_fill(input.tokens, 0.14),
+                [0.0; 4],
+                0.0,
+            );
+            let frac = (dev.percentage.min(100) as f32) / 100.0;
+            if frac > 0.01 {
+                draw_glass_pill(
+                    s.ctx,
+                    [bx, by, (bw * frac).max(5.0), 5.0],
+                    2.5,
+                    status_col,
+                    [0.0; 4],
+                    0.0,
+                );
+            }
+
+            let state_tag = if dev.is_charging {
+                "Charging"
+            } else if dev.is_asleep {
+                "Asleep · Zzz"
+            } else if dev.percentage <= crit_th {
+                "Critical"
+            } else if dev.percentage <= low_th {
+                "Low"
+            } else {
+                "Connected"
+            };
+            let status_line = match dev.estimated_minutes_left {
+                Some(mins) if dev.is_charging && dev.percentage < 100 => {
+                    format!("{state_tag} · {} to full", format_estimated_time(mins))
+                }
+                Some(mins) if !dev.is_charging => {
+                    format!("{state_tag} · {} left", format_estimated_time(mins))
+                }
+                _ => state_tag.to_string(),
+            };
+            draw_text(
+                s.ctx,
+                s.dwrite,
+                &status_line,
+                [px + 12.0, cy + 59.0, pw - 168.0, 16.0],
+                9.8,
+                500,
+                sec,
+                false,
+                true,
+            );
+
+            let act_y = cy + 57.0;
+            let mut ax = px + pw - 12.0;
+            let act_btns: [(&str, f32, PopupHitKind, bool); 4] = [
+                (
+                    "Hide",
+                    36.0,
+                    PopupHitKind::ToggleBatteryDeviceHidden {
+                        device_id: dev.id.clone(),
+                    },
+                    false,
+                ),
+                (
+                    if muted { "Muted" } else { "Mute" },
+                    42.0,
+                    PopupHitKind::ToggleBatteryDeviceMute {
+                        device_id: dev.id.clone(),
+                    },
+                    muted,
+                ),
+                (
+                    "▼",
+                    22.0,
+                    PopupHitKind::MoveBatteryDevice {
+                        device_id: dev.id.clone(),
+                        delta: 1,
+                    },
+                    false,
+                ),
+                (
+                    "▲",
+                    22.0,
+                    PopupHitKind::MoveBatteryDevice {
+                        device_id: dev.id.clone(),
+                        delta: -1,
+                    },
+                    false,
+                ),
+            ];
+            for (lbl, bw_btn, kind, active_flag) in act_btns {
+                ax -= bw_btn;
+                let br = [ax, act_y, bw_btn, 18.0];
+                let hov = s.cursor.is_some_and(|[cx, cy_cur]| pt_in(cx, cy_cur, br));
+                let fill = if active_flag {
+                    [accent[0], accent[1], accent[2], 0.22]
+                } else {
+                    surface_fill(input.tokens, if hov { 0.16 } else { 0.07 })
+                };
+                draw_glass_pill(s.ctx, br, 6.0, fill, line, 0.6);
+                draw_text_centered(
+                    s.ctx,
+                    s.dwrite,
+                    lbl,
+                    br,
+                    8.8,
+                    600,
+                    if active_flag { accent } else { sec },
+                );
+                if cy + ch >= py && cy <= py + ph {
+                    s.hits.push(PopupHit { rect: br, kind });
+                }
+                ax -= 4.0;
+            }
+
+            if let Some(pts) = input.battery.history.get(&dev.id) {
+                if pts.len() >= 2 {
+                    draw_battery_sparkline(
+                        s.ctx,
+                        s.d2d_factory,
+                        [px + 12.0, cy + 84.0, pw - 24.0, 32.0],
+                        pts,
+                        status_col,
+                        input.tokens,
+                    );
+                }
+            }
+        }
+        cy += ch + card_gap;
+    }
+
+    unsafe {
+        s.ctx.PopAxisAlignedClip();
     }
 }
 
