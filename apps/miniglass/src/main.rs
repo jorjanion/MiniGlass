@@ -1014,6 +1014,7 @@ fn run_app() -> Result<()> {
                 accent,
                 &hw,
                 &media,
+                &miniglass_core::BatterySnapshot::default(),
                 dt,
                 elapsed,
             )?;
@@ -1313,6 +1314,7 @@ fn handle_widget_events(
                 let _ = widgets.sync_widgets(cfg, monitors);
                 dirty = true;
             }
+            WidgetEvent::RefreshBattery => {}
         }
     }
     if dirty {

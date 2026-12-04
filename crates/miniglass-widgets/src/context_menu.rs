@@ -23,13 +23,14 @@ const CMD_THEME_GLOBAL: u32 = 3010;
 const CMD_THEME_BASE: u32 = 3011;
 const CMD_ADD_BASE: u32 = 3030;
 
-const ALL_WIDGET_KINDS: [WidgetKind; 6] = [
+const ALL_WIDGET_KINDS: [WidgetKind; 7] = [
     WidgetKind::MediaPlayer,
     WidgetKind::ClockCalendar,
     WidgetKind::TodoNotes,
     WidgetKind::Calculator,
     WidgetKind::AlarmStopwatch,
     WidgetKind::SystemMonitor,
+    WidgetKind::Battery,
 ];
 
 fn to_wide(s: &str) -> Vec<u16> {
