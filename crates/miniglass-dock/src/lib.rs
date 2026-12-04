@@ -727,7 +727,7 @@ impl DockController {
                 .or_else(|| self.backdrop_for_rect(rect.x, rect.y, rect.width, rect.height))
             {
                 surface.set_shared_backdrop(bd, rect.x, rect.y, rect.width, rect.height);
-            } else {
+            } else if !cfg.wallpaper.enabled {
                 surface.refresh_backdrop_blur(2);
             }
             surface.show();

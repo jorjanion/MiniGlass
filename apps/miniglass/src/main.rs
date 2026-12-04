@@ -127,6 +127,7 @@ fn main() {
 }
 
 fn run_app() -> Result<()> {
+    let boot_t0 = Instant::now();
     let args: Vec<String> = std::env::args().collect();
     if let Some(idx) = args.iter().position(|a| a == "--render-snapshot") {
         let out_dir = args
@@ -264,6 +265,7 @@ fn run_app() -> Result<()> {
     let mut pending_update: Option<(String, PathBuf)> = None;
     let mut next_update_check = Instant::now() + Duration::from_secs(15);
 
+    tracing::info!("MiniGlass startup ready in {} ms", boot_t0.elapsed().as_millis());
     let start_time = Instant::now();
     let mut last_frame = Instant::now();
     let mut last_2s = Instant::now();
@@ -776,6 +778,9 @@ fn run_app() -> Result<()> {
         }
 
         if wallpaper.poll_pending_loads() {
+            needs_redraw = true;
+        }
+        if launcher.poll_apps_index() && launcher.is_open() {
             needs_redraw = true;
         }
 

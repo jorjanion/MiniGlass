@@ -263,10 +263,23 @@ pub fn ensure_starter_packs_installed() {
     static INIT: OnceLock<()> = OnceLock::new();
     INIT.get_or_init(|| {
         let root = packs_root_dir();
+        let marker_path = root.join(format!(".packs_installed_v{PACK_VERSION}"));
+        let marker_ok = marker_path.is_file()
+            && ThemeId::all()
+                .iter()
+                .all(|t| root.join(theme_slug(*t)).is_dir());
+        if marker_ok {
+            return;
+        }
+        let mut all_ok = true;
         for theme in ThemeId::all() {
             if let Err(err) = ensure_theme_pack_installed_at(&root, theme) {
                 tracing::warn!("failed to install starter pack {:?}: {err:?}", theme);
+                all_ok = false;
             }
+        }
+        if all_ok {
+            let _ = fs::write(&marker_path, PACK_VERSION);
         }
     });
 }

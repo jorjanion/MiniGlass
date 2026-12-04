@@ -6,7 +6,7 @@ pub mod win_hook;
 
 use anyhow::Result;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::Instant;
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -189,6 +189,7 @@ pub struct LauncherController {
     query: String,
     selected_idx: usize,
     apps: Vec<IndexedApp>,
+    apps_rx: mpsc::Receiver<Vec<IndexedApp>>,
     results: Vec<SearchResult>,
     hits: Vec<HitRect>,
     hover_pos_px: Option<[f32; 2]>,
@@ -207,7 +208,13 @@ pub struct LauncherController {
 
 impl LauncherController {
     pub fn new(device: Arc<RenderDevice>) -> Self {
-        let apps = index_installed_apps();
+        let (apps_tx, apps_rx) = mpsc::channel::<Vec<IndexedApp>>();
+        let _ = std::thread::Builder::new()
+            .name("miniglass-app-index".to_string())
+            .spawn(move || {
+                let apps = index_installed_apps();
+                let _ = apps_tx.send(apps);
+            });
         Self {
             device,
             surface: None,
@@ -222,7 +229,8 @@ impl LauncherController {
             last_caret_on: true,
             query: String::new(),
             selected_idx: 0,
-            apps,
+            apps: Vec::new(),
+            apps_rx,
             results: Vec::new(),
             hits: Vec::new(),
             hover_pos_px: None,
@@ -238,6 +246,18 @@ impl LauncherController {
             modal: None,
             last_plan: None,
         }
+    }
+
+    pub fn poll_apps_index(&mut self) -> bool {
+        let mut updated = false;
+        while let Ok(apps) = self.apps_rx.try_recv() {
+            self.apps = apps;
+            updated = true;
+        }
+        if updated && self.is_open {
+            self.refresh_results();
+        }
+        updated
     }
 
     pub fn is_open(&self) -> bool {
@@ -389,6 +409,7 @@ impl LauncherController {
         if !cfg.launcher.enabled {
             return Ok(());
         }
+        self.poll_apps_index();
         let monitors = enumerate_monitors();
         let monitor = if let Some(id) = target_monitor_id {
             monitors.iter().find(|m| m.id == id).cloned()
