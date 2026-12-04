@@ -1,4 +1,6 @@
-use super::{with_hid_api, BatteryCollector, BatterySource, DeviceBattery, DeviceType};
+use super::{
+    with_hid_api, BatteryCollector, BatterySource, CollectorPollOutput, DeviceBattery, DeviceType,
+};
 use hidapi::HidDevice;
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
@@ -393,6 +395,9 @@ fn query_hidpp_feature_index(
         let Ok(n) = device.read_timeout(&mut resp, 80) else {
             break;
         };
+        if n == 0 {
+            break; // Timed out with no reply; do not spin remaining iterations
+        }
         if n < 7 || resp[0] != 0x11 || resp[1] != dev_idx {
             continue;
         }
@@ -426,6 +431,9 @@ fn query_hidpp_battery_feature(
         let Ok(n) = device.read_timeout(&mut resp, 80) else {
             break;
         };
+        if n == 0 {
+            break; // Timed out with no reply; do not spin remaining iterations
+        }
         if n < 7 || resp[0] != 0x11 || resp[1] != dev_idx {
             continue;
         }
@@ -464,6 +472,9 @@ fn query_hidpp_voltage_feature(
         let Ok(n) = device.read_timeout(&mut resp, 80) else {
             break;
         };
+        if n == 0 {
+            break; // Timed out with no reply; do not spin remaining iterations
+        }
         if n < 7 || resp[0] != 0x11 || resp[1] != dev_idx {
             continue;
         }
@@ -504,6 +515,9 @@ fn query_hidpp_adc_1f20_feature(
         let Ok(n) = device.read_timeout(&mut resp, 80) else {
             break;
         };
+        if n == 0 {
+            break; // Timed out with no reply; do not spin remaining iterations
+        }
         if n < 7 || resp[0] != 0x11 || resp[1] != dev_idx {
             continue;
         }
@@ -524,13 +538,32 @@ fn query_hidpp_adc_1f20_feature(
     None
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct GhubPollResult {
+    connected: Vec<DeviceBattery>,
+    disconnected_ids: Vec<String>,
+    has_managed_battery_devices: bool,
+}
+
+fn resolve_ghub_poll_decision(ghub: Option<GhubPollResult>) -> Option<CollectorPollOutput> {
+    let res = ghub?;
+    if !res.connected.is_empty() || res.has_managed_battery_devices {
+        Some(CollectorPollOutput {
+            devices: res.connected,
+            disconnected_ids: res.disconnected_ids,
+        })
+    } else {
+        None
+    }
+}
+
 impl LogitechHidppCollector {
     pub fn new() -> Self {
         Self
     }
 
     /// Queries Logitech G HUB's local WebSocket IPC server on port 9010 if active.
-    fn poll_ghub_ws() -> Option<Vec<DeviceBattery>> {
+    fn poll_ghub_ws() -> Option<GhubPollResult> {
         let mut stream = TcpStream::connect("127.0.0.1:9010").ok()?;
         stream
             .set_read_timeout(Some(Duration::from_millis(250)))
@@ -588,20 +621,35 @@ Origin: file://\r\n\r\n";
         )
         .map(|list_json| parse_ghub_devices_list(&list_json));
 
-        let query_targets: Vec<GhubDeviceInfo> = match dev_infos_opt {
-            None => (0..=3)
-                .map(|slot| GhubDeviceInfo {
-                    id: format!("dev{:08x}", slot),
-                    name: format!("Logitech Wireless Device #{}", slot + 1),
-                    has_battery: true,
-                    is_connected: true,
-                })
-                .collect(),
-            Some(dev_infos) => dev_infos
-                .into_iter()
-                .filter(|d| d.has_battery && d.is_connected)
-                .collect(),
-        };
+        let (query_targets, disconnected_ids, has_managed_battery_devices, authoritative_list) =
+            match dev_infos_opt {
+                None => (
+                    (0..=3)
+                        .map(|slot| GhubDeviceInfo {
+                            id: format!("dev{:08x}", slot),
+                            name: format!("Logitech Wireless Device #{}", slot + 1),
+                            has_battery: true,
+                            is_connected: true,
+                        })
+                        .collect::<Vec<_>>(),
+                    Vec::new(),
+                    false,
+                    false,
+                ),
+                Some(dev_infos) => {
+                    let has_managed = dev_infos.iter().any(|d| d.has_battery);
+                    let disconnected: Vec<String> = dev_infos
+                        .iter()
+                        .filter(|d| d.has_battery && !d.is_connected)
+                        .map(|d| format!("ghub_{}", d.id))
+                        .collect();
+                    let targets = dev_infos
+                        .into_iter()
+                        .filter(|d| d.has_battery && d.is_connected)
+                        .collect::<Vec<_>>();
+                    (targets, disconnected, has_managed, true)
+                }
+            };
 
         // 2. Query /battery/{id}/state for each battery-capable device
         let mut results = Vec::new();
@@ -631,10 +679,20 @@ Origin: file://\r\n\r\n";
             }
         }
 
-        if results.is_empty() {
+        if authoritative_list {
+            Some(GhubPollResult {
+                connected: results,
+                disconnected_ids,
+                has_managed_battery_devices,
+            })
+        } else if results.is_empty() {
             None
         } else {
-            Some(results)
+            Some(GhubPollResult {
+                connected: results,
+                disconnected_ids: Vec::new(),
+                has_managed_battery_devices: true,
+            })
         }
     }
 
@@ -717,12 +775,17 @@ Origin: file://\r\n\r\n";
 
 impl BatteryCollector for LogitechHidppCollector {
     fn poll_devices(&self) -> Vec<DeviceBattery> {
-        if let Some(ghub_devs) = Self::poll_ghub_ws() {
-            if !ghub_devs.is_empty() {
-                return ghub_devs;
-            }
+        self.poll_with_status().devices
+    }
+
+    fn poll_with_status(&self) -> CollectorPollOutput {
+        if let Some(output) = resolve_ghub_poll_decision(Self::poll_ghub_ws()) {
+            return output;
         }
-        Self::query_direct_hidpp()
+        CollectorPollOutput {
+            devices: Self::query_direct_hidpp(),
+            disconnected_ids: Vec::new(),
+        }
     }
 }
 
@@ -874,6 +937,36 @@ mod tests {
             parse_hidpp_battery_response_for_feature(&unified_err, 0xFF, 0x05, 1, false),
             Some((50, true))
         );
+    }
+
+    #[test]
+    fn test_ghub_authoritative_disconnected_skips_direct_fallback() {
+        let res = GhubPollResult {
+            connected: Vec::new(),
+            disconnected_ids: vec!["ghub_dev00000000".to_string()],
+            has_managed_battery_devices: true,
+        };
+        let decision = resolve_ghub_poll_decision(Some(res)).expect("Should be authoritative");
+        assert!(decision.devices.is_empty());
+        assert_eq!(
+            decision.disconnected_ids,
+            vec!["ghub_dev00000000".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_ghub_wired_only_allows_direct_fallback() {
+        let res = GhubPollResult {
+            connected: Vec::new(),
+            disconnected_ids: Vec::new(),
+            has_managed_battery_devices: false,
+        };
+        assert!(resolve_ghub_poll_decision(Some(res)).is_none());
+    }
+
+    #[test]
+    fn test_ghub_unreachable_allows_direct_fallback() {
+        assert!(resolve_ghub_poll_decision(None).is_none());
     }
 
     #[test]

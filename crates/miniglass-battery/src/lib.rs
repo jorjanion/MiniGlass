@@ -3,8 +3,24 @@ pub use miniglass_core::{
     DeviceBattery, DeviceType,
 };
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CollectorPollOutput {
+    pub devices: Vec<DeviceBattery>,
+    /// Device IDs explicitly confirmed as disconnected/powered off by the collector
+    /// (e.g., G HUB `/devices/list` reported `state = NOT_CONNECTED`).
+    /// These bypass transient-miss debounce in `BatteryEngine`.
+    pub disconnected_ids: Vec<String>,
+}
+
 pub trait BatteryCollector: Send + Sync {
     fn poll_devices(&self) -> Vec<DeviceBattery>;
+
+    fn poll_with_status(&self) -> CollectorPollOutput {
+        CollectorPollOutput {
+            devices: self.poll_devices(),
+            disconnected_ids: Vec::new(),
+        }
+    }
 }
 
 type HidJob = Box<dyn FnOnce(&hidapi::HidApi) + Send>;

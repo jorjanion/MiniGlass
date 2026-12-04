@@ -11,7 +11,7 @@ use super::razer::RazerCollector;
 use super::razer_pa::RazerPaCollector;
 use super::vxe_atk::{AtkSplitCollector, VxeAtkCollector};
 use super::xinput::XInputCollector;
-use super::{BatteryCollector, BatteryConfig, BatterySnapshot, DeviceBattery};
+use super::{BatteryCollector, BatteryConfig, BatterySnapshot, BatterySource, DeviceBattery, DeviceType};
 use crossbeam_channel::Sender;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -156,8 +156,8 @@ impl BatteryEngine {
         fs_cur: bool,
         publish: &impl Fn(Vec<DeviceBattery>, &BatteryHistoryStore),
     ) {
-        let mut devices = Self::collect_all(state.collectors);
-        Self::apply_disconnect_debounce(&mut devices, state.device_cache);
+        let (mut devices, explicitly_disconnected) = Self::collect_all(state.collectors);
+        Self::apply_disconnect_debounce(&mut devices, &explicitly_disconnected, state.device_cache);
         *state.raw_devices = devices.clone();
         state.intelligence.process(&mut devices, cfg_cur);
 
@@ -208,22 +208,32 @@ impl BatteryEngine {
             .unwrap_or_default()
     }
 
-    /// Keeps a recently-seen device visible for up to 3 consecutive missed polls
-    /// so transient HID++/Bluetooth read timeouts do not cause UI flickering.
+    /// Keeps a recently-seen device visible for up to 2 consecutive missed polls
+    /// so transient HID++/Bluetooth read timeouts do not cause UI flickering,
+    /// while immediately evicting explicitly disconnected devices or duplicates
+    /// superseded by another ID for the same hardware.
     fn apply_disconnect_debounce(
         devices: &mut Vec<DeviceBattery>,
+        explicitly_disconnected: &HashSet<String>,
         cache: &mut HashMap<String, (DeviceBattery, u8)>,
     ) {
-        const MAX_CONSECUTIVE_MISSES: u8 = 3;
+        const MAX_CONSECUTIVE_MISSES: u8 = 2;
         let present_ids: HashSet<String> = devices.iter().map(|d| d.id.clone()).collect();
+        let present_devices: Vec<DeviceBattery> = devices.clone();
 
-        for dev in devices.iter() {
+        for dev in &present_devices {
             cache.insert(dev.id.clone(), (dev.clone(), 0));
         }
 
         let mut expired = Vec::new();
         for (id, (cached_dev, misses)) in cache.iter_mut() {
             if !present_ids.contains(id) {
+                if explicitly_disconnected.contains(id)
+                    || Self::is_superseded_by_present(cached_dev, &present_devices)
+                {
+                    expired.push(id.clone());
+                    continue;
+                }
                 *misses = misses.saturating_add(1);
                 if *misses <= MAX_CONSECUTIVE_MISSES {
                     devices.push(cached_dev.clone());
@@ -237,20 +247,61 @@ impl BatteryEngine {
         }
     }
 
-    fn collect_all(collectors: &[Box<dyn BatteryCollector>]) -> Vec<DeviceBattery> {
+    fn extract_model_tokens(name: &str) -> HashSet<String> {
+        name.to_ascii_lowercase()
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|tok| tok.len() >= 3 && tok.bytes().any(|b| b.is_ascii_digit()))
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn is_superseded_by_present(cached: &DeviceBattery, present: &[DeviceBattery]) -> bool {
+        let cached_tokens = Self::extract_model_tokens(&cached.name);
+        for cur in present {
+            if cur.id == cached.id || cur.source != cached.source {
+                continue;
+            }
+            let cur_tokens = Self::extract_model_tokens(&cur.name);
+            let shares_token =
+                !cached_tokens.is_empty() && cached_tokens.iter().any(|t| cur_tokens.contains(t));
+            let is_logi_handoff = cached.source == BatterySource::LogitechHidpp
+                && ((cached.id.starts_with("logi_hid_") && cur.id.starts_with("ghub_"))
+                    || (cached.id.starts_with("ghub_") && cur.id.starts_with("logi_hid_")));
+
+            if shares_token && (cur.device_type == cached.device_type || is_logi_handoff) {
+                return true;
+            }
+
+            if is_logi_handoff
+                && (cached_tokens.is_empty() || cur_tokens.is_empty())
+                && (cur.device_type == cached.device_type
+                    || cur.device_type == DeviceType::Unknown
+                    || cached.device_type == DeviceType::Unknown)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn collect_all(collectors: &[Box<dyn BatteryCollector>]) -> (Vec<DeviceBattery>, HashSet<String>) {
         let mut all_devices: Vec<DeviceBattery> = Vec::new();
         let mut seen_ids = HashSet::new();
+        let mut explicitly_disconnected = HashSet::new();
 
         for collector in collectors {
-            let devices = collector.poll_devices();
-            for dev in devices {
+            let output = collector.poll_with_status();
+            for dev in output.devices {
                 if !seen_ids.contains(&dev.id) {
                     seen_ids.insert(dev.id.clone());
                     all_devices.push(dev);
                 }
             }
+            for dis_id in output.disconnected_ids {
+                explicitly_disconnected.insert(dis_id);
+            }
         }
-        all_devices
+        (all_devices, explicitly_disconnected)
     }
 }
 
@@ -263,7 +314,6 @@ impl Drop for BatteryEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BatterySource, DeviceType};
 
     #[test]
     fn test_battery_engine_polls_devices() {
@@ -273,7 +323,7 @@ mod tests {
             Box::new(DualSenseCollector::new()),
             Box::new(BluetoothBatteryCollector::new()),
         ];
-        let devices = BatteryEngine::collect_all(&collectors);
+        let (devices, _disconnected) = BatteryEngine::collect_all(&collectors);
         for d in &devices {
             assert!(!d.id.is_empty());
         }
@@ -282,6 +332,7 @@ mod tests {
     #[test]
     fn test_disconnect_debounce_prevents_transient_flicker() {
         let mut cache = HashMap::new();
+        let no_explicit_disconnects = HashSet::new();
         let dev = DeviceBattery::new(
             "logi_g733",
             "Logitech G733",
@@ -293,17 +344,127 @@ mod tests {
         );
 
         let mut poll1 = vec![dev];
-        BatteryEngine::apply_disconnect_debounce(&mut poll1, &mut cache);
+        BatteryEngine::apply_disconnect_debounce(
+            &mut poll1,
+            &no_explicit_disconnects,
+            &mut cache,
+        );
         assert_eq!(poll1.len(), 1);
 
-        for _ in 0..3 {
+        for _ in 0..2 {
             let mut missed = Vec::new();
-            BatteryEngine::apply_disconnect_debounce(&mut missed, &mut cache);
+            BatteryEngine::apply_disconnect_debounce(
+                &mut missed,
+                &no_explicit_disconnects,
+                &mut cache,
+            );
             assert_eq!(missed.len(), 1);
         }
 
         let mut expired = Vec::new();
-        BatteryEngine::apply_disconnect_debounce(&mut expired, &mut cache);
+        BatteryEngine::apply_disconnect_debounce(
+            &mut expired,
+            &no_explicit_disconnects,
+            &mut cache,
+        );
         assert!(expired.is_empty());
+    }
+
+    #[test]
+    fn test_explicit_disconnect_evicts_immediately() {
+        let mut cache = HashMap::new();
+        let dev = DeviceBattery::new(
+            "ghub_dev00000000",
+            "Logitech G733",
+            DeviceType::Headset,
+            45,
+            false,
+            true,
+            BatterySource::LogitechHidpp,
+        );
+
+        let mut poll1 = vec![dev];
+        BatteryEngine::apply_disconnect_debounce(&mut poll1, &HashSet::new(), &mut cache);
+        assert_eq!(poll1.len(), 1);
+
+        let mut poll2 = Vec::new();
+        let explicit = HashSet::from(["ghub_dev00000000".to_string()]);
+        BatteryEngine::apply_disconnect_debounce(&mut poll2, &explicit, &mut cache);
+        assert!(poll2.is_empty());
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn test_logitech_hid_to_ghub_handoff_evicts_duplicate_immediately() {
+        let mut cache = HashMap::new();
+        let hid_dev = DeviceBattery::new(
+            "logi_hid_0ab5_255",
+            "G733 Gaming Headset",
+            DeviceType::Headset,
+            28,
+            false,
+            true,
+            BatterySource::LogitechHidpp,
+        );
+        let ghub_dev = DeviceBattery::new(
+            "ghub_dev00000000",
+            "Logitech G733",
+            DeviceType::Headset,
+            15,
+            false,
+            true,
+            BatterySource::LogitechHidpp,
+        );
+
+        let mut poll1 = vec![hid_dev];
+        BatteryEngine::apply_disconnect_debounce(&mut poll1, &HashSet::new(), &mut cache);
+        assert_eq!(poll1.len(), 1);
+
+        let mut poll2 = vec![ghub_dev];
+        BatteryEngine::apply_disconnect_debounce(&mut poll2, &HashSet::new(), &mut cache);
+        assert_eq!(poll2.len(), 1);
+        assert_eq!(poll2[0].id, "ghub_dev00000000");
+        assert!(!cache.contains_key("logi_hid_0ab5_255"));
+    }
+
+    #[test]
+    fn test_distinct_logitech_devices_not_falsely_evicted() {
+        let mut cache = HashMap::new();
+        let mouse_g502 = DeviceBattery::new(
+            "logi_hid_c539_1",
+            "G502 Lightspeed",
+            DeviceType::Mouse,
+            70,
+            false,
+            true,
+            BatterySource::LogitechHidpp,
+        );
+        let headset_g733 = DeviceBattery::new(
+            "ghub_dev00000000",
+            "Logitech G733",
+            DeviceType::Headset,
+            15,
+            false,
+            true,
+            BatterySource::LogitechHidpp,
+        );
+        let mouse_g703 = DeviceBattery::new(
+            "ghub_dev00000002",
+            "Logitech G703",
+            DeviceType::Mouse,
+            88,
+            false,
+            true,
+            BatterySource::LogitechHidpp,
+        );
+
+        let mut poll1 = vec![mouse_g502];
+        BatteryEngine::apply_disconnect_debounce(&mut poll1, &HashSet::new(), &mut cache);
+        assert_eq!(poll1.len(), 1);
+
+        let mut poll2 = vec![headset_g733, mouse_g703];
+        BatteryEngine::apply_disconnect_debounce(&mut poll2, &HashSet::new(), &mut cache);
+        assert_eq!(poll2.len(), 3);
+        assert!(cache.contains_key("logi_hid_c539_1"));
     }
 }
