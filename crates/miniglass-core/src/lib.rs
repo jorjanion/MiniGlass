@@ -2,6 +2,7 @@ pub mod audio;
 pub mod autostart;
 pub mod battery;
 pub mod config;
+pub mod connectivity;
 pub mod fullscreen;
 pub mod icon_extract;
 pub mod lyrics;
@@ -28,6 +29,11 @@ pub use config::{
     DockWidgetConfig, DockWidgetKind, DockZone, GlassOpacityConfig, LauncherConfig,
     MiniGlassConfig, PinnedApp, ScreensaverConfig, ThemeId, UpdaterConfig, WallpaperConfig,
     WallpaperTransition, WidgetInstanceConfig, WidgetKind, WidgetsConfig, WorldClockEntry,
+};
+pub use connectivity::{
+    open_windows_available_networks, open_windows_bluetooth_settings,
+    open_windows_network_settings, BluetoothDeviceInfo, BluetoothState, ConnectivityService,
+    ConnectivitySnapshot, EthernetInfo, NetworkKind, WifiNetworkInfo, WifiState,
 };
 pub use fullscreen::{
     is_any_monitor_fullscreen, is_fullscreen_or_busy, query_fullscreen_report, FullscreenReport,

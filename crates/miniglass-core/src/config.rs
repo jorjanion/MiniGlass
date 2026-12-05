@@ -89,6 +89,7 @@ pub enum DockWidgetKind {
     AlarmsTimers,
     HardwareStats,
     Battery,
+    Connectivity,
     QuickControls,
     Clock,
     TrayOverflow,
@@ -106,6 +107,7 @@ impl DockWidgetKind {
             Self::AlarmsTimers => "Alarms, Stopwatch & Timers",
             Self::HardwareStats => "System Telemetry",
             Self::Battery => "Peripheral Batteries",
+            Self::Connectivity => "Network & Bluetooth",
             Self::QuickControls => "Volume Control",
             Self::Clock => "Clock & Date",
             Self::TrayOverflow => "System Tray (^)",
@@ -123,6 +125,7 @@ impl DockWidgetKind {
             Self::AlarmsTimers => "alarms_timers",
             Self::HardwareStats => "hardware_stats",
             Self::Battery => "battery",
+            Self::Connectivity => "connectivity",
             Self::QuickControls => "quick_controls",
             Self::Clock => "clock",
             Self::TrayOverflow => "tray_overflow",
@@ -139,13 +142,14 @@ impl DockWidgetKind {
         }
     }
 
-    pub fn toggleable_modules() -> [Self; 9] {
-        [
+    pub fn toggleable_modules() -> &'static [Self] {
+        &[
             Self::MediaLyrics,
             Self::Weather,
             Self::AlarmsTimers,
             Self::HardwareStats,
             Self::Battery,
+            Self::Connectivity,
             Self::QuickControls,
             Self::Clock,
             Self::TrayOverflow,
@@ -239,6 +243,7 @@ pub fn default_dock_widgets() -> Vec<DockWidgetConfig> {
         DockWidgetKind::AlarmsTimers,
         DockWidgetKind::HardwareStats,
         DockWidgetKind::Battery,
+        DockWidgetKind::Connectivity,
         DockWidgetKind::QuickControls,
         DockWidgetKind::Clock,
         DockWidgetKind::TrayOverflow,
@@ -272,6 +277,7 @@ pub struct DockMonitorConfig {
     pub show_clock: bool,
     pub show_hardware_stats: bool,
     pub show_battery: bool,
+    pub show_connectivity: bool,
     pub show_media_controls: bool,
     pub show_quick_controls: bool,
     pub show_alarms_badge: bool,
@@ -296,6 +302,7 @@ impl Default for DockMonitorConfig {
             show_clock: true,
             show_hardware_stats: true,
             show_battery: true,
+            show_connectivity: true,
             show_media_controls: true,
             show_quick_controls: true,
             show_alarms_badge: true,
@@ -316,6 +323,7 @@ impl DockMonitorConfig {
             DockWidgetKind::AlarmsTimers => self.show_alarms_badge,
             DockWidgetKind::HardwareStats => self.show_hardware_stats,
             DockWidgetKind::Battery => self.show_battery,
+            DockWidgetKind::Connectivity => self.show_connectivity,
             DockWidgetKind::QuickControls => self.show_quick_controls,
             DockWidgetKind::Clock => self.show_clock,
             DockWidgetKind::TrayOverflow => self.show_tray_overflow,
@@ -333,6 +341,7 @@ impl DockMonitorConfig {
             DockWidgetKind::AlarmsTimers => self.show_alarms_badge = visible,
             DockWidgetKind::HardwareStats => self.show_hardware_stats = visible,
             DockWidgetKind::Battery => self.show_battery = visible,
+            DockWidgetKind::Connectivity => self.show_connectivity = visible,
             DockWidgetKind::QuickControls => self.show_quick_controls = visible,
             DockWidgetKind::Clock => self.show_clock = visible,
             DockWidgetKind::TrayOverflow => self.show_tray_overflow = visible,
@@ -360,6 +369,32 @@ impl DockMonitorConfig {
                         kind: DockWidgetKind::Battery,
                         zone: DockWidgetKind::Battery.default_zone(),
                         visible: self.show_battery,
+                        label: String::new(),
+                        command: String::new(),
+                        args: String::new(),
+                        icon_path: String::new(),
+                    },
+                );
+            }
+            if !self
+                .widgets
+                .iter()
+                .any(|w| w.kind == DockWidgetKind::Connectivity)
+            {
+                let pos = self
+                    .widgets
+                    .iter()
+                    .position(|w| {
+                        matches!(w.kind, DockWidgetKind::QuickControls | DockWidgetKind::Clock)
+                    })
+                    .unwrap_or(self.widgets.len());
+                self.widgets.insert(
+                    pos,
+                    DockWidgetConfig {
+                        id: DockWidgetKind::Connectivity.default_id().into(),
+                        kind: DockWidgetKind::Connectivity,
+                        zone: DockWidgetKind::Connectivity.default_zone(),
+                        visible: self.show_connectivity,
                         label: String::new(),
                         command: String::new(),
                         args: String::new(),
@@ -414,6 +449,30 @@ impl DockMonitorConfig {
                     kind: DockWidgetKind::Battery,
                     zone: DockWidgetKind::Battery.default_zone(),
                     visible: self.show_battery,
+                    label: String::new(),
+                    command: String::new(),
+                    args: String::new(),
+                    icon_path: String::new(),
+                },
+            );
+        }
+        if !out
+            .iter()
+            .any(|w| w.kind == DockWidgetKind::Connectivity)
+        {
+            let pos = out
+                .iter()
+                .position(|w| {
+                    matches!(w.kind, DockWidgetKind::QuickControls | DockWidgetKind::Clock)
+                })
+                .unwrap_or(out.len());
+            out.insert(
+                pos,
+                DockWidgetConfig {
+                    id: DockWidgetKind::Connectivity.default_id().into(),
+                    kind: DockWidgetKind::Connectivity,
+                    zone: DockWidgetKind::Connectivity.default_zone(),
+                    visible: self.show_connectivity,
                     label: String::new(),
                     command: String::new(),
                     args: String::new(),
@@ -1807,6 +1866,10 @@ mod tests {
             .widgets
             .iter()
             .any(|w| w.kind == DockWidgetKind::Battery));
+        assert!(legacy_mon
+            .widgets
+            .iter()
+            .any(|w| w.kind == DockWidgetKind::Connectivity));
     }
 
     #[test]

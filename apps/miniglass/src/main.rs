@@ -30,10 +30,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use miniglass_battery::{build_hardware_diagnostics_report, BatteryEngine};
 use miniglass_core::{
     enable_per_monitor_dpi_v2, enforce_native_taskbars_hidden, ensure_taskbar_recovered_on_startup,
-    enumerate_monitors, hide_native_taskbar, is_system_audio_playing, query_fullscreen_report,
+    enumerate_monitors, hide_native_taskbar, is_system_audio_playing,
+    open_windows_bluetooth_settings, open_windows_network_settings, query_fullscreen_report,
     query_smtc_snapshot, restore_native_taskbar, smtc_snapshot_revision, AccentMode,
-    BatterySnapshot, DockWidgetKind, FullscreenReport, MiniGlassConfig, MonitorInfo, Rgba,
-    TelemetryCollector, ThemeId, ThemeTokens, WidgetInstanceConfig, WidgetKind,
+    BatterySnapshot, ConnectivityService, DockWidgetKind, FullscreenReport, MiniGlassConfig,
+    MonitorInfo, Rgba, TelemetryCollector, ThemeId, ThemeTokens, WidgetInstanceConfig, WidgetKind,
 };
 use miniglass_dock::{DockController, DockEvent};
 use miniglass_launcher::win_hook::WinHotkeyGuard;
@@ -215,6 +216,10 @@ fn run_app() -> Result<()> {
         .map(BatteryEngine::snapshot)
         .unwrap_or_default();
     let mut last_battery_rev = battery_snap.revision;
+    let connectivity_svc = ConnectivityService::start();
+    let mut connectivity_snap = connectivity_svc.snapshot();
+    let mut last_connectivity_rev = connectivity_snap.revision;
+    let mut last_connectivity_popup_open = false;
 
     let mut dock = DockController::new(device.clone());
     if dock.sync_monitors(&cfg, &monitors)? {
@@ -752,6 +757,32 @@ fn run_app() -> Result<()> {
                                     fullscreen_report.is_any_fullscreen(),
                                 );
                             }
+                            DockEvent::RefreshConnectivity => {
+                                connectivity_svc.trigger_refresh();
+                            }
+                            DockEvent::ScanWifi => {
+                                connectivity_svc.scan_wifi();
+                            }
+                            DockEvent::ToggleWifi(enabled) => {
+                                connectivity_svc.set_wifi_enabled(enabled);
+                            }
+                            DockEvent::ConnectWifi { ssid, profile_name } => {
+                                connectivity_svc.connect_wifi(ssid, profile_name);
+                            }
+                            DockEvent::DisconnectWifi => {
+                                connectivity_svc.disconnect_wifi();
+                            }
+                            DockEvent::ToggleBluetooth(enabled) => {
+                                connectivity_svc.set_bluetooth_enabled(enabled);
+                            }
+                            DockEvent::OpenWindowsNetworkSettings => {
+                                dock.close_all_popups();
+                                open_windows_network_settings();
+                            }
+                            DockEvent::OpenWindowsBluetoothSettings => {
+                                dock.close_all_popups();
+                                open_windows_bluetooth_settings();
+                            }
                         }
                     }
                     needs_redraw = true;
@@ -997,6 +1028,17 @@ fn run_app() -> Result<()> {
                 last_battery_rev = 0;
                 needs_redraw = true;
             }
+            let conn_rev = connectivity_svc.revision();
+            if conn_rev != last_connectivity_rev {
+                last_connectivity_rev = conn_rev;
+                connectivity_snap = connectivity_svc.snapshot();
+                needs_redraw = true;
+            }
+            let conn_popup_open = dock.is_connectivity_popup_open();
+            if conn_popup_open != last_connectivity_popup_open {
+                last_connectivity_popup_open = conn_popup_open;
+                connectivity_svc.set_fast_polling(conn_popup_open);
+            }
             let clock_sig =
                 current_clock_signature(cfg.dock.clock_24h, cfg.dock.clock_show_seconds);
             if clock_sig != last_clock_sig {
@@ -1109,6 +1151,11 @@ fn run_app() -> Result<()> {
                     settings.refresh_backdrop();
                 }
             }
+            let conn_popup_open = dock.is_connectivity_popup_open();
+            if conn_popup_open != last_connectivity_popup_open {
+                last_connectivity_popup_open = conn_popup_open;
+                connectivity_svc.set_fast_polling(conn_popup_open);
+            }
             animating |= dock.update_and_render(
                 &cfg,
                 &tokens,
@@ -1116,6 +1163,7 @@ fn run_app() -> Result<()> {
                 &hw,
                 &media,
                 &battery_snap,
+                &connectivity_snap,
                 dt,
                 elapsed,
                 cursor_pt,

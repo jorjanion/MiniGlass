@@ -35,11 +35,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use miniglass_core::{
     adjust_master_volume, apply_monitor_work_areas_async, current_work_area_for_monitor,
     extract_aumid_from_exec_path, extract_store_app_icon_bgra, get_master_volume,
-    restore_all_work_areas, send_media_action, AudioStatus, BatterySnapshot, DockAlarmItem,
-    DockConfig, DockMonitorConfig, DockPosition, DockVisibilityMode, DockWidgetConfig,
-    DockWidgetKind, DockZone, FullscreenReport, HardwareSnapshot, LyricsService, LyricsState,
-    MediaAction, MediaSnapshot, MiniGlassConfig, MonitorInfo, PinnedApp, ThemeTokens,
-    WeatherService, WeatherSnapshot, WorldClockEntry,
+    restore_all_work_areas, send_media_action, AudioStatus, BatterySnapshot, ConnectivitySnapshot,
+    DockAlarmItem, DockConfig, DockMonitorConfig, DockPosition, DockVisibilityMode,
+    DockWidgetConfig, DockWidgetKind, DockZone, FullscreenReport, HardwareSnapshot, LyricsService,
+    LyricsState, MediaAction, MediaSnapshot, MiniGlassConfig, MonitorInfo, NetworkKind, PinnedApp,
+    ThemeTokens, WeatherService, WeatherSnapshot, WorldClockEntry,
 };
 use miniglass_render::d2d_helpers::{
     create_text_format, d2d_color, draw_app_icon_fallback, draw_external_icon,
@@ -47,10 +47,11 @@ use miniglass_render::d2d_helpers::{
 use miniglass_render::surface::make_glass_uniforms_from_theme;
 use miniglass_render::{
     apply_surface_opacity, create_bitmap_from_bgra, create_bitmap_from_hicon,
-    create_bitmap_from_rgba, draw_gear_icon, draw_glass_pill, draw_hairline_h, draw_hairline_v,
-    draw_media_glyph, draw_speaker_icon, draw_text, draw_text_centered, draw_timer_icon,
-    draw_win11_logo, hairline_color, surface_fill, CompositionSurface, GlassUniforms, MediaGlyph,
-    RenderDevice, SharedBackdrop, SpringValue, WindowPlacement,
+    create_bitmap_from_rgba, draw_bluetooth_icon, draw_ethernet_icon, draw_gear_icon,
+    draw_glass_pill, draw_hairline_h, draw_hairline_v, draw_media_glyph, draw_speaker_icon,
+    draw_text, draw_text_centered, draw_timer_icon, draw_wifi_icon, draw_win11_logo,
+    hairline_color, surface_fill, CompositionSurface, GlassUniforms, MediaGlyph, RenderDevice,
+    SharedBackdrop, SpringValue, WindowPlacement,
 };
 
 use crate::context_menu::{
@@ -233,6 +234,17 @@ pub enum DockEvent {
         device_id: String,
     },
     UnhideAllBatteryDevices,
+    RefreshConnectivity,
+    ScanWifi,
+    ToggleWifi(bool),
+    ConnectWifi {
+        ssid: String,
+        profile_name: String,
+    },
+    DisconnectWifi,
+    ToggleBluetooth(bool),
+    OpenWindowsNetworkSettings,
+    OpenWindowsBluetoothSettings,
 }
 
 /// Applies config-mutating `DockEvent`s cleanly to `MiniGlassConfig`.
@@ -429,6 +441,9 @@ enum HitAction {
         widget_id: String,
     },
     Battery {
+        widget_id: String,
+    },
+    Connectivity {
         widget_id: String,
     },
     VolumeMute {
@@ -999,6 +1014,10 @@ impl DockController {
         self.active_popup_monitor_id().is_some()
     }
 
+    pub fn is_connectivity_popup_open(&self) -> bool {
+        self.widget_popup.open_kind() == Some(WidgetPopupKind::Connectivity)
+    }
+
     pub fn owns_hwnd(&self, hwnd_raw: isize) -> bool {
         self.instances
             .iter()
@@ -1368,6 +1387,30 @@ impl DockController {
                 PopupOutcome::UnhideAllBatteryDevices => {
                     out.push(DockEvent::UnhideAllBatteryDevices);
                 }
+                PopupOutcome::RefreshConnectivity => {
+                    out.push(DockEvent::RefreshConnectivity);
+                }
+                PopupOutcome::ScanWifi => {
+                    out.push(DockEvent::ScanWifi);
+                }
+                PopupOutcome::ToggleWifi(enabled) => {
+                    out.push(DockEvent::ToggleWifi(enabled));
+                }
+                PopupOutcome::ConnectWifi { ssid, profile_name } => {
+                    out.push(DockEvent::ConnectWifi { ssid, profile_name });
+                }
+                PopupOutcome::DisconnectWifi => {
+                    out.push(DockEvent::DisconnectWifi);
+                }
+                PopupOutcome::ToggleBluetooth(enabled) => {
+                    out.push(DockEvent::ToggleBluetooth(enabled));
+                }
+                PopupOutcome::OpenWindowsNetworkSettings => {
+                    out.push(DockEvent::OpenWindowsNetworkSettings);
+                }
+                PopupOutcome::OpenWindowsBluetoothSettings => {
+                    out.push(DockEvent::OpenWindowsBluetoothSettings);
+                }
             }
             return out;
         }
@@ -1430,6 +1473,9 @@ impl DockController {
                         }
                         Some(HitAction::Battery { .. }) => {
                             popup_kind_active == Some(WidgetPopupKind::Battery)
+                        }
+                        Some(HitAction::Connectivity { .. }) => {
+                            popup_kind_active == Some(WidgetPopupKind::Connectivity)
                         }
                         Some(HitAction::VolumeMute { .. }) => {
                             popup_kind_active == Some(WidgetPopupKind::Volume)
@@ -1615,6 +1661,18 @@ impl DockController {
                             if let Some(rect) = inst.last_rect {
                                 toggle_widget_popup_req = Some((
                                     WidgetPopupKind::Battery,
+                                    inst.monitor.clone(),
+                                    inst.cached_mcfg.position,
+                                    rect,
+                                    h.rect[0] + h.rect[2] * 0.5,
+                                    h.rect[1] + h.rect[3] * 0.5,
+                                ));
+                            }
+                        }
+                        HitAction::Connectivity { .. } => {
+                            if let Some(rect) = inst.last_rect {
+                                toggle_widget_popup_req = Some((
+                                    WidgetPopupKind::Connectivity,
                                     inst.monitor.clone(),
                                     inst.cached_mcfg.position,
                                     rect,
@@ -1829,6 +1887,7 @@ impl DockController {
                         | HitAction::AlarmsTimers { .. }
                         | HitAction::HardwareStats { .. }
                         | HitAction::Battery { .. }
+                        | HitAction::Connectivity { .. }
                         | HitAction::VolumeMute { .. }
                         | HitAction::Clock { .. }
                         | HitAction::TrayOverflow { .. }
@@ -1856,6 +1915,9 @@ impl DockController {
                             }
                             HitAction::Battery { widget_id } => {
                                 (widget_id.clone(), DockWidgetKind::Battery)
+                            }
+                            HitAction::Connectivity { widget_id } => {
+                                (widget_id.clone(), DockWidgetKind::Connectivity)
                             }
                             HitAction::VolumeMute { widget_id } => {
                                 (widget_id.clone(), DockWidgetKind::QuickControls)
@@ -1971,6 +2033,7 @@ impl DockController {
         hw: &HardwareSnapshot,
         media: &MediaSnapshot,
         battery: &BatterySnapshot,
+        connectivity: &ConnectivitySnapshot,
         dt: f32,
         time_sec: f32,
         cursor_screen: Option<[i32; 2]>,
@@ -2029,6 +2092,7 @@ impl DockController {
                 lyrics: &self.last_lyrics,
                 weather: &self.last_weather,
                 battery,
+                connectivity,
                 audio,
                 time_sec,
                 dt,
@@ -2036,6 +2100,7 @@ impl DockController {
         }
 
         let popup_mon = self.active_popup_monitor_id().map(str::to_string);
+        let conn_popup_open = self.is_connectivity_popup_open();
         let thumb_len = media.thumbnail_bytes.as_ref().map(|b| b.len()).unwrap_or(0);
         let album_sig = format!("{}:{}:{}", media.title, media.artist, thumb_len);
 
@@ -2399,6 +2464,8 @@ impl DockController {
                 timer_badge.hash(&mut h);
                 timer_active.hash(&mut h);
                 battery.revision.hash(&mut h);
+                connectivity.revision.hash(&mut h);
+                conn_popup_open.hash(&mut h);
                 cfg.battery.enabled.hash(&mut h);
                 cfg.battery.hide_when_empty.hash(&mut h);
                 cfg.battery.show_percentage_text.hash(&mut h);
@@ -2479,6 +2546,12 @@ impl DockController {
                 "_tray_flyout_open".into(),
                 if tray_open { 1.0 } else { 0.0 },
             );
+            let conn_open = self.widget_popup.open_kind() == Some(WidgetPopupKind::Connectivity)
+                && self.widget_popup.active_monitor_id() == Some(inst.monitor.id.as_str());
+            hover_weights.insert(
+                "_conn_popup_open".into(),
+                if conn_open { 1.0 } else { 0.0 },
+            );
             let last_pinned_slots = &mut inst.last_pinned_slots;
             last_pinned_slots.clear();
             let album_bmp = inst.album_art_bmp.as_ref();
@@ -2516,6 +2589,7 @@ impl DockController {
                     active_lyric,
                     weather_snap,
                     battery,
+                    connectivity,
                     battery_pulse,
                     &audio,
                     &now_str,
@@ -2660,6 +2734,7 @@ fn horizontal_widget_width_dip(
         }
         DockWidgetKind::HardwareStats => 138.0,
         DockWidgetKind::Battery => resolve_battery_dock_layout(cfg, battery, battery_max_w).0,
+        DockWidgetKind::Connectivity => 54.0,
         DockWidgetKind::QuickControls => 60.0,
         DockWidgetKind::Clock => {
             if clock_is_wide {
@@ -2706,6 +2781,7 @@ fn vertical_widget_height_dip(
                 0.0
             }
         }
+        DockWidgetKind::Connectivity => 32.0,
         DockWidgetKind::QuickControls => 34.0,
         DockWidgetKind::Clock => 31.0,
         DockWidgetKind::TrayOverflow => 28.0,
@@ -3225,6 +3301,7 @@ fn draw_widget_h(
     lyric: Option<&str>,
     weather: &WeatherSnapshot,
     battery: &BatterySnapshot,
+    connectivity: &ConnectivitySnapshot,
     battery_mode: crate::widgets_render::BatteryPillMode,
     battery_pulse: f32,
     audio: &AudioStatus,
@@ -3538,6 +3615,77 @@ fn draw_widget_h(
                     },
                 });
             }
+        }
+        DockWidgetKind::Connectivity => {
+            let open = hover_weights.get("_conn_popup_open").copied().unwrap_or(0.0) > 0.5;
+            let h = step_hover(
+                hover_weights,
+                &format!("conn:{}", w.id),
+                pt_in_rect(cursor_dip, r),
+                dt,
+                any_animating,
+            );
+            if open || h > 0.01 {
+                let fill = if open {
+                    [accent[0], accent[1], accent[2], 0.20]
+                } else {
+                    [hover_bg[0], hover_bg[1], hover_bg[2], hover_bg[3] * h]
+                };
+                let border = if open {
+                    [accent[0], accent[1], accent[2], 0.40]
+                } else {
+                    [0.0; 4]
+                };
+                draw_glass_pill(ctx, r, 10.0, fill, border, if open { 0.75 } else { 0.0 });
+            }
+            let muted_col = [text_sec[0], text_sec[1], text_sec[2], text_sec[3] * 0.45];
+            let net_rect = [r[0] + 6.0, center_y - 8.5, 17.0, 17.0];
+            match connectivity.primary_network {
+                NetworkKind::Ethernet => {
+                    draw_ethernet_icon(ctx, d2d_factory, net_rect, true, text_pri);
+                }
+                NetworkKind::Wifi => {
+                    draw_wifi_icon(
+                        ctx,
+                        d2d_factory,
+                        net_rect,
+                        connectivity.wifi.signal_percent,
+                        true,
+                        true,
+                        text_pri,
+                        muted_col,
+                    );
+                }
+                NetworkKind::Disconnected => {
+                    draw_wifi_icon(
+                        ctx,
+                        d2d_factory,
+                        net_rect,
+                        0,
+                        false,
+                        connectivity.wifi.adapter_present && connectivity.wifi.enabled,
+                        text_pri,
+                        muted_col,
+                    );
+                }
+            }
+            let bt_rect = [r[0] + 30.0, center_y - 8.5, 17.0, 17.0];
+            let bt_connected = connectivity.bluetooth.devices.iter().any(|d| d.connected);
+            draw_bluetooth_icon(
+                ctx,
+                d2d_factory,
+                bt_rect,
+                connectivity.bluetooth.adapter_present && connectivity.bluetooth.enabled,
+                bt_connected,
+                text_pri,
+                accent,
+            );
+            hits.push(DockHitZone {
+                rect: r,
+                kind: HitAction::Connectivity {
+                    widget_id: w.id.clone(),
+                },
+            });
         }
         DockWidgetKind::HardwareStats => {
             let font_sz = 10.5;
@@ -3884,6 +4032,7 @@ fn draw_widget_v(
     media: &MediaSnapshot,
     weather: &WeatherSnapshot,
     battery: &BatterySnapshot,
+    connectivity: &ConnectivitySnapshot,
     battery_pulse: f32,
     audio: &AudioStatus,
     now_str: &(String, String),
@@ -4179,6 +4328,78 @@ fn draw_widget_v(
                     },
                 });
             }
+        }
+        DockWidgetKind::Connectivity => {
+            let cr = [center_x - 21.0, top, 42.0, 32.0];
+            let open = hover_weights.get("_conn_popup_open").copied().unwrap_or(0.0) > 0.5;
+            let h = step_hover(
+                hover_weights,
+                &format!("conn:{}", w.id),
+                pt_in_rect(cursor_dip, cr),
+                dt,
+                any_animating,
+            );
+            if open || h > 0.01 {
+                let fill = if open {
+                    [accent[0], accent[1], accent[2], 0.20]
+                } else {
+                    [hover_bg[0], hover_bg[1], hover_bg[2], hover_bg[3] * h]
+                };
+                let border = if open {
+                    [accent[0], accent[1], accent[2], 0.40]
+                } else {
+                    [0.0; 4]
+                };
+                draw_glass_pill(ctx, cr, 10.0, fill, border, if open { 0.75 } else { 0.0 });
+            }
+            let muted_col = [text_sec[0], text_sec[1], text_sec[2], text_sec[3] * 0.45];
+            let net_rect = [center_x - 16.5, top + 8.0, 15.0, 15.0];
+            match connectivity.primary_network {
+                NetworkKind::Ethernet => {
+                    draw_ethernet_icon(ctx, d2d_factory, net_rect, true, text_pri);
+                }
+                NetworkKind::Wifi => {
+                    draw_wifi_icon(
+                        ctx,
+                        d2d_factory,
+                        net_rect,
+                        connectivity.wifi.signal_percent,
+                        true,
+                        true,
+                        text_pri,
+                        muted_col,
+                    );
+                }
+                NetworkKind::Disconnected => {
+                    draw_wifi_icon(
+                        ctx,
+                        d2d_factory,
+                        net_rect,
+                        0,
+                        false,
+                        connectivity.wifi.adapter_present && connectivity.wifi.enabled,
+                        text_pri,
+                        muted_col,
+                    );
+                }
+            }
+            let bt_rect = [center_x + 2.0, top + 8.0, 15.0, 15.0];
+            let bt_connected = connectivity.bluetooth.devices.iter().any(|d| d.connected);
+            draw_bluetooth_icon(
+                ctx,
+                d2d_factory,
+                bt_rect,
+                connectivity.bluetooth.adapter_present && connectivity.bluetooth.enabled,
+                bt_connected,
+                text_pri,
+                accent,
+            );
+            hits.push(DockHitZone {
+                rect: cr,
+                kind: HitAction::Connectivity {
+                    widget_id: w.id.clone(),
+                },
+            });
         }
         DockWidgetKind::HardwareStats => {
             let row1 = [cap_x + 7.0, top, cap_w - 14.0, 15.0];
@@ -4656,6 +4877,7 @@ fn draw_dock_d2d(
     lyric: Option<&str>,
     weather: &WeatherSnapshot,
     battery: &BatterySnapshot,
+    connectivity: &ConnectivitySnapshot,
     battery_pulse: f32,
     audio: &AudioStatus,
     now_str: &(String, String),
@@ -4730,6 +4952,7 @@ fn draw_dock_d2d(
                     media,
                     weather,
                     battery,
+                    connectivity,
                     battery_pulse,
                     audio,
                     now_str,
@@ -4774,6 +4997,7 @@ fn draw_dock_d2d(
                     media,
                     weather,
                     battery,
+                    connectivity,
                     battery_pulse,
                     audio,
                     now_str,
@@ -4841,6 +5065,7 @@ fn draw_dock_d2d(
                 media,
                 weather,
                 battery,
+                connectivity,
                 battery_pulse,
                 audio,
                 now_str,
@@ -4900,6 +5125,7 @@ fn draw_dock_d2d(
                 lyric,
                 weather,
                 battery,
+                connectivity,
                 batt_mode,
                 battery_pulse,
                 audio,
@@ -5009,6 +5235,7 @@ fn draw_dock_d2d(
             lyric,
             weather,
             battery,
+            connectivity,
             cur_batt_mode,
             battery_pulse,
             audio,
@@ -5107,6 +5334,7 @@ fn draw_dock_d2d(
             lyric,
             weather,
             battery,
+            connectivity,
             batt_mode,
             battery_pulse,
             audio,
@@ -5337,6 +5565,7 @@ mod tests {
                 &hw,
                 &media,
                 &BatterySnapshot::default(),
+                &ConnectivitySnapshot::default(),
                 0.016,
                 0.1,
                 Some([1280, 720]),
@@ -5367,6 +5596,7 @@ mod tests {
                 &hw,
                 &media,
                 &BatterySnapshot::default(),
+                &ConnectivitySnapshot::default(),
                 0.016,
                 0.2,
                 Some([1280, 1435]),
@@ -5388,6 +5618,7 @@ mod tests {
                 &hw,
                 &media,
                 &BatterySnapshot::default(),
+                &ConnectivitySnapshot::default(),
                 0.016,
                 0.3,
                 Some([10, 1435]),
@@ -5413,6 +5644,7 @@ mod tests {
                 &hw,
                 &media,
                 &BatterySnapshot::default(),
+                &ConnectivitySnapshot::default(),
                 0.016,
                 0.4,
                 Some([1280, 720]),
@@ -5458,6 +5690,7 @@ mod tests {
                 &hw,
                 &media,
                 &BatterySnapshot::default(),
+                &ConnectivitySnapshot::default(),
                 0.016,
                 0.1,
                 None,
@@ -5489,6 +5722,7 @@ mod tests {
                 &hw,
                 &media,
                 &BatterySnapshot::default(),
+                &ConnectivitySnapshot::default(),
                 0.016,
                 0.1,
                 None,

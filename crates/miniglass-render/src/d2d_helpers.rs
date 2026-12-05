@@ -1169,3 +1169,278 @@ pub fn draw_media_glyph(
         }
     }
 }
+
+/// Draws a crisp vector Wi-Fi signal icon inside `rect`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_wifi_icon(
+    ctx: &ID2D1DeviceContext,
+    d2d_factory: &ID2D1Factory1,
+    rect: [f32; 4],
+    signal_percent: u8,
+    connected: bool,
+    enabled: bool,
+    color: [f32; 4],
+    muted_color: [f32; 4],
+) {
+    let sz = rect[2].min(rect[3]);
+    let cx = rect[0] + rect[2] * 0.5;
+    let base_y = rect[1] + rect[3] * 0.78;
+    let sw = (sz * 0.10).clamp(1.25, 2.0);
+    let dot_r = (sz * 0.09).clamp(1.2, 2.0);
+
+    unsafe {
+        let Some(stroke) = create_round_stroke(d2d_factory) else {
+            return;
+        };
+        let active_bars = if !enabled || !connected {
+            0
+        } else if signal_percent >= 75 {
+            3
+        } else if signal_percent >= 42 {
+            2
+        } else {
+            1
+        };
+
+        let dot_col = if enabled && connected {
+            color
+        } else {
+            muted_color
+        };
+        if let Ok(b) = ctx.CreateSolidColorBrush(&d2d_color(dot_col), None) {
+            ctx.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: cx, y: base_y },
+                    radiusX: dot_r,
+                    radiusY: dot_r,
+                },
+                &b,
+            );
+        }
+
+        let arcs = [
+            (sz * 0.22, sz * 0.18, 1u8),
+            (sz * 0.36, sz * 0.30, 2u8),
+            (sz * 0.50, sz * 0.42, 3u8),
+        ];
+        for (hw, h, idx) in arcs {
+            let arc_col = if idx <= active_bars { color } else { muted_color };
+            if let Ok(wb) = ctx.CreateSolidColorBrush(&d2d_color(arc_col), None) {
+                if let Ok(geom) = d2d_factory.CreatePathGeometry() {
+                    if let Ok(sink) = geom.Open() {
+                        let y_end = base_y - h * 0.62;
+                        let y_ctrl = base_y - h * 1.48;
+                        sink.BeginFigure(
+                            D2D_POINT_2F {
+                                x: cx - hw,
+                                y: y_end,
+                            },
+                            D2D1_FIGURE_BEGIN_HOLLOW,
+                        );
+                        sink.AddQuadraticBezier(
+                            &windows::Win32::Graphics::Direct2D::D2D1_QUADRATIC_BEZIER_SEGMENT {
+                                point1: D2D_POINT_2F { x: cx, y: y_ctrl },
+                                point2: D2D_POINT_2F {
+                                    x: cx + hw,
+                                    y: y_end,
+                                },
+                            },
+                        );
+                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                        let _ = sink.Close();
+                        ctx.DrawGeometry(&geom, &wb, sw, &stroke);
+                    }
+                }
+            }
+        }
+
+        if !enabled {
+            if let Ok(slash_b) = ctx.CreateSolidColorBrush(&d2d_color([0.96, 0.44, 0.46, 0.92]), None) {
+                let pad = sz * 0.16;
+                ctx.DrawLine(
+                    D2D_POINT_2F {
+                        x: rect[0] + pad,
+                        y: rect[1] + rect[3] - pad,
+                    },
+                    D2D_POINT_2F {
+                        x: rect[0] + rect[2] - pad,
+                        y: rect[1] + pad,
+                    },
+                    &slash_b,
+                    sw,
+                    &stroke,
+                );
+            }
+        }
+    }
+}
+
+/// Draws a crisp minimalist Ethernet / LAN icon inside `rect`.
+pub fn draw_ethernet_icon(
+    ctx: &ID2D1DeviceContext,
+    d2d_factory: &ID2D1Factory1,
+    rect: [f32; 4],
+    connected: bool,
+    color: [f32; 4],
+) {
+    let sz = rect[2].min(rect[3]);
+    let cx = rect[0] + rect[2] * 0.5;
+    let cy = rect[1] + rect[3] * 0.5;
+    let sw = (sz * 0.095).clamp(1.2, 1.9);
+    let col = if connected {
+        color
+    } else {
+        [color[0], color[1], color[2], color[3] * 0.5]
+    };
+    let node_w = (sz * 0.24).max(3.2);
+    let node_h = (sz * 0.20).max(2.8);
+    let top_y = cy - sz * 0.34;
+    let bot_y = cy + sz * 0.14;
+    let bus_y = cy;
+
+    // Top host node + two lower LAN nodes
+    draw_glass_pill(
+        ctx,
+        [cx - node_w * 0.5, top_y, node_w, node_h],
+        1.2,
+        col,
+        [0.0; 4],
+        0.0,
+    );
+    draw_glass_pill(
+        ctx,
+        [cx - sz * 0.32 - node_w * 0.3, bot_y, node_w, node_h],
+        1.2,
+        col,
+        [0.0; 4],
+        0.0,
+    );
+    draw_glass_pill(
+        ctx,
+        [cx + sz * 0.32 - node_w * 0.7, bot_y, node_w, node_h],
+        1.2,
+        col,
+        [0.0; 4],
+        0.0,
+    );
+
+    unsafe {
+        if let (Ok(brush), Some(stroke)) = (
+            ctx.CreateSolidColorBrush(&d2d_color(col), None),
+            create_round_stroke(d2d_factory),
+        ) {
+            ctx.DrawLine(
+                D2D_POINT_2F { x: cx, y: top_y + node_h },
+                D2D_POINT_2F { x: cx, y: bus_y },
+                &brush,
+                sw,
+                &stroke,
+            );
+            let lx = cx - sz * 0.32 + node_w * 0.2;
+            let rx = cx + sz * 0.32 - node_w * 0.2;
+            ctx.DrawLine(
+                D2D_POINT_2F { x: lx, y: bus_y },
+                D2D_POINT_2F { x: rx, y: bus_y },
+                &brush,
+                sw,
+                &stroke,
+            );
+            ctx.DrawLine(
+                D2D_POINT_2F { x: lx, y: bus_y },
+                D2D_POINT_2F { x: lx, y: bot_y },
+                &brush,
+                sw,
+                &stroke,
+            );
+            ctx.DrawLine(
+                D2D_POINT_2F { x: rx, y: bus_y },
+                D2D_POINT_2F { x: rx, y: bot_y },
+                &brush,
+                sw,
+                &stroke,
+            );
+        }
+    }
+}
+
+/// Draws a crisp Bluetooth rune icon inside `rect`.
+pub fn draw_bluetooth_icon(
+    ctx: &ID2D1DeviceContext,
+    d2d_factory: &ID2D1Factory1,
+    rect: [f32; 4],
+    enabled: bool,
+    has_connected: bool,
+    color: [f32; 4],
+    accent: [f32; 4],
+) {
+    let sz = rect[2].min(rect[3]);
+    let cx = rect[0] + rect[2] * 0.5;
+    let cy = rect[1] + rect[3] * 0.5;
+    let h = sz * 0.38;
+    let w = sz * 0.24;
+    let sw = (sz * 0.095).clamp(1.25, 1.9);
+
+    let rune_col = if !enabled {
+        [color[0], color[1], color[2], color[3] * 0.42]
+    } else if has_connected {
+        accent
+    } else {
+        color
+    };
+
+    unsafe {
+        let Some(stroke) = create_round_stroke(d2d_factory) else {
+            return;
+        };
+        if let Ok(brush) = ctx.CreateSolidColorBrush(&d2d_color(rune_col), None) {
+            if let Ok(geom) = d2d_factory.CreatePathGeometry() {
+                if let Ok(sink) = geom.Open() {
+                    sink.BeginFigure(
+                        D2D_POINT_2F {
+                            x: cx - w,
+                            y: cy - h * 0.46,
+                        },
+                        D2D1_FIGURE_BEGIN_HOLLOW,
+                    );
+                    sink.AddLines(&[
+                        D2D_POINT_2F {
+                            x: cx + w,
+                            y: cy + h * 0.46,
+                        },
+                        D2D_POINT_2F { x: cx, y: cy + h },
+                        D2D_POINT_2F { x: cx, y: cy - h },
+                        D2D_POINT_2F {
+                            x: cx + w,
+                            y: cy - h * 0.46,
+                        },
+                        D2D_POINT_2F {
+                            x: cx - w,
+                            y: cy + h * 0.46,
+                        },
+                    ]);
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    let _ = sink.Close();
+                    ctx.DrawGeometry(&geom, &brush, sw, &stroke);
+                }
+            }
+        }
+        if !enabled {
+            if let Ok(slash_b) = ctx.CreateSolidColorBrush(&d2d_color([0.96, 0.44, 0.46, 0.90]), None) {
+                let pad = sz * 0.17;
+                ctx.DrawLine(
+                    D2D_POINT_2F {
+                        x: rect[0] + pad,
+                        y: rect[1] + rect[3] - pad,
+                    },
+                    D2D_POINT_2F {
+                        x: rect[0] + rect[2] - pad,
+                        y: rect[1] + pad,
+                    },
+                    &slash_b,
+                    sw,
+                    &stroke,
+                );
+            }
+        }
+    }
+}
