@@ -63,6 +63,8 @@ pub fn build_spotlight_results(query: &str, apps: &[IndexedApp]) -> Vec<SearchRe
         ("theme_oled", &["oled pure", "tema oled"][..], "Theme: OLED Pure", "Switch to OLED Pure"),
         ("theme_light", &["crystal light", "light", "tema light"][..], "Theme: Crystal Light", "Switch to Crystal Light"),
         ("lock", &["lock", "bloquear"][..], "Lock PC", "Lock Windows workstation"),
+        ("switch_user", &["switch user", "cambiar usuario", "cambiar user"][..], "Switch User", "Switch Windows user account"),
+        ("sign_out", &["sign out", "log off", "logout", "cerrar sesion", "cerrar sesión"][..], "Sign Out", "Close apps and sign out of Windows"),
         ("sleep", &["sleep", "suspender"][..], "Sleep PC", "Suspend system"),
         ("restart", &["restart", "reiniciar"][..], "Restart PC", "Reboot Windows"),
         ("shutdown", &["shutdown", "apagar"][..], "Shut Down PC", "Power off Windows"),
@@ -173,6 +175,18 @@ mod tests {
         assert!(matches!(
             app_res[0].kind,
             SearchResultKind::App { ref exec_path } if exec_path == "code.exe"
+        ));
+
+        let sign_out_res = build_spotlight_results("cerrar sesion", &apps);
+        assert!(matches!(
+            sign_out_res[0].kind,
+            SearchResultKind::SystemCommand { ref command_id } if command_id == "sign_out"
+        ));
+
+        let switch_res = build_spotlight_results("cambiar usuario", &apps);
+        assert!(matches!(
+            switch_res[0].kind,
+            SearchResultKind::SystemCommand { ref command_id } if command_id == "switch_user"
         ));
     }
 }

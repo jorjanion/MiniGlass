@@ -15,19 +15,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use miniglass_core::{
-    format_estimated_time, get_master_volume, list_audio_output_devices, seek_media_position,
-    send_media_action, set_default_audio_output_device, set_master_volume, toggle_master_mute,
-    AudioOutputDevice, AudioStatus, BatterySnapshot, ConnectivitySnapshot, DockConfig,
-    DockPosition, HardwareSnapshot, LyricsState, LyricsStatus, MediaAction, MediaSnapshot,
-    MiniGlassConfig, MonitorInfo, ThemeTokens, WeatherSnapshot, WorldClockEntry,
+    current_windows_username, format_estimated_time, get_master_volume, list_audio_output_devices,
+    seek_media_position, send_media_action, set_default_audio_output_device, set_master_volume,
+    toggle_master_mute, AudioOutputDevice, AudioStatus, BatterySnapshot, ConnectivitySnapshot,
+    DockConfig, DockPosition, HardwareSnapshot, LyricsState, LyricsStatus, MediaAction,
+    MediaSnapshot, MiniGlassConfig, MonitorInfo, PowerAction, ThemeTokens, WeatherSnapshot,
+    WorldClockEntry,
 };
 use miniglass_render::surface::make_glass_uniforms_from_theme;
 use miniglass_render::{
     apply_surface_opacity, battery_status_color, create_bitmap_from_rgba, draw_battery_sparkline,
     draw_bluetooth_icon, draw_ethernet_icon, draw_glass_pill, draw_hairline_h, draw_media_glyph,
-    draw_peripheral_icon, draw_speaker_icon, draw_text, draw_text_centered, draw_toggle_switch,
-    draw_wifi_icon, hairline_color, surface_fill, CompositionSurface, MediaGlyph, RenderDevice,
-    SharedBackdrop, WindowPlacement,
+    draw_peripheral_icon, draw_power_action_icon, draw_speaker_icon, draw_text,
+    draw_text_centered, draw_toggle_switch, draw_wifi_icon, hairline_color, surface_fill,
+    CompositionSurface, MediaGlyph, PowerGlyph, RenderDevice, SharedBackdrop, WindowPlacement,
 };
 
 use crate::layout::DockRect;
@@ -47,6 +48,7 @@ pub enum WidgetPopupKind {
     Clock,
     Battery,
     Connectivity,
+    Power,
 }
 
 impl WidgetPopupKind {
@@ -59,6 +61,7 @@ impl WidgetPopupKind {
             Self::Clock => (344.0, 436.0),
             Self::Battery => (352.0, 416.0),
             Self::Connectivity => (348.0, 432.0),
+            Self::Power => (256.0, 326.0),
         }
     }
 
@@ -71,6 +74,7 @@ impl WidgetPopupKind {
             Self::Clock => "MiniGlass Clock & Calendar",
             Self::Battery => "MiniGlass Peripheral Batteries",
             Self::Connectivity => "MiniGlass Network & Bluetooth",
+            Self::Power => "MiniGlass Power & Session",
         }
     }
 }
@@ -97,6 +101,7 @@ pub enum PopupOutcome {
     ToggleBluetooth(bool),
     OpenWindowsNetworkSettings,
     OpenWindowsBluetoothSettings,
+    PowerAction(PowerAction),
 }
 
 #[derive(Debug, Clone)]
@@ -131,6 +136,8 @@ enum PopupHitKind {
     ToggleBluetooth(bool),
     OpenWindowsNetworkSettings,
     OpenWindowsBluetoothSettings,
+    PowerAction(PowerAction),
+    CancelPowerConfirm,
 }
 
 #[derive(Debug, Clone)]
@@ -185,6 +192,7 @@ pub struct DockWidgetPopup {
     cal_month: u32,
     adding_world_clock: bool,
     connectivity_tab: u8,
+    pending_power_confirm: Option<PowerAction>,
     deactivated_flag: Arc<AtomicBool>,
     opened_at: Instant,
     closed_at: Option<Instant>,
@@ -219,6 +227,7 @@ impl Default for DockWidgetPopup {
             cal_month: u32::from(st.wMonth).clamp(1, 12),
             adding_world_clock: false,
             connectivity_tab: 0,
+            pending_power_confirm: None,
             deactivated_flag: Arc::new(AtomicBool::new(false)),
             opened_at: Instant::now(),
             closed_at: None,
@@ -353,6 +362,7 @@ impl DockWidgetPopup {
         self.last_live_seek_sec = 0.0;
         self.adding_world_clock = false;
         self.connectivity_tab = 0;
+        self.pending_power_confirm = None;
         self.album_art_bmp = None;
         self.last_album_sig.clear();
     }
@@ -365,6 +375,9 @@ impl DockWidgetPopup {
 
     pub fn handle_key(&mut self, hwnd_raw: isize, vk: u16) -> bool {
         if self.owns_hwnd(hwnd_raw) && vk == 0x1B {
+            if self.pending_power_confirm.take().is_some() {
+                return true;
+            }
             self.close_popup();
             return true;
         }
@@ -701,6 +714,20 @@ impl DockWidgetPopup {
                 self.close_popup();
                 PopupOutcome::OpenWindowsBluetoothSettings
             }
+            PopupHitKind::PowerAction(action) => {
+                if action.needs_confirmation() && self.pending_power_confirm != Some(action) {
+                    self.pending_power_confirm = Some(action);
+                    PopupOutcome::None
+                } else {
+                    self.pending_power_confirm = None;
+                    self.close_popup();
+                    PopupOutcome::PowerAction(action)
+                }
+            }
+            PopupHitKind::CancelPowerConfirm => {
+                self.pending_power_confirm = None;
+                PopupOutcome::None
+            }
         }
     }
 
@@ -798,6 +825,7 @@ impl DockWidgetPopup {
         let cal_month = self.cal_month;
         let adding_world_clock = self.adding_world_clock;
         let connectivity_tab = self.connectivity_tab;
+        let pending_power_confirm = self.pending_power_confirm;
         let mut scroll_y = self.scroll_y;
         let mut max_scroll_y = self.max_scroll_y;
         let mut volume_slider_rect = self.volume_slider_rect;
@@ -835,6 +863,9 @@ impl DockWidgetPopup {
                 }
                 WidgetPopupKind::Connectivity => {
                     draw_connectivity_popup(&mut body, input, connectivity_tab);
+                }
+                WidgetPopupKind::Power => {
+                    draw_power_popup(&mut body, input, pending_power_confirm);
                 }
             }
             pop_opacity_layer(ctx, pushed);
@@ -3585,6 +3616,172 @@ fn draw_connectivity_popup(
         unsafe {
             s.ctx.PopAxisAlignedClip();
         }
+    }
+}
+
+fn power_glyph_for(action: PowerAction) -> PowerGlyph {
+    match action {
+        PowerAction::Lock => PowerGlyph::Lock,
+        PowerAction::SwitchUser => PowerGlyph::SwitchUser,
+        PowerAction::SignOut => PowerGlyph::SignOut,
+        PowerAction::Sleep => PowerGlyph::Sleep,
+        PowerAction::Restart => PowerGlyph::Restart,
+        PowerAction::ShutDown => PowerGlyph::Power,
+    }
+}
+
+fn draw_power_popup(
+    s: &mut PopupDrawState<'_>,
+    input: &PopupRenderContext<'_>,
+    pending_confirm: Option<PowerAction>,
+) {
+    let (px, py, pw, _ph) = draw_popup_header(s, input.tokens, "Power & Session", None);
+    let pri = input.tokens.text_primary;
+    let sec = input.tokens.text_secondary;
+    let line = hairline_color(input.tokens, 0.16);
+    let accent = input.accent;
+
+    *s.max_scroll_y = 0.0;
+    *s.scroll_y = 0.0;
+
+    let username = current_windows_username();
+    draw_text(
+        s.ctx,
+        s.dwrite,
+        &username,
+        [px + pw - 110.0, py - 24.0, 110.0, 18.0],
+        10.2,
+        500,
+        sec,
+        true,
+        false,
+    );
+
+    let actions = PowerAction::all();
+    let row_h = 38.0;
+    let gap = 5.0;
+    let mut cy = py + 2.0;
+
+    for (idx, action) in actions.iter().copied().enumerate() {
+        if idx == 3 {
+            draw_hairline_h(s.ctx, px + 4.0, cy + 3.0, pw - 8.0, line);
+            cy += 11.0;
+        }
+        let rr = [px, cy, pw, row_h];
+        let is_confirming = pending_confirm == Some(action);
+        let hov = s.cursor.is_some_and(|[cx, cy_cur]| pt_in(cx, cy_cur, rr));
+
+        if is_confirming {
+            let warn = if action.is_destructive() {
+                [0.96, 0.40, 0.44, 1.0]
+            } else {
+                accent
+            };
+            draw_glass_pill(
+                s.ctx,
+                rr,
+                10.0,
+                [warn[0], warn[1], warn[2], 0.18],
+                [warn[0], warn[1], warn[2], 0.42],
+                0.85,
+            );
+            draw_text(
+                s.ctx,
+                s.dwrite,
+                &format!("{}?", action.label()),
+                [rr[0] + 10.0, rr[1] + 9.0, pw - 130.0, 20.0],
+                11.0,
+                600,
+                pri,
+                false,
+                false,
+            );
+            let ok_r = [rr[0] + pw - 118.0, rr[1] + 7.0, 58.0, 24.0];
+            let ok_hov = s.cursor.is_some_and(|[cx, cy_cur]| pt_in(cx, cy_cur, ok_r));
+            draw_glass_pill(
+                s.ctx,
+                ok_r,
+                7.0,
+                [warn[0], warn[1], warn[2], if ok_hov { 0.42 } else { 0.28 }],
+                [warn[0], warn[1], warn[2], 0.55],
+                0.75,
+            );
+            draw_text_centered(s.ctx, s.dwrite, "Confirm", ok_r, 9.6, 600, pri);
+            s.hits.push(PopupHit {
+                rect: ok_r,
+                kind: PopupHitKind::PowerAction(action),
+            });
+
+            let cancel_r = [rr[0] + pw - 56.0, rr[1] + 7.0, 50.0, 24.0];
+            let c_hov = s.cursor.is_some_and(|[cx, cy_cur]| pt_in(cx, cy_cur, cancel_r));
+            draw_glass_pill(
+                s.ctx,
+                cancel_r,
+                7.0,
+                surface_fill(input.tokens, if c_hov { 0.16 } else { 0.08 }),
+                line,
+                0.7,
+            );
+            draw_text_centered(s.ctx, s.dwrite, "Cancel", cancel_r, 9.5, 500, sec);
+            s.hits.push(PopupHit {
+                rect: cancel_r,
+                kind: PopupHitKind::CancelPowerConfirm,
+            });
+        } else {
+            let icon_col = if action.is_destructive() && hov {
+                [0.98, 0.46, 0.48, 0.98]
+            } else if hov {
+                accent
+            } else {
+                pri
+            };
+            draw_glass_pill(
+                s.ctx,
+                rr,
+                10.0,
+                surface_fill(input.tokens, if hov { 0.14 } else { 0.06 }),
+                if hov {
+                    hairline_color(input.tokens, 0.22)
+                } else {
+                    line
+                },
+                0.75,
+            );
+            draw_power_action_icon(
+                s.ctx,
+                s.d2d_factory,
+                [rr[0] + 10.0, rr[1] + 9.0, 20.0, 20.0],
+                power_glyph_for(action),
+                icon_col,
+            );
+            draw_text(
+                s.ctx,
+                s.dwrite,
+                action.label(),
+                [rr[0] + 38.0, rr[1] + 5.0, pw - 48.0, 15.0],
+                11.0,
+                600,
+                pri,
+                false,
+                false,
+            );
+            draw_text(
+                s.ctx,
+                s.dwrite,
+                action.subtitle(),
+                [rr[0] + 38.0, rr[1] + 20.0, pw - 48.0, 13.0],
+                9.2,
+                400,
+                sec,
+                false,
+                false,
+            );
+            s.hits.push(PopupHit {
+                rect: rr,
+                kind: PopupHitKind::PowerAction(action),
+            });
+        }
+        cy += row_h + gap;
     }
 }
 

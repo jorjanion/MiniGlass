@@ -30,11 +30,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use miniglass_battery::{build_hardware_diagnostics_report, BatteryEngine};
 use miniglass_core::{
     enable_per_monitor_dpi_v2, enforce_native_taskbars_hidden, ensure_taskbar_recovered_on_startup,
-    enumerate_monitors, hide_native_taskbar, is_system_audio_playing,
+    enumerate_monitors, execute_power_action, hide_native_taskbar, is_system_audio_playing,
     open_windows_bluetooth_settings, open_windows_network_settings, query_fullscreen_report,
     query_smtc_snapshot, restore_native_taskbar, smtc_snapshot_revision, AccentMode,
     BatterySnapshot, ConnectivityService, DockWidgetKind, FullscreenReport, MiniGlassConfig,
-    MonitorInfo, Rgba, TelemetryCollector, ThemeId, ThemeTokens, WidgetInstanceConfig, WidgetKind,
+    MonitorInfo, PowerAction, Rgba, TelemetryCollector, ThemeId, ThemeTokens,
+    WidgetInstanceConfig, WidgetKind,
 };
 use miniglass_dock::{DockController, DockEvent};
 use miniglass_launcher::win_hook::WinHotkeyGuard;
@@ -782,6 +783,10 @@ fn run_app() -> Result<()> {
                             DockEvent::OpenWindowsBluetoothSettings => {
                                 dock.close_all_popups();
                                 open_windows_bluetooth_settings();
+                            }
+                            DockEvent::PowerAction(action) => {
+                                dock.close_all_popups();
+                                execute_power_action(action);
                             }
                         }
                     }
@@ -1644,27 +1649,11 @@ fn handle_launcher_action(
                 let _ = wallpaper.sync_monitors(cfg, monitors);
                 let _ = cfg.save(cfg_path);
             }
-            "lock" => {
-                let _ = std::process::Command::new("rundll32.exe")
-                    .args(["user32.dll,LockWorkStation"])
-                    .spawn();
+            other => {
+                if let Some(action) = PowerAction::from_id(other) {
+                    execute_power_action(action);
+                }
             }
-            "sleep" => {
-                let _ = std::process::Command::new("rundll32.exe")
-                    .args(["powrprof.dll,SetSuspendState", "0,1,0"])
-                    .spawn();
-            }
-            "restart" => {
-                let _ = std::process::Command::new("shutdown.exe")
-                    .args(["/r", "/t", "0"])
-                    .spawn();
-            }
-            "shutdown" => {
-                let _ = std::process::Command::new("shutdown.exe")
-                    .args(["/s", "/t", "0"])
-                    .spawn();
-            }
-            _ => {}
         },
         LauncherAction::None => {}
     }

@@ -1444,3 +1444,309 @@ pub fn draw_bluetooth_icon(
         }
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerGlyph {
+    Power,
+    Lock,
+    SwitchUser,
+    SignOut,
+    Sleep,
+    Restart,
+}
+
+/// Draws a crisp IEC power symbol (open circle + top vertical stem) inside `rect`.
+pub fn draw_power_icon(
+    ctx: &ID2D1DeviceContext,
+    d2d_factory: &ID2D1Factory1,
+    rect: [f32; 4],
+    color: [f32; 4],
+) {
+    let sz = rect[2].min(rect[3]);
+    let cx = rect[0] + rect[2] * 0.5;
+    let cy = rect[1] + rect[3] * 0.53;
+    let r = sz * 0.34;
+    let sw = (sz * 0.095).clamp(1.3, 2.1);
+
+    unsafe {
+        let Ok(brush) = ctx.CreateSolidColorBrush(&d2d_color(color), None) else {
+            return;
+        };
+        let Some(stroke) = create_round_stroke(d2d_factory) else {
+            return;
+        };
+
+        if let Ok(geom) = d2d_factory.CreatePathGeometry() {
+            if let Ok(sink) = geom.Open() {
+                let start_deg = -52.0f32;
+                let end_deg = 232.0f32;
+                let steps = 22usize;
+                for i in 0..=steps {
+                    let t = i as f32 / steps as f32;
+                    let rad = (start_deg + (end_deg - start_deg) * t).to_radians();
+                    let pt = D2D_POINT_2F {
+                        x: cx + rad.cos() * r,
+                        y: cy + rad.sin() * r,
+                    };
+                    if i == 0 {
+                        sink.BeginFigure(pt, D2D1_FIGURE_BEGIN_HOLLOW);
+                    } else {
+                        sink.AddLine(pt);
+                    }
+                }
+                sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                let _ = sink.Close();
+                ctx.DrawGeometry(&geom, &brush, sw, &stroke);
+            }
+        }
+
+        ctx.DrawLine(
+            D2D_POINT_2F {
+                x: cx,
+                y: cy - r * 1.12,
+            },
+            D2D_POINT_2F {
+                x: cx,
+                y: cy - r * 0.12,
+            },
+            &brush,
+            sw,
+            &stroke,
+        );
+    }
+}
+
+/// Draws crisp vector glyphs for the power and session menu options.
+pub fn draw_power_action_icon(
+    ctx: &ID2D1DeviceContext,
+    d2d_factory: &ID2D1Factory1,
+    rect: [f32; 4],
+    glyph: PowerGlyph,
+    color: [f32; 4],
+) {
+    let sz = rect[2].min(rect[3]);
+    let cx = rect[0] + rect[2] * 0.5;
+    let cy = rect[1] + rect[3] * 0.5;
+    let sw = (sz * 0.092).clamp(1.25, 2.0);
+
+    unsafe {
+        let Ok(brush) = ctx.CreateSolidColorBrush(&d2d_color(color), None) else {
+            return;
+        };
+        let Some(stroke) = create_round_stroke(d2d_factory) else {
+            return;
+        };
+
+        match glyph {
+            PowerGlyph::Power => {
+                draw_power_icon(ctx, d2d_factory, rect, color);
+            }
+            PowerGlyph::Lock => {
+                let bw = sz * 0.54;
+                let bh = sz * 0.40;
+                let bx = cx - bw * 0.5;
+                let by = cy - sz * 0.04;
+                draw_glass_pill(ctx, [bx, by, bw, bh], 2.5, [0.0; 4], color, sw);
+                let sr = sz * 0.16;
+                if let Ok(geom) = d2d_factory.CreatePathGeometry() {
+                    if let Ok(sink) = geom.Open() {
+                        sink.BeginFigure(
+                            D2D_POINT_2F {
+                                x: cx - sr,
+                                y: by,
+                            },
+                            D2D1_FIGURE_BEGIN_HOLLOW,
+                        );
+                        for i in 0..=12 {
+                            let rad = (180.0 + 180.0 * (i as f32 / 12.0)).to_radians();
+                            sink.AddLine(D2D_POINT_2F {
+                                x: cx + rad.cos() * sr,
+                                y: by - sz * 0.10 + rad.sin() * sr,
+                            });
+                        }
+                        sink.AddLine(D2D_POINT_2F {
+                            x: cx + sr,
+                            y: by,
+                        });
+                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                        let _ = sink.Close();
+                        ctx.DrawGeometry(&geom, &brush, sw, &stroke);
+                    }
+                }
+            }
+            PowerGlyph::SwitchUser => {
+                // Person head + shoulders on left
+                let ux = cx - sz * 0.14;
+                ctx.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F {
+                            x: ux,
+                            y: cy - sz * 0.18,
+                        },
+                        radiusX: sz * 0.13,
+                        radiusY: sz * 0.13,
+                    },
+                    &brush,
+                    sw,
+                    &stroke,
+                );
+                if let Ok(geom) = d2d_factory.CreatePathGeometry() {
+                    if let Ok(sink) = geom.Open() {
+                        sink.BeginFigure(
+                            D2D_POINT_2F {
+                                x: ux - sz * 0.22,
+                                y: cy + sz * 0.28,
+                            },
+                            D2D1_FIGURE_BEGIN_HOLLOW,
+                        );
+                        sink.AddQuadraticBezier(
+                            &windows::Win32::Graphics::Direct2D::D2D1_QUADRATIC_BEZIER_SEGMENT {
+                                point1: D2D_POINT_2F {
+                                    x: ux,
+                                    y: cy + sz * 0.04,
+                                },
+                                point2: D2D_POINT_2F {
+                                    x: ux + sz * 0.22,
+                                    y: cy + sz * 0.28,
+                                },
+                            },
+                        );
+                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                        let _ = sink.Close();
+                        ctx.DrawGeometry(&geom, &brush, sw, &stroke);
+                    }
+                }
+                // Right swap arrows
+                let ax0 = cx + sz * 0.12;
+                let ax1 = cx + sz * 0.36;
+                let ay1 = cy - sz * 0.10;
+                let ay2 = cy + sz * 0.14;
+                ctx.DrawLine(D2D_POINT_2F { x: ax0, y: ay1 }, D2D_POINT_2F { x: ax1, y: ay1 }, &brush, sw, &stroke);
+                ctx.DrawLine(D2D_POINT_2F { x: ax1 - sz * 0.09, y: ay1 - sz * 0.08 }, D2D_POINT_2F { x: ax1, y: ay1 }, &brush, sw, &stroke);
+                ctx.DrawLine(D2D_POINT_2F { x: ax0, y: ay2 }, D2D_POINT_2F { x: ax1, y: ay2 }, &brush, sw, &stroke);
+                ctx.DrawLine(D2D_POINT_2F { x: ax0 + sz * 0.09, y: ay2 + sz * 0.08 }, D2D_POINT_2F { x: ax0, y: ay2 }, &brush, sw, &stroke);
+            }
+            PowerGlyph::SignOut => {
+                // Left door frame
+                let x0 = cx - sz * 0.30;
+                let x1 = cx - sz * 0.02;
+                let y0 = cy - sz * 0.32;
+                let y1 = cy + sz * 0.32;
+                if let Ok(geom) = d2d_factory.CreatePathGeometry() {
+                    if let Ok(sink) = geom.Open() {
+                        sink.BeginFigure(D2D_POINT_2F { x: x1, y: y0 }, D2D1_FIGURE_BEGIN_HOLLOW);
+                        sink.AddLines(&[
+                            D2D_POINT_2F { x: x0, y: y0 },
+                            D2D_POINT_2F { x: x0, y: y1 },
+                            D2D_POINT_2F { x: x1, y: y1 },
+                        ]);
+                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                        let _ = sink.Close();
+                        ctx.DrawGeometry(&geom, &brush, sw, &stroke);
+                    }
+                }
+                // Exit arrow right
+                let ax0 = cx - sz * 0.10;
+                let ax1 = cx + sz * 0.32;
+                ctx.DrawLine(D2D_POINT_2F { x: ax0, y: cy }, D2D_POINT_2F { x: ax1, y: cy }, &brush, sw, &stroke);
+                ctx.DrawLine(
+                    D2D_POINT_2F { x: ax1 - sz * 0.14, y: cy - sz * 0.14 },
+                    D2D_POINT_2F { x: ax1, y: cy },
+                    &brush,
+                    sw,
+                    &stroke,
+                );
+                ctx.DrawLine(
+                    D2D_POINT_2F { x: ax1 - sz * 0.14, y: cy + sz * 0.14 },
+                    D2D_POINT_2F { x: ax1, y: cy },
+                    &brush,
+                    sw,
+                    &stroke,
+                );
+            }
+            PowerGlyph::Sleep => {
+                let r = sz * 0.32;
+                let outer = D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: cx - sz * 0.04, y: cy + sz * 0.02 },
+                    radiusX: r,
+                    radiusY: r,
+                };
+                let cutout = D2D1_ELLIPSE {
+                    point: D2D_POINT_2F {
+                        x: cx + r * 0.42,
+                        y: cy - r * 0.28,
+                    },
+                    radiusX: r * 0.85,
+                    radiusY: r * 0.85,
+                };
+                if let (Ok(g_outer), Ok(g_cutout), Ok(path)) = (
+                    d2d_factory.CreateEllipseGeometry(&outer),
+                    d2d_factory.CreateEllipseGeometry(&cutout),
+                    d2d_factory.CreatePathGeometry(),
+                ) {
+                    if let Ok(sink) = path.Open() {
+                        if g_outer
+                            .CombineWithGeometry(
+                                &g_cutout,
+                                windows::Win32::Graphics::Direct2D::D2D1_COMBINE_MODE_EXCLUDE,
+                                None,
+                                0.25,
+                                &sink,
+                            )
+                            .is_ok()
+                        {
+                            let _ = sink.Close();
+                            ctx.FillGeometry(&path, &brush, None);
+                            return;
+                        }
+                        let _ = sink.Close();
+                    }
+                }
+                ctx.DrawEllipse(&outer, &brush, sw, &stroke);
+            }
+            PowerGlyph::Restart => {
+                let r = sz * 0.32;
+                let start_deg = -45.0f32;
+                let end_deg = 245.0f32;
+                if let Ok(geom) = d2d_factory.CreatePathGeometry() {
+                    if let Ok(sink) = geom.Open() {
+                        let steps = 20usize;
+                        for i in 0..=steps {
+                            let t = i as f32 / steps as f32;
+                            let rad = (start_deg + (end_deg - start_deg) * t).to_radians();
+                            let pt = D2D_POINT_2F {
+                                x: cx + rad.cos() * r,
+                                y: cy + rad.sin() * r,
+                            };
+                            if i == 0 {
+                                sink.BeginFigure(pt, D2D1_FIGURE_BEGIN_HOLLOW);
+                            } else {
+                                sink.AddLine(pt);
+                            }
+                        }
+                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                        let _ = sink.Close();
+                        ctx.DrawGeometry(&geom, &brush, sw, &stroke);
+                    }
+                }
+                let tip_rad = start_deg.to_radians();
+                let tx = cx + tip_rad.cos() * r;
+                let ty = cy + tip_rad.sin() * r;
+                ctx.DrawLine(
+                    D2D_POINT_2F { x: tx - sz * 0.16, y: ty - sz * 0.02 },
+                    D2D_POINT_2F { x: tx, y: ty },
+                    &brush,
+                    sw,
+                    &stroke,
+                );
+                ctx.DrawLine(
+                    D2D_POINT_2F { x: tx + sz * 0.02, y: ty - sz * 0.16 },
+                    D2D_POINT_2F { x: tx, y: ty },
+                    &brush,
+                    sw,
+                    &stroke,
+                );
+            }
+        }
+    }
+}

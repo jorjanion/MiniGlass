@@ -39,7 +39,7 @@ use miniglass_core::{
     DockAlarmItem, DockConfig, DockMonitorConfig, DockPosition, DockVisibilityMode,
     DockWidgetConfig, DockWidgetKind, DockZone, FullscreenReport, HardwareSnapshot, LyricsService,
     LyricsState, MediaAction, MediaSnapshot, MiniGlassConfig, MonitorInfo, NetworkKind, PinnedApp,
-    ThemeTokens, WeatherService, WeatherSnapshot, WorldClockEntry,
+    PowerAction, ThemeTokens, WeatherService, WeatherSnapshot, WorldClockEntry,
 };
 use miniglass_render::d2d_helpers::{
     create_text_format, d2d_color, draw_app_icon_fallback, draw_external_icon,
@@ -48,10 +48,10 @@ use miniglass_render::surface::make_glass_uniforms_from_theme;
 use miniglass_render::{
     apply_surface_opacity, create_bitmap_from_bgra, create_bitmap_from_hicon,
     create_bitmap_from_rgba, draw_bluetooth_icon, draw_ethernet_icon, draw_gear_icon,
-    draw_glass_pill, draw_hairline_h, draw_hairline_v, draw_media_glyph, draw_speaker_icon,
-    draw_text, draw_text_centered, draw_timer_icon, draw_wifi_icon, draw_win11_logo,
-    hairline_color, surface_fill, CompositionSurface, GlassUniforms, MediaGlyph, RenderDevice,
-    SharedBackdrop, SpringValue, WindowPlacement,
+    draw_glass_pill, draw_hairline_h, draw_hairline_v, draw_media_glyph, draw_power_icon,
+    draw_speaker_icon, draw_text, draw_text_centered, draw_timer_icon, draw_wifi_icon,
+    draw_win11_logo, hairline_color, surface_fill, CompositionSurface, GlassUniforms, MediaGlyph,
+    RenderDevice, SharedBackdrop, SpringValue, WindowPlacement,
 };
 
 use crate::context_menu::{
@@ -245,6 +245,7 @@ pub enum DockEvent {
     ToggleBluetooth(bool),
     OpenWindowsNetworkSettings,
     OpenWindowsBluetoothSettings,
+    PowerAction(PowerAction),
 }
 
 /// Applies config-mutating `DockEvent`s cleanly to `MiniGlassConfig`.
@@ -456,6 +457,9 @@ enum HitAction {
         widget_id: String,
     },
     Settings {
+        widget_id: String,
+    },
+    Power {
         widget_id: String,
     },
     CustomButton {
@@ -772,7 +776,18 @@ impl DockController {
                 continue;
             }
 
-            let init_len = 860.0 + SHADOW_PAD_DIP * 2.0;
+            let effective_widgets = mcfg.effective_widgets(&cfg.dock.custom_buttons);
+            let init_len = compute_dock_length_dip(
+                cfg,
+                &mcfg,
+                &effective_widgets,
+                0,
+                &MediaSnapshot::default(),
+                None,
+                &self.last_weather,
+                &BatterySnapshot::default(),
+                None,
+            );
             let scfg = surface_cfg(&mcfg);
             let rect = compute_dock_rect(m, &scfg, init_len, surf_thick, 0.0);
             let mut surface = CompositionSurface::new(
@@ -1016,6 +1031,10 @@ impl DockController {
 
     pub fn is_connectivity_popup_open(&self) -> bool {
         self.widget_popup.open_kind() == Some(WidgetPopupKind::Connectivity)
+    }
+
+    pub fn is_power_popup_open(&self) -> bool {
+        self.widget_popup.open_kind() == Some(WidgetPopupKind::Power)
     }
 
     pub fn owns_hwnd(&self, hwnd_raw: isize) -> bool {
@@ -1411,6 +1430,9 @@ impl DockController {
                 PopupOutcome::OpenWindowsBluetoothSettings => {
                     out.push(DockEvent::OpenWindowsBluetoothSettings);
                 }
+                PopupOutcome::PowerAction(action) => {
+                    out.push(DockEvent::PowerAction(action));
+                }
             }
             return out;
         }
@@ -1476,6 +1498,9 @@ impl DockController {
                         }
                         Some(HitAction::Connectivity { .. }) => {
                             popup_kind_active == Some(WidgetPopupKind::Connectivity)
+                        }
+                        Some(HitAction::Power { .. }) => {
+                            popup_kind_active == Some(WidgetPopupKind::Power)
                         }
                         Some(HitAction::VolumeMute { .. }) => {
                             popup_kind_active == Some(WidgetPopupKind::Volume)
@@ -1719,6 +1744,18 @@ impl DockController {
                         HitAction::Settings { .. } => {
                             out.push(DockEvent::OpenSettings);
                         }
+                        HitAction::Power { .. } => {
+                            if let Some(rect) = inst.last_rect {
+                                toggle_widget_popup_req = Some((
+                                    WidgetPopupKind::Power,
+                                    inst.monitor.clone(),
+                                    inst.cached_mcfg.position,
+                                    rect,
+                                    h.rect[0] + h.rect[2] * 0.5,
+                                    h.rect[1] + h.rect[3] * 0.5,
+                                ));
+                            }
+                        }
                         HitAction::CustomButton { command, args, .. } => {
                             if command == "miniglass://settings" {
                                 out.push(DockEvent::OpenSettings);
@@ -1892,6 +1929,7 @@ impl DockController {
                         | HitAction::Clock { .. }
                         | HitAction::TrayOverflow { .. }
                         | HitAction::Settings { .. }
+                        | HitAction::Power { .. }
                         | HitAction::CustomButton { .. }),
                     ) => {
                         let (wid, wkind) = match act {
@@ -1930,6 +1968,9 @@ impl DockController {
                             }
                             HitAction::Settings { widget_id } => {
                                 (widget_id.clone(), DockWidgetKind::TraySettings)
+                            }
+                            HitAction::Power { widget_id } => {
+                                (widget_id.clone(), DockWidgetKind::Power)
                             }
                             HitAction::CustomButton { widget_id, .. } => {
                                 (widget_id.clone(), DockWidgetKind::CustomButton)
@@ -2101,6 +2142,7 @@ impl DockController {
 
         let popup_mon = self.active_popup_monitor_id().map(str::to_string);
         let conn_popup_open = self.is_connectivity_popup_open();
+        let power_popup_open = self.is_power_popup_open();
         let thumb_len = media.thumbnail_bytes.as_ref().map(|b| b.len()).unwrap_or(0);
         let album_sig = format!("{}:{}:{}", media.title, media.artist, thumb_len);
 
@@ -2466,6 +2508,7 @@ impl DockController {
                 battery.revision.hash(&mut h);
                 connectivity.revision.hash(&mut h);
                 conn_popup_open.hash(&mut h);
+                power_popup_open.hash(&mut h);
                 cfg.battery.enabled.hash(&mut h);
                 cfg.battery.hide_when_empty.hash(&mut h);
                 cfg.battery.show_percentage_text.hash(&mut h);
@@ -2551,6 +2594,12 @@ impl DockController {
             hover_weights.insert(
                 "_conn_popup_open".into(),
                 if conn_open { 1.0 } else { 0.0 },
+            );
+            let power_open = self.widget_popup.open_kind() == Some(WidgetPopupKind::Power)
+                && self.widget_popup.active_monitor_id() == Some(inst.monitor.id.as_str());
+            hover_weights.insert(
+                "_power_popup_open".into(),
+                if power_open { 1.0 } else { 0.0 },
             );
             let last_pinned_slots = &mut inst.last_pinned_slots;
             last_pinned_slots.clear();
@@ -2745,6 +2794,7 @@ fn horizontal_widget_width_dip(
         }
         DockWidgetKind::TrayOverflow => 28.0,
         DockWidgetKind::TraySettings => 32.0,
+        DockWidgetKind::Power => 32.0,
         DockWidgetKind::CustomButton => {
             if w.label.trim().is_empty() {
                 32.0
@@ -2786,6 +2836,7 @@ fn vertical_widget_height_dip(
         DockWidgetKind::Clock => 31.0,
         DockWidgetKind::TrayOverflow => 28.0,
         DockWidgetKind::TraySettings => 32.0,
+        DockWidgetKind::Power => 32.0,
         DockWidgetKind::CustomButton => 32.0,
     }
 }
@@ -3424,6 +3475,51 @@ fn draw_widget_h(
             hits.push(DockHitZone {
                 rect: r,
                 kind: HitAction::Settings {
+                    widget_id: w.id.clone(),
+                },
+            });
+        }
+        DockWidgetKind::Power => {
+            let open = hover_weights.get("_power_popup_open").copied().unwrap_or(0.0) > 0.5;
+            let h = step_hover(
+                hover_weights,
+                &format!("power:{}", w.id),
+                pt_in_rect(cursor_dip, r),
+                dt,
+                any_animating,
+            );
+            if open || h > 0.01 {
+                let fill = if open {
+                    [accent[0], accent[1], accent[2], 0.22]
+                } else {
+                    [hover_bg[0], hover_bg[1], hover_bg[2], hover_bg[3] * h]
+                };
+                let border = if open {
+                    [accent[0], accent[1], accent[2], 0.42]
+                } else {
+                    [0.0; 4]
+                };
+                draw_glass_pill(ctx, r, 10.0, fill, border, if open { 0.75 } else { 0.0 });
+            }
+            let pwr_col = if open {
+                accent
+            } else {
+                [
+                    text_sec[0] + (text_pri[0] - text_sec[0]) * (0.55 + 0.45 * h),
+                    text_sec[1] + (text_pri[1] - text_sec[1]) * (0.55 + 0.45 * h),
+                    text_sec[2] + (text_pri[2] - text_sec[2]) * (0.55 + 0.45 * h),
+                    0.94,
+                ]
+            };
+            draw_power_icon(
+                ctx,
+                d2d_factory,
+                [r[0] + 6.0, center_y - 10.0, 20.0, 20.0],
+                pwr_col,
+            );
+            hits.push(DockHitZone {
+                rect: r,
+                kind: HitAction::Power {
                     widget_id: w.id.clone(),
                 },
             });
@@ -4159,6 +4255,52 @@ fn draw_widget_v(
             hits.push(DockHitZone {
                 rect: btn,
                 kind: HitAction::Settings {
+                    widget_id: w.id.clone(),
+                },
+            });
+        }
+        DockWidgetKind::Power => {
+            let btn = [center_x - 16.0, top, 32.0, 32.0];
+            let open = hover_weights.get("_power_popup_open").copied().unwrap_or(0.0) > 0.5;
+            let h = step_hover(
+                hover_weights,
+                &format!("power:{}", w.id),
+                pt_in_rect(cursor_dip, btn),
+                dt,
+                any_animating,
+            );
+            if open || h > 0.01 {
+                let fill = if open {
+                    [accent[0], accent[1], accent[2], 0.22]
+                } else {
+                    [hover_bg[0], hover_bg[1], hover_bg[2], hover_bg[3] * h]
+                };
+                let border = if open {
+                    [accent[0], accent[1], accent[2], 0.42]
+                } else {
+                    [0.0; 4]
+                };
+                draw_glass_pill(ctx, btn, 10.0, fill, border, if open { 0.75 } else { 0.0 });
+            }
+            let pwr_col = if open {
+                accent
+            } else {
+                [
+                    text_sec[0] + (text_pri[0] - text_sec[0]) * (0.55 + 0.45 * h),
+                    text_sec[1] + (text_pri[1] - text_sec[1]) * (0.55 + 0.45 * h),
+                    text_sec[2] + (text_pri[2] - text_sec[2]) * (0.55 + 0.45 * h),
+                    0.94,
+                ]
+            };
+            draw_power_icon(
+                ctx,
+                d2d_factory,
+                [center_x - 10.0, top + 6.0, 20.0, 20.0],
+                pwr_col,
+            );
+            hits.push(DockHitZone {
+                rect: btn,
+                kind: HitAction::Power {
                     widget_id: w.id.clone(),
                 },
             });
@@ -5215,7 +5357,7 @@ fn draw_dock_d2d(
         }
         right -= ww;
         let h = match w.kind {
-            DockWidgetKind::TraySettings | DockWidgetKind::Clock => 32.0,
+            DockWidgetKind::TraySettings | DockWidgetKind::Power | DockWidgetKind::Clock => 32.0,
             DockWidgetKind::AlarmsTimers if alarm_lbl.is_some() => 25.0,
             _ => 30.0,
         };

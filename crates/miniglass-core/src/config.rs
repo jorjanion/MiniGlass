@@ -94,6 +94,7 @@ pub enum DockWidgetKind {
     Clock,
     TrayOverflow,
     TraySettings,
+    Power,
     CustomButton,
 }
 
@@ -112,6 +113,7 @@ impl DockWidgetKind {
             Self::Clock => "Clock & Date",
             Self::TrayOverflow => "System Tray (^)",
             Self::TraySettings => "Settings Button",
+            Self::Power => "Power & Session",
             Self::CustomButton => "Custom Shortcut",
         }
     }
@@ -130,6 +132,7 @@ impl DockWidgetKind {
             Self::Clock => "clock",
             Self::TrayOverflow => "tray_overflow",
             Self::TraySettings => "tray_settings",
+            Self::Power => "power",
             Self::CustomButton => "custom_button",
         }
     }
@@ -154,6 +157,7 @@ impl DockWidgetKind {
             Self::Clock,
             Self::TrayOverflow,
             Self::TraySettings,
+            Self::Power,
         ]
     }
 }
@@ -248,6 +252,7 @@ pub fn default_dock_widgets() -> Vec<DockWidgetConfig> {
         DockWidgetKind::Clock,
         DockWidgetKind::TrayOverflow,
         DockWidgetKind::TraySettings,
+        DockWidgetKind::Power,
     ]
     .into_iter()
     .map(|kind| DockWidgetConfig {
@@ -283,6 +288,7 @@ pub struct DockMonitorConfig {
     pub show_alarms_badge: bool,
     pub show_tray_button: bool,
     pub show_tray_overflow: bool,
+    pub show_power: bool,
     pub show_weather: bool,
     pub show_lyrics: bool,
     pub widgets: Vec<DockWidgetConfig>,
@@ -308,6 +314,7 @@ impl Default for DockMonitorConfig {
             show_alarms_badge: true,
             show_tray_button: true,
             show_tray_overflow: true,
+            show_power: true,
             show_weather: true,
             show_lyrics: true,
             widgets: default_dock_widgets(),
@@ -328,6 +335,7 @@ impl DockMonitorConfig {
             DockWidgetKind::Clock => self.show_clock,
             DockWidgetKind::TrayOverflow => self.show_tray_overflow,
             DockWidgetKind::TraySettings => self.show_tray_button,
+            DockWidgetKind::Power => self.show_power,
             DockWidgetKind::Launcher | DockWidgetKind::AppsStrip | DockWidgetKind::CustomButton => {
                 true
             }
@@ -346,6 +354,7 @@ impl DockMonitorConfig {
             DockWidgetKind::Clock => self.show_clock = visible,
             DockWidgetKind::TrayOverflow => self.show_tray_overflow = visible,
             DockWidgetKind::TraySettings => self.show_tray_button = visible,
+            DockWidgetKind::Power => self.show_power = visible,
             DockWidgetKind::Launcher | DockWidgetKind::AppsStrip | DockWidgetKind::CustomButton => {}
         }
     }
@@ -426,6 +435,18 @@ impl DockMonitorConfig {
                     },
                 );
             }
+            if !self.widgets.iter().any(|w| w.kind == DockWidgetKind::Power) {
+                self.widgets.push(DockWidgetConfig {
+                    id: DockWidgetKind::Power.default_id().into(),
+                    kind: DockWidgetKind::Power,
+                    zone: DockWidgetKind::Power.default_zone(),
+                    visible: self.show_power,
+                    label: String::new(),
+                    command: String::new(),
+                    args: String::new(),
+                    icon_path: String::new(),
+                });
+            }
         }
     }
 
@@ -498,6 +519,18 @@ impl DockMonitorConfig {
                     icon_path: String::new(),
                 },
             );
+        }
+        if !out.iter().any(|w| w.kind == DockWidgetKind::Power) {
+            out.push(DockWidgetConfig {
+                id: DockWidgetKind::Power.default_id().into(),
+                kind: DockWidgetKind::Power,
+                zone: DockWidgetKind::Power.default_zone(),
+                visible: self.show_power,
+                label: String::new(),
+                command: String::new(),
+                args: String::new(),
+                icon_path: String::new(),
+            });
         }
         for w in &mut out {
             if w.kind != DockWidgetKind::CustomButton {
@@ -1870,6 +1903,10 @@ mod tests {
             .widgets
             .iter()
             .any(|w| w.kind == DockWidgetKind::Connectivity));
+        assert!(legacy_mon
+            .widgets
+            .iter()
+            .any(|w| w.kind == DockWidgetKind::Power));
     }
 
     #[test]

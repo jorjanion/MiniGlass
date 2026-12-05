@@ -8,6 +8,7 @@ pub mod icon_extract;
 pub mod lyrics;
 pub mod monitors;
 pub mod pinned_apps;
+pub mod power;
 pub mod smtc;
 pub mod taskbar;
 pub mod telemetry;
@@ -54,6 +55,7 @@ pub use monitors::{
     cursor_monitor, enable_per_monitor_dpi_v2, enumerate_monitors, MonitorInfo,
 };
 pub use pinned_apps::import_windows_pinned_taskbar_apps;
+pub use power::{current_windows_username, execute_power_action, PowerAction};
 pub use smtc::{
     query_smtc_snapshot, seek_media_position, send_media_action, smtc_snapshot_revision,
     MediaAction, MediaSnapshot,

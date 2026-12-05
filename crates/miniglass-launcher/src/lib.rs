@@ -40,16 +40,17 @@ use miniglass_core::config::{
 };
 use miniglass_core::{
     cursor_monitor, enumerate_monitors, HardwareSnapshot, MediaSnapshot, MiniGlassConfig,
-    MonitorInfo, ThemeTokens,
+    MonitorInfo, PowerAction, ThemeTokens,
 };
 use miniglass_render::d2d_helpers::create_text_format;
 use miniglass_render::surface::make_glass_uniforms_from_theme;
 use miniglass_render::{
     apply_surface_opacity, create_bitmap_from_rgba, d2d_color, draw_app_icon_fallback,
     draw_brand_mark, draw_close_icon, draw_external_icon, draw_folder_icon, draw_gear_icon,
-    draw_glass_pill, draw_music_icon, draw_progress_bar, draw_search_icon, draw_telemetry_icon,
-    draw_terminal_vector_icon, draw_text, draw_text_centered, draw_timer_icon, draw_widget_icon,
-    hairline_color, surface_fill, CompositionSurface, GlassUniforms, RenderDevice, SpringValue,
+    draw_glass_pill, draw_hairline_h, draw_music_icon, draw_power_action_icon, draw_power_icon,
+    draw_progress_bar, draw_search_icon, draw_telemetry_icon, draw_terminal_vector_icon,
+    draw_text, draw_text_centered, draw_timer_icon, draw_widget_icon, hairline_color,
+    surface_fill, CompositionSurface, GlassUniforms, PowerGlyph, RenderDevice, SpringValue,
     WindowPlacement,
 };
 
@@ -109,6 +110,10 @@ enum ClickTarget {
     ModalKindCycle,
     ModalSave,
     ModalCancel,
+    TogglePowerMenu,
+    PowerAction(PowerAction),
+    CancelPowerConfirm,
+    PowerMenuBackdrop,
     ClearQuery,
     BackgroundDismiss,
 }
@@ -116,6 +121,7 @@ enum ClickTarget {
 /// Shared DIP geometry so GPU glass panels and Direct2D overlays align cleanly at any DPI.
 struct LauncherLayout {
     search_rect: [f32; 4],
+    power_btn_rect: [f32; 4],
     drop_rect: [f32; 4],
     visible_results: usize,
 }
@@ -129,9 +135,13 @@ impl LauncherLayout {
         cols: usize,
     ) -> Self {
         let cols = cols.max(3);
-        let search_w = (680.0f32).min(dip_w * 0.86);
+        let btn_sz = 44.0f32;
+        let btn_gap = 12.0f32;
+        let max_total_w = (dip_w * 0.90).max(260.0);
+        let search_w = (660.0f32).min((max_total_w - btn_sz - btn_gap).max(200.0));
+        let total_w = search_w + btn_gap + btn_sz;
         let search_h = 56.0f32;
-        let search_x = (dip_w - search_w) * 0.5;
+        let search_x = (dip_w - total_w) * 0.5;
 
         let tile_h = 112.0;
         let tile_rows = tile_count.max(1).div_ceil(cols).clamp(1, 3);
@@ -162,8 +172,16 @@ impl LauncherLayout {
             0.0
         };
 
+        let power_btn_rect = [
+            search_x + search_w + btn_gap,
+            search_y + (search_h - btn_sz) * 0.5,
+            btn_sz,
+            btn_sz,
+        ];
+
         Self {
             search_rect: [search_x, search_y, search_w, search_h],
+            power_btn_rect,
             drop_rect: [search_x, drop_y, search_w, drop_h],
             visible_results,
         }
@@ -203,6 +221,8 @@ pub struct LauncherController {
     drag_state: Option<DragTileState>,
     modal: Option<LaunchpadModal>,
     last_plan: Option<LaunchpadLayoutPlan>,
+    power_menu_open: bool,
+    pending_power_confirm: Option<PowerAction>,
 }
 
 impl LauncherController {
@@ -244,6 +264,8 @@ impl LauncherController {
             drag_state: None,
             modal: None,
             last_plan: None,
+            power_menu_open: false,
+            pending_power_confirm: None,
         }
     }
 
@@ -437,6 +459,8 @@ impl LauncherController {
             self.scroll_y = 0.0;
             self.drag_state = None;
             self.modal = None;
+            self.power_menu_open = false;
+            self.pending_power_confirm = None;
             self.open_spring.snap(0.0);
             self.results_spring.snap(0.0);
             self.drop_h_spring.snap(0.0);
@@ -491,6 +515,8 @@ impl LauncherController {
         self.search_focused = false;
         self.drag_state = None;
         self.modal = None;
+        self.power_menu_open = false;
+        self.pending_power_confirm = None;
         self.open_spring.set_target(0.0);
         if let Some(surf) = &self.surface {
             unsafe {
@@ -506,6 +532,8 @@ impl LauncherController {
         self.edit_mode = false;
         self.drag_state = None;
         self.modal = None;
+        self.power_menu_open = false;
+        self.pending_power_confirm = None;
         self.scroll_y = 0.0;
         self.open_spring.snap(0.0);
         self.results_spring.snap(0.0);
@@ -530,6 +558,8 @@ impl LauncherController {
                 self.reset_caret_blink();
                 return;
             }
+            self.power_menu_open = false;
+            self.pending_power_confirm = None;
             self.query.push(ch);
             self.refresh_results();
             self.reset_caret_blink();
@@ -575,6 +605,13 @@ impl LauncherController {
         }
 
         if vk == VK_ESCAPE.0 {
+            if self.pending_power_confirm.take().is_some() {
+                return LauncherAction::None;
+            }
+            if self.power_menu_open {
+                self.power_menu_open = false;
+                return LauncherAction::None;
+            }
             if !self.query.is_empty() {
                 self.query.clear();
                 self.refresh_results();
@@ -738,6 +775,29 @@ impl LauncherController {
                 self.modal = None;
                 LauncherAction::None
             }
+            ClickTarget::TogglePowerMenu => {
+                self.power_menu_open = !self.power_menu_open;
+                if !self.power_menu_open {
+                    self.pending_power_confirm = None;
+                }
+                LauncherAction::None
+            }
+            ClickTarget::PowerAction(action) => {
+                if action.needs_confirmation() && self.pending_power_confirm != Some(action) {
+                    self.pending_power_confirm = Some(action);
+                    LauncherAction::None
+                } else {
+                    self.pending_power_confirm = None;
+                    self.power_menu_open = false;
+                    self.close();
+                    LauncherAction::SystemCommand(action.id().to_string())
+                }
+            }
+            ClickTarget::CancelPowerConfirm => {
+                self.pending_power_confirm = None;
+                LauncherAction::None
+            }
+            ClickTarget::PowerMenuBackdrop => LauncherAction::None,
             ClickTarget::ResultIndex(i) => self.execute_result(i, cfg),
             ClickTarget::SectionTile {
                 section_id,
@@ -799,6 +859,11 @@ impl LauncherController {
             ClickTarget::BackgroundDismiss => {
                 if self.modal.is_some() {
                     self.modal = None;
+                    return LauncherAction::None;
+                }
+                if self.power_menu_open {
+                    self.power_menu_open = false;
+                    self.pending_power_confirm = None;
                     return LauncherAction::None;
                 }
                 self.close();
@@ -1100,6 +1165,11 @@ impl LauncherController {
         let hover_dip = self.hover_pos_px.map(|[x, y]| [x / scale, y / scale]);
 
         let modal_rect = self.modal.as_ref().map(|m| modal_rect_dip(dip_w, dip_h, m));
+        let power_menu_rect = if self.power_menu_open {
+            Some(power_popover_rect(dip_w, dip_h, target_layout.power_btn_rect))
+        } else {
+            None
+        };
         let panels = make_launcher_glass_panels(
             tokens,
             accent,
@@ -1118,6 +1188,7 @@ impl LauncherController {
             &target_layout,
             &plan,
             modal_rect,
+            power_menu_rect,
         );
 
         let dwrite = surf.device.dwrite_factory.clone();
@@ -1133,6 +1204,8 @@ impl LauncherController {
         let edit_mode = self.edit_mode;
         let drag_state = self.drag_state.clone();
         let modal = self.modal.clone();
+        let power_menu_open = self.power_menu_open;
+        let pending_power_confirm = self.pending_power_confirm;
         let hits = &mut self.hits;
         let icon_rgba_cache = &mut self.icon_rgba_cache;
         let icon_bmp_cache = &mut self.icon_bmp_cache;
@@ -1164,6 +1237,8 @@ impl LauncherController {
                 edit_mode,
                 drag_state.as_ref(),
                 modal.as_ref(),
+                power_menu_open,
+                pending_power_confirm,
                 hover_dip,
                 icon_rgba_cache,
                 icon_bmp_cache,
@@ -1216,6 +1291,14 @@ fn modal_rect_dip(dip_w: f32, dip_h: f32, modal: &LaunchpadModal) -> [f32; 4] {
     [(dip_w - w) * 0.5, (dip_h - h) * 0.45, w, h]
 }
 
+fn power_popover_rect(dip_w: f32, dip_h: f32, power_btn_rect: [f32; 4]) -> [f32; 4] {
+    let w = 248.0f32;
+    let h = 308.0f32;
+    let x = (power_btn_rect[0] + power_btn_rect[2] - w).clamp(12.0, (dip_w - w - 12.0).max(12.0));
+    let y = (power_btn_rect[1] + power_btn_rect[3] + 10.0).min((dip_h - h - 12.0).max(12.0));
+    [x, y, w, h]
+}
+
 #[allow(clippy::too_many_arguments)]
 fn make_launcher_glass_panels(
     tokens: &ThemeTokens,
@@ -1235,6 +1318,7 @@ fn make_launcher_glass_panels(
     layout: &LauncherLayout,
     plan: &LaunchpadLayoutPlan,
     modal_rect: Option<[f32; 4]>,
+    power_menu_rect: Option<[f32; 4]>,
 ) -> Vec<GlassUniforms> {
     if alpha <= 0.005 {
         return Vec::new();
@@ -1289,7 +1373,24 @@ fn make_launcher_glass_panels(
     apply_launcher_panel_opacity(&mut search_glass, tokens, launcher_op);
     apply_glass_opacity(&mut search_glass, alpha);
 
-    let mut panels = vec![backdrop_glass, search_glass];
+    let pwr_dip =
+        transform_rect_around(layout.power_btn_rect, origin_cx, origin_cy, panel_scale, panel_slide_y);
+    let pwr_px = scale_rect(pwr_dip, scale);
+    let mut pwr_glass = make_glass_uniforms_from_theme(
+        tokens,
+        accent,
+        sw,
+        sh,
+        pwr_px,
+        (pwr_dip[2] * 0.5) * scale,
+        time_sec,
+        if power_menu_rect.is_some() { 0.42 } else { 0.20 } * alpha,
+        cursor_px,
+    );
+    apply_launcher_panel_opacity(&mut pwr_glass, tokens, launcher_op);
+    apply_glass_opacity(&mut pwr_glass, alpha);
+
+    let mut panels = vec![backdrop_glass, search_glass, pwr_glass];
 
     if res_t > 0.02 && anim_drop_h > 4.0 {
         let drop_raw = [
@@ -1407,6 +1508,24 @@ fn make_launcher_glass_panels(
         panels.push(m_glass);
     }
 
+    if let Some(pm_raw) = power_menu_rect {
+        let pm_dip = transform_rect_around(pm_raw, origin_cx, origin_cy, panel_scale, panel_slide_y);
+        let mut pm_glass = make_glass_uniforms_from_theme(
+            tokens,
+            accent,
+            sw,
+            sh,
+            scale_rect(pm_dip, scale),
+            18.0 * panel_scale * scale,
+            time_sec,
+            0.28 * alpha,
+            cursor_px,
+        );
+        apply_launcher_panel_opacity(&mut pm_glass, tokens, launcher_op);
+        apply_glass_opacity(&mut pm_glass, alpha);
+        panels.push(pm_glass);
+    }
+
     panels
 }
 
@@ -1436,6 +1555,8 @@ fn draw_launcher_d2d(
     edit_mode: bool,
     drag_state: Option<&DragTileState>,
     modal: Option<&LaunchpadModal>,
+    power_menu_open: bool,
+    pending_power_confirm: Option<PowerAction>,
     hover_dip: Option<[f32; 2]>,
     icon_rgba_cache: &mut AppIconCache,
     icon_bmp_cache: &mut HashMap<String, Option<ID2D1Bitmap1>>,
@@ -1493,6 +1614,17 @@ fn draw_launcher_d2d(
         search_focused && modal.is_none(),
         caret_on && modal.is_none(),
         results.len(),
+        hover_dip,
+        hits,
+    );
+
+    draw_launcher_power_button(
+        ctx,
+        d2d_factory,
+        layout.power_btn_rect,
+        tokens,
+        accent,
+        power_menu_open,
         hover_dip,
         hits,
     );
@@ -1610,11 +1742,256 @@ fn draw_launcher_d2d(
         );
     }
 
+    if power_menu_open {
+        let pm_rect = power_popover_rect(dip_w, dip_h, layout.power_btn_rect);
+        draw_launcher_power_popover(
+            ctx,
+            dwrite,
+            d2d_factory,
+            pm_rect,
+            tokens,
+            accent,
+            pending_power_confirm,
+            hover_dip,
+            hits,
+        );
+    }
+
     unsafe {
         if use_anim_layer {
             ctx.PopLayer();
             ctx.SetTransform(&Matrix3x2::identity());
         }
+    }
+}
+
+fn power_glyph_for(action: PowerAction) -> PowerGlyph {
+    match action {
+        PowerAction::Lock => PowerGlyph::Lock,
+        PowerAction::SwitchUser => PowerGlyph::SwitchUser,
+        PowerAction::SignOut => PowerGlyph::SignOut,
+        PowerAction::Sleep => PowerGlyph::Sleep,
+        PowerAction::Restart => PowerGlyph::Restart,
+        PowerAction::ShutDown => PowerGlyph::Power,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_launcher_power_button(
+    ctx: &ID2D1DeviceContext,
+    d2d_factory: &ID2D1Factory1,
+    rect: [f32; 4],
+    tokens: &ThemeTokens,
+    accent: [f32; 4],
+    menu_open: bool,
+    hover_dip: Option<[f32; 2]>,
+    hits: &mut Vec<HitRect>,
+) {
+    let hov = hover_dip.is_some_and(|[hx, hy]| point_in_rect(hx, hy, rect));
+    let r = rect[2].min(rect[3]) * 0.5;
+    let fill = if menu_open {
+        [accent[0], accent[1], accent[2], 0.24]
+    } else if hov {
+        surface_fill(tokens, 0.14)
+    } else {
+        [0.0; 4]
+    };
+    let border = if menu_open {
+        [accent[0], accent[1], accent[2], 0.62]
+    } else if hov {
+        [accent[0], accent[1], accent[2], 0.36]
+    } else {
+        hairline_color(tokens, 0.18)
+    };
+    draw_glass_pill(ctx, rect, r, fill, border, 1.0);
+    let icon_col = if menu_open || hov {
+        accent
+    } else {
+        tokens.text_primary
+    };
+    draw_power_icon(
+        ctx,
+        d2d_factory,
+        [rect[0] + 10.0, rect[1] + 10.0, rect[2] - 20.0, rect[3] - 20.0],
+        icon_col,
+    );
+    hits.push(HitRect {
+        rect,
+        action: ClickTarget::TogglePowerMenu,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_launcher_power_popover(
+    ctx: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    d2d_factory: &ID2D1Factory1,
+    rect: [f32; 4],
+    tokens: &ThemeTokens,
+    accent: [f32; 4],
+    pending_confirm: Option<PowerAction>,
+    hover_dip: Option<[f32; 2]>,
+    hits: &mut Vec<HitRect>,
+) {
+    let pri = tokens.text_primary;
+    let sec = tokens.text_secondary;
+    let line = hairline_color(tokens, 0.16);
+    draw_glass_pill(ctx, rect, 18.0, [0.0; 4], hairline_color(tokens, 0.22), 1.0);
+    hits.push(HitRect {
+        rect,
+        action: ClickTarget::PowerMenuBackdrop,
+    });
+
+    let px = rect[0] + 12.0;
+    let pw = (rect[2] - 24.0).max(120.0);
+    let py = rect[1] + 12.0;
+
+    draw_text(
+        ctx,
+        dwrite,
+        "Power & Session",
+        [px, py, pw - 90.0, 18.0],
+        12.4,
+        600,
+        pri,
+        false,
+        false,
+    );
+    let user = miniglass_core::current_windows_username();
+    draw_text(
+        ctx,
+        dwrite,
+        &user,
+        [px + pw - 88.0, py + 1.0, 88.0, 16.0],
+        10.0,
+        500,
+        sec,
+        true,
+        false,
+    );
+    draw_hairline_h(ctx, px, py + 24.0, pw, line);
+
+    let mut cy = py + 31.0;
+    let row_h = 37.0;
+    let gap = 5.0;
+    for (idx, action) in PowerAction::all().iter().copied().enumerate() {
+        if idx == 3 {
+            draw_hairline_h(ctx, px + 2.0, cy + 2.0, pw - 4.0, line);
+            cy += 10.0;
+        }
+        let rr = [px, cy, pw, row_h];
+        let hov = hover_dip.is_some_and(|[hx, hy]| point_in_rect(hx, hy, rr));
+        if pending_confirm == Some(action) {
+            let warn = if action.is_destructive() {
+                [0.96, 0.40, 0.44, 1.0]
+            } else {
+                accent
+            };
+            draw_glass_pill(
+                ctx,
+                rr,
+                10.0,
+                [warn[0], warn[1], warn[2], 0.18],
+                [warn[0], warn[1], warn[2], 0.44],
+                0.85,
+            );
+            draw_text(
+                ctx,
+                dwrite,
+                &format!("{}?", action.label()),
+                [rr[0] + 10.0, rr[1] + 9.0, pw - 126.0, 18.0],
+                11.0,
+                600,
+                pri,
+                false,
+                false,
+            );
+            let ok_r = [rr[0] + pw - 114.0, rr[1] + 7.0, 56.0, 23.0];
+            let ok_hov = hover_dip.is_some_and(|[hx, hy]| point_in_rect(hx, hy, ok_r));
+            draw_glass_pill(
+                ctx,
+                ok_r,
+                7.0,
+                [warn[0], warn[1], warn[2], if ok_hov { 0.42 } else { 0.28 }],
+                [warn[0], warn[1], warn[2], 0.56],
+                0.75,
+            );
+            draw_text_centered(ctx, dwrite, "Confirm", ok_r, 9.5, 600, pri);
+            hits.push(HitRect {
+                rect: ok_r,
+                action: ClickTarget::PowerAction(action),
+            });
+
+            let cancel_r = [rr[0] + pw - 54.0, rr[1] + 7.0, 48.0, 23.0];
+            let c_hov = hover_dip.is_some_and(|[hx, hy]| point_in_rect(hx, hy, cancel_r));
+            draw_glass_pill(
+                ctx,
+                cancel_r,
+                7.0,
+                surface_fill(tokens, if c_hov { 0.16 } else { 0.08 }),
+                line,
+                0.7,
+            );
+            draw_text_centered(ctx, dwrite, "Cancel", cancel_r, 9.4, 500, sec);
+            hits.push(HitRect {
+                rect: cancel_r,
+                action: ClickTarget::CancelPowerConfirm,
+            });
+        } else {
+            let icon_col = if action.is_destructive() && hov {
+                [0.98, 0.46, 0.48, 0.98]
+            } else if hov {
+                accent
+            } else {
+                pri
+            };
+            draw_glass_pill(
+                ctx,
+                rr,
+                10.0,
+                surface_fill(tokens, if hov { 0.15 } else { 0.07 }),
+                if hov {
+                    hairline_color(tokens, 0.24)
+                } else {
+                    line
+                },
+                0.75,
+            );
+            draw_power_action_icon(
+                ctx,
+                d2d_factory,
+                [rr[0] + 10.0, rr[1] + 8.5, 20.0, 20.0],
+                power_glyph_for(action),
+                icon_col,
+            );
+            draw_text(
+                ctx,
+                dwrite,
+                action.label(),
+                [rr[0] + 38.0, rr[1] + 5.0, pw - 46.0, 15.0],
+                11.0,
+                600,
+                pri,
+                false,
+                false,
+            );
+            draw_text(
+                ctx,
+                dwrite,
+                action.subtitle(),
+                [rr[0] + 38.0, rr[1] + 20.0, pw - 46.0, 13.0],
+                9.2,
+                400,
+                sec,
+                false,
+                false,
+            );
+            hits.push(HitRect {
+                rect: rr,
+                action: ClickTarget::PowerAction(action),
+            });
+        }
+        cy += row_h + gap;
     }
 }
 
@@ -3601,6 +3978,7 @@ mod tests {
             &layout,
             &plan,
             None,
+            None,
         );
         assert!(empty.is_empty());
 
@@ -3623,6 +4001,7 @@ mod tests {
             &layout,
             &plan,
             None,
+            None,
         );
         let full = make_launcher_glass_panels(
             &tokens,
@@ -3641,6 +4020,7 @@ mod tests {
             true,
             &layout,
             &plan,
+            None,
             None,
         );
         assert!(mid[0].blur_mix < full[0].blur_mix);
