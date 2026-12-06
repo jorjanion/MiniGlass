@@ -92,6 +92,7 @@ enum HitBtn {
     ToggleWallpaper,
     ToggleScreensaver,
     ToggleBatteryModule,
+    ToggleDesktopContextMenu,
     ToggleAutostart,
     ToggleUpdater,
     RestoreTaskbarNow,
@@ -800,6 +801,10 @@ impl SettingsWindow {
             }
             HitBtn::ToggleBatteryModule => {
                 cfg.battery.enabled = !cfg.battery.enabled;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::ToggleDesktopContextMenu => {
+                cfg.context_menu.desktop_enabled = !cfg.context_menu.desktop_enabled;
                 SettingsEvent::ConfigChanged
             }
             HitBtn::ToggleAutostart => {
@@ -2713,6 +2718,12 @@ fn draw_settings_d2d(
                 ("mod_wallpaper", "Wallpaper Shader Manager", cfg.wallpaper.enabled, HitBtn::ToggleWallpaper),
                 ("mod_saver", "OLED Animated Screensaver", cfg.screensaver.enabled, HitBtn::ToggleScreensaver),
                 ("mod_battery", "Peripheral Batteries Engine", cfg.battery.enabled, HitBtn::ToggleBatteryModule),
+                (
+                    "mod_context_menu",
+                    "Liquid Glass Desktop Right-Click Menu",
+                    cfg.context_menu.desktop_enabled,
+                    HitBtn::ToggleDesktopContextMenu,
+                ),
             ];
             let row_h = 43.0;
             let group_h = items.len() as f32 * row_h;

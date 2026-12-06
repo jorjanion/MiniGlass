@@ -1,5 +1,6 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod desktop_menu;
 mod settings_ui;
 mod tray;
 
@@ -52,6 +53,7 @@ use miniglass_widgets::{
     centered_widget_origin_dip, next_unique_widget_id, WidgetEvent, WidgetsController,
 };
 
+use crate::desktop_menu::{show_desktop_context_menu, DesktopContextHookGuard, DesktopMenuOutcome};
 use crate::settings_ui::{SettingsEvent, SettingsTab, SettingsWindow};
 use crate::tray::{TrayCommand, TrayIcon, WM_OPEN_SETTINGS, WM_TRAY_CALLBACK};
 
@@ -237,6 +239,13 @@ fn run_app() -> Result<()> {
     let hotkey_guard = WinHotkeyGuard::install(cfg.launcher.hotkey_mode, win_tx)?;
     hotkey_guard.set_enabled(cfg.launcher.enabled, cfg.launcher.hotkey_mode);
 
+    let (desktop_menu_tx, desktop_menu_rx) = mpsc::channel::<[i32; 2]>();
+    let desktop_hook = DesktopContextHookGuard::install(
+        cfg.context_menu.desktop_enabled,
+        host_hwnd,
+        desktop_menu_tx,
+    )?;
+
     let mut widgets = WidgetsController::new(device.clone());
     widgets.sync_widgets(&cfg, &monitors)?;
 
@@ -361,6 +370,7 @@ fn run_app() -> Result<()> {
                                     &mut monitors,
                                     &mut last_hide_native,
                                     &hotkey_guard,
+                                    &desktop_hook,
                                     &mut dock,
                                     &mut widgets,
                                     &mut wallpaper,
@@ -395,6 +405,7 @@ fn run_app() -> Result<()> {
                                 last_hide_native = false;
                                 restore_native_taskbar();
                                 hotkey_guard.set_enabled(false, cfg.launcher.hotkey_mode);
+                                desktop_hook.set_enabled(false);
                                 sync_battery_engine(&mut battery_engine, &cfg, false);
                                 battery_snap = BatterySnapshot::default();
                                 last_battery_rev = 0;
@@ -490,6 +501,7 @@ fn run_app() -> Result<()> {
                             &mut monitors,
                             &mut last_hide_native,
                             &hotkey_guard,
+                            &desktop_hook,
                             &mut dock,
                             &mut widgets,
                             &mut wallpaper,
@@ -711,6 +723,7 @@ fn run_app() -> Result<()> {
                                         &mut monitors,
                                         &mut last_hide_native,
                                         &hotkey_guard,
+                                        &desktop_hook,
                                         &mut dock,
                                         &mut launcher,
                                         &mut widgets,
@@ -860,6 +873,7 @@ fn run_app() -> Result<()> {
                                 &mut monitors,
                                 &mut last_hide_native,
                                 &hotkey_guard,
+                                &desktop_hook,
                                 &mut dock,
                                 &mut launcher,
                                 &mut widgets,
@@ -886,12 +900,95 @@ fn run_app() -> Result<()> {
             break;
         }
 
+        desktop_hook.set_enabled(
+            cfg.context_menu.desktop_enabled
+                && !fullscreen_report.is_any_fullscreen()
+                && !screensaver.is_active(),
+        );
+
         // Check Win-key solo trigger
         while win_rx.try_recv().is_ok() {
             if screensaver.is_active() {
                 screensaver.wake_up();
             } else {
                 let _ = launcher.toggle(&cfg, None);
+            }
+            needs_redraw = true;
+        }
+
+        // Check empty-desktop right-click menu trigger
+        while let Ok(anchor_px) = desktop_menu_rx.try_recv() {
+            if !cfg.context_menu.desktop_enabled
+                || fullscreen_report.is_any_fullscreen()
+                || screensaver.is_active()
+            {
+                continue;
+            }
+            dock.close_all_popups();
+            let menu_theme = GlassMenuTheme {
+                tokens: theme_anim.tokens.clone(),
+                accent: theme_anim.accent,
+                opacity: cfg.glass.effective_popups(),
+            };
+            match show_desktop_context_menu(&device, &menu_theme, &cfg, anchor_px) {
+                DesktopMenuOutcome::None | DesktopMenuOutcome::HandledLocally => {}
+                DesktopMenuOutcome::NextWallpaper => {
+                    wallpaper.next_wallpaper();
+                }
+                DesktopMenuOutcome::PrevWallpaper => {
+                    wallpaper.prev_wallpaper();
+                }
+                DesktopMenuOutcome::ToggleWidgetEdit => {
+                    cfg.widgets.edit_mode = !cfg.widgets.edit_mode;
+                    let _ = dock.sync_monitors(&cfg, &monitors);
+                    let _ = cfg.save(&cfg_path);
+                }
+                DesktopMenuOutcome::AddWidget(kind) => {
+                    let (w, h) = kind.default_size();
+                    let id = next_unique_widget_id(&cfg.widgets.instances);
+                    let mon = monitors
+                        .iter()
+                        .find(|m| m.contains_point(anchor_px[0], anchor_px[1]))
+                        .cloned()
+                        .or_else(miniglass_core::cursor_monitor)
+                        .or_else(|| monitors.first().cloned());
+                    let (mon_id, cx, cy) = if let Some(m) = mon {
+                        let scale = m.scale_factor.max(0.5);
+                        let dx = ((anchor_px[0] - m.x) as f32 / scale).round() as i32;
+                        let dy = ((anchor_px[1] - m.y) as f32 / scale).round() as i32;
+                        let max_x = ((m.width as f32 / scale) as i32 - w - 12).max(12);
+                        let max_y = ((m.height as f32 / scale) as i32 - h - 12).max(12);
+                        (m.id, dx.clamp(12, max_x), dy.clamp(12, max_y))
+                    } else {
+                        (String::new(), 120, 120)
+                    };
+                    cfg.widgets.enabled = true;
+                    cfg.widgets.instances.push(WidgetInstanceConfig {
+                        id,
+                        kind,
+                        monitor_id: mon_id,
+                        x: cx,
+                        y: cy,
+                        width: w,
+                        height: h,
+                        opacity: 1.0,
+                        theme_override: None,
+                        visible: true,
+                    });
+                    let _ = widgets.sync_widgets(&cfg, &monitors);
+                    let _ = cfg.save(&cfg_path);
+                }
+                DesktopMenuOutcome::PreviewScreensaver => {
+                    let _ = screensaver.trigger_preview(&cfg, &monitors);
+                }
+                DesktopMenuOutcome::SetTheme(t) => {
+                    cfg.theme = t;
+                    let _ = wallpaper.sync_monitors(&cfg, &monitors);
+                    let _ = cfg.save(&cfg_path);
+                }
+                DesktopMenuOutcome::OpenSettings => {
+                    let _ = settings.open(&monitors);
+                }
             }
             needs_redraw = true;
         }
@@ -1286,6 +1383,7 @@ fn apply_tray_command(
     monitors: &mut Vec<MonitorInfo>,
     last_hide_native: &mut bool,
     hotkey_guard: &WinHotkeyGuard,
+    desktop_hook: &DesktopContextHookGuard,
     dock: &mut DockController,
     launcher: &mut LauncherController,
     widgets: &mut WidgetsController,
@@ -1332,6 +1430,7 @@ fn apply_tray_command(
             *last_hide_native = false;
             restore_native_taskbar();
             hotkey_guard.set_enabled(false, cfg.launcher.hotkey_mode);
+            desktop_hook.set_enabled(false);
             sync_battery_engine(battery_engine, cfg, false);
             if dock.sync_monitors(cfg, monitors).unwrap_or(false) {
                 *monitors = enumerate_monitors();
@@ -1466,6 +1565,7 @@ fn apply_config_changes(
     monitors: &mut Vec<MonitorInfo>,
     last_hide_native: &mut bool,
     hotkey_guard: &WinHotkeyGuard,
+    desktop_hook: &DesktopContextHookGuard,
     dock: &mut DockController,
     widgets: &mut WidgetsController,
     wallpaper: &mut WallpaperController,
@@ -1481,6 +1581,7 @@ fn apply_config_changes(
         }
     }
     hotkey_guard.set_enabled(cfg.launcher.enabled, cfg.launcher.hotkey_mode);
+    desktop_hook.set_enabled(cfg.context_menu.desktop_enabled && !is_fullscreen);
     sync_battery_engine(battery_engine, cfg, is_fullscreen);
     if dock.sync_monitors(cfg, monitors).unwrap_or(false) {
         *monitors = enumerate_monitors();

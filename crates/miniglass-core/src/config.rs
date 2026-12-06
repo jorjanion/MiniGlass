@@ -1654,6 +1654,20 @@ impl BatteryConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ContextMenuConfig {
+    pub desktop_enabled: bool,
+}
+
+impl Default for ContextMenuConfig {
+    fn default() -> Self {
+        Self {
+            desktop_enabled: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct MiniGlassConfig {
@@ -1664,6 +1678,7 @@ pub struct MiniGlassConfig {
     pub glass_opacity: f32,
     pub blur_strength: f32,
     pub glass: GlassOpacityConfig,
+    pub context_menu: ContextMenuConfig,
     pub enable_nvidia_nvml: bool,
     pub external_telemetry_url: Option<String>,
     pub taskbar: TaskbarConfig,
@@ -1686,6 +1701,7 @@ impl Default for MiniGlassConfig {
             glass_opacity: 1.0,
             blur_strength: 1.0,
             glass: GlassOpacityConfig::default(),
+            context_menu: ContextMenuConfig::default(),
             enable_nvidia_nvml: true,
             external_telemetry_url: None,
             taskbar: TaskbarConfig::default(),
@@ -1781,6 +1797,7 @@ impl MiniGlassConfig {
         self.wallpaper.enabled = false;
         self.screensaver.enabled = false;
         self.battery.enabled = false;
+        self.context_menu.desktop_enabled = false;
     }
 }
 
@@ -1824,6 +1841,7 @@ mod tests {
         assert!(!cfg.wallpaper.enabled);
         assert!(!cfg.screensaver.enabled);
         assert!(!cfg.battery.enabled);
+        assert!(!cfg.context_menu.desktop_enabled);
     }
 
     #[test]
@@ -1935,5 +1953,6 @@ mod tests {
             toml::from_str("schema_version = 3\nmanual_accent_hex = \"#6BB8FF\"\n")
                 .expect("legacy config without [glass] parses");
         assert_eq!(parsed.glass, GlassOpacityConfig::default());
+        assert!(parsed.context_menu.desktop_enabled);
     }
 }
