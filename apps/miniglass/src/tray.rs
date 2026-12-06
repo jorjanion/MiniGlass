@@ -1,19 +1,15 @@
-use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+use std::sync::Arc;
+
+use miniglass_render::{
+    show_glass_context_menu, GlassMenuTheme, MenuIcon, MenuItem, RenderDevice,
 };
-use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
     NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, BringWindowToTop, CreateIconFromResourceEx, CreatePopupMenu, DestroyIcon,
-    DestroyMenu, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, PostMessageW,
-    SetForegroundWindow, TrackPopupMenu, HICON, LR_DEFAULTCOLOR, MF_CHECKED, MF_DISABLED,
-    MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, WM_NULL, WM_USER,
+    CreateIconFromResourceEx, DestroyIcon, HICON, LR_DEFAULTCOLOR, WM_USER,
 };
 
 pub const WM_TRAY_CALLBACK: u32 = WM_USER + 42;
@@ -127,87 +123,73 @@ impl TrayIcon {
         tracing::info!("TrayIcon::readd added={}", self.added);
     }
 
-    pub fn show_context_menu(&self, taskbar_hidden: bool, edit_mode: bool) -> Option<TrayCommand> {
-        unsafe {
-            let menu = CreatePopupMenu().ok()?;
-            let version_w: Vec<u16> = tray_version_label()
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
-            let _ = AppendMenuW(
-                menu,
-                MF_STRING | MF_DISABLED | MF_GRAYED,
-                0,
-                PCWSTR(version_w.as_ptr()),
-            );
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-            let _ = AppendMenuW(menu, MF_STRING, TrayCommand::OpenLauncher as usize, w!("Open Launchpad (Win)"));
-            let _ = AppendMenuW(menu, MF_STRING, TrayCommand::OpenSettings as usize, w!("MiniGlass Settings"));
-            let _ = AppendMenuW(
-                menu,
-                MF_STRING | if edit_mode { MF_CHECKED } else { MF_UNCHECKED },
-                TrayCommand::ToggleWidgetEdit as usize,
+    pub fn show_context_menu(
+        &self,
+        device: &Arc<RenderDevice>,
+        theme: &GlassMenuTheme,
+        taskbar_hidden: bool,
+        edit_mode: bool,
+    ) -> Option<TrayCommand> {
+        let items = vec![
+            MenuItem::header(tray_version_label()),
+            MenuItem::separator(),
+            MenuItem::action(TrayCommand::OpenLauncher as u32, "Open Launchpad")
+                .with_icon(MenuIcon::Launcher)
+                .with_shortcut("Win"),
+            MenuItem::action(TrayCommand::OpenSettings as u32, "MiniGlass Settings")
+                .with_icon(MenuIcon::Settings),
+            MenuItem::action(
+                TrayCommand::ToggleWidgetEdit as u32,
                 if edit_mode {
-                    w!("Finish Editing Widgets")
+                    "Finish Editing Widgets"
                 } else {
-                    w!("Edit Desktop Widgets")
+                    "Edit Desktop Widgets"
                 },
-            );
-            let _ = AppendMenuW(menu, MF_STRING, TrayCommand::NextWallpaper as usize, w!("Next Wallpaper"));
-            let _ = AppendMenuW(menu, MF_STRING, TrayCommand::PreviewScreensaver as usize, w!("Preview OLED Screensaver"));
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-            let _ = AppendMenuW(
-                menu,
-                MF_STRING,
-                TrayCommand::RestoreTaskbar as usize,
+            )
+            .with_icon(MenuIcon::Widgets)
+            .checked(edit_mode),
+            MenuItem::action(TrayCommand::NextWallpaper as u32, "Next Wallpaper")
+                .with_icon(MenuIcon::Wallpaper),
+            MenuItem::action(
+                TrayCommand::PreviewScreensaver as u32,
+                "Preview OLED Screensaver",
+            )
+            .with_icon(MenuIcon::Sparkles),
+            MenuItem::separator(),
+            MenuItem::action(
+                TrayCommand::RestoreTaskbar as u32,
                 if taskbar_hidden {
-                    w!("Restore Windows Taskbar")
+                    "Restore Windows Taskbar"
                 } else {
-                    w!("Hide Windows Taskbar")
+                    "Hide Windows Taskbar"
                 },
-            );
-            let _ = AppendMenuW(
-                menu,
-                MF_STRING,
-                TrayCommand::RestoreAllDefaults as usize,
-                w!("Restore All to Windows Defaults"),
-            );
-            let _ = AppendMenuW(menu, MF_STRING, TrayCommand::CheckUpdates as usize, w!("Check for Updates"));
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-            let _ = AppendMenuW(menu, MF_STRING, TrayCommand::Exit as usize, w!("Exit MiniGlass"));
+            )
+            .with_icon(MenuIcon::Restore),
+            MenuItem::action(
+                TrayCommand::RestoreAllDefaults as u32,
+                "Restore All to Windows Defaults",
+            )
+            .with_icon(MenuIcon::Restore)
+            .danger(true),
+            MenuItem::action(TrayCommand::CheckUpdates as u32, "Check for Updates")
+                .with_icon(MenuIcon::Update),
+            MenuItem::separator(),
+            MenuItem::action(TrayCommand::Exit as u32, "Exit MiniGlass")
+                .with_icon(MenuIcon::Exit)
+                .danger(true),
+        ];
 
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            let valign = if cursor_in_upper_half(pt) {
-                TPM_TOPALIGN
-            } else {
-                TPM_BOTTOMALIGN
-            };
-            force_foreground_for_menu(self.hwnd);
-            let cmd = TrackPopupMenu(
-                menu,
-                TPM_LEFTALIGN | valign | TPM_RIGHTBUTTON | TPM_RETURNCMD,
-                pt.x,
-                pt.y,
-                0,
-                self.hwnd,
-                None,
-            );
-            let _ = PostMessageW(self.hwnd, WM_NULL, WPARAM(0), LPARAM(0));
-            let _ = DestroyMenu(menu);
-
-            match cmd.0 as usize {
-                1001 => Some(TrayCommand::OpenLauncher),
-                1002 => Some(TrayCommand::OpenSettings),
-                1003 => Some(TrayCommand::ToggleWidgetEdit),
-                1004 => Some(TrayCommand::NextWallpaper),
-                1005 => Some(TrayCommand::PreviewScreensaver),
-                1006 => Some(TrayCommand::RestoreTaskbar),
-                1007 => Some(TrayCommand::RestoreAllDefaults),
-                1008 => Some(TrayCommand::CheckUpdates),
-                1009 => Some(TrayCommand::Exit),
-                _ => None,
-            }
+        match show_glass_context_menu(device, theme, &items, None)? {
+            1001 => Some(TrayCommand::OpenLauncher),
+            1002 => Some(TrayCommand::OpenSettings),
+            1003 => Some(TrayCommand::ToggleWidgetEdit),
+            1004 => Some(TrayCommand::NextWallpaper),
+            1005 => Some(TrayCommand::PreviewScreensaver),
+            1006 => Some(TrayCommand::RestoreTaskbar),
+            1007 => Some(TrayCommand::RestoreAllDefaults),
+            1008 => Some(TrayCommand::CheckUpdates),
+            1009 => Some(TrayCommand::Exit),
+            _ => None,
         }
     }
 }
@@ -231,35 +213,6 @@ impl Drop for TrayIcon {
     }
 }
 
-unsafe fn cursor_in_upper_half(pt: POINT) -> bool {
-    let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-    let mut mi = MONITORINFO {
-        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-        let mid_y = (mi.rcMonitor.top + mi.rcMonitor.bottom) / 2;
-        return pt.y < mid_y;
-    }
-    false
-}
-
-unsafe fn force_foreground_for_menu(hwnd: HWND) {
-    let fg = GetForegroundWindow();
-    if !fg.0.is_null() && fg != hwnd {
-        let fg_tid = GetWindowThreadProcessId(fg, None);
-        let cur_tid = GetCurrentThreadId();
-        if fg_tid != 0 && fg_tid != cur_tid {
-            let _ = AttachThreadInput(cur_tid, fg_tid, true);
-            let _ = BringWindowToTop(hwnd);
-            let _ = SetForegroundWindow(hwnd);
-            let _ = AttachThreadInput(cur_tid, fg_tid, false);
-            return;
-        }
-    }
-    let _ = BringWindowToTop(hwnd);
-    let _ = SetForegroundWindow(hwnd);
-}
 
 #[cfg(test)]
 mod tests {

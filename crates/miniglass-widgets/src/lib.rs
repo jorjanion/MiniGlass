@@ -40,8 +40,8 @@ use miniglass_render::{
     draw_battery_meter, draw_battery_sparkline, draw_charging_bolt_icon, draw_checkbox_icon,
     draw_close_icon, draw_glass_pill, draw_hairline_h, draw_media_glyph, draw_music_icon,
     draw_peripheral_icon, draw_text, draw_text_centered, hairline_color, surface_fill,
-    CompositionSurface, GlassUniforms, MediaGlyph, RenderDevice, SharedBackdrop, UiTokens,
-    WindowPlacement,
+    CompositionSurface, GlassMenuTheme, GlassUniforms, MediaGlyph, RenderDevice, SharedBackdrop,
+    UiTokens, WindowPlacement,
 };
 
 use crate::context_menu::{show_widget_context_menu, WidgetContextChoice};
@@ -226,6 +226,7 @@ pub struct WidgetsController {
     pub focused_note_widget: Option<String>,
     pub config_dirty: bool,
     last_edit_mode: bool,
+    last_accent: [f32; 4],
     pending_events: Vec<WidgetEvent>,
     cached_backdrops: Vec<(MonitorInfo, SharedBackdrop)>,
 }
@@ -238,6 +239,7 @@ impl WidgetsController {
             focused_note_widget: None,
             config_dirty: false,
             last_edit_mode: false,
+            last_accent: [0.42, 0.72, 1.0, 1.0],
             pending_events: Vec::new(),
             cached_backdrops: Vec::new(),
         }
@@ -544,9 +546,6 @@ impl WidgetsController {
         };
 
         if msg == WM_RBUTTONUP {
-            let Some(win_hwnd) = self.windows.get(&id).map(|w| w.surface.hwnd) else {
-                return;
-            };
             let Some(mon) = self.windows.get(&id).map(|w| w.monitor.clone()) else {
                 return;
             };
@@ -554,8 +553,17 @@ impl WidgetsController {
             else {
                 return;
             };
-            if let Some(choice) = show_widget_context_menu(win_hwnd, &inst_snapshot, cfg.widgets.edit_mode)
-            {
+            let menu_theme = GlassMenuTheme {
+                tokens: ThemeTokens::from_preset(inst_snapshot.theme_override.unwrap_or(cfg.theme)),
+                accent: self.last_accent,
+                opacity: cfg.glass.effective_popups(),
+            };
+            if let Some(choice) = show_widget_context_menu(
+                &self.device,
+                &menu_theme,
+                &inst_snapshot,
+                cfg.widgets.edit_mode,
+            ) {
                 match choice {
                     WidgetContextChoice::Configure => {
                         self.pending_events.push(WidgetEvent::ConfigureWidget {
@@ -923,6 +931,7 @@ impl WidgetsController {
             return Ok(false);
         }
 
+        self.last_accent = accent;
         let mut any_animating = false;
         let edit_mode = cfg.widgets.edit_mode;
         let edit_changed = edit_mode != self.last_edit_mode;

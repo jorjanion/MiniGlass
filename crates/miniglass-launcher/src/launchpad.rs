@@ -1,12 +1,10 @@
+use std::sync::Arc;
+
 use miniglass_core::config::{
     LauncherConfig, LaunchpadSection, LaunchpadSectionKind, LaunchpadTile,
 };
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, POINT};
-use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, TrackPopupMenu, HMENU, MF_CHECKED,
-    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TPM_TOPALIGN,
+use miniglass_render::{
+    show_glass_context_menu, GlassMenuTheme, MenuIcon, MenuItem, RenderDevice,
 };
 
 use crate::apps_index::IndexedApp;
@@ -763,142 +761,120 @@ pub fn toggle_section_collapsed(cfg: &mut LauncherConfig, section_id: &str) -> b
     true
 }
 
-fn wide_z(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-unsafe fn append_str(menu: HMENU, flags: u32, id: usize, text: &str) {
-    let w = wide_z(text);
-    let _ = AppendMenuW(
-        menu,
-        windows::Win32::UI::WindowsAndMessaging::MENU_ITEM_FLAGS(flags),
-        id,
-        PCWSTR(w.as_ptr()),
-    );
-}
-
 pub fn show_tile_context_menu(
-    hwnd: HWND,
+    device: &Arc<RenderDevice>,
+    theme: &GlassMenuTheme,
     sections: &[LaunchpadSection],
     section_id: &str,
     tile_index: usize,
     section_len: usize,
 ) -> ContextMenuOutcome {
-    const CMD_OPEN: usize = 1001;
-    const CMD_EDIT: usize = 1002;
-    const CMD_LEFT: usize = 1003;
-    const CMD_RIGHT: usize = 1004;
-    const CMD_DUP: usize = 1005;
-    const CMD_REMOVE: usize = 1006;
-    const CMD_MOVE_SEC_BASE: usize = 2000;
+    const CMD_OPEN: u32 = 1001;
+    const CMD_EDIT: u32 = 1002;
+    const CMD_LEFT: u32 = 1003;
+    const CMD_RIGHT: u32 = 1004;
+    const CMD_DUP: u32 = 1005;
+    const CMD_REMOVE: u32 = 1006;
+    const CMD_MOVE_SEC_BASE: u32 = 2000;
 
-    unsafe {
-        let Ok(menu) = CreatePopupMenu() else {
-            return ContextMenuOutcome::None;
-        };
-        let move_menu = CreatePopupMenu().ok();
+    let tile_label = sections
+        .iter()
+        .find(|s| s.id == section_id)
+        .and_then(|s| s.tiles.get(tile_index))
+        .map(|t| t.label.clone())
+        .filter(|l| !l.trim().is_empty())
+        .unwrap_or_else(|| "Tile".to_string());
 
-        append_str(menu, MF_STRING.0, CMD_OPEN, "Open / Launch");
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        append_str(menu, MF_STRING.0, CMD_EDIT, "Edit Name / Icon / Action...");
+    let mut items = vec![
+        MenuItem::header(tile_label),
+        MenuItem::separator(),
+        MenuItem::action(CMD_OPEN, "Open / Launch").with_icon(MenuIcon::External),
+        MenuItem::separator(),
+        MenuItem::action(CMD_EDIT, "Edit Name / Icon / Action...").with_icon(MenuIcon::Edit),
+        MenuItem::action(CMD_LEFT, "Move Left")
+            .with_icon(MenuIcon::ArrowLeft)
+            .enabled(tile_index > 0),
+        MenuItem::action(CMD_RIGHT, "Move Right")
+            .with_icon(MenuIcon::ArrowRight)
+            .enabled(tile_index + 1 < section_len),
+    ];
 
-        let left_flags = if tile_index > 0 {
-            MF_STRING.0
-        } else {
-            MF_STRING.0 | MF_GRAYED.0
-        };
-        let right_flags = if tile_index + 1 < section_len {
-            MF_STRING.0
-        } else {
-            MF_STRING.0 | MF_GRAYED.0
-        };
-        append_str(menu, left_flags, CMD_LEFT, "Move Left");
-        append_str(menu, right_flags, CMD_RIGHT, "Move Right");
-
-        let mut sec_targets = Vec::new();
-        if let Some(sub) = move_menu {
-            for sec in sections {
-                if sec.id != section_id {
-                    let cmd = CMD_MOVE_SEC_BASE + sec_targets.len();
-                    sec_targets.push(sec.id.clone());
-                    append_str(sub, MF_STRING.0, cmd, &sec.title);
-                }
-            }
-            if !sec_targets.is_empty() {
-                append_str(
-                    menu,
-                    MF_STRING.0 | MF_POPUP.0,
-                    sub.0 as usize,
-                    "Move to Section",
-                );
-            } else {
-                let _ = DestroyMenu(sub);
-            }
+    let mut sec_targets = Vec::new();
+    let mut move_items = Vec::new();
+    for sec in sections {
+        if sec.id != section_id {
+            let cmd = CMD_MOVE_SEC_BASE + sec_targets.len() as u32;
+            sec_targets.push(sec.id.clone());
+            move_items.push(MenuItem::action(cmd, sec.title.clone()));
         }
+    }
+    if !move_items.is_empty() {
+        items.push(MenuItem::submenu("Move to Section", move_items).with_icon(MenuIcon::Folder));
+    }
 
-        append_str(menu, MF_STRING.0, CMD_DUP, "Duplicate Tile");
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        append_str(menu, MF_STRING.0, CMD_REMOVE, "Remove Tile");
+    items.push(MenuItem::action(CMD_DUP, "Duplicate Tile").with_icon(MenuIcon::Copy));
+    items.push(MenuItem::separator());
+    items.push(
+        MenuItem::action(CMD_REMOVE, "Remove Tile")
+            .with_icon(MenuIcon::Trash)
+            .danger(true),
+    );
 
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        let cmd = TrackPopupMenu(
-            menu,
-            TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_RIGHTBUTTON,
-            pt.x,
-            pt.y,
-            0,
-            hwnd,
-            None,
-        )
-        .0 as usize;
+    let Some(cmd) = show_glass_context_menu(device, theme, &items, None) else {
+        return ContextMenuOutcome::None;
+    };
 
-        let _ = DestroyMenu(menu);
-
-        match cmd {
-            CMD_OPEN => ContextMenuOutcome::LaunchTile,
-            CMD_EDIT => ContextMenuOutcome::EditTile,
-            CMD_LEFT => ContextMenuOutcome::MoveTileLeft,
-            CMD_RIGHT => ContextMenuOutcome::MoveTileRight,
-            CMD_DUP => ContextMenuOutcome::DuplicateTile,
-            CMD_REMOVE => ContextMenuOutcome::RemoveTile,
-            c if c >= CMD_MOVE_SEC_BASE && c < CMD_MOVE_SEC_BASE + sec_targets.len() => {
-                ContextMenuOutcome::MoveTileToSection(sec_targets[c - CMD_MOVE_SEC_BASE].clone())
-            }
-            _ => ContextMenuOutcome::None,
+    match cmd {
+        CMD_OPEN => ContextMenuOutcome::LaunchTile,
+        CMD_EDIT => ContextMenuOutcome::EditTile,
+        CMD_LEFT => ContextMenuOutcome::MoveTileLeft,
+        CMD_RIGHT => ContextMenuOutcome::MoveTileRight,
+        CMD_DUP => ContextMenuOutcome::DuplicateTile,
+        CMD_REMOVE => ContextMenuOutcome::RemoveTile,
+        c if c >= CMD_MOVE_SEC_BASE && (c - CMD_MOVE_SEC_BASE) < sec_targets.len() as u32 => {
+            ContextMenuOutcome::MoveTileToSection(
+                sec_targets[(c - CMD_MOVE_SEC_BASE) as usize].clone(),
+            )
         }
+        _ => ContextMenuOutcome::None,
     }
 }
 
 pub fn show_section_context_menu(
-    hwnd: HWND,
+    device: &Arc<RenderDevice>,
+    theme: &GlassMenuTheme,
     sections: &[LaunchpadSection],
     section_id: &str,
     edit_mode: bool,
     apps: &[IndexedApp],
 ) -> ContextMenuOutcome {
-    const CMD_ADD_CUSTOM: usize = 3001;
-    const CMD_ADD_SECTION: usize = 3002;
-    const CMD_RENAME_SECTION: usize = 3003;
-    const CMD_DELETE_SECTION: usize = 3004;
-    const CMD_TOGGLE_EDIT: usize = 3005;
-    const CMD_MOVE_UP: usize = 3006;
-    const CMD_MOVE_DOWN: usize = 3007;
-    const CMD_OPEN_SETTINGS: usize = 3008;
-    const CMD_KIND_GRID: usize = 3010;
-    const CMD_KIND_STRIP: usize = 3011;
-    const CMD_KIND_BAR: usize = 3012;
-    const CMD_COLS_3: usize = 3020;
-    const CMD_COLS_4: usize = 3021;
-    const CMD_COLS_6: usize = 3022;
-    const CMD_COLS_8: usize = 3023;
-    const CMD_PRESET_BASE: usize = 3100;
-    const CMD_APP_BASE: usize = 3200;
+    const CMD_ADD_CUSTOM: u32 = 3001;
+    const CMD_ADD_SECTION: u32 = 3002;
+    const CMD_RENAME_SECTION: u32 = 3003;
+    const CMD_DELETE_SECTION: u32 = 3004;
+    const CMD_TOGGLE_EDIT: u32 = 3005;
+    const CMD_MOVE_UP: u32 = 3006;
+    const CMD_MOVE_DOWN: u32 = 3007;
+    const CMD_OPEN_SETTINGS: u32 = 3008;
+    const CMD_KIND_GRID: u32 = 3010;
+    const CMD_KIND_STRIP: u32 = 3011;
+    const CMD_KIND_BAR: u32 = 3012;
+    const CMD_COLS_3: u32 = 3020;
+    const CMD_COLS_4: u32 = 3021;
+    const CMD_COLS_6: u32 = 3022;
+    const CMD_COLS_8: u32 = 3023;
+    const CMD_PRESET_BASE: u32 = 3100;
+    const CMD_APP_BASE: u32 = 3200;
 
     let sec_idx = sections
         .iter()
         .position(|s| s.id == section_id)
         .unwrap_or(0);
+    let sec_title = sections
+        .get(sec_idx)
+        .map(|s| s.title.clone())
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| "Section".to_string());
     let sec_kind = sections
         .get(sec_idx)
         .map(|s| s.kind)
@@ -915,183 +891,116 @@ pub fn show_section_context_menu(
         ("Next Wallpaper Button", "miniglass://next_wallpaper", "button"),
     ];
 
-    unsafe {
-        let Ok(menu) = CreatePopupMenu() else {
-            return ContextMenuOutcome::None;
+    let mut add_items = vec![
+        MenuItem::action(CMD_ADD_CUSTOM, "Custom App / URL / Command...")
+            .with_icon(MenuIcon::Plus),
+        MenuItem::separator(),
+    ];
+    for (i, (label, _, kind)) in presets.iter().enumerate() {
+        let icon = if *kind == "widget" {
+            MenuIcon::Widgets
+        } else {
+            MenuIcon::Sparkles
         };
-        let add_sub = CreatePopupMenu().ok();
-        let apps_sub = CreatePopupMenu().ok();
-        let style_sub = CreatePopupMenu().ok();
+        add_items.push(MenuItem::action(CMD_PRESET_BASE + i as u32, *label).with_icon(icon));
+    }
+    if !apps.is_empty() {
+        let app_items: Vec<MenuItem> = apps
+            .iter()
+            .take(18)
+            .enumerate()
+            .map(|(i, app)| {
+                MenuItem::action(CMD_APP_BASE + i as u32, app.name.clone())
+                    .with_icon(MenuIcon::Launcher)
+            })
+            .collect();
+        add_items.push(MenuItem::separator());
+        add_items.push(MenuItem::submenu("Installed App", app_items).with_icon(MenuIcon::Launcher));
+    }
 
-        if let Some(sub) = add_sub {
-            append_str(sub, MF_STRING.0, CMD_ADD_CUSTOM, "Custom App / URL / Command...");
-            let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
-            for (i, (label, _, _)) in presets.iter().enumerate() {
-                append_str(sub, MF_STRING.0, CMD_PRESET_BASE + i, label);
-            }
-            if let Some(asub) = apps_sub {
-                for (i, app) in apps.iter().take(18).enumerate() {
-                    append_str(asub, MF_STRING.0, CMD_APP_BASE + i, &app.name);
-                }
-                let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
-                append_str(
-                    sub,
-                    MF_STRING.0 | MF_POPUP.0,
-                    asub.0 as usize,
-                    "Installed App",
-                );
-            }
-            append_str(menu, MF_STRING.0 | MF_POPUP.0, sub.0 as usize, "Add Tile");
+    let layout_items = vec![
+        MenuItem::action(CMD_KIND_GRID, "Tile Grid")
+            .checked(sec_kind == LaunchpadSectionKind::TileGrid),
+        MenuItem::action(CMD_KIND_STRIP, "Widgets Strip")
+            .checked(sec_kind == LaunchpadSectionKind::WidgetsStrip),
+        MenuItem::action(CMD_KIND_BAR, "Shortcuts Bar")
+            .checked(sec_kind == LaunchpadSectionKind::ShortcutsBar),
+        MenuItem::separator(),
+        MenuItem::action(CMD_COLS_3, "3 Columns").checked(sec_cols == 3),
+        MenuItem::action(CMD_COLS_4, "4 Columns").checked(sec_cols == 4),
+        MenuItem::action(CMD_COLS_6, "6 Columns").checked(sec_cols == 6),
+        MenuItem::action(CMD_COLS_8, "8 Columns").checked(sec_cols == 8),
+    ];
+
+    let items = vec![
+        MenuItem::header(sec_title),
+        MenuItem::separator(),
+        MenuItem::submenu("Add Tile", add_items).with_icon(MenuIcon::Plus),
+        MenuItem::action(CMD_ADD_SECTION, "Add Section").with_icon(MenuIcon::Folder),
+        MenuItem::action(CMD_RENAME_SECTION, "Rename Section...").with_icon(MenuIcon::Edit),
+        MenuItem::submenu("Section Layout", layout_items).with_icon(MenuIcon::Layout),
+        MenuItem::action(CMD_MOVE_UP, "Move Section Up")
+            .with_icon(MenuIcon::ArrowUp)
+            .enabled(sec_idx > 0),
+        MenuItem::action(CMD_MOVE_DOWN, "Move Section Down")
+            .with_icon(MenuIcon::ArrowDown)
+            .enabled(sec_idx + 1 < sections.len()),
+        MenuItem::action(CMD_DELETE_SECTION, "Delete Section")
+            .with_icon(MenuIcon::Trash)
+            .enabled(sections.len() > 1)
+            .danger(true),
+        MenuItem::separator(),
+        MenuItem::action(CMD_TOGGLE_EDIT, "Edit Layout Mode")
+            .with_icon(MenuIcon::Widgets)
+            .checked(edit_mode),
+        MenuItem::action(CMD_OPEN_SETTINGS, "Launcher Settings...")
+            .with_icon(MenuIcon::Settings),
+    ];
+
+    let Some(cmd) = show_glass_context_menu(device, theme, &items, None) else {
+        return ContextMenuOutcome::None;
+    };
+
+    let sid = section_id.to_string();
+    match cmd {
+        CMD_ADD_CUSTOM => ContextMenuOutcome::AddCustomTile(sid),
+        CMD_ADD_SECTION => ContextMenuOutcome::AddSection,
+        CMD_RENAME_SECTION => ContextMenuOutcome::RenameSection(sid),
+        CMD_DELETE_SECTION => ContextMenuOutcome::DeleteSection(sid),
+        CMD_TOGGLE_EDIT => ContextMenuOutcome::ToggleEditMode,
+        CMD_MOVE_UP => ContextMenuOutcome::MoveSection(sid, -1),
+        CMD_MOVE_DOWN => ContextMenuOutcome::MoveSection(sid, 1),
+        CMD_OPEN_SETTINGS => ContextMenuOutcome::OpenLauncherSettings,
+        CMD_KIND_GRID => ContextMenuOutcome::SetSectionKind(sid, LaunchpadSectionKind::TileGrid),
+        CMD_KIND_STRIP => {
+            ContextMenuOutcome::SetSectionKind(sid, LaunchpadSectionKind::WidgetsStrip)
         }
-
-        append_str(menu, MF_STRING.0, CMD_ADD_SECTION, "Add Section");
-        append_str(menu, MF_STRING.0, CMD_RENAME_SECTION, "Rename Section...");
-
-        if let Some(ssub) = style_sub {
-            append_str(
-                ssub,
-                MF_STRING.0
-                    | if sec_kind == LaunchpadSectionKind::TileGrid {
-                        MF_CHECKED.0
-                    } else {
-                        0
-                    },
-                CMD_KIND_GRID,
-                "Tile Grid",
-            );
-            append_str(
-                ssub,
-                MF_STRING.0
-                    | if sec_kind == LaunchpadSectionKind::WidgetsStrip {
-                        MF_CHECKED.0
-                    } else {
-                        0
-                    },
-                CMD_KIND_STRIP,
-                "Widgets Strip",
-            );
-            append_str(
-                ssub,
-                MF_STRING.0
-                    | if sec_kind == LaunchpadSectionKind::ShortcutsBar {
-                        MF_CHECKED.0
-                    } else {
-                        0
-                    },
-                CMD_KIND_BAR,
-                "Shortcuts Bar",
-            );
-            let _ = AppendMenuW(ssub, MF_SEPARATOR, 0, PCWSTR::null());
-            for (cmd, cols, lbl) in [
-                (CMD_COLS_3, 3usize, "3 Columns"),
-                (CMD_COLS_4, 4, "4 Columns"),
-                (CMD_COLS_6, 6, "6 Columns"),
-                (CMD_COLS_8, 8, "8 Columns"),
-            ] {
-                append_str(
-                    ssub,
-                    MF_STRING.0 | if sec_cols == cols { MF_CHECKED.0 } else { 0 },
-                    cmd,
-                    lbl,
-                );
-            }
-            append_str(
-                menu,
-                MF_STRING.0 | MF_POPUP.0,
-                ssub.0 as usize,
-                "Section Layout",
-            );
+        CMD_KIND_BAR => {
+            ContextMenuOutcome::SetSectionKind(sid, LaunchpadSectionKind::ShortcutsBar)
         }
-
-        append_str(
-            menu,
-            MF_STRING.0 | if sec_idx > 0 { 0 } else { MF_GRAYED.0 },
-            CMD_MOVE_UP,
-            "Move Section Up",
-        );
-        append_str(
-            menu,
-            MF_STRING.0
-                | if sec_idx + 1 < sections.len() {
-                    0
-                } else {
-                    MF_GRAYED.0
-                },
-            CMD_MOVE_DOWN,
-            "Move Section Down",
-        );
-        append_str(
-            menu,
-            MF_STRING.0 | if sections.len() > 1 { 0 } else { MF_GRAYED.0 },
-            CMD_DELETE_SECTION,
-            "Delete Section",
-        );
-
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        append_str(
-            menu,
-            MF_STRING.0 | if edit_mode { MF_CHECKED.0 } else { 0 },
-            CMD_TOGGLE_EDIT,
-            "Edit Layout Mode",
-        );
-        append_str(menu, MF_STRING.0, CMD_OPEN_SETTINGS, "Launcher Settings...");
-
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        let cmd = TrackPopupMenu(
-            menu,
-            TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_RIGHTBUTTON,
-            pt.x,
-            pt.y,
-            0,
-            hwnd,
-            None,
-        )
-        .0 as usize;
-
-        let _ = DestroyMenu(menu);
-
-        let sid = section_id.to_string();
-        match cmd {
-            CMD_ADD_CUSTOM => ContextMenuOutcome::AddCustomTile(sid),
-            CMD_ADD_SECTION => ContextMenuOutcome::AddSection,
-            CMD_RENAME_SECTION => ContextMenuOutcome::RenameSection(sid),
-            CMD_DELETE_SECTION => ContextMenuOutcome::DeleteSection(sid),
-            CMD_TOGGLE_EDIT => ContextMenuOutcome::ToggleEditMode,
-            CMD_MOVE_UP => ContextMenuOutcome::MoveSection(sid, -1),
-            CMD_MOVE_DOWN => ContextMenuOutcome::MoveSection(sid, 1),
-            CMD_OPEN_SETTINGS => ContextMenuOutcome::OpenLauncherSettings,
-            CMD_KIND_GRID => ContextMenuOutcome::SetSectionKind(sid, LaunchpadSectionKind::TileGrid),
-            CMD_KIND_STRIP => {
-                ContextMenuOutcome::SetSectionKind(sid, LaunchpadSectionKind::WidgetsStrip)
+        CMD_COLS_3 => ContextMenuOutcome::SetSectionCols(sid, 3),
+        CMD_COLS_4 => ContextMenuOutcome::SetSectionCols(sid, 4),
+        CMD_COLS_6 => ContextMenuOutcome::SetSectionCols(sid, 6),
+        CMD_COLS_8 => ContextMenuOutcome::SetSectionCols(sid, 8),
+        c if c >= CMD_PRESET_BASE && (c - CMD_PRESET_BASE) < presets.len() as u32 => {
+            let (label, action, kind) = presets[(c - CMD_PRESET_BASE) as usize];
+            ContextMenuOutcome::AddPresetTile {
+                section_id: sid,
+                label: label.to_string(),
+                action: action.to_string(),
+                tile_kind: kind.to_string(),
             }
-            CMD_KIND_BAR => {
-                ContextMenuOutcome::SetSectionKind(sid, LaunchpadSectionKind::ShortcutsBar)
-            }
-            CMD_COLS_3 => ContextMenuOutcome::SetSectionCols(sid, 3),
-            CMD_COLS_4 => ContextMenuOutcome::SetSectionCols(sid, 4),
-            CMD_COLS_6 => ContextMenuOutcome::SetSectionCols(sid, 6),
-            CMD_COLS_8 => ContextMenuOutcome::SetSectionCols(sid, 8),
-            c if c >= CMD_PRESET_BASE && c < CMD_PRESET_BASE + presets.len() => {
-                let (label, action, kind) = presets[c - CMD_PRESET_BASE];
-                ContextMenuOutcome::AddPresetTile {
-                    section_id: sid,
-                    label: label.to_string(),
-                    action: action.to_string(),
-                    tile_kind: kind.to_string(),
-                }
-            }
-            c if c >= CMD_APP_BASE && c < CMD_APP_BASE + apps.len().min(18) => {
-                let app = &apps[c - CMD_APP_BASE];
-                ContextMenuOutcome::AddPresetTile {
-                    section_id: sid,
-                    label: app.name.clone(),
-                    action: app.exec_path.clone(),
-                    tile_kind: "app".to_string(),
-                }
-            }
-            _ => ContextMenuOutcome::None,
         }
+        c if c >= CMD_APP_BASE && (c - CMD_APP_BASE) < apps.len().min(18) as u32 => {
+            let app = &apps[(c - CMD_APP_BASE) as usize];
+            ContextMenuOutcome::AddPresetTile {
+                section_id: sid,
+                label: app.name.clone(),
+                action: app.exec_path.clone(),
+                tile_kind: "app".to_string(),
+            }
+        }
+        _ => ContextMenuOutcome::None,
     }
 }
 

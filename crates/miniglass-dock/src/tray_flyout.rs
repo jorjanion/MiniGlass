@@ -3,17 +3,13 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap1, ID2D1DeviceContext, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
 };
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, GetWindowRect, PostMessageW,
-    SetForegroundWindow, TrackPopupMenu, MF_DISABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NULL, WM_RBUTTONUP,
+    GetWindowRect, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP,
 };
 
 use miniglass_core::{
@@ -25,8 +21,9 @@ use miniglass_render::d2d_helpers::draw_app_icon_fallback;
 use miniglass_render::surface::make_glass_uniforms_from_theme;
 use miniglass_render::{
     apply_surface_opacity, create_bitmap_from_bgra, create_bitmap_from_hicon, draw_glass_pill,
-    draw_hairline_h, draw_text, draw_text_centered, hairline_color, surface_fill,
-    CompositionSurface, RenderDevice, SharedBackdrop, WindowPlacement,
+    draw_hairline_h, draw_text, draw_text_centered, hairline_color, show_glass_context_menu,
+    surface_fill, CompositionSurface, GlassMenuTheme, MenuIcon, MenuItem, RenderDevice,
+    SharedBackdrop, WindowPlacement,
 };
 
 use crate::layout::DockRect;
@@ -296,6 +293,7 @@ impl DockTrayFlyout {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn handle_mouse(
         &mut self,
         hwnd_raw: isize,
@@ -303,6 +301,8 @@ impl DockTrayFlyout {
         x_px: i32,
         y_px: i32,
         wheel_delta: i16,
+        device: &Arc<RenderDevice>,
+        theme: &GlassMenuTheme,
     ) -> bool {
         if !self.owns_hwnd(hwnd_raw) {
             return false;
@@ -368,7 +368,7 @@ impl DockTrayFlyout {
                     return false;
                 };
                 self.menu_open = true;
-                let choice = show_tray_app_context_menu(hwnd, &app);
+                let choice = show_tray_app_context_menu(device, theme, &app);
                 self.menu_open = false;
                 self.deactivated_flag.store(false, Ordering::Release);
 
@@ -384,8 +384,11 @@ impl DockTrayFlyout {
                         let _ = close_tray_app(&app);
                         std::thread::sleep(std::time::Duration::from_millis(80));
                         self.refresh_apps();
+                        force_foreground(hwnd);
                     }
-                    None => {}
+                    None => {
+                        force_foreground(hwnd);
+                    }
                 }
                 true
             }
@@ -480,66 +483,32 @@ enum TrayAppMenuChoice {
     CloseApp = 3,
 }
 
-fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
+fn show_tray_app_context_menu(
+    device: &Arc<RenderDevice>,
+    theme: &GlassMenuTheme,
+    app: &SystemTrayApp,
+) -> Option<TrayAppMenuChoice> {
+    let items = vec![
+        MenuItem::header(app.name.clone()),
+        MenuItem::separator(),
+        MenuItem::action(TrayAppMenuChoice::OpenFocus as u32, "Open / Focus Window")
+            .with_icon(MenuIcon::External),
+        MenuItem::action(TrayAppMenuChoice::NativeMenu as u32, "Trigger Native Tray Action")
+            .with_icon(MenuIcon::More),
+        MenuItem::separator(),
+        MenuItem::action(
+            TrayAppMenuChoice::CloseApp as u32,
+            format!("Close {}", app.name),
+        )
+        .with_icon(MenuIcon::Close)
+        .danger(true),
+    ];
 
-fn show_tray_app_context_menu(hwnd: HWND, app: &SystemTrayApp) -> Option<TrayAppMenuChoice> {
-    unsafe {
-        let menu = CreatePopupMenu().ok()?;
-        let header_w = to_wide(&app.name);
-        let open_w = to_wide("Open / Focus Window");
-        let native_w = to_wide("Trigger Native Tray Action");
-        let close_w = to_wide(&format!("Close {}", app.name));
-
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING | MF_DISABLED | MF_GRAYED,
-            0,
-            PCWSTR(header_w.as_ptr()),
-        );
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING,
-            TrayAppMenuChoice::OpenFocus as usize,
-            PCWSTR(open_w.as_ptr()),
-        );
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING,
-            TrayAppMenuChoice::NativeMenu as usize,
-            PCWSTR(native_w.as_ptr()),
-        );
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING,
-            TrayAppMenuChoice::CloseApp as usize,
-            PCWSTR(close_w.as_ptr()),
-        );
-
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        let _ = SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenu(
-            menu,
-            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
-            pt.x,
-            pt.y,
-            0,
-            hwnd,
-            None,
-        );
-        let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
-        let _ = DestroyMenu(menu);
-
-        match cmd.0 as usize {
-            1 => Some(TrayAppMenuChoice::OpenFocus),
-            2 => Some(TrayAppMenuChoice::NativeMenu),
-            3 => Some(TrayAppMenuChoice::CloseApp),
-            _ => None,
-        }
+    match show_glass_context_menu(device, theme, &items, None)? {
+        1 => Some(TrayAppMenuChoice::OpenFocus),
+        2 => Some(TrayAppMenuChoice::NativeMenu),
+        3 => Some(TrayAppMenuChoice::CloseApp),
+        _ => None,
     }
 }
 

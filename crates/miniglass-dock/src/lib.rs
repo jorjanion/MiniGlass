@@ -39,7 +39,7 @@ use miniglass_core::{
     DockAlarmItem, DockConfig, DockMonitorConfig, DockPosition, DockVisibilityMode,
     DockWidgetConfig, DockWidgetKind, DockZone, FullscreenReport, HardwareSnapshot, LyricsService,
     LyricsState, MediaAction, MediaSnapshot, MiniGlassConfig, MonitorInfo, NetworkKind, PinnedApp,
-    PowerAction, ThemeTokens, WeatherService, WeatherSnapshot, WorldClockEntry,
+    PowerAction, ThemeId, ThemeTokens, WeatherService, WeatherSnapshot, WorldClockEntry,
 };
 use miniglass_render::d2d_helpers::{
     create_text_format, d2d_color, draw_app_icon_fallback, draw_external_icon,
@@ -50,8 +50,8 @@ use miniglass_render::{
     create_bitmap_from_rgba, draw_bluetooth_icon, draw_ethernet_icon, draw_gear_icon,
     draw_glass_pill, draw_hairline_h, draw_hairline_v, draw_media_glyph, draw_power_icon,
     draw_speaker_icon, draw_text, draw_text_centered, draw_timer_icon, draw_wifi_icon,
-    draw_win11_logo, hairline_color, surface_fill, CompositionSurface, GlassUniforms, MediaGlyph,
-    RenderDevice, SharedBackdrop, SpringValue, WindowPlacement,
+    draw_win11_logo, hairline_color, surface_fill, CompositionSurface, GlassMenuTheme,
+    GlassUniforms, MediaGlyph, RenderDevice, SharedBackdrop, SpringValue, WindowPlacement,
 };
 
 use crate::context_menu::{
@@ -645,6 +645,7 @@ pub struct DockController {
     last_weather: WeatherSnapshot,
     last_lyrics: LyricsState,
     cached_dock_cfg: DockConfig,
+    last_menu_theme: GlassMenuTheme,
     widgets_edit_mode: bool,
     outside_mouse_was_down: bool,
     cached_backdrops: Vec<(MonitorInfo, SharedBackdrop)>,
@@ -677,6 +678,11 @@ impl DockController {
             last_weather: WeatherSnapshot::default(),
             last_lyrics: LyricsState::default(),
             cached_dock_cfg: DockConfig::default(),
+            last_menu_theme: GlassMenuTheme {
+                tokens: ThemeTokens::from_preset(ThemeId::LiquidGlass),
+                accent: [0.42, 0.72, 1.0, 1.0],
+                opacity: 0.84,
+            },
             widgets_edit_mode: false,
             outside_mouse_was_down: false,
             cached_backdrops: Vec::new(),
@@ -712,6 +718,11 @@ impl DockController {
 
     pub fn sync_monitors(&mut self, cfg: &MiniGlassConfig, monitors: &[MonitorInfo]) -> Result<bool> {
         self.cached_dock_cfg = cfg.dock.clone();
+        self.last_menu_theme = GlassMenuTheme {
+            tokens: ThemeTokens::from_preset(cfg.theme),
+            accent: self.last_menu_theme.accent,
+            opacity: cfg.glass.effective_popups(),
+        };
         self.widgets_edit_mode = cfg.widgets.edit_mode;
         self.last_applied_work_area
             .retain(|id, _| monitors.iter().any(|m| &m.id == id));
@@ -1348,9 +1359,15 @@ impl DockController {
             return out;
         }
         if self.tray_flyout.owns_hwnd(hwnd_raw) {
-            let _ = self
-                .tray_flyout
-                .handle_mouse(hwnd_raw, msg, x_px, y_px, wheel_delta);
+            let _ = self.tray_flyout.handle_mouse(
+                hwnd_raw,
+                msg,
+                x_px,
+                y_px,
+                wheel_delta,
+                &self.device,
+                &self.last_menu_theme,
+            );
             return out;
         }
         if self.widget_popup.owns_hwnd(hwnd_raw) {
@@ -1774,7 +1791,6 @@ impl DockController {
                     .rev()
                     .find(|h| pt_in_rect(Some([dip_x, dip_y]), h.rect))
                     .cloned();
-                let hwnd = inst.surface.hwnd;
                 let mon_id = inst.monitor.id.clone();
                 let mcfg = &inst.cached_mcfg;
 
@@ -1803,7 +1819,9 @@ impl DockController {
                             is_foreground,
                             is_minimized,
                         };
-                        if let Some(choice) = show_dock_app_menu(hwnd, &target) {
+                        if let Some(choice) =
+                            show_dock_app_menu(&self.device, &self.last_menu_theme, &target)
+                        {
                             match choice {
                                 DockContextChoice::LaunchOrFocusApp => {
                                     if exec == "miniglass://settings" {
@@ -1894,7 +1912,9 @@ impl DockController {
                             is_foreground: win_meta.is_some_and(|w| w.is_foreground),
                             is_minimized: win_meta.is_some_and(|w| w.is_minimized),
                         };
-                        if let Some(choice) = show_dock_app_menu(hwnd, &target) {
+                        if let Some(choice) =
+                            show_dock_app_menu(&self.device, &self.last_menu_theme, &target)
+                        {
                             match choice {
                                 DockContextChoice::LaunchOrFocusApp => {
                                     activate_or_toggle_window(rh);
@@ -1991,14 +2011,19 @@ impl DockController {
                                 args: String::new(),
                                 icon_path: String::new(),
                             });
-                        if let Some(choice) = show_dock_widget_menu(hwnd, &wcfg, mcfg) {
+                        if let Some(choice) =
+                            show_dock_widget_menu(&self.device, &self.last_menu_theme, &wcfg, mcfg)
+                        {
                             push_context_choice_event(choice, &mon_id, Some((wid, wkind)), &mut out);
                         }
                     }
                     Some(HitAction::Launcher) | None => {
-                        if let Some(choice) =
-                            show_general_dock_menu(hwnd, mcfg, self.widgets_edit_mode)
-                        {
+                        if let Some(choice) = show_general_dock_menu(
+                            &self.device,
+                            &self.last_menu_theme,
+                            mcfg,
+                            self.widgets_edit_mode,
+                        ) {
                             push_context_choice_event(choice, &mon_id, None, &mut out);
                         }
                     }
@@ -2085,6 +2110,11 @@ impl DockController {
         }
 
         self.cached_dock_cfg = cfg.dock.clone();
+        self.last_menu_theme = GlassMenuTheme {
+            tokens: tokens.clone(),
+            accent,
+            opacity: cfg.glass.effective_popups(),
+        };
         self.widgets_edit_mode = cfg.widgets.edit_mode;
         self.timers.sync_alarms_from_config(&cfg.dock.alarms);
 

@@ -50,8 +50,8 @@ use miniglass_render::{
     draw_glass_pill, draw_hairline_h, draw_music_icon, draw_power_action_icon, draw_power_icon,
     draw_progress_bar, draw_search_icon, draw_telemetry_icon, draw_terminal_vector_icon,
     draw_text, draw_text_centered, draw_timer_icon, draw_widget_icon, hairline_color,
-    surface_fill, CompositionSurface, GlassUniforms, PowerGlyph, RenderDevice, SpringValue,
-    WindowPlacement,
+    surface_fill, CompositionSurface, GlassMenuTheme, GlassUniforms, PowerGlyph, RenderDevice,
+    SpringValue, WindowPlacement,
 };
 
 use crate::apps_index::{index_installed_apps, AppIconCache, IndexedApp};
@@ -223,6 +223,7 @@ pub struct LauncherController {
     last_plan: Option<LaunchpadLayoutPlan>,
     power_menu_open: bool,
     pending_power_confirm: Option<PowerAction>,
+    last_accent: [f32; 4],
 }
 
 impl LauncherController {
@@ -266,6 +267,7 @@ impl LauncherController {
             last_plan: None,
             power_menu_open: false,
             pending_power_confirm: None,
+            last_accent: [0.42, 0.72, 1.0, 1.0],
         }
     }
 
@@ -900,7 +902,14 @@ impl LauncherController {
         }
 
         if let Some((sec_id, tile_id, idx, len)) = hit_tile {
-            match show_tile_context_menu(hwnd, &sections, &sec_id, idx, len) {
+            let menu_theme = GlassMenuTheme::from_config(cfg, self.last_accent);
+            let outcome = show_tile_context_menu(&self.device, &menu_theme, &sections, &sec_id, idx, len);
+            if self.is_open && !self.is_closing {
+                unsafe {
+                    let _ = SetForegroundWindow(hwnd);
+                }
+            }
+            match outcome {
                 ContextMenuOutcome::LaunchTile => {
                     if let Some(tile) = sections
                         .iter()
@@ -965,7 +974,21 @@ impl LauncherController {
             .or_else(|| sections.first().map(|s| s.id.clone()))
             .unwrap_or_else(|| "sec-pinned".into());
 
-        match show_section_context_menu(hwnd, &sections, &target_sec_id, self.edit_mode, &self.apps)
+        let menu_theme = GlassMenuTheme::from_config(cfg, self.last_accent);
+        let outcome = show_section_context_menu(
+            &self.device,
+            &menu_theme,
+            &sections,
+            &target_sec_id,
+            self.edit_mode,
+            &self.apps,
+        );
+        if self.is_open && !self.is_closing {
+            unsafe {
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
+        match outcome
         {
             ContextMenuOutcome::AddCustomTile(sid) => {
                 self.modal = Some(LaunchpadModal::for_add_tile(sid));
@@ -1103,6 +1126,7 @@ impl LauncherController {
         if !self.is_open {
             return Ok(false);
         }
+        self.last_accent = accent;
         let open_anim = self.open_spring.step(dt);
         let res_anim = self.results_spring.step(dt);
 

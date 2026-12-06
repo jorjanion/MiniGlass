@@ -41,7 +41,7 @@ use miniglass_dock::{DockController, DockEvent};
 use miniglass_launcher::win_hook::WinHotkeyGuard;
 use miniglass_launcher::{LauncherAction, LauncherController};
 use miniglass_render::{
-    capture_shared_desktop_backdrop, load_native_wallpaper_backdrops, RenderDevice,
+    capture_shared_desktop_backdrop, load_native_wallpaper_backdrops, GlassMenuTheme, RenderDevice,
 };
 use miniglass_screensaver::ScreensaverController;
 use miniglass_updater::{
@@ -693,9 +693,17 @@ fn run_app() -> Result<()> {
                             DockEvent::OpenContextMenu
                                 if last_tray_menu_closed.elapsed() >= Duration::from_millis(180) =>
                             {
-                                if let Some(cmd) =
-                                    tray.show_context_menu(cfg.taskbar.hide_native, cfg.widgets.edit_mode)
-                                {
+                                let menu_theme = GlassMenuTheme {
+                                    tokens: theme_anim.tokens.clone(),
+                                    accent: theme_anim.accent,
+                                    opacity: cfg.glass.effective_popups(),
+                                };
+                                if let Some(cmd) = tray.show_context_menu(
+                                    &device,
+                                    &menu_theme,
+                                    cfg.taskbar.hide_native,
+                                    cfg.widgets.edit_mode,
+                                ) {
                                     apply_tray_command(
                                         cmd,
                                         &mut cfg,
@@ -834,9 +842,17 @@ fn run_app() -> Result<()> {
                 HostEvent::TrayClick(event) => {
                     tracing::info!("Tray callback event=0x{:x}", event);
                     if last_tray_menu_closed.elapsed() >= Duration::from_millis(180) {
-                        if let Some(cmd) =
-                            tray.show_context_menu(cfg.taskbar.hide_native, cfg.widgets.edit_mode)
-                        {
+                        let menu_theme = GlassMenuTheme {
+                            tokens: theme_anim.tokens.clone(),
+                            accent: theme_anim.accent,
+                            opacity: cfg.glass.effective_popups(),
+                        };
+                        if let Some(cmd) = tray.show_context_menu(
+                            &device,
+                            &menu_theme,
+                            cfg.taskbar.hide_native,
+                            cfg.widgets.edit_mode,
+                        ) {
                             apply_tray_command(
                                 cmd,
                                 &mut cfg,
