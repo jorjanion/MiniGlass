@@ -1648,6 +1648,9 @@ pub fn show_glass_context_menu(
             if let Some(depth) = panel_pos {
                 match msg.message {
                     WM_MOUSEMOVE => {
+                        if grace_close_from.is_some_and(|(close_d, _)| close_d <= depth) {
+                            grace_close_from = None;
+                        }
                         let lx = (msg.lParam.0 & 0xFFFF) as i16 as f32;
                         let ly = ((msg.lParam.0 >> 16) & 0xFFFF) as i16 as f32;
                         let scale = panels[depth].placement.scale;
