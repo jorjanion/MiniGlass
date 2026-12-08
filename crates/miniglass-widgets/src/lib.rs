@@ -126,6 +126,7 @@ enum WidgetHitAction {
     TimerStartPause,
     TimerReset,
     TimerPreset(u64),
+    TimerAdjustSecs(i64),
     BatteryRefresh,
     CloseWidget,
     ResizeCorner,
@@ -221,6 +222,7 @@ impl CalcState {
 
 #[derive(Debug, Clone)]
 struct TimerState {
+    total_secs: f32,
     remaining_secs: f32,
     running: bool,
     is_stopwatch: bool,
@@ -230,6 +232,7 @@ struct TimerState {
 impl Default for TimerState {
     fn default() -> Self {
         Self {
+            total_secs: 25.0 * 60.0,
             remaining_secs: 25.0 * 60.0,
             running: false,
             is_stopwatch: false,
@@ -596,17 +599,37 @@ impl WidgetsController {
         self.clear_text_focus(cfg);
     }
 
-    pub fn handle_mouse_wheel(&mut self, hwnd_raw: isize, wheel_delta: i16) {
-        for win in self.windows.values_mut() {
-            if win.surface.hwnd.0 as isize == hwnd_raw && win.todo_tab == TodoTab::Tasks {
-                let step = -(wheel_delta as f32 / 120.0) * 34.0;
-                let next = (win.todo_scroll_y + step).clamp(0.0, win.todo_max_scroll_y);
-                if (next - win.todo_scroll_y).abs() > 0.1 {
-                    win.todo_scroll_y = next;
+    pub fn handle_mouse_wheel(&mut self, hwnd_raw: isize, wheel_delta: i16, cfg: &MiniGlassConfig) {
+        for (id, win) in &mut self.windows {
+            if win.surface.hwnd.0 as isize != hwnd_raw {
+                continue;
+            }
+            let kind = cfg
+                .widgets
+                .instances
+                .iter()
+                .find(|i| &i.id == id)
+                .map(|i| i.kind);
+            match kind {
+                Some(WidgetKind::TodoNotes) if win.todo_tab == TodoTab::Tasks => {
+                    let step = -(wheel_delta as f32 / 120.0) * 34.0;
+                    let next = (win.todo_scroll_y + step).clamp(0.0, win.todo_max_scroll_y);
+                    if (next - win.todo_scroll_y).abs() > 0.1 {
+                        win.todo_scroll_y = next;
+                        win.force_redraw = true;
+                    }
+                }
+                Some(WidgetKind::AlarmStopwatch) if !win.timer.is_stopwatch => {
+                    let mut steps = (wheel_delta as f32 / 120.0).round() as i64;
+                    if wheel_delta != 0 && steps == 0 {
+                        steps = i64::from(wheel_delta.signum());
+                    }
+                    adjust_widget_timer_secs(&mut win.timer, steps * 60);
                     win.force_redraw = true;
                 }
-                break;
+                _ => {}
             }
+            break;
         }
     }
 
@@ -1266,6 +1289,12 @@ impl WidgetsController {
             }
             WidgetHitAction::TimerStartPause => {
                 if let Some(w) = self.windows.get_mut(widget_id) {
+                    if !w.timer.is_stopwatch && w.timer.remaining_secs <= 0.0 {
+                        w.timer.remaining_secs = w.timer.total_secs.max(60.0);
+                        if w.timer.total_secs <= 0.0 {
+                            w.timer.total_secs = 60.0;
+                        }
+                    }
                     w.timer.running = !w.timer.running;
                 }
             }
@@ -1273,7 +1302,7 @@ impl WidgetsController {
                 if let Some(w) = self.windows.get_mut(widget_id) {
                     w.timer.running = false;
                     w.timer.elapsed_secs = 0.0;
-                    w.timer.remaining_secs = 25.0 * 60.0;
+                    w.timer.remaining_secs = w.timer.total_secs;
                 }
             }
             WidgetHitAction::TimerPreset(mins) => {
@@ -1281,7 +1310,18 @@ impl WidgetsController {
                     w.timer.running = true;
                     w.timer.is_stopwatch = mins == 0;
                     w.timer.elapsed_secs = 0.0;
-                    w.timer.remaining_secs = (mins * 60) as f32;
+                    if mins > 0 {
+                        let secs = (mins * 60) as f32;
+                        w.timer.total_secs = secs;
+                        w.timer.remaining_secs = secs;
+                    }
+                }
+            }
+            WidgetHitAction::TimerAdjustSecs(delta) => {
+                if let Some(w) = self.windows.get_mut(widget_id) {
+                    if !w.timer.is_stopwatch {
+                        adjust_widget_timer_secs(&mut w.timer, delta);
+                    }
                 }
             }
             WidgetHitAction::BatteryRefresh => {
@@ -1480,6 +1520,7 @@ impl WidgetsController {
                     WidgetKind::AlarmStopwatch => {
                         timer.running.hash(&mut h);
                         timer.is_stopwatch.hash(&mut h);
+                        (timer.total_secs.round() as u64).hash(&mut h);
                         let disp_secs = if timer.is_stopwatch {
                             timer.elapsed_secs as u64
                         } else {
@@ -3088,17 +3129,55 @@ fn draw_timer_stopwatch_widget(
     let secs = if timer.is_stopwatch {
         timer.elapsed_secs as u64
     } else {
-        timer.remaining_secs.ceil() as u64
+        timer.remaining_secs.ceil().max(0.0) as u64
     };
-    draw_text_centered(
-        ctx,
-        dwrite,
-        &format!("{:02}:{:02}", secs / 60, secs % 60),
-        [ix, iy + 22.0, iw, 54.0],
-        42.0,
-        600,
-        text_pri,
-    );
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    let readout = if h > 0 {
+        format!("{h:02}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    };
+    let font_sz = if h > 0 { 32.0 } else { 42.0 };
+    if timer.is_stopwatch {
+        draw_text_centered(
+            ctx,
+            dwrite,
+            &readout,
+            [ix, iy + 22.0, iw, 54.0],
+            font_sz,
+            600,
+            text_pri,
+        );
+    } else {
+        let step_sz = 26.0;
+        let minus_r = [ix + 4.0, iy + 36.0, step_sz, step_sz];
+        let plus_r = [ix + iw - step_sz - 4.0, iy + 36.0, step_sz, step_sz];
+        let step_fill = surface_fill(tokens, 0.09);
+        let step_line = hairline_color(tokens, 0.14);
+        draw_glass_pill(ctx, minus_r, step_sz * 0.5, step_fill, step_line, 0.65);
+        draw_glass_pill(ctx, plus_r, step_sz * 0.5, step_fill, step_line, 0.65);
+        draw_text_centered(ctx, dwrite, "-", minus_r, 15.0, 600, text_pri);
+        draw_text_centered(ctx, dwrite, "+", plus_r, 14.0, 600, text_pri);
+        hits.push(WidgetHit {
+            rect: minus_r,
+            action: WidgetHitAction::TimerAdjustSecs(-60),
+        });
+        hits.push(WidgetHit {
+            rect: plus_r,
+            action: WidgetHitAction::TimerAdjustSecs(60),
+        });
+        draw_text_centered(
+            ctx,
+            dwrite,
+            &readout,
+            [ix + step_sz + 6.0, iy + 22.0, (iw - (step_sz + 6.0) * 2.0).max(80.0), 54.0],
+            font_sz,
+            600,
+            text_pri,
+        );
+    }
 
     let btn_y = iy + 84.0;
     let bw = (iw - 10.0) * 0.5;
@@ -3113,14 +3192,15 @@ fn draw_timer_stopwatch_widget(
     hits.push(WidgetHit { rect: b2, action: WidgetHitAction::TimerReset });
 
     let py = (btn_y + 42.0).min(iy + ih - 28.0);
-    let pw = (iw - 14.0) / 3.0;
+    let pw = (iw - 18.0) / 4.0;
     let presets = [
-        ("25m", 25u64, !timer.is_stopwatch && (timer.remaining_secs - 1500.0).abs() < 60.0),
-        ("5m", 5u64, !timer.is_stopwatch && timer.remaining_secs <= 305.0),
+        ("5m", 5u64, !timer.is_stopwatch && (timer.total_secs - 300.0).abs() < 1.0),
+        ("15m", 15u64, !timer.is_stopwatch && (timer.total_secs - 900.0).abs() < 1.0),
+        ("25m", 25u64, !timer.is_stopwatch && (timer.total_secs - 1500.0).abs() < 1.0),
         ("Stopwatch", 0u64, timer.is_stopwatch),
     ];
     for (idx, (lbl, mins, active)) in presets.into_iter().enumerate() {
-        let pr = [ix + idx as f32 * (pw + 7.0), py, pw, 26.0];
+        let pr = [ix + idx as f32 * (pw + 6.0), py, pw, 26.0];
         let p_fill = if active {
             [accent[0], accent[1], accent[2], if tokens.dark { 0.22 } else { 0.16 }]
         } else {
@@ -3128,7 +3208,7 @@ fn draw_timer_stopwatch_widget(
         };
         let p_col = if active { text_pri } else { text_sec };
         draw_glass_pill(ctx, pr, 13.0, p_fill, [0.0; 4], 0.0);
-        draw_text_centered(ctx, dwrite, lbl, pr, 11.0, if active { 600 } else { 500 }, p_col);
+        draw_text_centered(ctx, dwrite, lbl, pr, 10.5, if active { 600 } else { 500 }, p_col);
         hits.push(WidgetHit { rect: pr, action: WidgetHitAction::TimerPreset(mins) });
     }
 }
@@ -3536,6 +3616,21 @@ fn measure_text_width(dwrite: &IDWriteFactory, text: &str, size: f32, max_w: f32
         } else {
             max_w * 0.5
         }
+    }
+}
+
+fn adjust_widget_timer_secs(timer: &mut TimerState, delta_secs: i64) {
+    if timer.running {
+        let next = (timer.remaining_secs as i64 + delta_secs).clamp(60, 99 * 3600) as f32;
+        timer.remaining_secs = next;
+        if next > timer.total_secs {
+            timer.total_secs = next;
+        }
+    } else {
+        let cur = timer.total_secs.round().max(0.0) as i64;
+        let next = (cur + delta_secs).clamp(60, 99 * 3600) as f32;
+        timer.total_secs = next;
+        timer.remaining_secs = next;
     }
 }
 

@@ -61,7 +61,7 @@ use crate::context_menu::{
 use crate::layout::{
     compute_dock_rect, compute_reserved_work_area, hover_magnification_factor, DockRect,
 };
-use crate::timers_flyout::DockTimerState;
+use crate::timers_flyout::{DockTimerState, TimerInputOutcome};
 use crate::tray_flyout::DockTrayFlyout;
 use crate::widget_popups::{DockWidgetPopup, PopupOutcome, PopupRenderContext, WidgetPopupKind};
 use crate::widgets_render::{
@@ -1204,10 +1204,27 @@ impl DockController {
         closed_on_click
     }
 
-    pub fn handle_flyout_key(&mut self, hwnd_raw: isize, vk: u16) -> bool {
-        self.tray_flyout.handle_key(hwnd_raw, vk)
-            || self.timers.handle_key(hwnd_raw, vk)
-            || self.widget_popup.handle_key(hwnd_raw, vk)
+    pub fn handle_flyout_key(&mut self, hwnd_raw: isize, vk: u16) -> (bool, Vec<DockEvent>) {
+        if self.tray_flyout.handle_key(hwnd_raw, vk) || self.widget_popup.handle_key(hwnd_raw, vk) {
+            return (true, Vec::new());
+        }
+        match self.timers.handle_key(hwnd_raw, vk) {
+            TimerInputOutcome::Ignored => (false, Vec::new()),
+            TimerInputOutcome::Handled => (true, Vec::new()),
+            TimerInputOutcome::AlarmsUpdated(alarms) => {
+                (true, vec![DockEvent::UpdateDockAlarms { alarms }])
+            }
+        }
+    }
+
+    pub fn handle_flyout_char(&mut self, hwnd_raw: isize, ch: char) -> (bool, Vec<DockEvent>) {
+        match self.timers.handle_char(hwnd_raw, ch) {
+            TimerInputOutcome::Ignored => (false, Vec::new()),
+            TimerInputOutcome::Handled => (true, Vec::new()),
+            TimerInputOutcome::AlarmsUpdated(alarms) => {
+                (true, vec![DockEvent::UpdateDockAlarms { alarms }])
+            }
+        }
     }
 
     pub fn has_auto_hide(&self, cfg: &MiniGlassConfig) -> bool {
@@ -1398,7 +1415,10 @@ impl DockController {
     ) -> Vec<DockEvent> {
         let mut out = Vec::new();
         if self.timers.owns_hwnd(hwnd_raw) {
-            if let Some(updated_alarms) = self.timers.handle_mouse(hwnd_raw, msg, x_px, y_px) {
+            if let Some(updated_alarms) =
+                self.timers
+                    .handle_mouse(hwnd_raw, msg, x_px, y_px, wheel_delta)
+            {
                 out.push(DockEvent::UpdateDockAlarms {
                     alarms: updated_alarms,
                 });

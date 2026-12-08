@@ -588,7 +588,7 @@ fn run_app() -> Result<()> {
                     )
                 {
                     if msg.message == WM_MOUSEWHEEL {
-                        widgets.handle_mouse_wheel(hwnd_raw, wheel);
+                        widgets.handle_mouse_wheel(hwnd_raw, wheel, &cfg);
                     } else {
                         if matches!(msg.message, WM_LBUTTONDOWN | WM_RBUTTONUP) {
                             dock.close_all_popups();
@@ -640,8 +640,20 @@ fn run_app() -> Result<()> {
                 {
                     dock.handle_flyout_deactivate(hwnd_raw);
                     needs_redraw = true;
-                } else if dock.owns_hwnd(hwnd_raw) && msg.message == WM_KEYDOWN {
-                    if dock.handle_flyout_key(hwnd_raw, msg.wParam.0 as u16) {
+                } else if dock.owns_hwnd(hwnd_raw) && matches!(msg.message, WM_KEYDOWN | WM_CHAR) {
+                    let (handled, events) = match msg.message {
+                        WM_KEYDOWN => dock.handle_flyout_key(hwnd_raw, msg.wParam.0 as u16),
+                        WM_CHAR => char::from_u32(msg.wParam.0 as u32)
+                            .map(|ch| dock.handle_flyout_char(hwnd_raw, ch))
+                            .unwrap_or((false, Vec::new())),
+                        _ => (false, Vec::new()),
+                    };
+                    for ev in events {
+                        if miniglass_dock::apply_dock_event(&mut cfg, &ev) {
+                            let _ = cfg.save(&cfg_path);
+                        }
+                    }
+                    if handled {
                         needs_redraw = true;
                     }
                 } else if dock.owns_hwnd(hwnd_raw)
