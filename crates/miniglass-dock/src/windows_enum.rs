@@ -5,8 +5,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
-use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+};
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -78,19 +79,19 @@ pub fn enumerate_running_windows() -> Vec<RunningWindow> {
     state.list
 }
 
-/// Returns the set of `HMONITOR` raw handles that currently have at least one visible,
-/// non-minimized desktop application window on them.
-pub fn enumerate_monitors_with_open_windows() -> std::collections::HashSet<isize> {
-    let mut monitors = std::collections::HashSet::new();
-    let ptr = &mut monitors as *mut std::collections::HashSet<isize> as isize;
+/// Returns visible screen bounding rectangles (`[left, top, right, bottom]` in px)
+/// for all currently visible, non-minimized desktop application windows.
+pub fn enumerate_open_window_rects() -> Vec<[i32; 4]> {
+    let mut rects = Vec::new();
+    let ptr = &mut rects as *mut Vec<[i32; 4]> as isize;
     unsafe {
-        let _ = EnumWindows(Some(open_monitor_enum_proc), LPARAM(ptr));
+        let _ = EnumWindows(Some(open_window_rect_enum_proc), LPARAM(ptr));
     }
-    monitors
+    rects
 }
 
-unsafe extern "system" fn open_monitor_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    let monitors = &mut *(lparam.0 as *mut std::collections::HashSet<isize>);
+unsafe extern "system" fn open_window_rect_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let rects = &mut *(lparam.0 as *mut Vec<[i32; 4]>);
     if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
         return BOOL(1);
     }
@@ -139,17 +140,21 @@ unsafe extern "system" fn open_monitor_enum_proc(hwnd: HWND, lparam: LPARAM) -> 
     }
 
     let mut rect = RECT::default();
-    if GetWindowRect(hwnd, &mut rect).is_err()
-        || (rect.right - rect.left) <= 1
-        || (rect.bottom - rect.top) <= 1
-    {
+    let got_extended = DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_EXTENDED_FRAME_BOUNDS,
+        &mut rect as *mut RECT as *mut _,
+        std::mem::size_of::<RECT>() as u32,
+    )
+    .is_ok();
+    if !got_extended && GetWindowRect(hwnd, &mut rect).is_err() {
+        return BOOL(1);
+    }
+    if (rect.right - rect.left) <= 1 || (rect.bottom - rect.top) <= 1 {
         return BOOL(1);
     }
 
-    let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-    if !hmon.0.is_null() {
-        monitors.insert(hmon.0 as isize);
-    }
+    rects.push([rect.left, rect.top, rect.right, rect.bottom]);
     BOOL(1)
 }
 

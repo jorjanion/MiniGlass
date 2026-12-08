@@ -1123,9 +1123,12 @@ fn run_app() -> Result<()> {
             }
         }
 
-        // 500ms fullscreen, SMTC, and clock-display checks
+        // 500ms fullscreen, dock-overlap dodge, SMTC, and clock-display checks
         if now - last_fullscreen_check >= Duration::from_millis(500) {
             last_fullscreen_check = now;
+            if dock.refresh_desktop_window_presence(&cfg) {
+                needs_redraw = true;
+            }
             let next_fullscreen = query_fullscreen_report();
             if next_fullscreen != fullscreen_report {
                 fullscreen_report = next_fullscreen;

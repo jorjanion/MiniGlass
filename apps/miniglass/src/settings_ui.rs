@@ -3330,7 +3330,7 @@ fn draw_settings_d2d(
             cy += row_h;
 
             let r3b = [cx, cy, cw, row_h];
-            draw_text(ctx, dwrite, "Keep Visible on Empty Desktop (Auto-Hide)", [r3b[0] + 16.0, r3b[1] + 11.0, cw - 92.0, 20.0], 13.0, 500, pri, false, false);
+            draw_text(ctx, dwrite, "Auto-Hide Only on Overlap / Fullscreen", [r3b[0] + 16.0, r3b[1] + 11.0, cw - 92.0, 20.0], 13.0, 500, pri, false, false);
             let desk_prog = step_toggle(toggle_anim, "dock_autohide_desktop", show_on_desktop, dt, any_anim);
             draw_toggle_switch_animated(ctx, [r3b[0] + cw - 58.0, r3b[1] + 9.0, 42.0, 22.0], desk_prog, accent, tokens);
             draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);

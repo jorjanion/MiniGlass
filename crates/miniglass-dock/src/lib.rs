@@ -69,7 +69,7 @@ use crate::widgets_render::{
     draw_tray_chevron_icon, draw_weather_pill_h, draw_weather_pill_v, resolve_battery_dock_layout,
 };
 use crate::windows_enum::{
-    activate_or_toggle_window, app_matches_window, close_window, enumerate_monitors_with_open_windows,
+    activate_or_toggle_window, app_matches_window, close_window, enumerate_open_window_rects,
     enumerate_running_windows, extract_window_hicon, launch_app, RunningWindow,
 };
 
@@ -617,22 +617,47 @@ fn compute_should_hide(
     !near_edge && !inside_revealed_dock
 }
 
+fn dock_overlap_zone_px(
+    monitor: &MonitorInfo,
+    mcfg: &DockMonitorConfig,
+    base_rect: DockRect,
+) -> [i32; 4] {
+    let pad = (SHADOW_PAD_DIP * monitor.scale_factor.max(0.5)).round() as i32;
+    let mut left = base_rect.x + pad;
+    let mut top = base_rect.y + pad;
+    let mut right = (base_rect.x + base_rect.width - pad).max(left + 1);
+    let mut bottom = (base_rect.y + base_rect.height - pad).max(top + 1);
+
+    match mcfg.position {
+        DockPosition::Bottom => bottom = (monitor.y + monitor.height).max(bottom),
+        DockPosition::Top => top = monitor.y.min(top),
+        DockPosition::Left => left = monitor.x.min(left),
+        DockPosition::Right => right = (monitor.x + monitor.width).max(right),
+    }
+
+    [left, top, right, bottom]
+}
+
+fn rects_intersect(a: [i32; 4], b: [i32; 4]) -> bool {
+    a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]
+}
+
 fn is_desktop_auto_hide_pinned(
     mcfg: &DockMonitorConfig,
     mon_fullscreen: bool,
-    monitor_has_open_window: bool,
+    dock_overlapped_by_window: bool,
 ) -> bool {
     !mon_fullscreen
         && matches!(mcfg.visibility, DockVisibilityMode::AutoHide)
         && mcfg.auto_hide_show_on_desktop
-        && !monitor_has_open_window
+        && !dock_overlapped_by_window
 }
 
 pub struct DockController {
     device: Arc<RenderDevice>,
     instances: Vec<DockMonitorInstance>,
     running_windows: Vec<RunningWindow>,
-    monitors_with_windows: HashSet<isize>,
+    monitors_with_dock_overlap: HashSet<isize>,
     audio: AudioStatus,
     last_applied_work_area: HashMap<String, [i32; 4]>,
     any_work_reserved: bool,
@@ -665,7 +690,7 @@ impl DockController {
             device,
             instances: Vec::new(),
             running_windows: Vec::new(),
-            monitors_with_windows: HashSet::new(),
+            monitors_with_dock_overlap: HashSet::new(),
             audio: get_master_volume(),
             last_applied_work_area: HashMap::new(),
             any_work_reserved: false,
@@ -1225,15 +1250,37 @@ impl DockController {
 
     pub fn refresh_desktop_window_presence(&mut self, cfg: &MiniGlassConfig) -> bool {
         if !self.needs_desktop_window_poll(cfg) {
-            if self.monitors_with_windows.is_empty() {
+            if self.monitors_with_dock_overlap.is_empty() {
                 return false;
             }
-            self.monitors_with_windows.clear();
+            self.monitors_with_dock_overlap.clear();
             return false;
         }
-        let next = enumerate_monitors_with_open_windows();
-        if next != self.monitors_with_windows {
-            self.monitors_with_windows = next;
+        let open_rects = enumerate_open_window_rects();
+        let mut next = HashSet::new();
+        for inst in &self.instances {
+            let mcfg = cfg.dock.config_for_monitor(&inst.monitor.id);
+            if !matches!(mcfg.visibility, DockVisibilityMode::AutoHide)
+                || !mcfg.auto_hide_show_on_desktop
+            {
+                continue;
+            }
+            let scfg = surface_cfg(&mcfg);
+            let is_vertical = matches!(mcfg.position, DockPosition::Left | DockPosition::Right);
+            let base_rect = compute_dock_rect(
+                &inst.monitor,
+                &scfg,
+                inst.last_length_dip,
+                surface_thick_dip(is_vertical),
+                0.0,
+            );
+            let zone = dock_overlap_zone_px(&inst.monitor, &mcfg, base_rect);
+            if open_rects.iter().any(|&wr| rects_intersect(zone, wr)) {
+                next.insert(inst.monitor.hmonitor_raw);
+            }
+        }
+        if next != self.monitors_with_dock_overlap {
+            self.monitors_with_dock_overlap = next;
             true
         } else {
             false
@@ -1267,7 +1314,7 @@ impl DockController {
             let desktop_pinned = is_desktop_auto_hide_pinned(
                 &mcfg,
                 mon_fullscreen,
-                self.monitors_with_windows
+                self.monitors_with_dock_overlap
                     .contains(&inst.monitor.hmonitor_raw),
             );
             if matches!(mcfg.visibility, DockVisibilityMode::AutoHide) || mon_fullscreen {
@@ -2206,7 +2253,7 @@ impl DockController {
             let desktop_pinned = is_desktop_auto_hide_pinned(
                 &mcfg,
                 mon_fullscreen,
-                self.monitors_with_windows
+                self.monitors_with_dock_overlap
                     .contains(&inst.monitor.hmonitor_raw),
             );
             if matches!(mcfg.visibility, DockVisibilityMode::AutoHide) || mon_fullscreen {
@@ -6010,6 +6057,75 @@ mod tests {
         mcfg.auto_hide_show_on_desktop = true;
         mcfg.visibility = DockVisibilityMode::ReserveWorkArea;
         assert!(!is_desktop_auto_hide_pinned(&mcfg, false, false));
+    }
+
+    #[test]
+    fn dock_overlap_dodge_ignores_small_centered_window_and_dodges_overlapping_windows() {
+        let mon = MonitorInfo {
+            id: "mon-1".into(),
+            is_primary: true,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            work_x: 0,
+            work_y: 0,
+            work_width: 1920,
+            work_height: 1040,
+            dpi_x: 96,
+            dpi_y: 96,
+            scale_factor: 1.0,
+            refresh_hz: 180,
+            is_portrait: false,
+            hmonitor_raw: 1,
+        };
+
+        // Bottom dock: centered 860px wide
+        let mcfg = DockMonitorConfig {
+            position: DockPosition::Bottom,
+            visibility: DockVisibilityMode::AutoHide,
+            auto_hide_show_on_desktop: true,
+            edge_margin: 12,
+            ..Default::default()
+        };
+        let scfg = surface_cfg(&mcfg);
+        let base_bottom =
+            compute_dock_rect(&mon, &scfg, 860.0 + SHADOW_PAD_DIP * 2.0, surface_thick_dip(false), 0.0);
+        let zone_bottom = dock_overlap_zone_px(&mon, &mcfg, base_bottom);
+        assert_eq!(zone_bottom[3], 1080); // extends down to bottom monitor edge
+
+        // Small centered installer dialog does NOT touch dock zone
+        let small_centered = [720, 440, 1200, 620];
+        assert!(!rects_intersect(zone_bottom, small_centered));
+
+        // Window beside dock (left corner above bottom margin) does NOT overlap dock
+        let side_window = [40, 820, 480, 1060];
+        assert!(!rects_intersect(zone_bottom, side_window));
+
+        // Window overlapping dock capsule or maximized window DOES intersect
+        let overlapping = [600, 700, 1200, 1030];
+        assert!(rects_intersect(zone_bottom, overlapping));
+        let edge_strip_overlap = [800, 1072, 1100, 1080];
+        assert!(rects_intersect(zone_bottom, edge_strip_overlap));
+
+        // Top, Left, and Right edge extensions
+        let mut top_cfg = mcfg.clone();
+        top_cfg.position = DockPosition::Top;
+        let top_base =
+            compute_dock_rect(&mon, &surface_cfg(&top_cfg), 600.0, surface_thick_dip(false), 0.0);
+        assert_eq!(dock_overlap_zone_px(&mon, &top_cfg, top_base)[1], 0);
+
+        let mut left_cfg = mcfg.clone();
+        left_cfg.position = DockPosition::Left;
+        let left_base =
+            compute_dock_rect(&mon, &surface_cfg(&left_cfg), 600.0, surface_thick_dip(true), 0.0);
+        assert_eq!(dock_overlap_zone_px(&mon, &left_cfg, left_base)[0], 0);
+
+        let mut right_cfg = mcfg;
+        right_cfg.position = DockPosition::Right;
+        let right_base =
+            compute_dock_rect(&mon, &surface_cfg(&right_cfg), 600.0, surface_thick_dip(true), 0.0);
+        assert_eq!(dock_overlap_zone_px(&mon, &right_cfg, right_base)[2], 1920);
     }
 
     #[test]
