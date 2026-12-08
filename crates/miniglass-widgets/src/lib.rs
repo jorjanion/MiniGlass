@@ -14,19 +14,21 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory1, ID2D1RenderTarget,
-    D2D1_BITMAP_BRUSH_PROPERTIES1, D2D1_BRUSH_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_ELLIPSE,
-    D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_INTERPOLATION_MODE_LINEAR,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_LINE_JOIN_ROUND,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_BRUSH_PROPERTIES1, D2D1_BRUSH_PROPERTIES,
+    D2D1_CAP_STYLE_ROUND, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
+    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_LINE_JOIN_ROUND,
     D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_METRICS,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VK_BACK, VK_ESCAPE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, VK_BACK, VK_ESCAPE, VK_RETURN, VK_TAB,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetWindowRect, SetForegroundWindow, WM_CAPTURECHANGED, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP,
+    GetCursorPos, GetWindowRect, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_RBUTTONUP,
 };
 
 use miniglass_core::{
@@ -70,6 +72,30 @@ pub enum WidgetEvent {
     RefreshBattery,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum TodoTab {
+    Tasks,
+    Notes,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum TodoInputFocus {
+    None,
+    NewTaskText,
+    NewTaskDeadline,
+    EditTaskText(usize),
+    EditTaskDeadline(usize),
+    QuickNote,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeadlineUrgency {
+    Overdue,
+    Today,
+    Soon,
+    Normal,
+}
+
 #[derive(Debug, Clone)]
 enum WidgetHitAction {
     MediaPrev,
@@ -80,9 +106,22 @@ enum WidgetHitAction {
         bar_w: f32,
         duration_sec: f64,
     },
-    TodoToggle(usize),
+    TodoSelectTab(TodoTab),
+    TodoFocusComposer,
     TodoAdd,
+    TodoClearCompleted,
+    TodoSetDraftDeadline(Option<String>),
+    TodoFocusDraftDeadlineCustom,
+    TodoToggle(usize),
+    TodoDelete(usize),
+    TodoStartEdit(usize),
+    TodoFocusEditText(usize),
+    TodoSetEditDeadline(Option<String>),
+    TodoFocusEditDeadlineCustom(usize),
+    TodoCommitEdit(usize),
+    TodoCancelEdit,
     NoteFocus,
+    NoteClear,
     CalcButton(String),
     TimerStartPause,
     TimerReset,
@@ -204,6 +243,7 @@ struct WidgetWindow {
     surface: CompositionSurface,
     monitor: MonitorInfo,
     hits: Vec<WidgetHit>,
+    cursor_local: Option<[f32; 2]>,
     dragging: bool,
     resizing: bool,
     drag_start_screen: [i32; 2],
@@ -215,6 +255,15 @@ struct WidgetWindow {
     last_album_sig: String,
     calc: CalcState,
     timer: TimerState,
+    todo_tab: TodoTab,
+    todo_draft_text: String,
+    todo_draft_deadline: Option<String>,
+    todo_custom_deadline_buf: String,
+    todo_edit_text: String,
+    todo_edit_deadline: Option<String>,
+    todo_edit_deadline_buf: String,
+    todo_scroll_y: f32,
+    todo_max_scroll_y: f32,
     backdrop_version: u64,
     last_render_hash: u64,
     force_redraw: bool,
@@ -223,7 +272,7 @@ struct WidgetWindow {
 pub struct WidgetsController {
     device: Arc<RenderDevice>,
     windows: HashMap<String, WidgetWindow>,
-    pub focused_note_widget: Option<String>,
+    focused_text_widget: Option<(String, TodoInputFocus)>,
     pub config_dirty: bool,
     last_edit_mode: bool,
     last_accent: [f32; 4],
@@ -236,7 +285,7 @@ impl WidgetsController {
         Self {
             device,
             windows: HashMap::new(),
-            focused_note_widget: None,
+            focused_text_widget: None,
             config_dirty: false,
             last_edit_mode: false,
             last_accent: [0.42, 0.72, 1.0, 1.0],
@@ -434,6 +483,7 @@ impl WidgetsController {
                     surface,
                     monitor: mon.clone(),
                     hits: Vec::new(),
+                    cursor_local: None,
                     dragging: false,
                     resizing: false,
                     drag_start_screen: [0, 0],
@@ -445,6 +495,15 @@ impl WidgetsController {
                     last_album_sig: String::new(),
                     calc: CalcState::default(),
                     timer: TimerState::default(),
+                    todo_tab: TodoTab::Tasks,
+                    todo_draft_text: String::new(),
+                    todo_draft_deadline: None,
+                    todo_custom_deadline_buf: String::new(),
+                    todo_edit_text: String::new(),
+                    todo_edit_deadline: None,
+                    todo_edit_deadline_buf: String::new(),
+                    todo_scroll_y: 0.0,
+                    todo_max_scroll_y: 0.0,
                     backdrop_version: 0,
                     last_render_hash: 0,
                     force_redraw: true,
@@ -461,34 +520,253 @@ impl WidgetsController {
             .any(|w| w.surface.hwnd.0 as isize == hwnd_raw)
     }
 
-    pub fn handle_char(&mut self, ch: char, cfg: &mut MiniGlassConfig) {
-        if self.focused_note_widget.is_none() {
-            return;
+    fn set_text_focus(&mut self, widget_id: &str, focus: TodoInputFocus) {
+        self.focused_text_widget = Some((widget_id.to_string(), focus));
+        if let Some(win) = self.windows.get_mut(widget_id) {
+            win.surface.focus_for_text_input();
+            win.force_redraw = true;
         }
-        if !ch.is_control() || ch == '\r' || ch == '\n' {
-            if ch == '\r' {
-                cfg.widgets.quick_note.push('\n');
-            } else {
-                cfg.widgets.quick_note.push(ch);
+    }
+
+    fn clear_text_focus(&mut self, cfg: &MiniGlassConfig) {
+        if let Some((id, _)) = self.focused_text_widget.take() {
+            if let Some(win) = self.windows.get_mut(&id) {
+                win.surface.restore_no_activate();
+                win.force_redraw = true;
+                if !cfg.widgets.edit_mode {
+                    win.surface.set_topmost(false);
+                    win.surface.send_to_bottom();
+                }
             }
-            self.config_dirty = true;
+        }
+    }
+
+    fn focused_for_widget(&self, widget_id: &str) -> TodoInputFocus {
+        self.focused_text_widget
+            .as_ref()
+            .filter(|(id, _)| id == widget_id)
+            .map(|(_, f)| *f)
+            .unwrap_or(TodoInputFocus::None)
+    }
+
+    fn commit_draft_todo(&mut self, widget_id: &str, cfg: &mut MiniGlassConfig) -> bool {
+        let Some(win) = self.windows.get_mut(widget_id) else {
+            return false;
+        };
+        let text = win.todo_draft_text.trim().to_string();
+        if text.is_empty() {
+            return false;
+        }
+        let deadline = resolve_deadline_value(
+            win.todo_draft_deadline.as_deref(),
+            &win.todo_custom_deadline_buf,
+        );
+        cfg.widgets.todos.push(miniglass_core::config::TodoItem {
+            id: next_todo_id(&cfg.widgets.todos),
+            text,
+            done: false,
+            deadline,
+        });
+        win.todo_draft_text.clear();
+        win.todo_draft_deadline = None;
+        win.todo_custom_deadline_buf.clear();
+        win.force_redraw = true;
+        self.config_dirty = true;
+        true
+    }
+
+    fn commit_edit_todo(&mut self, widget_id: &str, idx: usize, cfg: &mut MiniGlassConfig) {
+        if let Some(win) = self.windows.get_mut(widget_id) {
+            let trimmed = win.todo_edit_text.trim().to_string();
+            if !trimmed.is_empty() {
+                if let Some(todo) = cfg.widgets.todos.get_mut(idx) {
+                    todo.text = trimmed;
+                    todo.deadline = resolve_deadline_value(
+                        win.todo_edit_deadline.as_deref(),
+                        &win.todo_edit_deadline_buf,
+                    );
+                    self.config_dirty = true;
+                }
+            }
+            win.todo_edit_text.clear();
+            win.todo_edit_deadline = None;
+            win.todo_edit_deadline_buf.clear();
+            win.force_redraw = true;
+        }
+        self.clear_text_focus(cfg);
+    }
+
+    pub fn handle_mouse_wheel(&mut self, hwnd_raw: isize, wheel_delta: i16) {
+        for win in self.windows.values_mut() {
+            if win.surface.hwnd.0 as isize == hwnd_raw && win.todo_tab == TodoTab::Tasks {
+                let step = -(wheel_delta as f32 / 120.0) * 34.0;
+                let next = (win.todo_scroll_y + step).clamp(0.0, win.todo_max_scroll_y);
+                if (next - win.todo_scroll_y).abs() > 0.1 {
+                    win.todo_scroll_y = next;
+                    win.force_redraw = true;
+                }
+                break;
+            }
+        }
+    }
+
+    pub fn handle_char(&mut self, ch: char, cfg: &mut MiniGlassConfig) {
+        let Some((id, focus)) = self.focused_text_widget.clone() else {
+            return;
+        };
+        match focus {
+            TodoInputFocus::None => {}
+            TodoInputFocus::NewTaskText => {
+                if !ch.is_control() {
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        if win.todo_draft_text.chars().count() < 120 {
+                            win.todo_draft_text.push(ch);
+                            win.force_redraw = true;
+                        }
+                    }
+                }
+            }
+            TodoInputFocus::NewTaskDeadline => {
+                if !ch.is_control() {
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        if win.todo_custom_deadline_buf.chars().count() < 20 {
+                            win.todo_custom_deadline_buf.push(ch);
+                            let trimmed = win.todo_custom_deadline_buf.trim().to_string();
+                            win.todo_draft_deadline = if trimmed.is_empty() {
+                                None
+                            } else {
+                                Some(trimmed)
+                            };
+                            win.force_redraw = true;
+                        }
+                    }
+                }
+            }
+            TodoInputFocus::EditTaskText(_) => {
+                if !ch.is_control() {
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        if win.todo_edit_text.chars().count() < 120 {
+                            win.todo_edit_text.push(ch);
+                            win.force_redraw = true;
+                        }
+                    }
+                }
+            }
+            TodoInputFocus::EditTaskDeadline(_) => {
+                if !ch.is_control() {
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        if win.todo_edit_deadline_buf.chars().count() < 20 {
+                            win.todo_edit_deadline_buf.push(ch);
+                            let trimmed = win.todo_edit_deadline_buf.trim().to_string();
+                            win.todo_edit_deadline = if trimmed.is_empty() {
+                                None
+                            } else {
+                                Some(trimmed)
+                            };
+                            win.force_redraw = true;
+                        }
+                    }
+                }
+            }
+            TodoInputFocus::QuickNote => {
+                if !ch.is_control() || ch == '\r' || ch == '\n' {
+                    if ch == '\r' {
+                        cfg.widgets.quick_note.push('\n');
+                    } else {
+                        cfg.widgets.quick_note.push(ch);
+                    }
+                    self.config_dirty = true;
+                }
+            }
         }
     }
 
     pub fn handle_key(&mut self, vk: u16, cfg: &mut MiniGlassConfig) {
-        if self.focused_note_widget.is_none() {
+        let Some((id, focus)) = self.focused_text_widget.clone() else {
+            return;
+        };
+        if vk == VK_ESCAPE.0 {
+            if matches!(
+                focus,
+                TodoInputFocus::EditTaskText(_) | TodoInputFocus::EditTaskDeadline(_)
+            ) {
+                if let Some(win) = self.windows.get_mut(&id) {
+                    win.todo_edit_text.clear();
+                    win.todo_edit_deadline = None;
+                    win.todo_edit_deadline_buf.clear();
+                }
+            }
+            self.clear_text_focus(cfg);
             return;
         }
-        if vk == VK_BACK.0 {
-            cfg.widgets.quick_note.pop();
-            self.config_dirty = true;
-        } else if vk == VK_ESCAPE.0 {
-            if let Some(id) = self.focused_note_widget.take() {
-                if !cfg.widgets.edit_mode {
-                    if let Some(win) = self.windows.get(&id) {
-                        win.surface.set_topmost(false);
-                        win.surface.send_to_bottom();
+        match focus {
+            TodoInputFocus::None => {}
+            TodoInputFocus::NewTaskText => {
+                if vk == VK_BACK.0 {
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        win.todo_draft_text.pop();
+                        win.force_redraw = true;
                     }
+                } else if vk == VK_RETURN.0 {
+                    self.commit_draft_todo(&id, cfg);
+                } else if vk == VK_TAB.0 {
+                    self.set_text_focus(&id, TodoInputFocus::NewTaskDeadline);
+                }
+            }
+            TodoInputFocus::NewTaskDeadline => {
+                if vk == VK_BACK.0 {
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        win.todo_custom_deadline_buf.pop();
+                        let trimmed = win.todo_custom_deadline_buf.trim().to_string();
+                        win.todo_draft_deadline = if trimmed.is_empty() {
+                            None
+                        } else {
+                            Some(trimmed)
+                        };
+                        win.force_redraw = true;
+                    }
+                } else if vk == VK_RETURN.0 {
+                    if self.commit_draft_todo(&id, cfg) {
+                        self.set_text_focus(&id, TodoInputFocus::NewTaskText);
+                    }
+                } else if vk == VK_TAB.0 {
+                    self.set_text_focus(&id, TodoInputFocus::NewTaskText);
+                }
+            }
+            TodoInputFocus::EditTaskText(idx) => {
+                if vk == VK_BACK.0 {
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        win.todo_edit_text.pop();
+                        win.force_redraw = true;
+                    }
+                } else if vk == VK_RETURN.0 {
+                    self.commit_edit_todo(&id, idx, cfg);
+                } else if vk == VK_TAB.0 {
+                    self.set_text_focus(&id, TodoInputFocus::EditTaskDeadline(idx));
+                }
+            }
+            TodoInputFocus::EditTaskDeadline(idx) => {
+                if vk == VK_BACK.0 {
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        win.todo_edit_deadline_buf.pop();
+                        let trimmed = win.todo_edit_deadline_buf.trim().to_string();
+                        win.todo_edit_deadline = if trimmed.is_empty() {
+                            None
+                        } else {
+                            Some(trimmed)
+                        };
+                        win.force_redraw = true;
+                    }
+                } else if vk == VK_RETURN.0 {
+                    self.commit_edit_todo(&id, idx, cfg);
+                } else if vk == VK_TAB.0 {
+                    self.set_text_focus(&id, TodoInputFocus::EditTaskText(idx));
+                }
+            }
+            TodoInputFocus::QuickNote => {
+                if vk == VK_BACK.0 {
+                    cfg.widgets.quick_note.pop();
+                    self.config_dirty = true;
                 }
             }
         }
@@ -503,11 +781,15 @@ impl WidgetsController {
         else {
             return;
         };
-        if self.focused_note_widget.as_deref() == Some(id.as_str()) {
-            self.focused_note_widget = None;
-        }
-        if !cfg.widgets.edit_mode {
+        if self
+            .focused_text_widget
+            .as_ref()
+            .is_some_and(|(fid, _)| fid == &id)
+        {
+            self.clear_text_focus(cfg);
+        } else if !cfg.widgets.edit_mode {
             if let Some(win) = self.windows.get(&id) {
+                win.surface.restore_no_activate();
                 win.surface.set_topmost(false);
                 win.surface.send_to_bottom();
             }
@@ -631,6 +913,9 @@ impl WidgetsController {
 
         let dip_x = x_px as f32 / scale.max(0.5);
         let dip_y = y_px as f32 / scale.max(0.5);
+        if let Some(win) = self.windows.get_mut(&id) {
+            win.cursor_local = Some([dip_x, dip_y]);
+        }
 
         if msg == WM_LBUTTONDOWN {
             let mut action_hit = None;
@@ -688,8 +973,21 @@ impl WidgetsController {
                     }
                 }
             }
-            if !matches!(action_hit, Some(WidgetHitAction::NoteFocus)) {
-                self.focused_note_widget = None;
+            let keeps_text_focus = matches!(
+                action_hit,
+                Some(
+                    WidgetHitAction::TodoFocusComposer
+                        | WidgetHitAction::TodoSetDraftDeadline(_)
+                        | WidgetHitAction::TodoFocusDraftDeadlineCustom
+                        | WidgetHitAction::TodoStartEdit(_)
+                        | WidgetHitAction::TodoFocusEditText(_)
+                        | WidgetHitAction::TodoSetEditDeadline(_)
+                        | WidgetHitAction::TodoFocusEditDeadlineCustom(_)
+                        | WidgetHitAction::NoteFocus
+                )
+            );
+            if !keeps_text_focus {
+                self.clear_text_focus(cfg);
             }
             if let Some(act) = action_hit {
                 self.apply_hit_action(&id, act, cfg);
@@ -819,7 +1117,11 @@ impl WidgetsController {
                 win.dragging = false;
                 win.resizing = false;
                 win.force_redraw = true;
-                if !cfg.widgets.edit_mode && self.focused_note_widget.as_deref() != Some(&id) {
+                let has_focus = self
+                    .focused_text_widget
+                    .as_ref()
+                    .is_some_and(|(fid, _)| fid == &id);
+                if !cfg.widgets.edit_mode && !has_focus {
                     win.surface.set_topmost(false);
                     win.surface.send_to_bottom();
                 }
@@ -843,39 +1145,118 @@ impl WidgetsController {
             WidgetHitAction::MediaNext => {
                 send_media_action(MediaAction::Next);
             }
+            WidgetHitAction::TodoSelectTab(tab) => {
+                if let Some(win) = self.windows.get_mut(widget_id) {
+                    win.todo_tab = tab;
+                    win.force_redraw = true;
+                }
+            }
+            WidgetHitAction::TodoFocusComposer => {
+                self.set_text_focus(widget_id, TodoInputFocus::NewTaskText);
+            }
+            WidgetHitAction::TodoAdd => {
+                let committed = self.commit_draft_todo(widget_id, cfg);
+                if !committed {
+                    self.set_text_focus(widget_id, TodoInputFocus::NewTaskText);
+                }
+            }
+            WidgetHitAction::TodoClearCompleted => {
+                let before = cfg.widgets.todos.len();
+                cfg.widgets.todos.retain(|t| !t.done);
+                if cfg.widgets.todos.len() != before {
+                    self.config_dirty = true;
+                }
+                if let Some(win) = self.windows.get_mut(widget_id) {
+                    win.todo_edit_text.clear();
+                    win.todo_edit_deadline = None;
+                    win.todo_edit_deadline_buf.clear();
+                    win.force_redraw = true;
+                }
+                self.clear_text_focus(cfg);
+            }
+            WidgetHitAction::TodoSetDraftDeadline(val) => {
+                if let Some(win) = self.windows.get_mut(widget_id) {
+                    win.todo_draft_deadline = val.clone();
+                    win.todo_custom_deadline_buf = val.unwrap_or_default();
+                    win.force_redraw = true;
+                }
+                self.set_text_focus(widget_id, TodoInputFocus::NewTaskText);
+            }
+            WidgetHitAction::TodoFocusDraftDeadlineCustom => {
+                self.set_text_focus(widget_id, TodoInputFocus::NewTaskDeadline);
+            }
             WidgetHitAction::TodoToggle(idx) => {
                 if let Some(todo) = cfg.widgets.todos.get_mut(idx) {
                     todo.done = !todo.done;
                     self.config_dirty = true;
                 }
             }
-            WidgetHitAction::TodoAdd => {
-                let text = cfg
-                    .widgets
-                    .quick_note
-                    .lines()
-                    .last()
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                let item_text = if text.is_empty() {
-                    format!("Task {}", cfg.widgets.todos.len() + 1)
-                } else {
-                    text
+            WidgetHitAction::TodoDelete(idx) => {
+                if idx < cfg.widgets.todos.len() {
+                    cfg.widgets.todos.remove(idx);
+                    self.config_dirty = true;
+                }
+                if matches!(
+                    self.focused_for_widget(widget_id),
+                    TodoInputFocus::EditTaskText(_) | TodoInputFocus::EditTaskDeadline(_)
+                ) {
+                    if let Some(win) = self.windows.get_mut(widget_id) {
+                        win.todo_edit_text.clear();
+                        win.todo_edit_deadline = None;
+                        win.todo_edit_deadline_buf.clear();
+                    }
+                    self.clear_text_focus(cfg);
+                }
+            }
+            WidgetHitAction::TodoStartEdit(idx) => {
+                if let Some(todo) = cfg.widgets.todos.get(idx).cloned() {
+                    if let Some(win) = self.windows.get_mut(widget_id) {
+                        win.todo_edit_text = todo.text;
+                        win.todo_edit_deadline = todo.deadline.clone();
+                        win.todo_edit_deadline_buf = todo.deadline.unwrap_or_default();
+                    }
+                    self.set_text_focus(widget_id, TodoInputFocus::EditTaskText(idx));
+                }
+            }
+            WidgetHitAction::TodoFocusEditText(idx) => {
+                self.set_text_focus(widget_id, TodoInputFocus::EditTaskText(idx));
+            }
+            WidgetHitAction::TodoSetEditDeadline(val) => {
+                let edit_idx = match self.focused_for_widget(widget_id) {
+                    TodoInputFocus::EditTaskText(i) | TodoInputFocus::EditTaskDeadline(i) => Some(i),
+                    _ => None,
                 };
-                cfg.widgets.todos.push(miniglass_core::config::TodoItem {
-                    id: format!("t-{}", cfg.widgets.todos.len() + 1),
-                    text: item_text,
-                    done: false,
-                });
-                self.config_dirty = true;
+                if let Some(win) = self.windows.get_mut(widget_id) {
+                    win.todo_edit_deadline = val.clone();
+                    win.todo_edit_deadline_buf = val.unwrap_or_default();
+                    win.force_redraw = true;
+                }
+                if let Some(idx) = edit_idx {
+                    self.set_text_focus(widget_id, TodoInputFocus::EditTaskText(idx));
+                }
+            }
+            WidgetHitAction::TodoFocusEditDeadlineCustom(idx) => {
+                self.set_text_focus(widget_id, TodoInputFocus::EditTaskDeadline(idx));
+            }
+            WidgetHitAction::TodoCommitEdit(idx) => {
+                self.commit_edit_todo(widget_id, idx, cfg);
+            }
+            WidgetHitAction::TodoCancelEdit => {
+                if let Some(win) = self.windows.get_mut(widget_id) {
+                    win.todo_edit_text.clear();
+                    win.todo_edit_deadline = None;
+                    win.todo_edit_deadline_buf.clear();
+                    win.force_redraw = true;
+                }
+                self.clear_text_focus(cfg);
             }
             WidgetHitAction::NoteFocus => {
-                self.focused_note_widget = Some(widget_id.to_string());
-                if let Some(w) = self.windows.get(widget_id) {
-                    unsafe {
-                        let _ = SetForegroundWindow(w.surface.hwnd);
-                    }
+                self.set_text_focus(widget_id, TodoInputFocus::QuickNote);
+            }
+            WidgetHitAction::NoteClear => {
+                if !cfg.widgets.quick_note.is_empty() {
+                    cfg.widgets.quick_note.clear();
+                    self.config_dirty = true;
                 }
             }
             WidgetHitAction::CalcButton(lbl) => {
@@ -941,6 +1322,7 @@ impl WidgetsController {
             if !inst.visible {
                 continue;
             }
+            let todo_focus = self.focused_for_widget(&inst.id);
             let Some(win) = self.windows.get_mut(&inst.id) else {
                 continue;
             };
@@ -1003,11 +1385,19 @@ impl WidgetsController {
 
             let todos = &cfg.widgets.todos;
             let note = &cfg.widgets.quick_note;
-            let note_focused = self.focused_note_widget.as_deref() == Some(inst.id.as_str());
             let calc = &win.calc;
             let timer = &win.timer;
             let album_bmp = win.album_art_bmp.as_ref();
             let seek_preview = win.seek_preview_sec;
+            let cursor_local = win.cursor_local;
+            let hovered_hit_idx = cursor_local.and_then(|[cx, cy]| {
+                win.hits.iter().rposition(|h| {
+                    cx >= h.rect[0]
+                        && cx <= h.rect[0] + h.rect[2]
+                        && cy >= h.rect[1]
+                        && cy <= h.rect[1] + h.rect[3]
+                })
+            });
 
             let render_hash = {
                 let mut h = DefaultHasher::new();
@@ -1059,12 +1449,26 @@ impl WidgetsController {
                     }
                     WidgetKind::TodoNotes => {
                         note.hash(&mut h);
-                        note_focused.hash(&mut h);
+                        win.todo_tab.hash(&mut h);
+                        todo_focus.hash(&mut h);
+                        win.todo_draft_text.hash(&mut h);
+                        win.todo_draft_deadline.hash(&mut h);
+                        win.todo_custom_deadline_buf.hash(&mut h);
+                        win.todo_edit_text.hash(&mut h);
+                        win.todo_edit_deadline.hash(&mut h);
+                        win.todo_edit_deadline_buf.hash(&mut h);
+                        (win.todo_scroll_y.round() as i32).hash(&mut h);
+                        hovered_hit_idx.hash(&mut h);
+                        let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+                        st.wYear.hash(&mut h);
+                        st.wMonth.hash(&mut h);
+                        st.wDay.hash(&mut h);
                         todos.len().hash(&mut h);
                         for t in todos {
                             t.id.hash(&mut h);
                             t.text.hash(&mut h);
                             t.done.hash(&mut h);
+                            t.deadline.hash(&mut h);
                         }
                     }
                     WidgetKind::Calculator => {
@@ -1130,8 +1534,30 @@ impl WidgetsController {
             let d2d_factory = win.surface.device.d2d_factory.clone();
             let hits = &mut win.hits;
             hits.clear();
+            let todo_tab = win.todo_tab;
+            let todo_draft_text = win.todo_draft_text.clone();
+            let todo_draft_deadline = win.todo_draft_deadline.clone();
+            let todo_custom_deadline_buf = win.todo_custom_deadline_buf.clone();
+            let todo_edit_text = win.todo_edit_text.clone();
+            let todo_edit_deadline = win.todo_edit_deadline.clone();
+            let todo_edit_deadline_buf = win.todo_edit_deadline_buf.clone();
+            let mut todo_scroll_y = win.todo_scroll_y;
+            let mut todo_max_scroll_y = win.todo_max_scroll_y;
 
             win.surface.render_frame(&[glass], |ctx, dip_w, dip_h| {
+                let todo_ui = TodoRenderState {
+                    tab: todo_tab,
+                    focus: todo_focus,
+                    draft_text: &todo_draft_text,
+                    draft_deadline: todo_draft_deadline.as_deref(),
+                    custom_deadline_buf: &todo_custom_deadline_buf,
+                    edit_text: &todo_edit_text,
+                    edit_deadline: todo_edit_deadline.as_deref(),
+                    edit_deadline_buf: &todo_edit_deadline_buf,
+                    scroll_y: &mut todo_scroll_y,
+                    max_scroll_y: &mut todo_max_scroll_y,
+                    cursor: cursor_local,
+                };
                 draw_widget_d2d(
                     ctx,
                     &dwrite,
@@ -1149,7 +1575,7 @@ impl WidgetsController {
                     seek_preview,
                     todos,
                     note,
-                    note_focused,
+                    todo_ui,
                     calc,
                     timer,
                     album_bmp,
@@ -1157,6 +1583,8 @@ impl WidgetsController {
                     hits,
                 );
             })?;
+            win.todo_scroll_y = todo_scroll_y;
+            win.todo_max_scroll_y = todo_max_scroll_y;
             win.last_render_hash = render_hash;
             win.force_redraw = false;
         }
@@ -1242,6 +1670,20 @@ fn make_widget_glass_uniform(
     uni
 }
 
+struct TodoRenderState<'a> {
+    tab: TodoTab,
+    focus: TodoInputFocus,
+    draft_text: &'a str,
+    draft_deadline: Option<&'a str>,
+    custom_deadline_buf: &'a str,
+    edit_text: &'a str,
+    edit_deadline: Option<&'a str>,
+    edit_deadline_buf: &'a str,
+    scroll_y: &'a mut f32,
+    max_scroll_y: &'a mut f32,
+    cursor: Option<[f32; 2]>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_widget_d2d(
     ctx: &ID2D1DeviceContext,
@@ -1260,7 +1702,7 @@ fn draw_widget_d2d(
     seek_preview_sec: Option<f64>,
     todos: &[miniglass_core::config::TodoItem],
     note: &str,
-    note_focused: bool,
+    todo_ui: TodoRenderState<'_>,
     calc: &CalcState,
     timer: &TimerState,
     album_bmp: Option<&ID2D1Bitmap1>,
@@ -1295,7 +1737,18 @@ fn draw_widget_d2d(
             draw_clock_calendar_widget(ctx, dwrite, inner, tokens, accent);
         }
         WidgetKind::TodoNotes => {
-            draw_todo_notes_widget(ctx, dwrite, d2d_factory, inner, tokens, accent, todos, note, note_focused, hits);
+            draw_todo_notes_widget(
+                ctx,
+                dwrite,
+                d2d_factory,
+                inner,
+                tokens,
+                accent,
+                todos,
+                note,
+                todo_ui,
+                hits,
+            );
         }
         WidgetKind::Calculator => {
             draw_calculator_widget(ctx, dwrite, inner, tokens, accent, calc, hits);
@@ -1766,6 +2219,10 @@ fn draw_clock_calendar_widget(
     }
 }
 
+fn pt_in_widget_rect(pt: Option<[f32; 2]>, r: [f32; 4]) -> bool {
+    pt.is_some_and(|[x, y]| x >= r[0] && x <= r[0] + r[2] && y >= r[1] && y <= r[1] + r[3])
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_todo_notes_widget(
     ctx: &ID2D1DeviceContext,
@@ -1776,103 +2233,738 @@ fn draw_todo_notes_widget(
     accent: [f32; 4],
     todos: &[miniglass_core::config::TodoItem],
     note: &str,
-    note_focused: bool,
+    ui: TodoRenderState<'_>,
     hits: &mut Vec<WidgetHit>,
 ) {
     let [ix, iy, iw, ih] = inner;
     let text_pri = tokens.text_primary;
     let text_sec = tokens.text_secondary;
-    let subtle_divider = hairline_color(tokens, 0.08);
+    let line = hairline_color(tokens, 0.14);
 
-    draw_text(ctx, dwrite, "To-Dos", [ix, iy, iw - 34.0, 22.0], 14.5, 600, text_pri, false, false);
-    let add_r = [ix + iw - 24.0, iy - 1.0, 24.0, 24.0];
-    draw_glass_pill(
-        ctx,
-        add_r,
-        12.0,
-        [accent[0], accent[1], accent[2], if tokens.dark { 0.24 } else { 0.16 }],
-        [0.0; 4],
-        0.0,
-    );
-    draw_plus_icon(ctx, d2d_factory, add_r, if tokens.dark { text_pri } else { accent });
-    hits.push(WidgetHit { rect: add_r, action: WidgetHitAction::TodoAdd });
+    // Header: segmented Tasks | Notes switcher + right action buttons
+    let pending_count = todos.iter().filter(|t| !t.done).count();
+    let any_done = todos.iter().any(|t| t.done);
+    let tasks_label = if pending_count > 0 {
+        format!("Tasks · {pending_count}")
+    } else {
+        "Tasks".to_string()
+    };
 
-    let mut ty = iy + 32.0;
-    let visible_todos = todos.iter().take(4).collect::<Vec<_>>();
-    for (i, t) in visible_todos.iter().enumerate() {
-        let row = [ix, ty, iw, 28.0];
-        draw_checkbox_icon(
+    let tab_container_w = (iw - 82.0).clamp(118.0, 152.0);
+    let tab_container = [ix, iy, tab_container_w, 26.0];
+    draw_glass_pill(ctx, tab_container, 9.0, surface_fill(tokens, 0.06), line, 0.65);
+    let seg_w = (tab_container_w - 6.0) * 0.5;
+    for (idx, (tab, lbl)) in [
+        (TodoTab::Tasks, tasks_label.as_str()),
+        (TodoTab::Notes, "Notes"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sr = [ix + 3.0 + idx as f32 * seg_w, iy + 3.0, seg_w, 20.0];
+        let active = ui.tab == tab;
+        let hov = pt_in_widget_rect(ui.cursor, sr);
+        if active || hov {
+            draw_glass_pill(
+                ctx,
+                sr,
+                7.0,
+                if active {
+                    [accent[0], accent[1], accent[2], if tokens.dark { 0.28 } else { 0.20 }]
+                } else {
+                    surface_fill(tokens, 0.08)
+                },
+                if active {
+                    [accent[0], accent[1], accent[2], 0.44]
+                } else {
+                    [0.0; 4]
+                },
+                if active { 0.7 } else { 0.0 },
+            );
+        }
+        draw_text_centered(
             ctx,
-            d2d_factory,
-            [row[0] + 1.0, row[1] + 6.0, 16.0, 16.0],
-            t.done,
-            accent,
-            hairline_color(tokens, 0.28),
+            dwrite,
+            lbl,
+            sr,
+            10.2,
+            if active { 600 } else { 500 },
+            if active { text_pri } else { text_sec },
         );
-        let txt_x = row[0] + 25.0;
-        let txt_w = (row[2] - 27.0).max(40.0);
-        let txt_col = if t.done {
-            [text_sec[0], text_sec[1], text_sec[2], text_sec[3] * 0.72]
-        } else {
-            text_pri
-        };
-        draw_text(ctx, dwrite, &t.text, [txt_x, row[1] + 5.0, txt_w, 20.0], 12.5, 400, txt_col, false, false);
-        if t.done {
-            let strike_w = measure_text_width(dwrite, &t.text, 12.5, txt_w).clamp(12.0, txt_w);
-            draw_hairline_h(ctx, txt_x, row[1] + 14.5, strike_w, txt_col);
-        }
-        if i + 1 < visible_todos.len() {
-            draw_hairline_h(ctx, txt_x, ty + 29.0, iw - 25.0, hairline_color(tokens, 0.06));
-        }
-        hits.push(WidgetHit { rect: row, action: WidgetHitAction::TodoToggle(i) });
-        ty += 32.0;
+        hits.push(WidgetHit {
+            rect: sr,
+            action: WidgetHitAction::TodoSelectTab(tab),
+        });
     }
 
-    let div_y = (ty + 6.0).min(iy + ih - 94.0);
-    draw_hairline_h(ctx, ix, div_y, iw, subtle_divider);
-    draw_text(
-        ctx,
-        dwrite,
-        "NOTES",
-        [ix, div_y + 8.0, iw, 14.0],
-        9.5,
-        600,
-        [text_sec[0], text_sec[1], text_sec[2], text_sec[3] * 0.78],
-        false,
-        false,
-    );
+    match ui.tab {
+        TodoTab::Tasks => {
+            if any_done {
+                let clear_r = [ix + iw - 74.0, iy + 2.0, 44.0, 22.0];
+                let clear_hov = pt_in_widget_rect(ui.cursor, clear_r);
+                draw_glass_pill(
+                    ctx,
+                    clear_r,
+                    8.0,
+                    surface_fill(tokens, if clear_hov { 0.14 } else { 0.07 }),
+                    line,
+                    0.65,
+                );
+                draw_text_centered(ctx, dwrite, "Clear", clear_r, 9.8, 600, text_sec);
+                hits.push(WidgetHit {
+                    rect: clear_r,
+                    action: WidgetHitAction::TodoClearCompleted,
+                });
+            }
 
-    let note_top = div_y + 24.0;
-    let note_h = (iy + ih - note_top).max(48.0);
-    let note_r = [ix, note_top, iw, note_h];
-    draw_glass_pill(
-        ctx,
-        note_r,
-        12.0,
-        surface_fill(tokens, if note_focused { 0.09 } else { 0.04 }),
-        if note_focused { accent } else { [0.0; 4] },
-        if note_focused { 1.0 } else { 0.0 },
-    );
+            let add_r = [ix + iw - 24.0, iy + 1.0, 24.0, 24.0];
+            let add_hov = pt_in_widget_rect(ui.cursor, add_r);
+            draw_glass_pill(
+                ctx,
+                add_r,
+                12.0,
+                [
+                    accent[0],
+                    accent[1],
+                    accent[2],
+                    if tokens.dark {
+                        if add_hov { 0.34 } else { 0.24 }
+                    } else if add_hov {
+                        0.26
+                    } else {
+                        0.16
+                    },
+                ],
+                [accent[0], accent[1], accent[2], 0.36],
+                0.7,
+            );
+            draw_plus_icon(
+                ctx,
+                d2d_factory,
+                add_r,
+                if tokens.dark { text_pri } else { accent },
+            );
+            hits.push(WidgetHit {
+                rect: add_r,
+                action: WidgetHitAction::TodoAdd,
+            });
 
-    let (note_display, note_col) = if note.is_empty() && !note_focused {
-        ("Click to add a quick note...".to_string(), [text_sec[0], text_sec[1], text_sec[2], text_sec[3] * 0.65])
-    } else if note_focused {
-        (format!("{note}|"), text_pri)
-    } else {
-        (note.to_string(), [text_pri[0], text_pri[1], text_pri[2], text_pri[3] * 0.88])
-    };
-    draw_text(
-        ctx,
-        dwrite,
-        &note_display,
-        [note_r[0] + 10.0, note_r[1] + 9.0, note_r[2] - 20.0, note_r[3] - 18.0],
-        12.0,
-        400,
-        note_col,
-        false,
-        true,
-    );
-    hits.push(WidgetHit { rect: note_r, action: WidgetHitAction::NoteFocus });
+            // Task composer box
+            let mut cur_y = iy + 34.0;
+            let composer_r = [ix, cur_y, iw, 28.0];
+            let comp_focused = ui.focus == TodoInputFocus::NewTaskText;
+            draw_glass_pill(
+                ctx,
+                composer_r,
+                9.0,
+                surface_fill(tokens, if comp_focused { 0.10 } else { 0.05 }),
+                if comp_focused { accent } else { line },
+                if comp_focused { 1.0 } else { 0.65 },
+            );
+            let (comp_txt, comp_col) = if ui.draft_text.is_empty() && !comp_focused {
+                (
+                    "Add a task...".to_string(),
+                    [text_sec[0], text_sec[1], text_sec[2], text_sec[3] * 0.65],
+                )
+            } else if comp_focused {
+                (format!("{}|", ui.draft_text), text_pri)
+            } else {
+                (ui.draft_text.to_string(), text_pri)
+            };
+            draw_text(
+                ctx,
+                dwrite,
+                &comp_txt,
+                [composer_r[0] + 10.0, composer_r[1] + 6.0, iw - 20.0, 17.0],
+                11.5,
+                400,
+                comp_col,
+                false,
+                false,
+            );
+            hits.push(WidgetHit {
+                rect: composer_r,
+                action: WidgetHitAction::TodoFocusComposer,
+            });
+            cur_y += 34.0;
+
+            let show_draft_chips = matches!(
+                ui.focus,
+                TodoInputFocus::NewTaskText | TodoInputFocus::NewTaskDeadline
+            ) || ui.draft_deadline.is_some();
+            if show_draft_chips {
+                let today = local_date_ymd();
+                let d_today = format_iso_date(today.0, today.1, today.2);
+                let tmw = add_days_ymd(today.0, today.1, today.2, 1);
+                let d_tmw = format_iso_date(tmw.0, tmw.1, tmw.2);
+                let d3 = add_days_ymd(today.0, today.1, today.2, 3);
+                let d_3 = format_iso_date(d3.0, d3.1, d3.2);
+                let custom_focused = ui.focus == TodoInputFocus::NewTaskDeadline;
+                let custom_active = ui.draft_deadline.is_some_and(|d| {
+                    d != d_today && d != d_tmw && d != d_3
+                });
+
+                let chip_gap = 4.0;
+                let chips_w = iw;
+                let c_none_w = 48.0;
+                let c_today_w = 46.0;
+                let c_tmw_w = 42.0;
+                let c_3d_w = 34.0;
+                let c_cust_w = (chips_w - c_none_w - c_today_w - c_tmw_w - c_3d_w - chip_gap * 4.0)
+                    .max(54.0);
+                let mut cx = ix;
+                let chips: [(&str, Option<String>, f32, bool); 4] = [
+                    ("None", None, c_none_w, ui.draft_deadline.is_none() && !custom_focused),
+                    (
+                        "Today",
+                        Some(d_today.clone()),
+                        c_today_w,
+                        ui.draft_deadline == Some(d_today.as_str()),
+                    ),
+                    (
+                        "Tmw",
+                        Some(d_tmw.clone()),
+                        c_tmw_w,
+                        ui.draft_deadline == Some(d_tmw.as_str()),
+                    ),
+                    (
+                        "+3d",
+                        Some(d_3.clone()),
+                        c_3d_w,
+                        ui.draft_deadline == Some(d_3.as_str()),
+                    ),
+                ];
+                for (lbl, val, cw, active) in chips {
+                    let cr = [cx, cur_y, cw, 20.0];
+                    draw_glass_pill(
+                        ctx,
+                        cr,
+                        7.0,
+                        if active {
+                            [accent[0], accent[1], accent[2], 0.24]
+                        } else {
+                            surface_fill(tokens, 0.05)
+                        },
+                        if active {
+                            [accent[0], accent[1], accent[2], 0.48]
+                        } else {
+                            line
+                        },
+                        0.65,
+                    );
+                    draw_text_centered(
+                        ctx,
+                        dwrite,
+                        lbl,
+                        cr,
+                        9.4,
+                        if active { 600 } else { 500 },
+                        if active { text_pri } else { text_sec },
+                    );
+                    hits.push(WidgetHit {
+                        rect: cr,
+                        action: WidgetHitAction::TodoSetDraftDeadline(val),
+                    });
+                    cx += cw + chip_gap;
+                }
+
+                let cust_r = [cx, cur_y, c_cust_w, 20.0];
+                let cust_label = if custom_focused {
+                    if ui.custom_deadline_buf.is_empty() {
+                        "YYYY-MM-DD|".to_string()
+                    } else {
+                        format!("{}|", ui.custom_deadline_buf)
+                    }
+                } else if custom_active {
+                    ui.draft_deadline.unwrap_or("Custom").to_string()
+                } else {
+                    "Date...".to_string()
+                };
+                draw_glass_pill(
+                    ctx,
+                    cust_r,
+                    7.0,
+                    if custom_focused || custom_active {
+                        [accent[0], accent[1], accent[2], 0.22]
+                    } else {
+                        surface_fill(tokens, 0.05)
+                    },
+                    if custom_focused { accent } else { line },
+                    if custom_focused { 0.95 } else { 0.65 },
+                );
+                draw_text_centered(
+                    ctx,
+                    dwrite,
+                    &cust_label,
+                    cust_r,
+                    9.2,
+                    if custom_focused || custom_active { 600 } else { 500 },
+                    if custom_focused || custom_active {
+                        text_pri
+                    } else {
+                        text_sec
+                    },
+                );
+                hits.push(WidgetHit {
+                    rect: cust_r,
+                    action: WidgetHitAction::TodoFocusDraftDeadlineCustom,
+                });
+                cur_y += 26.0;
+            }
+
+            draw_hairline_h(ctx, ix, cur_y, iw, hairline_color(tokens, 0.08));
+            cur_y += 6.0;
+
+            let list_h = (iy + ih - cur_y).max(40.0);
+            if todos.is_empty() {
+                *ui.max_scroll_y = 0.0;
+                *ui.scroll_y = 0.0;
+                draw_text_centered(
+                    ctx,
+                    dwrite,
+                    "No tasks yet. Type above to add one.",
+                    [ix, cur_y + 12.0, iw, 34.0],
+                    11.5,
+                    400,
+                    [text_sec[0], text_sec[1], text_sec[2], text_sec[3] * 0.72],
+                );
+                return;
+            }
+
+            let today = local_date_ymd();
+            let editing_idx = match ui.focus {
+                TodoInputFocus::EditTaskText(i) | TodoInputFocus::EditTaskDeadline(i) => Some(i),
+                _ => None,
+            };
+
+            let row_gap = 6.0;
+            let row_height_for = |idx: usize, t: &miniglass_core::config::TodoItem| -> f32 {
+                if editing_idx == Some(idx) {
+                    62.0
+                } else if t.deadline.as_deref().is_some_and(|d| !d.trim().is_empty()) {
+                    44.0
+                } else {
+                    34.0
+                }
+            };
+            let total_h: f32 = todos
+                .iter()
+                .enumerate()
+                .map(|(i, t)| row_height_for(i, t))
+                .sum::<f32>()
+                + (todos.len().saturating_sub(1) as f32) * row_gap;
+            *ui.max_scroll_y = (total_h - list_h).max(0.0);
+            *ui.scroll_y = (*ui.scroll_y).clamp(0.0, *ui.max_scroll_y);
+
+            let clip_rect = D2D_RECT_F {
+                left: ix - 2.0,
+                top: cur_y - 2.0,
+                right: ix + iw + 2.0,
+                bottom: cur_y + list_h + 2.0,
+            };
+            unsafe {
+                ctx.PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            }
+
+            let mut ty = cur_y - *ui.scroll_y;
+            for (idx, t) in todos.iter().enumerate() {
+                let rh = row_height_for(idx, t);
+                let visible = ty + rh >= cur_y - 2.0 && ty <= cur_y + list_h + 2.0;
+                let clickable = ty + rh >= cur_y && ty <= cur_y + list_h;
+                if visible {
+                    if editing_idx == Some(idx) {
+                        let card = [ix, ty, iw, rh];
+                        draw_glass_pill(
+                            ctx,
+                            card,
+                            10.0,
+                            surface_fill(tokens, 0.09),
+                            [accent[0], accent[1], accent[2], 0.42],
+                            0.85,
+                        );
+                        let edit_txt_focused = ui.focus == TodoInputFocus::EditTaskText(idx);
+                        let edit_dl_focused = ui.focus == TodoInputFocus::EditTaskDeadline(idx);
+
+                        let input_w = (iw - 60.0).max(80.0);
+                        let input_r = [ix + 6.0, ty + 6.0, input_w, 24.0];
+                        draw_glass_pill(
+                            ctx,
+                            input_r,
+                            7.0,
+                            surface_fill(tokens, 0.07),
+                            if edit_txt_focused { accent } else { line },
+                            if edit_txt_focused { 0.95 } else { 0.6 },
+                        );
+                        let etxt = if edit_txt_focused {
+                            format!("{}|", ui.edit_text)
+                        } else {
+                            ui.edit_text.to_string()
+                        };
+                        draw_text(
+                            ctx,
+                            dwrite,
+                            &etxt,
+                            [input_r[0] + 8.0, input_r[1] + 4.0, input_w - 16.0, 16.0],
+                            11.2,
+                            400,
+                            text_pri,
+                            false,
+                            false,
+                        );
+                        if clickable {
+                            hits.push(WidgetHit {
+                                rect: input_r,
+                                action: WidgetHitAction::TodoFocusEditText(idx),
+                            });
+                        }
+
+                        let ok_r = [ix + iw - 50.0, ty + 6.0, 21.0, 24.0];
+                        draw_glass_pill(
+                            ctx,
+                            ok_r,
+                            7.0,
+                            [accent[0], accent[1], accent[2], 0.30],
+                            [accent[0], accent[1], accent[2], 0.55],
+                            0.75,
+                        );
+                        draw_text_centered(ctx, dwrite, "✓", ok_r, 11.0, 700, text_pri);
+                        if clickable {
+                            hits.push(WidgetHit {
+                                rect: ok_r,
+                                action: WidgetHitAction::TodoCommitEdit(idx),
+                            });
+                        }
+
+                        let cancel_r = [ix + iw - 26.0, ty + 6.0, 20.0, 24.0];
+                        draw_glass_pill(
+                            ctx,
+                            cancel_r,
+                            7.0,
+                            surface_fill(tokens, 0.08),
+                            line,
+                            0.65,
+                        );
+                        draw_text_centered(ctx, dwrite, "×", cancel_r, 11.5, 600, text_sec);
+                        if clickable {
+                            hits.push(WidgetHit {
+                                rect: cancel_r,
+                                action: WidgetHitAction::TodoCancelEdit,
+                            });
+                        }
+
+                        // Deadline chips inside edit card
+                        let d_today = format_iso_date(today.0, today.1, today.2);
+                        let tmw = add_days_ymd(today.0, today.1, today.2, 1);
+                        let d_tmw = format_iso_date(tmw.0, tmw.1, tmw.2);
+                        let d3 = add_days_ymd(today.0, today.1, today.2, 3);
+                        let d_3 = format_iso_date(d3.0, d3.1, d3.2);
+                        let custom_active = ui.edit_deadline.is_some_and(|d| {
+                            d != d_today && d != d_tmw && d != d_3
+                        });
+
+                        let chip_y = ty + 35.0;
+                        let chip_gap = 4.0;
+                        let inner_w = iw - 12.0;
+                        let cw_none = 44.0;
+                        let cw_today = 44.0;
+                        let cw_tmw = 40.0;
+                        let cw_3d = 32.0;
+                        let cw_cust = (inner_w - cw_none - cw_today - cw_tmw - cw_3d - chip_gap * 4.0)
+                            .max(48.0);
+                        let mut cx = ix + 6.0;
+                        for (lbl, val, cw, active) in [
+                            ("None", None, cw_none, ui.edit_deadline.is_none() && !edit_dl_focused),
+                            (
+                                "Today",
+                                Some(d_today.clone()),
+                                cw_today,
+                                ui.edit_deadline == Some(d_today.as_str()),
+                            ),
+                            (
+                                "Tmw",
+                                Some(d_tmw.clone()),
+                                cw_tmw,
+                                ui.edit_deadline == Some(d_tmw.as_str()),
+                            ),
+                            (
+                                "+3d",
+                                Some(d_3.clone()),
+                                cw_3d,
+                                ui.edit_deadline == Some(d_3.as_str()),
+                            ),
+                        ] {
+                            let cr = [cx, chip_y, cw, 20.0];
+                            draw_glass_pill(
+                                ctx,
+                                cr,
+                                6.5,
+                                if active {
+                                    [accent[0], accent[1], accent[2], 0.26]
+                                } else {
+                                    surface_fill(tokens, 0.05)
+                                },
+                                if active {
+                                    [accent[0], accent[1], accent[2], 0.45]
+                                } else {
+                                    line
+                                },
+                                0.6,
+                            );
+                            draw_text_centered(
+                                ctx,
+                                dwrite,
+                                lbl,
+                                cr,
+                                9.0,
+                                if active { 600 } else { 500 },
+                                if active { text_pri } else { text_sec },
+                            );
+                            if clickable {
+                                hits.push(WidgetHit {
+                                    rect: cr,
+                                    action: WidgetHitAction::TodoSetEditDeadline(val),
+                                });
+                            }
+                            cx += cw + chip_gap;
+                        }
+                        let cust_r = [cx, chip_y, cw_cust, 20.0];
+                        let cust_txt = if edit_dl_focused {
+                            if ui.edit_deadline_buf.is_empty() {
+                                "YYYY-MM-DD|".to_string()
+                            } else {
+                                format!("{}|", ui.edit_deadline_buf)
+                            }
+                        } else if custom_active {
+                            ui.edit_deadline.unwrap_or("Custom").to_string()
+                        } else {
+                            "Date...".to_string()
+                        };
+                        draw_glass_pill(
+                            ctx,
+                            cust_r,
+                            6.5,
+                            if edit_dl_focused || custom_active {
+                                [accent[0], accent[1], accent[2], 0.22]
+                            } else {
+                                surface_fill(tokens, 0.05)
+                            },
+                            if edit_dl_focused { accent } else { line },
+                            if edit_dl_focused { 0.9 } else { 0.6 },
+                        );
+                        draw_text_centered(
+                            ctx,
+                            dwrite,
+                            &cust_txt,
+                            cust_r,
+                            8.8,
+                            if edit_dl_focused || custom_active { 600 } else { 500 },
+                            if edit_dl_focused || custom_active {
+                                text_pri
+                            } else {
+                                text_sec
+                            },
+                        );
+                        if clickable {
+                            hits.push(WidgetHit {
+                                rect: cust_r,
+                                action: WidgetHitAction::TodoFocusEditDeadlineCustom(idx),
+                            });
+                        }
+                    } else {
+                        let row = [ix, ty, iw, rh];
+                        let row_hov = pt_in_widget_rect(ui.cursor, row);
+                        draw_glass_pill(
+                            ctx,
+                            row,
+                            9.0,
+                            surface_fill(tokens, if row_hov { 0.08 } else { 0.04 }),
+                            if row_hov { line } else { [0.0; 4] },
+                            if row_hov { 0.6 } else { 0.0 },
+                        );
+
+                        let chk_r = [ix + 8.0, ty + 9.0, 16.0, 16.0];
+                        draw_checkbox_icon(
+                            ctx,
+                            d2d_factory,
+                            chk_r,
+                            t.done,
+                            accent,
+                            hairline_color(tokens, 0.28),
+                        );
+
+                        let txt_x = ix + 31.0;
+                        let txt_w = (iw - 58.0).max(40.0);
+                        let txt_col = if t.done {
+                            [text_sec[0], text_sec[1], text_sec[2], text_sec[3] * 0.70]
+                        } else {
+                            text_pri
+                        };
+                        let txt_y = if t.deadline.is_some() { ty + 5.0 } else { ty + 8.0 };
+                        draw_text(
+                            ctx,
+                            dwrite,
+                            &t.text,
+                            [txt_x, txt_y, txt_w, 18.0],
+                            12.0,
+                            500,
+                            txt_col,
+                            false,
+                            false,
+                        );
+                        if t.done {
+                            let strike_w =
+                                measure_text_width(dwrite, &t.text, 12.0, txt_w).clamp(12.0, txt_w);
+                            draw_hairline_h(ctx, txt_x, txt_y + 9.5, strike_w, txt_col);
+                        }
+
+                        if let Some(raw_dl) = t.deadline.as_deref().filter(|d| !d.trim().is_empty())
+                        {
+                            let (dl_label, urgency) = classify_deadline(raw_dl, today);
+                            let (bg, border, fg) = if t.done {
+                                (
+                                    surface_fill(tokens, 0.06),
+                                    [0.0; 4],
+                                    [text_sec[0], text_sec[1], text_sec[2], text_sec[3] * 0.72],
+                                )
+                            } else {
+                                match urgency {
+                                    DeadlineUrgency::Overdue => (
+                                        [0.95, 0.36, 0.38, 0.20],
+                                        [0.95, 0.40, 0.42, 0.48],
+                                        [0.98, 0.62, 0.62, 0.98],
+                                    ),
+                                    DeadlineUrgency::Today => (
+                                        [accent[0], accent[1], accent[2], 0.22],
+                                        [accent[0], accent[1], accent[2], 0.45],
+                                        text_pri,
+                                    ),
+                                    DeadlineUrgency::Soon | DeadlineUrgency::Normal => (
+                                        surface_fill(tokens, 0.08),
+                                        line,
+                                        text_sec,
+                                    ),
+                                }
+                            };
+                            let badge_w = (measure_text_width(dwrite, &dl_label, 9.0, txt_w) + 14.0)
+                                .clamp(44.0, txt_w);
+                            let badge_r = [txt_x, ty + 24.0, badge_w, 15.0];
+                            draw_glass_pill(ctx, badge_r, 6.0, bg, border, 0.65);
+                            draw_text_centered(ctx, dwrite, &dl_label, badge_r, 8.8, 600, fg);
+                        }
+
+                        let del_r = [ix + iw - 25.0, ty + (rh - 20.0) * 0.5, 20.0, 20.0];
+                        let del_hov = pt_in_widget_rect(ui.cursor, del_r);
+                        if del_hov {
+                            draw_glass_pill(
+                                ctx,
+                                del_r,
+                                6.0,
+                                [0.95, 0.38, 0.40, 0.22],
+                                [0.95, 0.40, 0.42, 0.42],
+                                0.6,
+                            );
+                        }
+                        draw_text_centered(
+                            ctx,
+                            dwrite,
+                            "×",
+                            del_r,
+                            12.0,
+                            600,
+                            if del_hov {
+                                [0.98, 0.55, 0.56, 0.98]
+                            } else {
+                                [text_sec[0], text_sec[1], text_sec[2], text_sec[3] * 0.72]
+                            },
+                        );
+
+                        if clickable {
+                            hits.push(WidgetHit {
+                                rect: [txt_x, ty, (iw - 56.0).max(30.0), rh],
+                                action: WidgetHitAction::TodoStartEdit(idx),
+                            });
+                            hits.push(WidgetHit {
+                                rect: [ix, ty, 28.0, rh],
+                                action: WidgetHitAction::TodoToggle(idx),
+                            });
+                            hits.push(WidgetHit {
+                                rect: del_r,
+                                action: WidgetHitAction::TodoDelete(idx),
+                            });
+                        }
+                    }
+                }
+                ty += rh + row_gap;
+            }
+
+            unsafe {
+                ctx.PopAxisAlignedClip();
+            }
+        }
+        TodoTab::Notes => {
+            *ui.max_scroll_y = 0.0;
+            *ui.scroll_y = 0.0;
+            if !note.is_empty() {
+                let clear_r = [ix + iw - 48.0, iy + 2.0, 48.0, 22.0];
+                let clear_hov = pt_in_widget_rect(ui.cursor, clear_r);
+                draw_glass_pill(
+                    ctx,
+                    clear_r,
+                    8.0,
+                    surface_fill(tokens, if clear_hov { 0.14 } else { 0.07 }),
+                    line,
+                    0.65,
+                );
+                draw_text_centered(ctx, dwrite, "Clear", clear_r, 9.8, 600, text_sec);
+                hits.push(WidgetHit {
+                    rect: clear_r,
+                    action: WidgetHitAction::NoteClear,
+                });
+            }
+
+            let note_top = iy + 34.0;
+            let note_h = (iy + ih - note_top).max(60.0);
+            let note_r = [ix, note_top, iw, note_h];
+            let note_focused = ui.focus == TodoInputFocus::QuickNote;
+            draw_glass_pill(
+                ctx,
+                note_r,
+                12.0,
+                surface_fill(tokens, if note_focused { 0.09 } else { 0.05 }),
+                if note_focused { accent } else { line },
+                if note_focused { 1.0 } else { 0.65 },
+            );
+
+            let (note_display, note_col) = if note.is_empty() && !note_focused {
+                (
+                    "Click to write a note...".to_string(),
+                    [text_sec[0], text_sec[1], text_sec[2], text_sec[3] * 0.65],
+                )
+            } else if note_focused {
+                (format!("{note}|"), text_pri)
+            } else {
+                (
+                    note.to_string(),
+                    [text_pri[0], text_pri[1], text_pri[2], text_pri[3] * 0.90],
+                )
+            };
+            draw_text(
+                ctx,
+                dwrite,
+                &note_display,
+                [note_r[0] + 10.0, note_r[1] + 9.0, note_r[2] - 20.0, note_r[3] - 18.0],
+                12.0,
+                400,
+                note_col,
+                false,
+                true,
+            );
+            hits.push(WidgetHit {
+                rect: note_r,
+                action: WidgetHitAction::NoteFocus,
+            });
+        }
+    }
 }
 
 fn draw_calculator_widget(
@@ -2512,6 +3604,145 @@ fn days_in_month(year: i32, month: u32) -> u32 {
     }
 }
 
+fn next_todo_id(todos: &[miniglass_core::config::TodoItem]) -> String {
+    let max_n = todos
+        .iter()
+        .filter_map(|t| {
+            t.id.strip_prefix("t-")
+                .or_else(|| t.id.strip_prefix('t'))
+                .and_then(|s| s.parse::<usize>().ok())
+        })
+        .max()
+        .unwrap_or(0);
+    format!("t-{}", max_n + 1)
+}
+
+fn resolve_deadline_value(preset: Option<&str>, custom_buf: &str) -> Option<String> {
+    let from_preset = preset.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(p) = from_preset {
+        return Some(p.to_string());
+    }
+    let from_buf = custom_buf.trim();
+    if from_buf.is_empty() {
+        None
+    } else {
+        Some(from_buf.to_string())
+    }
+}
+
+fn local_date_ymd() -> (i32, u32, u32) {
+    let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    (i32::from(st.wYear), u32::from(st.wMonth), u32::from(st.wDay))
+}
+
+fn format_iso_date(year: i32, month: u32, day: u32) -> String {
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+fn add_days_ymd(mut year: i32, mut month: u32, mut day: u32, delta_days: i32) -> (i32, u32, u32) {
+    let mut rem = delta_days;
+    while rem > 0 {
+        let dim = days_in_month(year, month);
+        if day < dim {
+            day += 1;
+        } else {
+            day = 1;
+            if month < 12 {
+                month += 1;
+            } else {
+                month = 1;
+                year += 1;
+            }
+        }
+        rem -= 1;
+    }
+    while rem < 0 {
+        if day > 1 {
+            day -= 1;
+        } else {
+            if month > 1 {
+                month -= 1;
+            } else {
+                month = 12;
+                year -= 1;
+            }
+            day = days_in_month(year, month);
+        }
+        rem += 1;
+    }
+    (year, month, day)
+}
+
+fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
+    let y = i64::from(y) - if m <= 2 { 1 } else { 0 };
+    let m = i64::from(m);
+    let d = i64::from(d);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn parse_iso_ymd(raw: &str) -> Option<(i32, u32, u32, &str)> {
+    let s = raw.trim();
+    if s.len() < 10 {
+        return None;
+    }
+    let (date_part, rest) = s.split_at(10);
+    let mut parts = date_part.split('-');
+    let y = parts.next()?.parse::<i32>().ok()?;
+    let m = parts.next()?.parse::<u32>().ok()?;
+    let d = parts.next()?.parse::<u32>().ok()?;
+    if parts.next().is_some() || !(1..=12).contains(&m) || d == 0 || d > days_in_month(y, m) {
+        return None;
+    }
+    Some((y, m, d, rest))
+}
+
+fn classify_deadline(raw: &str, today: (i32, u32, u32)) -> (String, DeadlineUrgency) {
+    let trimmed = raw.trim();
+    if let Some((y, m, d, suffix)) = parse_iso_ymd(trimmed) {
+        let diff = days_from_civil(y, m, d) - days_from_civil(today.0, today.1, today.2);
+        let time_suffix = suffix.trim();
+        let mname = month_short_name(m as u16);
+        if diff < -1 {
+            return (format!("Overdue · {mname} {d}"), DeadlineUrgency::Overdue);
+        }
+        if diff == -1 {
+            let lbl = if time_suffix.is_empty() {
+                "Yesterday".to_string()
+            } else {
+                format!("Yesterday {time_suffix}")
+            };
+            return (lbl, DeadlineUrgency::Overdue);
+        }
+        if diff == 0 {
+            let lbl = if time_suffix.is_empty() {
+                "Today".to_string()
+            } else {
+                format!("Today {time_suffix}")
+            };
+            return (lbl, DeadlineUrgency::Today);
+        }
+        if diff == 1 {
+            let lbl = if time_suffix.is_empty() {
+                "Tomorrow".to_string()
+            } else {
+                format!("Tomorrow {time_suffix}")
+            };
+            return (lbl, DeadlineUrgency::Soon);
+        }
+        let lbl = if time_suffix.is_empty() {
+            format!("{mname} {d}")
+        } else {
+            format!("{mname} {d} {time_suffix}")
+        };
+        return (lbl, DeadlineUrgency::Normal);
+    }
+    (trimmed.to_string(), DeadlineUrgency::Normal)
+}
+
 /// Sakamoto's algorithm returning Monday=0..Sunday=6
 fn weekday_mon0(mut y: i32, m: i32, d: i32) -> usize {
     let t = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
@@ -2599,5 +3830,52 @@ mod tests {
         let drained = ctrl.take_events();
         assert_eq!(drained.len(), 2);
         assert!(ctrl.take_events().is_empty());
+    }
+
+    #[test]
+    fn todo_deadline_helpers_classify_dates_and_custom_text() {
+        let today = (2026, 12, 8);
+        assert_eq!(add_days_ymd(2026, 12, 30, 3), (2027, 1, 2));
+        assert_eq!(add_days_ymd(2024, 2, 28, 1), (2024, 2, 29));
+        assert_eq!(
+            classify_deadline("2026-12-06", today),
+            ("Overdue · Dec 6".into(), DeadlineUrgency::Overdue)
+        );
+        assert_eq!(
+            classify_deadline("2026-12-07", today),
+            ("Yesterday".into(), DeadlineUrgency::Overdue)
+        );
+        assert_eq!(
+            classify_deadline("2026-12-08 18:00", today),
+            ("Today 18:00".into(), DeadlineUrgency::Today)
+        );
+        assert_eq!(
+            classify_deadline("2026-12-09", today),
+            ("Tomorrow".into(), DeadlineUrgency::Soon)
+        );
+        assert_eq!(
+            classify_deadline("2026-12-14", today),
+            ("Dec 14".into(), DeadlineUrgency::Normal)
+        );
+        assert_eq!(
+            classify_deadline("Fri 17:00", today),
+            ("Fri 17:00".into(), DeadlineUrgency::Normal)
+        );
+
+        let items = vec![
+            miniglass_core::config::TodoItem {
+                id: "t-1".into(),
+                text: "First".into(),
+                done: false,
+                deadline: None,
+            },
+            miniglass_core::config::TodoItem {
+                id: "t-4".into(),
+                text: "Fourth".into(),
+                done: true,
+                deadline: Some("2026-12-09".into()),
+            },
+        ];
+        assert_eq!(next_todo_id(&items), "t-5");
     }
 }

@@ -582,34 +582,39 @@ fn run_app() -> Result<()> {
                         WM_LBUTTONDOWN
                             | WM_LBUTTONUP
                             | WM_MOUSEMOVE
+                            | WM_MOUSEWHEEL
                             | WM_RBUTTONUP
                             | WM_CAPTURECHANGED
                     )
                 {
-                    if matches!(msg.message, WM_LBUTTONDOWN | WM_RBUTTONUP) {
-                        dock.close_all_popups();
-                    }
-                    let widget_events = widgets.handle_mouse_with_events(
-                        hwnd_raw,
-                        msg.message,
-                        lx,
-                        ly,
-                        &mut cfg,
-                        &monitors,
-                    );
-                    handle_widget_events(
-                        widget_events,
-                        &mut cfg,
-                        &cfg_path,
-                        &monitors,
-                        &mut settings,
-                        &mut dock,
-                        &mut widgets,
-                        battery_engine.as_ref(),
-                    );
-                    if widgets.config_dirty {
-                        widgets.config_dirty = false;
-                        let _ = cfg.save(&cfg_path);
+                    if msg.message == WM_MOUSEWHEEL {
+                        widgets.handle_mouse_wheel(hwnd_raw, wheel);
+                    } else {
+                        if matches!(msg.message, WM_LBUTTONDOWN | WM_RBUTTONUP) {
+                            dock.close_all_popups();
+                        }
+                        let widget_events = widgets.handle_mouse_with_events(
+                            hwnd_raw,
+                            msg.message,
+                            lx,
+                            ly,
+                            &mut cfg,
+                            &monitors,
+                        );
+                        handle_widget_events(
+                            widget_events,
+                            &mut cfg,
+                            &cfg_path,
+                            &monitors,
+                            &mut settings,
+                            &mut dock,
+                            &mut widgets,
+                            battery_engine.as_ref(),
+                        );
+                        if widgets.config_dirty {
+                            widgets.config_dirty = false;
+                            let _ = cfg.save(&cfg_path);
+                        }
                     }
                     needs_redraw = true;
                 } else if widgets.owns_hwnd(hwnd_raw) && matches!(msg.message, WM_CHAR | WM_KEYDOWN) {

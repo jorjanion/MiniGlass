@@ -1189,11 +1189,13 @@ pub struct WidgetsConfig {
     pub quick_note: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct TodoItem {
     pub id: String,
     pub text: String,
     pub done: bool,
+    pub deadline: Option<String>,
 }
 
 impl Default for WidgetsConfig {
@@ -1233,8 +1235,9 @@ impl Default for WidgetsConfig {
                 id: "t1".into(),
                 text: "Customize MiniGlass widgets".into(),
                 done: false,
+                deadline: None,
             }],
-            quick_note: "Welcome to MiniGlass Liquid Glass Desktop.".into(),
+            quick_note: String::new(),
         }
     }
 }
