@@ -17,7 +17,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_BRUSH_PROPERTIES1, D2D1_BRUSH_PROPERTIES,
     D2D1_CAP_STYLE_ROUND, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
     D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_LINE_JOIN_ROUND,
-    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1,
+    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -1843,7 +1843,18 @@ fn draw_media_player_widget(
         draw_media_timestamps(ctx, dwrite, [ix, bar_y + 7.0, iw, 14.0], media, display_pos_sec, text_sec);
 
         let ctrl_y = bar_y + 24.0;
-        draw_media_transport(ctx, d2d_factory, ix + iw * 0.5, ctrl_y, 44.0, tokens, accent, media.is_playing, hits);
+        draw_media_transport(
+            ctx,
+            d2d_factory,
+            ix + iw * 0.5,
+            ctrl_y,
+            44.0,
+            tokens,
+            accent,
+            media.active,
+            media.is_playing,
+            hits,
+        );
         return;
     }
 
@@ -1878,7 +1889,18 @@ fn draw_media_player_widget(
 
     let ctrl_cy = art_y + art_sz - 13.0;
     let span = (tw * 0.30).clamp(36.0, 48.0);
-    draw_media_transport(ctx, d2d_factory, tx + tw * 0.5, ctrl_cy, span, tokens, accent, media.is_playing, hits);
+    draw_media_transport(
+        ctx,
+        d2d_factory,
+        tx + tw * 0.5,
+        ctrl_cy,
+        span,
+        tokens,
+        accent,
+        media.active,
+        media.is_playing,
+        hits,
+    );
 }
 
 fn draw_media_timestamps(
@@ -1918,6 +1940,7 @@ fn draw_media_transport(
     span: f32,
     tokens: &ThemeTokens,
     accent: [f32; 4],
+    media_active: bool,
     is_playing: bool,
     hits: &mut Vec<WidgetHit>,
 ) {
@@ -1928,12 +1951,29 @@ fn draw_media_transport(
     let play_r = [cx - play_w * 0.5, cy - play_h * 0.5, play_w, play_h];
     let next_r = [cx + span - side_sz * 0.5, cy - side_sz * 0.5, side_sz, side_sz];
 
-    let play_fill = if tokens.dark {
-        [accent[0], accent[1], accent[2], 0.36]
+    let (play_fill, play_border, play_icon_col) = if !media_active {
+        (
+            surface_fill(tokens, 0.11),
+            hairline_color(tokens, 0.16),
+            tokens.text_primary,
+        )
+    } else if is_playing {
+        (
+            [accent[0], accent[1], accent[2], if tokens.dark { 0.28 } else { 0.84 }],
+            [accent[0], accent[1], accent[2], 0.45],
+            if tokens.dark {
+                tokens.text_primary
+            } else {
+                [0.98, 0.99, 1.0, 0.98]
+            },
+        )
     } else {
-        [accent[0], accent[1], accent[2], 0.88]
+        (
+            surface_fill(tokens, 0.15),
+            hairline_color(tokens, 0.22),
+            tokens.text_primary,
+        )
     };
-    let play_icon_col = [0.98, 0.99, 1.0, 0.98];
     let side_icon_col = [
         tokens.text_primary[0],
         tokens.text_primary[1],
@@ -1941,7 +1981,7 @@ fn draw_media_transport(
         tokens.text_primary[3] * 0.84,
     ];
 
-    draw_glass_pill(ctx, play_r, play_h * 0.5, play_fill, [0.0; 4], 0.0);
+    draw_glass_pill(ctx, play_r, play_h * 0.5, play_fill, play_border, 0.8);
     draw_media_glyph(ctx, d2d_factory, prev_r, MediaGlyph::Prev, side_icon_col);
     draw_media_glyph(
         ctx,
@@ -1968,16 +2008,6 @@ fn draw_album_artwork(
     album_bmp: Option<&ID2D1Bitmap1>,
     is_playing: bool,
 ) {
-    // Soft ambient halo beneath the hero sleeve
-    draw_glass_pill(
-        ctx,
-        [rect[0] - 2.0, rect[1] + 2.0, rect[2] + 4.0, rect[3] + 4.0],
-        radius + 2.0,
-        [accent[0], accent[1], accent[2], if tokens.oled_pure { 0.08 } else { 0.14 }],
-        [0.0; 4],
-        0.0,
-    );
-
     let rr = D2D1_ROUNDED_RECT {
         rect: D2D_RECT_F {
             left: rect[0],
@@ -2029,25 +2059,31 @@ fn draw_album_artwork(
                 );
             }
         }
-        draw_glass_pill(ctx, rect, radius, [0.0; 4], hairline_color(tokens, 0.18), 0.9);
+        draw_glass_pill(ctx, rect, radius, [0.0; 4], hairline_color(tokens, 0.20), 0.9);
         return;
     }
 
-    // Procedural layered gradient + vinyl sleeve artwork
+    // Cohesive translucent frosted glass tile matching the rest of the widgets
+    let base_fill = surface_fill(tokens, if tokens.dark { 0.09 } else { 0.12 });
+    draw_glass_pill(ctx, rect, radius, base_fill, [0.0; 4], 0.0);
+
     unsafe {
         let rt: &ID2D1RenderTarget = ctx;
+        let (sheen_top, sheen_bot) = if tokens.oled_pure {
+            (0.04, 0.01)
+        } else if tokens.dark {
+            (0.10, 0.02)
+        } else {
+            (0.34, 0.08)
+        };
         let stops = [
             D2D1_GRADIENT_STOP {
                 position: 0.0,
-                color: d2d_color([0.08 + accent[0] * 0.20, 0.11 + accent[1] * 0.18, 0.24 + accent[2] * 0.20, 0.96]),
-            },
-            D2D1_GRADIENT_STOP {
-                position: 0.55,
-                color: d2d_color([0.05 + accent[0] * 0.10, 0.07 + accent[1] * 0.10, 0.15 + accent[2] * 0.16, 0.98]),
+                color: d2d_color([1.0, 1.0, 1.0, sheen_top]),
             },
             D2D1_GRADIENT_STOP {
                 position: 1.0,
-                color: d2d_color([0.03, 0.04, 0.09, 0.98]),
+                color: d2d_color([1.0, 1.0, 1.0, sheen_bot]),
             },
         ];
         if let Ok(col) = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
@@ -2060,77 +2096,34 @@ fn draw_album_artwork(
             }
         }
 
-        // Subtle ambient radial sheen on top-left corner
-        let glow_stops = [
-            D2D1_GRADIENT_STOP {
-                position: 0.0,
-                color: d2d_color([accent[0], accent[1], accent[2], 0.34]),
-            },
-            D2D1_GRADIENT_STOP {
-                position: 1.0,
-                color: d2d_color([accent[0], accent[1], accent[2], 0.0]),
-            },
-        ];
-        if let Ok(gcol) = rt.CreateGradientStopCollection(&glow_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
-            let rg_props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
-                center: D2D_POINT_2F {
-                    x: rect[0] + rect[2] * 0.25,
-                    y: rect[1] + rect[3] * 0.22,
-                },
-                gradientOriginOffset: D2D_POINT_2F { x: 0.0, y: 0.0 },
-                radiusX: rect[2] * 0.72,
-                radiusY: rect[3] * 0.72,
-            };
-            if let Ok(rg) = ctx.CreateRadialGradientBrush(&rg_props, None, &gcol) {
-                ctx.FillRoundedRectangle(&rr, &rg);
+        if is_playing {
+            let wash = [accent[0], accent[1], accent[2], if tokens.oled_pure { 0.08 } else { 0.12 }];
+            if let Ok(wash_brush) = ctx.CreateSolidColorBrush(&d2d_color(wash), None) {
+                ctx.FillRoundedRectangle(&rr, &wash_brush);
             }
         }
 
-        // Centered glossy vinyl disc + subtle grooves + accent label
+        // Delicate etched concentric glass rings
         let cx = rect[0] + rect[2] * 0.5;
         let cy = rect[1] + rect[3] * 0.5;
         let disc_r = rect[2].min(rect[3]) * 0.37;
-        if let Ok(disc_brush) = ctx.CreateSolidColorBrush(&d2d_color([0.05, 0.06, 0.09, 0.94]), None) {
-            ctx.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: D2D_POINT_2F { x: cx, y: cy },
-                    radiusX: disc_r,
-                    radiusY: disc_r,
-                },
-                &disc_brush,
-            );
-        }
-        if let Ok(groove_brush) = ctx.CreateSolidColorBrush(&d2d_color([1.0, 1.0, 1.0, 0.08]), None) {
-            for frac in [0.95, 0.78, 0.62] {
+        for (frac, alpha) in [(0.88, 0.14), (0.56, 0.08)] {
+            if let Ok(ring_brush) = ctx.CreateSolidColorBrush(&d2d_color(hairline_color(tokens, alpha)), None) {
                 ctx.DrawEllipse(
                     &D2D1_ELLIPSE {
                         point: D2D_POINT_2F { x: cx, y: cy },
                         radiusX: disc_r * frac,
                         radiusY: disc_r * frac,
                     },
-                    &groove_brush,
-                    0.75,
+                    &ring_brush,
+                    0.85,
                     None,
                 );
             }
         }
-        let label_r = disc_r * 0.44;
-        if let Ok(label_brush) = ctx.CreateSolidColorBrush(
-            &d2d_color([accent[0], accent[1], accent[2], if is_playing { 0.88 } else { 0.68 }]),
-            None,
-        ) {
-            ctx.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: D2D_POINT_2F { x: cx, y: cy },
-                    radiusX: label_r,
-                    radiusY: label_r,
-                },
-                &label_brush,
-            );
-        }
     }
 
-    let note_sz = rect[2].min(rect[3]) * 0.44;
+    let note_sz = rect[2].min(rect[3]) * 0.42;
     draw_music_icon(
         ctx,
         d2d_factory,
@@ -2140,7 +2133,11 @@ fn draw_album_artwork(
             note_sz,
             note_sz,
         ],
-        [0.98, 0.99, 1.0, 0.95],
+        if is_playing {
+            tokens.text_primary
+        } else {
+            tokens.text_secondary
+        },
     );
     draw_glass_pill(ctx, rect, radius, [0.0; 4], hairline_color(tokens, 0.20), 0.8);
 }

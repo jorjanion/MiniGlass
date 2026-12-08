@@ -299,9 +299,9 @@ pub fn draw_rounded_album_art(
     }
 
     let bg = if is_playing {
-        [accent[0] * 0.45, accent[1] * 0.45, accent[2] * 0.55, 0.42]
+        [accent[0], accent[1], accent[2], 0.22]
     } else {
-        surface_fill(tokens, 0.14)
+        surface_fill(tokens, 0.10)
     };
     draw_glass_pill(ctx, rect, radius, bg, hairline_color(tokens, 0.18), 0.8);
     let note_pad = (rect[2].min(rect[3]) * 0.22).max(4.0);
