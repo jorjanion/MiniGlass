@@ -8,6 +8,10 @@ use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory1, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
 };
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -19,14 +23,14 @@ use miniglass_core::{
     seek_media_position, send_media_action, set_default_audio_output_device, set_master_volume,
     toggle_master_mute, AudioOutputDevice, AudioStatus, BatterySnapshot, ConnectivitySnapshot,
     DockConfig, DockPosition, HardwareSnapshot, LyricsState, LyricsStatus, MediaAction,
-    MediaSnapshot, MiniGlassConfig, MonitorInfo, PowerAction, ThemeTokens, WeatherSnapshot,
-    WorldClockEntry,
+    MediaSnapshot, MiniGlassConfig, MonitorInfo, NetworkKind, PowerAction, ThemeTokens,
+    WeatherSnapshot, WorldClockEntry,
 };
 use miniglass_render::surface::make_glass_uniforms_from_theme;
 use miniglass_render::{
     apply_surface_opacity, battery_status_color, create_bitmap_from_rgba, draw_battery_sparkline,
-    draw_bluetooth_icon, draw_ethernet_icon, draw_glass_pill, draw_hairline_h, draw_media_glyph,
-    draw_peripheral_icon, draw_power_action_icon, draw_speaker_icon, draw_text,
+    draw_bluetooth_icon, draw_ethernet_icon, draw_glass_pill, draw_hairline_h, draw_hairline_v,
+    draw_media_glyph, draw_peripheral_icon, draw_power_action_icon, draw_speaker_icon, draw_text,
     draw_text_centered, draw_toggle_switch, draw_wifi_icon, hairline_color, surface_fill,
     CompositionSurface, MediaGlyph, PowerGlyph, RenderDevice, SharedBackdrop, WindowPlacement,
 };
@@ -60,7 +64,7 @@ impl WidgetPopupKind {
             Self::Volume => (320.0, 324.0),
             Self::Clock => (344.0, 436.0),
             Self::Battery => (352.0, 416.0),
-            Self::Connectivity => (348.0, 432.0),
+            Self::Connectivity => (348.0, 476.0),
             Self::Power => (256.0, 326.0),
         }
     }
@@ -129,6 +133,7 @@ enum PopupHitKind {
     UnhideAllBatteryDevices,
     RefreshConnectivity,
     SelectConnectivityTab(u8),
+    CopyIp(String),
     ScanWifi,
     ToggleWifi(bool),
     ConnectWifi { ssid: String, profile_name: String },
@@ -192,6 +197,7 @@ pub struct DockWidgetPopup {
     cal_month: u32,
     adding_world_clock: bool,
     connectivity_tab: u8,
+    copied_ip_feedback: Option<(String, Instant)>,
     pending_power_confirm: Option<PowerAction>,
     deactivated_flag: Arc<AtomicBool>,
     opened_at: Instant,
@@ -227,6 +233,7 @@ impl Default for DockWidgetPopup {
             cal_month: u32::from(st.wMonth).clamp(1, 12),
             adding_world_clock: false,
             connectivity_tab: 0,
+            copied_ip_feedback: None,
             pending_power_confirm: None,
             deactivated_flag: Arc::new(AtomicBool::new(false)),
             opened_at: Instant::now(),
@@ -362,6 +369,7 @@ impl DockWidgetPopup {
         self.last_live_seek_sec = 0.0;
         self.adding_world_clock = false;
         self.connectivity_tab = 0;
+        self.copied_ip_feedback = None;
         self.pending_power_confirm = None;
         self.album_art_bmp = None;
         self.last_album_sig.clear();
@@ -699,6 +707,11 @@ impl DockWidgetPopup {
                 }
                 PopupOutcome::None
             }
+            PopupHitKind::CopyIp(ip) => {
+                copy_text_to_clipboard(&ip);
+                self.copied_ip_feedback = Some((ip, Instant::now()));
+                PopupOutcome::None
+            }
             PopupHitKind::ScanWifi => PopupOutcome::ScanWifi,
             PopupHitKind::ToggleWifi(enabled) => PopupOutcome::ToggleWifi(enabled),
             PopupHitKind::ConnectWifi { ssid, profile_name } => {
@@ -825,6 +838,17 @@ impl DockWidgetPopup {
         let cal_month = self.cal_month;
         let adding_world_clock = self.adding_world_clock;
         let connectivity_tab = self.connectivity_tab;
+        if self
+            .copied_ip_feedback
+            .as_ref()
+            .is_some_and(|(_, t)| t.elapsed() >= Duration::from_millis(1800))
+        {
+            self.copied_ip_feedback = None;
+        }
+        let copied_ip_active = self
+            .copied_ip_feedback
+            .as_ref()
+            .map(|(ip, _)| ip.clone());
         let pending_power_confirm = self.pending_power_confirm;
         let mut scroll_y = self.scroll_y;
         let mut max_scroll_y = self.max_scroll_y;
@@ -862,7 +886,12 @@ impl DockWidgetPopup {
                     draw_battery_popup(&mut body, input);
                 }
                 WidgetPopupKind::Connectivity => {
-                    draw_connectivity_popup(&mut body, input, connectivity_tab);
+                    draw_connectivity_popup(
+                        &mut body,
+                        input,
+                        connectivity_tab,
+                        copied_ip_active.as_deref(),
+                    );
                 }
                 WidgetPopupKind::Power => {
                     draw_power_popup(&mut body, input, pending_power_confirm);
@@ -876,7 +905,26 @@ impl DockWidgetPopup {
         self.volume_slider_rect = volume_slider_rect;
         self.media_seek_bar_rect = media_seek_bar_rect;
         self.media_duration_sec = media_duration_sec;
-        Ok(animating)
+        Ok(animating || copied_ip_active.is_some())
+    }
+}
+
+fn copy_text_to_clipboard(text: &str) {
+    unsafe {
+        if OpenClipboard(None).is_ok() {
+            let _ = EmptyClipboard();
+            let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+            let bytes = wide.len() * 2;
+            if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes) {
+                let ptr = GlobalLock(hmem);
+                if !ptr.is_null() {
+                    std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr as *mut u16, wide.len());
+                    let _ = GlobalUnlock(hmem);
+                    let _ = SetClipboardData(13, windows::Win32::Foundation::HANDLE(hmem.0));
+                }
+            }
+            let _ = CloseClipboard();
+        }
     }
 }
 
@@ -2794,6 +2842,7 @@ fn draw_connectivity_popup(
     s: &mut PopupDrawState<'_>,
     input: &PopupRenderContext<'_>,
     tab: u8,
+    copied_ip: Option<&str>,
 ) {
     let (px, py, pw, ph) = draw_popup_header(
         s,
@@ -3059,6 +3108,101 @@ fn draw_connectivity_popup(
     cur_y += 34.0;
 
     if tab == 0 {
+        // Private IP + Public IP summary card
+        let private_ip = conn
+            .ethernet
+            .as_ref()
+            .filter(|e| e.connected)
+            .and_then(|e| e.ipv4.as_deref())
+            .or(conn.wifi.ipv4.as_deref());
+        let public_ip = conn.public_ipv4.as_deref();
+        let ip_card = [px, cur_y, pw, 44.0];
+        let half_w = pw * 0.5;
+        let priv_r = [px, cur_y, half_w, 44.0];
+        let pub_r = [px + half_w, cur_y, half_w, 44.0];
+        let priv_hov = private_ip.is_some() && s.cursor.is_some_and(|[cx, cy]| pt_in(cx, cy, priv_r));
+        let pub_hov = public_ip.is_some() && s.cursor.is_some_and(|[cx, cy]| pt_in(cx, cy, pub_r));
+
+        draw_glass_pill(s.ctx, ip_card, 11.0, soft, line, 0.75);
+        if priv_hov {
+            draw_glass_pill(s.ctx, [priv_r[0] + 2.0, priv_r[1] + 2.0, priv_r[2] - 4.0, priv_r[3] - 4.0], 9.0, surface_fill(input.tokens, 0.08), [0.0; 4], 0.0);
+        }
+        if pub_hov {
+            draw_glass_pill(s.ctx, [pub_r[0] + 2.0, pub_r[1] + 2.0, pub_r[2] - 4.0, pub_r[3] - 4.0], 9.0, surface_fill(input.tokens, 0.08), [0.0; 4], 0.0);
+        }
+        draw_hairline_v(s.ctx, px + half_w, cur_y + 8.0, 28.0, line);
+
+        let priv_copied = private_ip.is_some() && copied_ip == private_ip;
+        let pub_copied = public_ip.is_some() && copied_ip == public_ip;
+
+        draw_text(
+            s.ctx,
+            s.dwrite,
+            if priv_copied { "PRIVATE IP · COPIED" } else { "PRIVATE IP" },
+            [priv_r[0] + 10.0, priv_r[1] + 6.0, half_w - 18.0, 12.0],
+            8.4,
+            600,
+            if priv_copied { accent } else { sec },
+            false,
+            false,
+        );
+        draw_text(
+            s.ctx,
+            s.dwrite,
+            private_ip.unwrap_or("--"),
+            [priv_r[0] + 10.0, priv_r[1] + 20.0, half_w - 18.0, 17.0],
+            11.0,
+            600,
+            if private_ip.is_some() { pri } else { sec },
+            false,
+            false,
+        );
+        if let Some(ip) = private_ip {
+            s.hits.push(PopupHit {
+                rect: priv_r,
+                kind: PopupHitKind::CopyIp(ip.to_string()),
+            });
+        }
+
+        let public_display = if let Some(ip) = public_ip {
+            ip
+        } else if conn.primary_network == NetworkKind::Disconnected {
+            "--"
+        } else if conn.public_ip_loading {
+            "Fetching..."
+        } else {
+            "Unavailable"
+        };
+        draw_text(
+            s.ctx,
+            s.dwrite,
+            if pub_copied { "PUBLIC IP · COPIED" } else { "PUBLIC IP" },
+            [pub_r[0] + 10.0, pub_r[1] + 6.0, half_w - 18.0, 12.0],
+            8.4,
+            600,
+            if pub_copied { accent } else { sec },
+            false,
+            false,
+        );
+        draw_text(
+            s.ctx,
+            s.dwrite,
+            public_display,
+            [pub_r[0] + 10.0, pub_r[1] + 20.0, half_w - 18.0, 17.0],
+            11.0,
+            600,
+            if public_ip.is_some() { pri } else { sec },
+            false,
+            false,
+        );
+        if let Some(ip) = public_ip {
+            s.hits.push(PopupHit {
+                rect: pub_r,
+                kind: PopupHitKind::CopyIp(ip.to_string()),
+            });
+        }
+        cur_y += 50.0;
+
         // Ethernet status card if connected
         if let Some(eth) = conn.ethernet.as_ref().filter(|e| e.connected) {
             let eth_r = [px, cur_y, pw, 44.0];

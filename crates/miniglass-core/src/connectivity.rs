@@ -94,6 +94,8 @@ pub struct ConnectivitySnapshot {
     pub ethernet: Option<EthernetInfo>,
     pub wifi: WifiState,
     pub bluetooth: BluetoothState,
+    pub public_ipv4: Option<String>,
+    pub public_ip_loading: bool,
     pub scanning_wifi: bool,
     pub status_message: Option<String>,
 }
@@ -104,6 +106,8 @@ impl ConnectivitySnapshot {
             && self.ethernet == other.ethernet
             && self.wifi == other.wifi
             && self.bluetooth == other.bluetooth
+            && self.public_ipv4 == other.public_ipv4
+            && self.public_ip_loading == other.public_ip_loading
             && self.scanning_wifi == other.scanning_wifi
             && self.status_message == other.status_message
     }
@@ -219,6 +223,56 @@ fn open_shell_uri(uri: &str) {
     }
 }
 
+const PUBLIC_IP_TTL: Duration = Duration::from_secs(300);
+const PUBLIC_IP_RETRY_COOLDOWN: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+struct PublicIpState {
+    ip: Option<String>,
+    last_fetched: Option<Instant>,
+    last_attempt: Option<Instant>,
+    last_local_key: Option<(NetworkKind, Option<String>)>,
+    in_flight: bool,
+}
+
+fn active_private_ip(snap: &ConnectivitySnapshot) -> Option<String> {
+    if snap.ethernet.as_ref().is_some_and(|e| e.connected) {
+        snap.ethernet.as_ref().and_then(|e| e.ipv4.clone())
+    } else {
+        snap.wifi.ipv4.clone()
+    }
+}
+
+pub fn parse_public_ip_response(body: &str) -> Option<String> {
+    let trimmed = body.trim();
+    let ip: std::net::Ipv4Addr = trimmed.parse().ok()?;
+    if ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() {
+        return None;
+    }
+    Some(ip.to_string())
+}
+
+fn fetch_public_ipv4() -> Option<String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(4))
+        .user_agent("MiniGlass/0.1.0")
+        .build();
+    for url in [
+        "https://api.ipify.org",
+        "https://ipv4.icanhazip.com",
+        "https://ifconfig.me/ip",
+    ] {
+        if let Ok(resp) = agent.get(url).call() {
+            if let Ok(body) = resp.into_string() {
+                if let Some(ip) = parse_public_ip_response(&body) {
+                    return Some(ip);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn worker_loop(
     rx: mpsc::Receiver<ConnectivityCommand>,
     snapshot: Arc<Mutex<ConnectivitySnapshot>>,
@@ -228,6 +282,7 @@ fn worker_loop(
     let mut fast_polling = false;
     let mut scanning_until: Option<Instant> = None;
     let mut status_message: Option<(String, Instant)> = None;
+    let public_ip_state = Arc::new(Mutex::new(PublicIpState::default()));
 
     let publish = |next: ConnectivitySnapshot| {
         let mut guard = snapshot.lock();
@@ -239,8 +294,84 @@ fn worker_loop(
         }
     };
 
+    let maybe_spawn_public_ip = |snap: &mut ConnectivitySnapshot, force: bool, fast_mode: bool| {
+        let local_key = (snap.primary_network, active_private_ip(snap));
+        if snap.primary_network == NetworkKind::Disconnected {
+            let mut ps = public_ip_state.lock();
+            ps.ip = None;
+            ps.last_fetched = None;
+            ps.last_attempt = None;
+            ps.last_local_key = Some(local_key);
+            ps.in_flight = false;
+            snap.public_ipv4 = None;
+            snap.public_ip_loading = false;
+            return;
+        }
+
+        let (cached_ip, in_flight_now, should_fetch) = {
+            let mut ps = public_ip_state.lock();
+            let key_changed = ps.last_local_key.as_ref() != Some(&local_key);
+            if key_changed {
+                ps.last_local_key = Some(local_key.clone());
+            }
+            let cooldown_ok = ps
+                .last_attempt
+                .is_none_or(|t| t.elapsed() >= PUBLIC_IP_RETRY_COOLDOWN);
+            let ttl_expired = ps
+                .last_fetched
+                .is_none_or(|t| t.elapsed() >= PUBLIC_IP_TTL);
+            let need = force
+                || key_changed
+                || (ps.ip.is_none() && cooldown_ok)
+                || (fast_mode && ttl_expired);
+            let spawn = need && !ps.in_flight;
+            if spawn {
+                ps.in_flight = true;
+                ps.last_attempt = Some(Instant::now());
+            }
+            (ps.ip.clone(), ps.in_flight, spawn)
+        };
+
+        snap.public_ipv4 = cached_ip;
+        snap.public_ip_loading = in_flight_now;
+
+        if should_fetch {
+            let state_bg = Arc::clone(&public_ip_state);
+            let snap_bg = Arc::clone(&snapshot);
+            let rev_bg = Arc::clone(&revision);
+            let _ = std::thread::Builder::new()
+                .name("miniglass-public-ip".into())
+                .spawn(move || {
+                    let fetched = fetch_public_ipv4();
+                    let next_ip = {
+                        let mut ps = state_bg.lock();
+                        ps.in_flight = false;
+                        if let Some(ip) = fetched {
+                            ps.ip = Some(ip);
+                            ps.last_fetched = Some(Instant::now());
+                        }
+                        if ps.last_local_key.as_ref().is_some_and(|(k, _)| *k == NetworkKind::Disconnected) {
+                            ps.ip = None;
+                            None
+                        } else {
+                            ps.ip.clone()
+                        }
+                    };
+                    let mut guard = snap_bg.lock();
+                    if guard.public_ipv4 != next_ip || guard.public_ip_loading {
+                        guard.public_ipv4 = next_ip;
+                        guard.public_ip_loading = false;
+                        let rev = rev_bg.fetch_add(1, Ordering::AcqRel) + 1;
+                        guard.revision = rev;
+                    }
+                });
+        }
+    };
+
     let refresh_now = |scanning_until: &mut Option<Instant>,
-                       status_message: &mut Option<(String, Instant)>| {
+                       status_message: &mut Option<(String, Instant)>,
+                       force_public_ip: bool,
+                       fast_mode: bool| {
         if scanning_until.is_some_and(|t| Instant::now() >= t) {
             *scanning_until = None;
         }
@@ -250,10 +381,11 @@ fn worker_loop(
         let mut next = collect_connectivity_snapshot();
         next.scanning_wifi = scanning_until.is_some();
         next.status_message = status_message.as_ref().map(|(msg, _)| msg.clone());
+        maybe_spawn_public_ip(&mut next, force_public_ip, fast_mode);
         publish(next);
     };
 
-    refresh_now(&mut scanning_until, &mut status_message);
+    refresh_now(&mut scanning_until, &mut status_message, true, fast_polling);
 
     loop {
         let interval = if scanning_until.is_some() {
@@ -270,12 +402,12 @@ fn worker_loop(
                 if fast_polling != fast {
                     fast_polling = fast;
                     if fast {
-                        refresh_now(&mut scanning_until, &mut status_message);
+                        refresh_now(&mut scanning_until, &mut status_message, false, fast_polling);
                     }
                 }
             }
             Ok(ConnectivityCommand::Refresh) => {
-                refresh_now(&mut scanning_until, &mut status_message);
+                refresh_now(&mut scanning_until, &mut status_message, true, fast_polling);
             }
             Ok(ConnectivityCommand::ScanWifi) => {
                 if let Err(err) = trigger_wlan_scan() {
@@ -283,7 +415,7 @@ fn worker_loop(
                 } else {
                     scanning_until = Some(Instant::now() + Duration::from_millis(1800));
                 }
-                refresh_now(&mut scanning_until, &mut status_message);
+                refresh_now(&mut scanning_until, &mut status_message, false, fast_polling);
             }
             Ok(ConnectivityCommand::SetWifiEnabled(enabled)) => {
                 if let Err(err) = set_radio_state(RadioKind::WiFi, enabled) {
@@ -291,7 +423,7 @@ fn worker_loop(
                     open_shell_uri("ms-settings:network-wifi");
                 }
                 std::thread::sleep(Duration::from_millis(250));
-                refresh_now(&mut scanning_until, &mut status_message);
+                refresh_now(&mut scanning_until, &mut status_message, true, fast_polling);
             }
             Ok(ConnectivityCommand::ConnectWifi { ssid, profile_name }) => {
                 if profile_name.trim().is_empty() {
@@ -305,14 +437,14 @@ fn worker_loop(
                 } else {
                     std::thread::sleep(Duration::from_millis(350));
                 }
-                refresh_now(&mut scanning_until, &mut status_message);
+                refresh_now(&mut scanning_until, &mut status_message, true, fast_polling);
             }
             Ok(ConnectivityCommand::DisconnectWifi) => {
                 if let Err(err) = disconnect_wlan() {
                     status_message = Some((err, Instant::now() + Duration::from_secs(6)));
                 }
                 std::thread::sleep(Duration::from_millis(250));
-                refresh_now(&mut scanning_until, &mut status_message);
+                refresh_now(&mut scanning_until, &mut status_message, true, fast_polling);
             }
             Ok(ConnectivityCommand::SetBluetoothEnabled(enabled)) => {
                 if let Err(err) = set_radio_state(RadioKind::Bluetooth, enabled) {
@@ -320,10 +452,10 @@ fn worker_loop(
                     open_windows_bluetooth_settings();
                 }
                 std::thread::sleep(Duration::from_millis(250));
-                refresh_now(&mut scanning_until, &mut status_message);
+                refresh_now(&mut scanning_until, &mut status_message, false, fast_polling);
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                refresh_now(&mut scanning_until, &mut status_message);
+                refresh_now(&mut scanning_until, &mut status_message, false, fast_polling);
             }
         }
     }
@@ -452,6 +584,8 @@ fn collect_connectivity_snapshot() -> ConnectivitySnapshot {
         ethernet,
         wifi,
         bluetooth,
+        public_ipv4: None,
+        public_ip_loading: false,
         scanning_wifi: false,
         status_message: None,
     }
@@ -1188,5 +1322,19 @@ mod tests {
             resolve_primary_network(Some(&eth_down), &wifi_off),
             NetworkKind::Disconnected
         );
+    }
+
+    #[test]
+    fn parse_public_ip_response_validates_public_ipv4_only() {
+        assert_eq!(
+            parse_public_ip_response("  84.120.45.19\n"),
+            Some("84.120.45.19".to_string())
+        );
+        assert_eq!(parse_public_ip_response("192.168.1.50"), None);
+        assert_eq!(parse_public_ip_response("10.0.0.1"), None);
+        assert_eq!(parse_public_ip_response("127.0.0.1"), None);
+        assert_eq!(parse_public_ip_response("169.254.1.2"), None);
+        assert_eq!(parse_public_ip_response("<html>error</html>"), None);
+        assert_eq!(parse_public_ip_response(""), None);
     }
 }
