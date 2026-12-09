@@ -1,9 +1,10 @@
 use anyhow::Result;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use windows::core::w;
 use windows::Foundation::Numerics::Matrix3x2;
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN, D2D_POINT_2F, D2D_RECT_F,
 };
@@ -16,8 +17,9 @@ use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::Shell::{BROWSEINFOW, SHBrowseForFolderW, SHGetPathFromIDListW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, SetForegroundWindow, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE,
+    GetCursorPos, LoadCursorW, SetCursor, SetForegroundWindow, IDC_SIZENESW, IDC_SIZENS,
+    IDC_SIZENWSE, IDC_SIZEWE, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_SETCURSOR,
 };
 
 use miniglass_core::config::{
@@ -197,6 +199,135 @@ enum HitBtn {
     },
 }
 
+const DEFAULT_WIN_W_DIP: f32 = 920.0;
+const DEFAULT_WIN_H_DIP: f32 = 700.0;
+const MIN_WIN_W_DIP: f32 = 760.0;
+const MIN_WIN_H_DIP: f32 = 520.0;
+const RESIZE_BORDER_DIP: f32 = 8.0;
+const RESIZE_CORNER_DIP: f32 = 16.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ResizeEdge {
+    left: bool,
+    right: bool,
+    top: bool,
+    bottom: bool,
+}
+
+impl ResizeEdge {
+    fn cursor_code(self) -> u8 {
+        match (self.left, self.right, self.top, self.bottom) {
+            (true, false, true, false) | (false, true, false, true) => 3, // NWSE
+            (false, true, true, false) | (true, false, false, true) => 4, // NESW
+            (true, false, false, false) | (false, true, false, false) => 1, // WE
+            (false, false, true, false) | (false, false, false, true) => 2, // NS
+            _ => 0,
+        }
+    }
+}
+
+fn cursor_resource_for_code(code: u8) -> Option<windows::core::PCWSTR> {
+    match code {
+        1 => Some(IDC_SIZEWE),
+        2 => Some(IDC_SIZENS),
+        3 => Some(IDC_SIZENWSE),
+        4 => Some(IDC_SIZENESW),
+        _ => None,
+    }
+}
+
+fn hit_test_resize_edge(dip_x: f32, dip_y: f32, dip_w: f32, dip_h: f32) -> Option<ResizeEdge> {
+    if dip_x < 0.0 || dip_y < 0.0 || dip_x > dip_w || dip_y > dip_h {
+        return None;
+    }
+    let pad = UiTokens::SHADOW_PAD;
+    if dip_x >= dip_w - pad - RESIZE_CORNER_DIP && dip_y >= dip_h - pad - RESIZE_CORNER_DIP {
+        return Some(ResizeEdge {
+            left: false,
+            right: true,
+            top: false,
+            bottom: true,
+        });
+    }
+    let left = dip_x <= pad + RESIZE_BORDER_DIP;
+    let right = dip_x >= dip_w - pad - RESIZE_BORDER_DIP;
+    let top = dip_y <= pad + RESIZE_BORDER_DIP;
+    let bottom = dip_y >= dip_h - pad - RESIZE_BORDER_DIP;
+    if left || right || top || bottom {
+        Some(ResizeEdge {
+            left,
+            right,
+            top,
+            bottom,
+        })
+    } else {
+        None
+    }
+}
+
+fn clamp_settings_size_dip(
+    w_dip: f32,
+    h_dip: f32,
+    mon: Option<&MonitorInfo>,
+    scale: f32,
+) -> [f32; 2] {
+    let s = scale.max(0.5);
+    let (max_w, max_h) = if let Some(m) = mon {
+        (
+            (m.work_width as f32 / s - 24.0).max(480.0),
+            (m.work_height as f32 / s - 24.0).max(420.0),
+        )
+    } else {
+        (1600.0, 1200.0)
+    };
+    let min_w = MIN_WIN_W_DIP.min(max_w);
+    let min_h = MIN_WIN_H_DIP.min(max_h);
+    [w_dip.clamp(min_w, max_w), h_dip.clamp(min_h, max_h)]
+}
+
+fn compute_resized_rect(
+    edge: ResizeEdge,
+    start_rect: [i32; 4],
+    delta: [i32; 2],
+    min_px: [i32; 2],
+    max_px: [i32; 2],
+) -> [i32; 4] {
+    let [dx, dy] = delta;
+    let [min_w_px, min_h_px] = min_px;
+    let [max_w_px, max_h_px] = max_px;
+    let mut left = start_rect[0];
+    let mut top = start_rect[1];
+    let mut right = start_rect[0] + start_rect[2];
+    let mut bottom = start_rect[1] + start_rect[3];
+
+    if edge.left {
+        let next_left = left + dx;
+        let max_left = right - min_w_px;
+        let min_left = right - max_w_px;
+        left = next_left.clamp(min_left, max_left);
+    }
+    if edge.right {
+        let next_right = right + dx;
+        let min_right = left + min_w_px;
+        let max_right = left + max_w_px;
+        right = next_right.clamp(min_right, max_right);
+    }
+    if edge.top {
+        let next_top = top + dy;
+        let max_top = bottom - min_h_px;
+        let min_top = bottom - max_h_px;
+        top = next_top.clamp(min_top, max_top);
+    }
+    if edge.bottom {
+        let next_bottom = bottom + dy;
+        let min_bottom = top + min_h_px;
+        let max_bottom = top + max_h_px;
+        bottom = next_bottom.clamp(min_bottom, max_bottom);
+    }
+
+    [left, top, right - left, bottom - top]
+}
+
 struct HitZone {
     rect: [f32; 4],
     btn: HitBtn,
@@ -215,6 +346,11 @@ pub struct SettingsWindow {
     drag_start_cursor: [i32; 2],
     drag_start_win: [i32; 2],
     win_pos: [i32; 2],
+    win_size_dip: [f32; 2],
+    resizing: Option<ResizeEdge>,
+    resize_start_cursor: [i32; 2],
+    resize_start_rect: [i32; 4],
+    resize_cursor_kind: Arc<AtomicU8>,
     scale: f32,
     cursor_dip: Option<[f32; 2]>,
     autostart_enabled: bool,
@@ -249,6 +385,11 @@ impl SettingsWindow {
             drag_start_cursor: [0, 0],
             drag_start_win: [120, 80],
             win_pos: [120, 80],
+            win_size_dip: [DEFAULT_WIN_W_DIP, DEFAULT_WIN_H_DIP],
+            resizing: None,
+            resize_start_cursor: [0, 0],
+            resize_start_rect: [120, 80, DEFAULT_WIN_W_DIP as i32, DEFAULT_WIN_H_DIP as i32],
+            resize_cursor_kind: Arc::new(AtomicU8::new(0)),
             scale: 1.0,
             cursor_dip: None,
             autostart_enabled: false,
@@ -317,7 +458,7 @@ impl SettingsWindow {
     }
 
     pub fn refresh_backdrop(&mut self) {
-        if !self.is_open() || self.dragging {
+        if !self.is_open() || self.dragging || self.resizing.is_some() {
             return;
         }
         if let Some(surf) = &mut self.surface {
@@ -334,7 +475,7 @@ impl SettingsWindow {
     }
 
     pub fn apply_shared_backdrop(&mut self, backdrop: &SharedBackdrop) {
-        if !self.is_open() || self.dragging {
+        if !self.is_open() || self.dragging || self.resizing.is_some() {
             return;
         }
         if let Some(surf) = &mut self.surface {
@@ -350,7 +491,7 @@ impl SettingsWindow {
 
     pub fn apply_monitor_backdrops(&mut self, backdrops: &[(MonitorInfo, SharedBackdrop)]) {
         self.cached_backdrops = backdrops.to_vec();
-        if !self.is_open() || self.dragging || backdrops.is_empty() {
+        if !self.is_open() || self.dragging || self.resizing.is_some() || backdrops.is_empty() {
             return;
         }
         let Some(surf) = &mut self.surface else {
@@ -392,8 +533,14 @@ impl SettingsWindow {
         let cur_mon = cursor_monitor();
         let mon = cur_mon.as_ref().or_else(|| monitors.first());
         self.scale = mon.map(|m| m.scale_factor).unwrap_or(1.0);
-        let w = (860.0 * self.scale).round() as i32;
-        let h = (580.0 * self.scale).round() as i32;
+        self.win_size_dip = clamp_settings_size_dip(
+            self.win_size_dip[0],
+            self.win_size_dip[1],
+            mon,
+            self.scale,
+        );
+        let w = (self.win_size_dip[0] * self.scale).round() as i32;
+        let h = (self.win_size_dip[1] * self.scale).round() as i32;
         if let Some(m) = mon {
             self.win_pos = [
                 m.work_x + (m.work_width - w) / 2,
@@ -433,6 +580,23 @@ impl SettingsWindow {
                 let _ = SetForegroundWindow(surf.hwnd);
             }
         } else {
+            let cursor_kind = self.resize_cursor_kind.clone();
+            let on_msg = Box::new(
+                move |_hwnd: HWND, msg: u32, _wparam: windows::Win32::Foundation::WPARAM, lparam: LPARAM| {
+                    if msg == WM_SETCURSOR && (lparam.0 & 0xFFFF) as u32 == 1 {
+                        let code = cursor_kind.load(Ordering::Relaxed);
+                        if let Some(idc) = cursor_resource_for_code(code) {
+                            unsafe {
+                                if let Ok(hc) = LoadCursorW(None, idc) {
+                                    let _ = SetCursor(hc);
+                                    return Some(LRESULT(1));
+                                }
+                            }
+                        }
+                    }
+                    None
+                },
+            );
             let mut surf = CompositionSurface::new(
                 self.device.clone(),
                 "MiniGlassSettingsWindow",
@@ -447,7 +611,7 @@ impl SettingsWindow {
                     no_activate: false,
                 },
                 self.scale,
-                None,
+                Some(on_msg),
             )?;
             let _ = surf.render_frame(&[], |_, _, _| {});
             if let Some(bd) = Self::backdrop_for_rect(
@@ -530,13 +694,15 @@ impl SettingsWindow {
         }
         self.editing_battery_device_id = None;
         self.editing_battery_name_buf.clear();
-        if self.dragging || self.active_slider.is_some() {
+        if self.dragging || self.resizing.is_some() || self.active_slider.is_some() {
             self.dragging = false;
+            self.resizing = None;
             self.active_slider = None;
             unsafe {
                 let _ = ReleaseCapture();
             }
         }
+        self.resize_cursor_kind.store(0, Ordering::Relaxed);
         self.cursor_dip = None;
         if let Some(s) = &mut self.surface {
             s.clear_live_drag_backdrop();
@@ -633,6 +799,73 @@ impl SettingsWindow {
                 Self::set_glass_slider(cfg, kind, dip_x, track_x, track_w);
                 return SettingsEvent::None;
             }
+            if let Some(edge) = self.resizing {
+                let mut pt = POINT::default();
+                unsafe {
+                    let _ = GetCursorPos(&mut pt);
+                }
+                let s = self.scale.max(0.5);
+                let mon = monitors
+                    .iter()
+                    .find(|m| m.contains_point(self.resize_start_rect[0] + self.resize_start_rect[2] / 2, self.resize_start_rect[1] + self.resize_start_rect[3] / 2))
+                    .or_else(|| monitors.first());
+                let [max_w_dip, max_h_dip] = clamp_settings_size_dip(10000.0, 10000.0, mon, s);
+                let min_w_px = (MIN_WIN_W_DIP.min(max_w_dip) * s).round() as i32;
+                let min_h_px = (MIN_WIN_H_DIP.min(max_h_dip) * s).round() as i32;
+                let max_w_px = (max_w_dip * s).round() as i32;
+                let max_h_px = (max_h_dip * s).round() as i32;
+                let next = compute_resized_rect(
+                    edge,
+                    self.resize_start_rect,
+                    [pt.x - self.resize_start_cursor[0], pt.y - self.resize_start_cursor[1]],
+                    [min_w_px, min_h_px],
+                    [max_w_px, max_h_px],
+                );
+                let cur_w = self.surface.as_ref().map(|sf| sf.width as i32).unwrap_or(0);
+                let cur_h = self.surface.as_ref().map(|sf| sf.height as i32).unwrap_or(0);
+                if next[0] != self.win_pos[0]
+                    || next[1] != self.win_pos[1]
+                    || next[2] != cur_w
+                    || next[3] != cur_h
+                {
+                    self.win_pos = [next[0], next[1]];
+                    self.win_size_dip = [next[2] as f32 / s, next[3] as f32 / s];
+                    if let Some(surf) = &mut self.surface {
+                        let _ = surf.set_bounds(next[0], next[1], next[2], next[3], self.scale);
+                        if let Some(bd) = Self::backdrop_for_rect(
+                            &self.cached_backdrops,
+                            next[0],
+                            next[1],
+                            next[2],
+                            next[3],
+                        ) {
+                            surf.set_shared_backdrop(bd, next[0], next[1], next[2], next[3]);
+                        } else {
+                            surf.update_live_drag_position(next[0], next[1]);
+                        }
+                    }
+                }
+                return SettingsEvent::None;
+            }
+            if !self.dragging {
+                let code = self
+                    .surface
+                    .as_ref()
+                    .and_then(|sf| {
+                        let s = self.scale.max(0.5);
+                        hit_test_resize_edge(dip_x, dip_y, sf.width as f32 / s, sf.height as f32 / s)
+                    })
+                    .map(ResizeEdge::cursor_code)
+                    .unwrap_or(0);
+                self.resize_cursor_kind.store(code, Ordering::Relaxed);
+                if let Some(idc) = cursor_resource_for_code(code) {
+                    unsafe {
+                        if let Ok(hc) = LoadCursorW(None, idc) {
+                            let _ = SetCursor(hc);
+                        }
+                    }
+                }
+            }
         } else if msg == WM_LBUTTONUP || msg == WM_CAPTURECHANGED {
             if let Some((kind, track_x, track_w)) = self.active_slider.take() {
                 if msg == WM_LBUTTONUP {
@@ -643,9 +876,60 @@ impl SettingsWindow {
                 }
                 return SettingsEvent::ConfigChanged;
             }
+            if self.resizing.take().is_some() {
+                self.resize_cursor_kind.store(0, Ordering::Relaxed);
+                if msg == WM_LBUTTONUP {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                }
+                if let Some(s) = &mut self.surface {
+                    let w = s.width as i32;
+                    let h = s.height as i32;
+                    if let Some(bd) = Self::backdrop_for_rect(
+                        &self.cached_backdrops,
+                        self.win_pos[0],
+                        self.win_pos[1],
+                        w,
+                        h,
+                    ) {
+                        s.clear_live_drag_backdrop();
+                        s.set_shared_backdrop(bd, self.win_pos[0], self.win_pos[1], w, h);
+                    } else {
+                        s.end_live_drag_backdrop(2);
+                    }
+                }
+                return SettingsEvent::None;
+            }
         }
 
         if msg == WM_LBUTTONDOWN {
+            let edge_hit = self.surface.as_ref().and_then(|sf| {
+                let s = self.scale.max(0.5);
+                hit_test_resize_edge(dip_x, dip_y, sf.width as f32 / s, sf.height as f32 / s)
+            });
+            if let Some(edge) = edge_hit {
+                let mut pt = POINT::default();
+                let use_gdi_drag = self.cached_backdrops.is_empty();
+                unsafe {
+                    let _ = GetCursorPos(&mut pt);
+                }
+                if let Some(s) = &mut self.surface {
+                    let w = s.width as i32;
+                    let h = s.height as i32;
+                    self.resize_start_rect = [self.win_pos[0], self.win_pos[1], w, h];
+                    if use_gdi_drag {
+                        s.begin_live_drag_backdrop(2);
+                    }
+                    unsafe {
+                        SetCapture(s.hwnd);
+                    }
+                }
+                self.resizing = Some(edge);
+                self.resize_start_cursor = [pt.x, pt.y];
+                self.resize_cursor_kind.store(edge.cursor_code(), Ordering::Relaxed);
+                return SettingsEvent::None;
+            }
             for h in self.hits.iter().rev() {
                 if dip_x >= h.rect[0]
                     && dip_x <= h.rect[0] + h.rect[2]
@@ -4834,6 +5118,27 @@ fn draw_settings_d2d(
     if !banner.is_empty() && tab != SettingsTab::Updates {
         draw_text(ctx, dwrite, banner, [cx, dip_h - pad - 28.0, cw, 20.0], 12.0, 500, accent, false, false);
     }
+
+    // Subtle diagonal resize grip in bottom-right corner
+    let grip_hot = cursor_dip.is_some_and(|[gx, gy]| {
+        gx >= dip_w - pad - RESIZE_CORNER_DIP && gy >= dip_h - pad - RESIZE_CORNER_DIP
+    });
+    let grip_col = hairline_color(tokens, if grip_hot { 0.45 } else { 0.22 });
+    if let Ok(brush) = unsafe { ctx.CreateSolidColorBrush(&d2d_color(grip_col), None) } {
+        let rx = dip_w - pad - 7.0;
+        let ry = dip_h - pad - 7.0;
+        unsafe {
+            for offset in [4.0f32, 8.0, 12.0] {
+                ctx.DrawLine(
+                    D2D_POINT_2F { x: rx - offset, y: ry },
+                    D2D_POINT_2F { x: rx, y: ry - offset },
+                    &brush,
+                    1.2,
+                    None,
+                );
+            }
+        }
+    }
 }
 
 fn browse_for_folder(owner: HWND) -> Option<String> {
@@ -5179,6 +5484,78 @@ mod tests {
             cfg.battery.get_device_display_name("mouse_1", "Superlight"),
             "Main Mouse"
         );
+        win.close();
+    }
+
+    #[test]
+    fn settings_window_resize_edges_and_clamping_work() {
+        let edge_br = hit_test_resize_edge(905.0, 685.0, 920.0, 700.0).expect("bottom-right corner");
+        assert!(edge_br.right && edge_br.bottom && !edge_br.left && !edge_br.top);
+        assert_eq!(edge_br.cursor_code(), 3);
+
+        let edge_left = hit_test_resize_edge(8.0, 300.0, 920.0, 700.0).expect("left edge");
+        assert!(edge_left.left && !edge_left.right && !edge_left.top && !edge_left.bottom);
+        assert_eq!(edge_left.cursor_code(), 1);
+
+        assert!(hit_test_resize_edge(400.0, 300.0, 920.0, 700.0).is_none());
+
+        let resized = compute_resized_rect(
+            ResizeEdge {
+                left: true,
+                right: false,
+                top: true,
+                bottom: false,
+            },
+            [200, 150, 920, 700],
+            [-100, -50],
+            [760, 520],
+            [1400, 1000],
+        );
+        assert_eq!(resized, [100, 100, 1020, 750]);
+
+        // Shrinking past minimum clamps width/height and anchors opposite edge
+        let shrunk = compute_resized_rect(
+            ResizeEdge {
+                left: true,
+                right: false,
+                top: false,
+                bottom: true,
+            },
+            [200, 150, 920, 700],
+            [500, -500],
+            [760, 520],
+            [1400, 1000],
+        );
+        assert_eq!(shrunk, [200 + 920 - 760, 150, 760, 520]);
+
+        // Modules tab fits inside default 920x700 window without scrolling
+        let dev = RenderDevice::new().expect("render device");
+        let mut win = SettingsWindow::new(dev);
+        let monitors = vec![MonitorInfo {
+            id: "DISPLAY1".into(),
+            is_primary: true,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            work_x: 0,
+            work_y: 0,
+            work_width: 1920,
+            work_height: 1040,
+            dpi_x: 96,
+            dpi_y: 96,
+            scale_factor: 1.0,
+            refresh_hz: 60,
+            is_portrait: false,
+            hmonitor_raw: 0,
+        }];
+        let cfg = MiniGlassConfig::default();
+        let tokens = ThemeTokens::from_preset(cfg.theme);
+        win.open_tab(SettingsTab::Modules, &monitors).expect("open modules");
+        let _ = win
+            .render(&cfg, &monitors, &BatterySnapshot::default(), &tokens, tokens.default_accent, 0.0, 0.016)
+            .expect("render modules");
+        assert!(win.max_scroll_y <= 1.0, "Modules tab should fit without scrolling, got max_scroll_y={}", win.max_scroll_y);
         win.close();
     }
 }
