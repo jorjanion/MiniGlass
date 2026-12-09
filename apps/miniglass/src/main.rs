@@ -455,6 +455,9 @@ fn run_app() -> Result<()> {
                             SettingsEvent::NextWallpaper => {
                                 wallpaper.next_wallpaper();
                             }
+                            SettingsEvent::SelectWallpaper(idx) => {
+                                let _ = wallpaper.select_wallpaper(idx);
+                            }
                             SettingsEvent::SyncOnlineWallpaperPack => {
                                 let pack_theme = match cfg.wallpaper.pack_mode {
                                     miniglass_core::config::WallpaperPackMode::ThemePack(id) => id,
@@ -982,6 +985,13 @@ fn run_app() -> Result<()> {
                 DesktopMenuOutcome::PrevWallpaper => {
                     wallpaper.prev_wallpaper();
                 }
+                DesktopMenuOutcome::ExcludeCurrentWallpaper => {
+                    if let Some(path) = wallpaper.current_wallpaper_path().map(Path::to_path_buf) {
+                        cfg.wallpaper.set_wallpaper_excluded(&path, true);
+                        let _ = wallpaper.sync_monitors(&cfg, &monitors);
+                        let _ = cfg.save(&cfg_path);
+                    }
+                }
                 DesktopMenuOutcome::ToggleWidgetEdit => {
                     cfg.widgets.edit_mode = !cfg.widgets.edit_mode;
                     let _ = dock.sync_monitors(&cfg, &monitors);
@@ -1368,6 +1378,10 @@ fn run_app() -> Result<()> {
                 audio_playing,
             )?;
             if settings.needs_render() {
+                settings.set_wallpaper_state(
+                    wallpaper.list_pack_wallpapers(),
+                    wallpaper.current_wallpaper_path(),
+                );
                 animating |= settings.render(
                     &cfg,
                     &monitors,

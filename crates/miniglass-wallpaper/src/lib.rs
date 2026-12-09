@@ -205,6 +205,7 @@ pub struct WallpaperController {
     last_source: Option<SourceKey>,
     last_shuffle: bool,
     last_sync_across_monitors: bool,
+    last_excluded: Vec<String>,
     sync_state: Arc<Mutex<ThemeSyncState>>,
     sync_refresh_flag: Arc<AtomicBool>,
     backdrop_invalidated: bool,
@@ -230,6 +231,7 @@ impl WallpaperController {
             last_source: None,
             last_shuffle: true,
             last_sync_across_monitors: true,
+            last_excluded: Vec::new(),
             sync_state: Arc::new(Mutex::new(ThemeSyncState::Idle)),
             sync_refresh_flag: Arc::new(AtomicBool::new(false)),
             backdrop_invalidated: false,
@@ -331,7 +333,8 @@ impl WallpaperController {
         }
 
         let source_changed = self.refresh_source_if_needed(cfg);
-        let shuffle_changed = self.refresh_shuffle_if_needed(cfg.wallpaper.shuffle);
+        let shuffle_changed = self.refresh_shuffle_if_needed(cfg);
+        let excluded_changed = self.refresh_exclusions_if_needed(cfg);
         let sync_mode_changed =
             self.last_sync_across_monitors != cfg.wallpaper.sync_across_monitors;
         self.last_sync_across_monitors = cfg.wallpaper.sync_across_monitors;
@@ -413,7 +416,7 @@ impl WallpaperController {
                     mw.surface.send_to_bottom();
                 }
             }
-            if (source_changed || shuffle_changed || sync_mode_changed)
+            if (source_changed || shuffle_changed || excluded_changed || sync_mode_changed)
                 && !self.image_paths.is_empty()
             {
                 let _ = self.apply_current_wallpaper();
@@ -450,7 +453,12 @@ impl WallpaperController {
         if let Some(pos) = self.play_order.iter().position(|&idx| idx == index) {
             self.order_cursor = pos;
         } else {
-            self.play_order = build_play_order(self.image_paths.len(), self.last_shuffle, Some(index));
+            self.play_order = build_play_order(
+                &self.image_paths,
+                &self.last_excluded,
+                self.last_shuffle,
+                Some(index),
+            );
             self.order_cursor = 0;
         }
         self.elapsed_since_rotate = 0.0;
@@ -467,20 +475,28 @@ impl WallpaperController {
         let folder = resolve_pack_folder(cfg);
         self.image_paths = Self::scan_folder(&folder.to_string_lossy());
         self.last_shuffle = cfg.wallpaper.shuffle;
-        self.play_order = build_play_order(self.image_paths.len(), cfg.wallpaper.shuffle, None);
+        self.last_excluded = cfg.wallpaper.excluded_wallpapers.clone();
+        self.play_order = build_play_order(
+            &self.image_paths,
+            &cfg.wallpaper.excluded_wallpapers,
+            cfg.wallpaper.shuffle,
+            None,
+        );
         self.order_cursor = 0;
         self.current_index = self.play_order.first().copied().unwrap_or(0);
         self.elapsed_since_rotate = 0.0;
         true
     }
 
-    fn refresh_shuffle_if_needed(&mut self, shuffle: bool) -> bool {
+    fn refresh_shuffle_if_needed(&mut self, cfg: &MiniGlassConfig) -> bool {
+        let shuffle = cfg.wallpaper.shuffle;
         if self.last_shuffle == shuffle {
             return false;
         }
         self.last_shuffle = shuffle;
         self.play_order = build_play_order(
-            self.image_paths.len(),
+            &self.image_paths,
+            &cfg.wallpaper.excluded_wallpapers,
             shuffle,
             Some(self.current_index),
         );
@@ -488,15 +504,52 @@ impl WallpaperController {
         false
     }
 
+    fn refresh_exclusions_if_needed(&mut self, cfg: &MiniGlassConfig) -> bool {
+        if self.last_excluded == cfg.wallpaper.excluded_wallpapers {
+            return false;
+        }
+        self.last_excluded = cfg.wallpaper.excluded_wallpapers.clone();
+        let current_excluded = self
+            .image_paths
+            .get(self.current_index)
+            .is_some_and(|p| cfg.wallpaper.is_wallpaper_excluded(p));
+        let preferred = if current_excluded {
+            None
+        } else {
+            Some(self.current_index)
+        };
+        self.play_order = build_play_order(
+            &self.image_paths,
+            &cfg.wallpaper.excluded_wallpapers,
+            cfg.wallpaper.shuffle,
+            preferred,
+        );
+        self.order_cursor = 0;
+        let next_idx = self.play_order.first().copied().unwrap_or(0);
+        if current_excluded && next_idx != self.current_index {
+            self.current_index = next_idx;
+            self.elapsed_since_rotate = 0.0;
+            true
+        } else {
+            false
+        }
+    }
+
     fn rescan_preserving_current(&mut self, cfg: &MiniGlassConfig) {
         let current_path = self.current_wallpaper_path().map(Path::to_path_buf);
         let folder = resolve_pack_folder(cfg);
         self.image_paths = Self::scan_folder(&folder.to_string_lossy());
+        self.last_excluded = cfg.wallpaper.excluded_wallpapers.clone();
         let preferred_idx = current_path
             .as_ref()
+            .filter(|p| !cfg.wallpaper.is_wallpaper_excluded(p))
             .and_then(|p| self.image_paths.iter().position(|x| x == p));
-        self.play_order =
-            build_play_order(self.image_paths.len(), cfg.wallpaper.shuffle, preferred_idx);
+        self.play_order = build_play_order(
+            &self.image_paths,
+            &cfg.wallpaper.excluded_wallpapers,
+            cfg.wallpaper.shuffle,
+            preferred_idx,
+        );
         self.order_cursor = 0;
         self.current_index = self.play_order.first().copied().unwrap_or(0);
     }
@@ -612,7 +665,7 @@ impl WallpaperController {
     ) -> bool {
         if !cfg.wallpaper.enabled
             || self.surfaces.is_empty()
-            || self.image_paths.len() <= 1
+            || self.play_order.len() <= 1
             || (cfg.wallpaper.pause_in_fullscreen && fullscreen_active)
         {
             return false;
@@ -646,7 +699,8 @@ impl WallpaperController {
         }
 
         let source_changed = self.refresh_source_if_needed(cfg);
-        let shuffle_changed = self.refresh_shuffle_if_needed(cfg.wallpaper.shuffle);
+        let shuffle_changed = self.refresh_shuffle_if_needed(cfg);
+        let excluded_changed = self.refresh_exclusions_if_needed(cfg);
         let sync_mode_changed =
             self.last_sync_across_monitors != cfg.wallpaper.sync_across_monitors;
         self.last_sync_across_monitors = cfg.wallpaper.sync_across_monitors;
@@ -655,7 +709,8 @@ impl WallpaperController {
             return Ok(false);
         }
 
-        if (source_changed || shuffle_changed || sync_mode_changed) && !self.image_paths.is_empty()
+        if (source_changed || shuffle_changed || excluded_changed || sync_mode_changed)
+            && !self.image_paths.is_empty()
         {
             if source_changed && cfg.wallpaper.online_sync_enabled {
                 let active_theme = match cfg.wallpaper.pack_mode {
@@ -668,7 +723,7 @@ impl WallpaperController {
         }
 
         let paused = cfg.wallpaper.pause_in_fullscreen && fullscreen_active;
-        if !paused && self.image_paths.len() > 1 {
+        if !paused && self.play_order.len() > 1 {
             let interval_sec = cfg.wallpaper.effective_rotate_interval_seconds() as f32;
             self.elapsed_since_rotate += dt.max(0.0);
             if self.elapsed_since_rotate >= interval_sec {
@@ -829,11 +884,29 @@ impl WallpaperController {
     }
 }
 
-fn build_play_order(len: usize, shuffle: bool, first_index: Option<usize>) -> Vec<usize> {
-    if len == 0 {
+fn build_play_order(
+    paths: &[PathBuf],
+    excluded_keys: &[String],
+    shuffle: bool,
+    first_index: Option<usize>,
+) -> Vec<usize> {
+    if paths.is_empty() {
         return Vec::new();
     }
-    let mut order: Vec<usize> = (0..len).collect();
+    let mut order: Vec<usize> = paths
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| {
+            let key = miniglass_core::WallpaperConfig::wallpaper_key(p);
+            !excluded_keys.iter().any(|k| k == &key)
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if order.is_empty() {
+        // Fallback so vetoing every wallpaper never leaves the desktop blank.
+        order = (0..paths.len()).collect();
+    }
+    let len = order.len();
     if shuffle && len > 1 {
         let mut seed = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -848,9 +921,11 @@ fn build_play_order(len: usize, shuffle: bool, first_index: Option<usize>) -> Ve
             order.swap(i, j);
         }
     }
-    if let Some(first) = first_index.filter(|&i| i < len) {
+    if let Some(first) = first_index.filter(|&i| i < paths.len()) {
         if let Some(pos) = order.iter().position(|&v| v == first) {
             order.swap(0, pos);
+        } else if shuffle {
+            order.insert(0, first);
         }
     }
     order
@@ -889,7 +964,7 @@ mod tests {
         for theme in ThemeId::all() {
             let dir = packs::ensure_theme_pack_installed_at(&root, theme).expect("install pack");
             let found = WallpaperController::scan_folder(&dir.to_string_lossy());
-            assert_eq!(found.len(), 4, "expected 4 wallpapers for {:?}", theme);
+            assert_eq!(found.len(), 8, "expected 8 wallpapers for {:?}", theme);
 
             let first = image::open(&found[0]).expect("decode starter wallpaper");
             assert_eq!(first.width(), 2560);
@@ -957,5 +1032,31 @@ mod tests {
 
         cfg.rotate_interval_seconds = 45;
         assert_eq!(cfg.effective_rotate_interval_seconds(), 45);
+    }
+
+    #[test]
+    fn wallpaper_veto_excludes_from_play_order_and_falls_back_when_all_vetoed() {
+        let paths = vec![
+            PathBuf::from("packs/liquid_glass/01_cobalt_caustics.jpg"),
+            PathBuf::from("packs/liquid_glass/02_ocean_refraction.jpg"),
+            PathBuf::from("packs/liquid_glass/03_midnight_currents.jpg"),
+        ];
+        let mut wcfg = miniglass_core::WallpaperConfig::default();
+        assert!(wcfg.toggle_wallpaper_excluded(&paths[1]));
+        assert!(wcfg.is_wallpaper_excluded(&paths[1]));
+        let order = build_play_order(&paths, &wcfg.excluded_wallpapers, false, None);
+        assert_eq!(order, vec![0, 2]);
+
+        // Unvetoing brings it back into rotation
+        assert!(!wcfg.toggle_wallpaper_excluded(&paths[1]));
+        let order_restored = build_play_order(&paths, &wcfg.excluded_wallpapers, false, None);
+        assert_eq!(order_restored, vec![0, 1, 2]);
+
+        // Vetoing every wallpaper falls back safely to all indices
+        for p in &paths {
+            wcfg.set_wallpaper_excluded(p, true);
+        }
+        let fallback = build_play_order(&paths, &wcfg.excluded_wallpapers, false, None);
+        assert_eq!(fallback, vec![0, 1, 2]);
     }
 }

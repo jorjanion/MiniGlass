@@ -1,5 +1,6 @@
 use anyhow::Result;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use windows::core::w;
@@ -64,6 +65,7 @@ pub enum SettingsEvent {
     PreviewScreensaver,
     PrevWallpaper,
     NextWallpaper,
+    SelectWallpaper(usize),
     SyncOnlineWallpaperPack,
     RefreshBattery,
     ExportBatteryDiagnostics,
@@ -139,6 +141,8 @@ enum HitBtn {
     PickWallpaperFolder,
     PrevWallpaper,
     NextWallpaper,
+    SelectWallpaper(usize),
+    ToggleWallpaperVeto(PathBuf),
     SetWallpaperTransition(WallpaperTransition),
     SetWallpaperInterval(u32),
     SetWallpaperTransitionDuration(u32),
@@ -356,6 +360,8 @@ pub struct SettingsWindow {
     active_slider: Option<(GlassSliderKind, f32, f32)>,
     editing_battery_device_id: Option<String>,
     editing_battery_name_buf: String,
+    wallpaper_paths: Vec<PathBuf>,
+    current_wallpaper_path: Option<PathBuf>,
     pub status_banner: String,
 }
 
@@ -393,6 +399,8 @@ impl SettingsWindow {
             active_slider: None,
             editing_battery_device_id: None,
             editing_battery_name_buf: String::new(),
+            wallpaper_paths: Vec::new(),
+            current_wallpaper_path: None,
             status_banner: String::new(),
         }
     }
@@ -660,6 +668,16 @@ impl SettingsWindow {
 
     pub fn focus_desktop_widget(&mut self, widget_id: &str) {
         self.highlighted_desktop_widget_id = Some(widget_id.to_string());
+    }
+
+    pub fn set_wallpaper_state(&mut self, paths: &[PathBuf], current: Option<&Path>) {
+        if self.wallpaper_paths.as_slice() != paths {
+            self.wallpaper_paths = paths.to_vec();
+        }
+        let next_cur = current.map(Path::to_path_buf);
+        if self.current_wallpaper_path != next_cur {
+            self.current_wallpaper_path = next_cur;
+        }
     }
 
     pub fn handle_mouse_wheel(&mut self, delta: i16) {
@@ -1473,6 +1491,17 @@ impl SettingsWindow {
             }
             HitBtn::PrevWallpaper => SettingsEvent::PrevWallpaper,
             HitBtn::NextWallpaper => SettingsEvent::NextWallpaper,
+            HitBtn::SelectWallpaper(idx) => SettingsEvent::SelectWallpaper(idx),
+            HitBtn::ToggleWallpaperVeto(path) => {
+                let vetoed = cfg.wallpaper.toggle_wallpaper_excluded(&path);
+                let name = format_wallpaper_label(&path);
+                self.status_banner = if vetoed {
+                    format!("Excluded '{name}' from wallpaper rotation")
+                } else {
+                    format!("Included '{name}' in wallpaper rotation")
+                };
+                SettingsEvent::ConfigChanged
+            }
             HitBtn::SetWallpaperTransition(t) => {
                 cfg.wallpaper.transition = t;
                 SettingsEvent::ConfigChanged
@@ -1773,6 +1802,8 @@ impl SettingsWindow {
         let hl_desk_wid = self.highlighted_desktop_widget_id.clone();
         let edit_batt_id = self.editing_battery_device_id.clone();
         let edit_batt_buf = self.editing_battery_name_buf.clone();
+        let wp_paths = self.wallpaper_paths.clone();
+        let cur_wp = self.current_wallpaper_path.clone();
         let view = SettingsViewState {
             tab: self.tab,
             sel_mon: self.selected_monitor,
@@ -1785,6 +1816,8 @@ impl SettingsWindow {
             highlighted_desktop_widget_id: hl_desk_wid.as_deref(),
             editing_battery_device_id: edit_batt_id.as_deref(),
             editing_battery_name_buf: &edit_batt_buf,
+            wallpaper_paths: &wp_paths,
+            current_wallpaper_path: cur_wp.as_deref(),
         };
         let toggle_anim = &mut self.toggle_anim;
         let hits = &mut self.hits;
@@ -1867,6 +1900,35 @@ struct SettingsViewState<'a> {
     highlighted_desktop_widget_id: Option<&'a str>,
     editing_battery_device_id: Option<&'a str>,
     editing_battery_name_buf: &'a str,
+    wallpaper_paths: &'a [PathBuf],
+    current_wallpaper_path: Option<&'a Path>,
+}
+
+fn format_wallpaper_label(path: &Path) -> String {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Wallpaper");
+    let trimmed = stem.strip_prefix("online_").unwrap_or(stem);
+    let after_digits = trimmed
+        .trim_start_matches(|c: char| c.is_ascii_digit())
+        .trim_start_matches('_');
+    let base = if after_digits.is_empty() {
+        trimmed
+    } else {
+        after_digits
+    };
+    base.split('_')
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn active_dock_monitor_cfg(
@@ -4100,12 +4162,26 @@ fn draw_settings_d2d(
             }
 
             let w_nav = [cx, cy, cw, row_h];
-            draw_text(ctx, dwrite, "Browse Active Pack", [w_nav[0] + 16.0, w_nav[1] + 12.0, cw * 0.44, 20.0], 13.0, 500, pri, false, false);
+            let cur_wp_lbl = view
+                .current_wallpaper_path
+                .map(format_wallpaper_label)
+                .unwrap_or_else(|| "Browse Active Pack".to_string());
+            draw_text(
+                ctx,
+                dwrite,
+                &format!("Active: {cur_wp_lbl}"),
+                [w_nav[0] + 16.0, w_nav[1] + 12.0, cw - 300.0, 20.0],
+                13.0,
+                500,
+                pri,
+                false,
+                true,
+            );
             draw_compact_btn(
                 ctx,
                 dwrite,
                 hits,
-                [w_nav[0] + cw - 208.0, w_nav[1] + 8.0, 92.0, 26.0],
+                [w_nav[0] + cw - 278.0, w_nav[1] + 8.0, 74.0, 26.0],
                 "Previous",
                 HitBtn::PrevWallpaper,
                 tokens,
@@ -4120,7 +4196,7 @@ fn draw_settings_d2d(
                 ctx,
                 dwrite,
                 hits,
-                [w_nav[0] + cw - 108.0, w_nav[1] + 8.0, 94.0, 26.0],
+                [w_nav[0] + cw - 198.0, w_nav[1] + 8.0, 66.0, 26.0],
                 "Next",
                 HitBtn::NextWallpaper,
                 tokens,
@@ -4131,6 +4207,24 @@ fn draw_settings_d2d(
                 vp.top,
                 vp.bottom,
             );
+            if let Some(cur_path) = view.current_wallpaper_path {
+                let is_vetoed = cfg.wallpaper.is_wallpaper_excluded(cur_path);
+                draw_compact_btn(
+                    ctx,
+                    dwrite,
+                    hits,
+                    [w_nav[0] + cw - 126.0, w_nav[1] + 8.0, 112.0, 26.0],
+                    if is_vetoed { "Unveto Current" } else { "Veto Current" },
+                    HitBtn::ToggleWallpaperVeto(cur_path.to_path_buf()),
+                    tokens,
+                    accent,
+                    is_vetoed,
+                    false,
+                    cursor_dip,
+                    vp.top,
+                    vp.bottom,
+                );
+            }
             draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
             cy += row_h;
 
@@ -4147,6 +4241,101 @@ fn draw_settings_d2d(
             draw_value_pill(ctx, dwrite, w_sync_btn, "Sync Online Pack", tokens, accent, true);
             push_clipped_hit(hits, w_sync_btn, HitBtn::SyncOnlineWallpaperPack, vp.top, vp.bottom);
             cy += row_h + 16.0;
+
+            if !view.wallpaper_paths.is_empty() {
+                let total_wp = view.wallpaper_paths.len();
+                let in_rot = view
+                    .wallpaper_paths
+                    .iter()
+                    .filter(|p| !cfg.wallpaper.is_wallpaper_excluded(p))
+                    .count();
+                draw_section_label(
+                    ctx,
+                    dwrite,
+                    &format!("Pack Wallpapers & Rotation Filter ({in_rot}/{total_wp} in rotation)"),
+                    cx,
+                    cy,
+                    cw,
+                    sec,
+                );
+                cy += 22.0;
+
+                let wp_row_h = 36.0;
+                draw_glass_pill(
+                    ctx,
+                    [cx, cy, cw, total_wp as f32 * wp_row_h],
+                    14.0,
+                    soft_group,
+                    card_border,
+                    0.75,
+                );
+                for (wi, wp_path) in view.wallpaper_paths.iter().enumerate() {
+                    let wr = [cx, cy, cw, wp_row_h];
+                    let is_active = view.current_wallpaper_path == Some(wp_path.as_path());
+                    let is_vetoed = cfg.wallpaper.is_wallpaper_excluded(wp_path);
+                    if is_active {
+                        draw_glass_pill(
+                            ctx,
+                            [wr[0] + 4.0, wr[1] + 3.0, wr[2] - 8.0, wr[3] - 6.0],
+                            9.0,
+                            [accent[0], accent[1], accent[2], if tokens.dark { 0.16 } else { 0.12 }],
+                            [accent[0], accent[1], accent[2], 0.28],
+                            0.75,
+                        );
+                    }
+                    let label = format_wallpaper_label(wp_path);
+                    let mut lbl_col = if is_vetoed { sec } else { pri };
+                    if is_vetoed {
+                        lbl_col[3] *= 0.65;
+                    }
+                    draw_text(
+                        ctx,
+                        dwrite,
+                        &label,
+                        [wr[0] + 16.0, wr[1] + 9.0, cw - 180.0, 18.0],
+                        12.2,
+                        if is_active { 600 } else { 500 },
+                        lbl_col,
+                        false,
+                        true,
+                    );
+                    draw_compact_btn(
+                        ctx,
+                        dwrite,
+                        hits,
+                        [wr[0] + cw - 154.0, wr[1] + 6.0, 54.0, 24.0],
+                        if is_active { "Active" } else { "Use" },
+                        HitBtn::SelectWallpaper(wi),
+                        tokens,
+                        accent,
+                        is_active,
+                        false,
+                        cursor_dip,
+                        vp.top,
+                        vp.bottom,
+                    );
+                    draw_compact_btn(
+                        ctx,
+                        dwrite,
+                        hits,
+                        [wr[0] + cw - 94.0, wr[1] + 6.0, 82.0, 24.0],
+                        if is_vetoed { "Vetoed" } else { "In Rotation" },
+                        HitBtn::ToggleWallpaperVeto(wp_path.clone()),
+                        tokens,
+                        accent,
+                        !is_vetoed,
+                        false,
+                        cursor_dip,
+                        vp.top,
+                        vp.bottom,
+                    );
+                    if wi + 1 < total_wp {
+                        draw_hairline_h(ctx, cx + 16.0, cy + wp_row_h, cw - 32.0, row_divider);
+                    }
+                    cy += wp_row_h;
+                }
+                cy += 16.0;
+            }
 
             draw_section_label(ctx, dwrite, "Shader Transition Style", cx, cy, cw, sec);
             cy += 22.0;

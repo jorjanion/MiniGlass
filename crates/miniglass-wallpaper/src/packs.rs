@@ -51,6 +51,22 @@ const LIQUID_GLASS_PACK: &[BundledWallpaper] = &[
         filename: "04_azure_prism.jpg",
         bytes: include_bytes!("../../../assets/wallpapers/liquid_glass/04_azure_prism.jpg"),
     },
+    BundledWallpaper {
+        filename: "05_sapphire_wave.jpg",
+        bytes: include_bytes!("../../../assets/wallpapers/liquid_glass/05_sapphire_wave.jpg"),
+    },
+    BundledWallpaper {
+        filename: "06_aurora_refraction.jpg",
+        bytes: include_bytes!("../../../assets/wallpapers/liquid_glass/06_aurora_refraction.jpg"),
+    },
+    BundledWallpaper {
+        filename: "07_deep_prism_drift.jpg",
+        bytes: include_bytes!("../../../assets/wallpapers/liquid_glass/07_deep_prism_drift.jpg"),
+    },
+    BundledWallpaper {
+        filename: "08_teal_caustic_silk.jpg",
+        bytes: include_bytes!("../../../assets/wallpapers/liquid_glass/08_teal_caustic_silk.jpg"),
+    },
 ];
 
 const FROSTED_MATTE_PACK: &[BundledWallpaper] = &[
@@ -69,6 +85,22 @@ const FROSTED_MATTE_PACK: &[BundledWallpaper] = &[
     BundledWallpaper {
         filename: "04_smoky_zenith.jpg",
         bytes: include_bytes!("../../../assets/wallpapers/frosted_matte/04_smoky_zenith.jpg"),
+    },
+    BundledWallpaper {
+        filename: "05_graphite_dunes.jpg",
+        bytes: include_bytes!("../../../assets/wallpapers/frosted_matte/05_graphite_dunes.jpg"),
+    },
+    BundledWallpaper {
+        filename: "06_nordic_fog.jpg",
+        bytes: include_bytes!("../../../assets/wallpapers/frosted_matte/06_nordic_fog.jpg"),
+    },
+    BundledWallpaper {
+        filename: "07_basalt_planes.jpg",
+        bytes: include_bytes!("../../../assets/wallpapers/frosted_matte/07_basalt_planes.jpg"),
+    },
+    BundledWallpaper {
+        filename: "08_dusk_concrete.jpg",
+        bytes: include_bytes!("../../../assets/wallpapers/frosted_matte/08_dusk_concrete.jpg"),
     },
 ];
 
@@ -89,6 +121,22 @@ const OLED_PURE_PACK: &[BundledWallpaper] = &[
         filename: "04_void_caustic.jpg",
         bytes: include_bytes!("../../../assets/wallpapers/oled_pure/04_void_caustic.jpg"),
     },
+    BundledWallpaper {
+        filename: "05_crimson_filament.jpg",
+        bytes: include_bytes!("../../../assets/wallpapers/oled_pure/05_crimson_filament.jpg"),
+    },
+    BundledWallpaper {
+        filename: "06_cyber_horizon.jpg",
+        bytes: include_bytes!("../../../assets/wallpapers/oled_pure/06_cyber_horizon.jpg"),
+    },
+    BundledWallpaper {
+        filename: "07_midnight_halo.jpg",
+        bytes: include_bytes!("../../../assets/wallpapers/oled_pure/07_midnight_halo.jpg"),
+    },
+    BundledWallpaper {
+        filename: "08_abyss_silk.jpg",
+        bytes: include_bytes!("../../../assets/wallpapers/oled_pure/08_abyss_silk.jpg"),
+    },
 ];
 
 const CRYSTAL_LIGHT_PACK: &[BundledWallpaper] = &[
@@ -108,9 +156,25 @@ const CRYSTAL_LIGHT_PACK: &[BundledWallpaper] = &[
         filename: "04_glacier_veil.jpg",
         bytes: include_bytes!("../../../assets/wallpapers/crystal_light/04_glacier_veil.jpg"),
     },
+    BundledWallpaper {
+        filename: "05_alabaster_wave.jpg",
+        bytes: include_bytes!("../../../assets/wallpapers/crystal_light/05_alabaster_wave.jpg"),
+    },
+    BundledWallpaper {
+        filename: "06_morning_prism.jpg",
+        bytes: include_bytes!("../../../assets/wallpapers/crystal_light/06_morning_prism.jpg"),
+    },
+    BundledWallpaper {
+        filename: "07_opal_silk.jpg",
+        bytes: include_bytes!("../../../assets/wallpapers/crystal_light/07_opal_silk.jpg"),
+    },
+    BundledWallpaper {
+        filename: "08_frost_horizon.jpg",
+        bytes: include_bytes!("../../../assets/wallpapers/crystal_light/08_frost_horizon.jpg"),
+    },
 ];
 
-const PACK_VERSION: &str = "2";
+const PACK_VERSION: &str = "3";
 
 const ONLINE_LIQUID_GLASS: &[OnlineWallpaperSource] = &[
     OnlineWallpaperSource {

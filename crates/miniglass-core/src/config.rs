@@ -1312,6 +1312,8 @@ pub struct WallpaperConfig {
     pub pause_in_fullscreen: bool,
     pub shuffle: bool,
     pub online_sync_enabled: bool,
+    #[serde(default)]
+    pub excluded_wallpapers: Vec<String>,
 }
 
 impl Default for WallpaperConfig {
@@ -1328,11 +1330,52 @@ impl Default for WallpaperConfig {
             pause_in_fullscreen: true,
             shuffle: true,
             online_sync_enabled: false,
+            excluded_wallpapers: Vec::new(),
         }
     }
 }
 
 impl WallpaperConfig {
+    pub fn wallpaper_key(path: &Path) -> String {
+        let parent = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        let file = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if parent.is_empty() {
+            file.to_ascii_lowercase()
+        } else {
+            format!(
+                "{}/{}",
+                parent.to_ascii_lowercase(),
+                file.to_ascii_lowercase()
+            )
+        }
+    }
+
+    pub fn is_wallpaper_excluded(&self, path: &Path) -> bool {
+        let key = Self::wallpaper_key(path);
+        self.excluded_wallpapers.iter().any(|k| k == &key)
+    }
+
+    pub fn set_wallpaper_excluded(&mut self, path: &Path, excluded: bool) {
+        let key = Self::wallpaper_key(path);
+        if excluded {
+            if !self.excluded_wallpapers.iter().any(|k| k == &key) {
+                self.excluded_wallpapers.push(key);
+            }
+        } else {
+            self.excluded_wallpapers.retain(|k| k != &key);
+        }
+    }
+
+    pub fn toggle_wallpaper_excluded(&mut self, path: &Path) -> bool {
+        let next = !self.is_wallpaper_excluded(path);
+        self.set_wallpaper_excluded(path, next);
+        next
+    }
+
     /// Resolves the effective rotation interval in seconds while preserving
     /// backward compatibility with legacy `rotate_interval_minutes` configs.
     pub fn effective_rotate_interval_seconds(&self) -> u32 {
