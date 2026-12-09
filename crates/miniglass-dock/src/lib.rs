@@ -33,13 +33,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use miniglass_core::{
-    adjust_master_volume, apply_monitor_work_areas_async, current_work_area_for_monitor,
+    adjust_master_volume, appbar_edge_for_position, current_work_area_for_monitor,
     extract_aumid_from_exec_path, extract_store_app_icon_bgra, get_master_volume,
-    restore_all_work_areas, send_media_action, AudioStatus, BatterySnapshot, ConnectivitySnapshot,
-    DockAlarmItem, DockConfig, DockMonitorConfig, DockPosition, DockVisibilityMode,
-    DockWidgetConfig, DockWidgetKind, DockZone, FullscreenReport, HardwareSnapshot, LyricsService,
-    LyricsState, MediaAction, MediaSnapshot, MiniGlassConfig, MonitorInfo, NetworkKind, PinnedApp,
-    PowerAction, ThemeId, ThemeTokens, WeatherService, WeatherSnapshot, WorldClockEntry,
+    remove_all_reserved_appbars, restore_all_work_areas, send_media_action,
+    sync_reserved_appbars_async, AppBarReservation, AudioStatus, BatterySnapshot,
+    ConnectivitySnapshot, DockAlarmItem, DockConfig, DockMonitorConfig, DockPosition,
+    DockVisibilityMode, DockWidgetConfig, DockWidgetKind, DockZone, FullscreenReport,
+    HardwareSnapshot, LyricsService, LyricsState, MediaAction, MediaSnapshot, MiniGlassConfig,
+    MonitorInfo, NetworkKind, PinnedApp, PowerAction, ThemeId, ThemeTokens, WeatherService,
+    WeatherSnapshot, WorldClockEntry,
 };
 use miniglass_render::d2d_helpers::{
     create_text_format, d2d_color, draw_app_icon_fallback, draw_external_icon,
@@ -59,7 +61,8 @@ use crate::context_menu::{
     DockContextChoice,
 };
 use crate::layout::{
-    compute_dock_rect, compute_reserved_work_area, hover_magnification_factor, DockRect,
+    compute_dock_rect, compute_dock_reserve_px, compute_reserved_work_area,
+    hover_magnification_factor, DockRect,
 };
 use crate::timers_flyout::{DockTimerState, TimerInputOutcome};
 use crate::tray_flyout::DockTrayFlyout;
@@ -660,6 +663,7 @@ pub struct DockController {
     monitors_with_dock_overlap: HashSet<isize>,
     audio: AudioStatus,
     last_work_area_applied_at: HashMap<String, (Instant, [i32; 4])>,
+    last_reservations: Vec<AppBarReservation>,
     any_work_reserved: bool,
     pub active_alarm_label: Option<String>,
     lyrics: LyricsService,
@@ -679,6 +683,7 @@ pub struct DockController {
 impl Drop for DockController {
     fn drop(&mut self) {
         if self.any_work_reserved {
+            remove_all_reserved_appbars();
             restore_all_work_areas();
         }
     }
@@ -693,6 +698,7 @@ impl DockController {
             monitors_with_dock_overlap: HashSet::new(),
             audio: get_master_volume(),
             last_work_area_applied_at: HashMap::new(),
+            last_reservations: Vec::new(),
             any_work_reserved: false,
             active_alarm_label: None,
             lyrics: LyricsService::new(),
@@ -746,21 +752,44 @@ impl DockController {
         cfg: &MiniGlassConfig,
         monitors: &[MonitorInfo],
         now: Instant,
-    ) -> (Vec<windows::Win32::Foundation::RECT>, bool) {
+    ) -> (
+        Vec<AppBarReservation>,
+        Vec<windows::Win32::Foundation::RECT>,
+        bool,
+    ) {
         const REAPPLY_COOLDOWN: Duration = Duration::from_millis(1200);
         self.last_work_area_applied_at
             .retain(|id, _| monitors.iter().any(|m| &m.id == id));
 
-        let mut changed_rects = Vec::new();
+        let mut reservations = Vec::new();
+        let mut fallback_rects = Vec::new();
+        let mut any_changed = false;
         let mut any_reserved_now = false;
         for m in monitors {
             let mcfg = cfg.dock.config_for_monitor(&m.id);
-            if cfg.dock.enabled
+            let is_reserved = cfg.dock.enabled
                 && mcfg.enabled
-                && matches!(mcfg.visibility, DockVisibilityMode::ReserveWorkArea)
-            {
+                && matches!(mcfg.visibility, DockVisibilityMode::ReserveWorkArea);
+            if is_reserved {
                 any_reserved_now = true;
+                let is_vertical = matches!(mcfg.position, DockPosition::Left | DockPosition::Right);
+                let thick = capsule_thick_dip(is_vertical);
+                let reserve_px = compute_dock_reserve_px(m, &mcfg, thick);
+                let work_rect = compute_reserved_work_area(m, &mcfg, thick);
+                reservations.push(AppBarReservation {
+                    monitor_id: m.id.clone(),
+                    edge: appbar_edge_for_position(mcfg.position),
+                    monitor_rect: windows::Win32::Foundation::RECT {
+                        left: m.x,
+                        top: m.y,
+                        right: m.x + m.width,
+                        bottom: m.y + m.height,
+                    },
+                    reserve_px,
+                    work_rect,
+                });
             }
+
             if let Some(desired) = compute_desired_work_area(m, cfg, &mcfg) {
                 let desired_arr = rect_to_arr(desired);
                 let current_arr = rect_to_arr(current_work_area_for_monitor(m));
@@ -773,7 +802,10 @@ impl DockController {
                         None => true,
                     };
                     if should_apply {
-                        changed_rects.push(desired);
+                        any_changed = true;
+                        if !is_reserved {
+                            fallback_rects.push(desired);
+                        }
                         self.last_work_area_applied_at
                             .insert(m.id.clone(), (now, desired_arr));
                     }
@@ -785,8 +817,16 @@ impl DockController {
                 self.last_work_area_applied_at.remove(&m.id);
             }
         }
+        let had_reserved = self.any_work_reserved;
         self.any_work_reserved = any_reserved_now;
-        (changed_rects, any_reserved_now)
+        if had_reserved && !any_reserved_now {
+            any_changed = true;
+        }
+        if reservations != self.last_reservations {
+            self.last_reservations = reservations.clone();
+            any_changed = true;
+        }
+        (reservations, fallback_rects, any_changed)
     }
 
     /// Re-enforces ReserveWorkArea when Windows Explorer or another shell event resets `rcWork`.
@@ -795,11 +835,12 @@ impl DockController {
         cfg: &MiniGlassConfig,
         monitors: &[MonitorInfo],
     ) -> bool {
-        let (changed_rects, _) = self.collect_work_area_updates(cfg, monitors, Instant::now());
-        if changed_rects.is_empty() {
+        let (reservations, fallback_rects, changed) =
+            self.collect_work_area_updates(cfg, monitors, Instant::now());
+        if !changed {
             return false;
         }
-        apply_monitor_work_areas_async(changed_rects, cfg.taskbar.hide_native);
+        sync_reserved_appbars_async(reservations, fallback_rects, cfg.taskbar.hide_native);
         true
     }
 
@@ -811,17 +852,17 @@ impl DockController {
             opacity: cfg.glass.effective_popups(),
         };
         self.widgets_edit_mode = cfg.widgets.edit_mode;
-        let (changed_rects, _) = self.collect_work_area_updates(cfg, monitors, Instant::now());
+        let (reservations, fallback_rects, changed_work_area) =
+            self.collect_work_area_updates(cfg, monitors, Instant::now());
 
         if !cfg.dock.enabled {
             self.instances.clear();
             self.timers.close_flyout();
             self.tray_flyout.close_flyout();
-            let changed = !changed_rects.is_empty();
-            if changed {
-                apply_monitor_work_areas_async(changed_rects, cfg.taskbar.hide_native);
+            if changed_work_area {
+                sync_reserved_appbars_async(reservations, fallback_rects, cfg.taskbar.hide_native);
             }
-            return Ok(changed);
+            return Ok(changed_work_area);
         }
 
         self.instances.retain(|inst| {
@@ -924,9 +965,8 @@ impl DockController {
             });
         }
 
-        let changed_work_area = !changed_rects.is_empty();
         if changed_work_area {
-            apply_monitor_work_areas_async(changed_rects, cfg.taskbar.hide_native);
+            sync_reserved_appbars_async(reservations, fallback_rects, cfg.taskbar.hide_native);
         }
 
         Ok(changed_work_area)
@@ -5747,27 +5787,32 @@ mod tests {
         let mut dock = DockController::new(device);
 
         let t0 = Instant::now();
-        let (rects1, reserved1) = dock.collect_work_area_updates(&cfg, &[mon.clone()], t0);
-        assert!(reserved1);
-        assert_eq!(rects1.len(), 1);
-        assert!(rects1[0].bottom < mon.y + mon.height);
+        let (res1, fb1, changed1) = dock.collect_work_area_updates(&cfg, &[mon.clone()], t0);
+        assert!(dock.any_work_reserved);
+        assert!(changed1);
+        assert!(fb1.is_empty());
+        assert_eq!(res1.len(), 1);
+        assert!(res1[0].work_rect.bottom < mon.y + mon.height);
 
-        // Immediately checking within cooldown suppresses duplicate SPI_SETWORKAREA
-        let (rects2, _) =
+        // Immediately checking within cooldown suppresses duplicate re-application
+        let (_, _, changed2) =
             dock.collect_work_area_updates(&cfg, &[mon.clone()], t0 + Duration::from_millis(200));
-        assert!(rects2.is_empty());
+        assert!(!changed2);
 
         // After cooldown, drift is detected and re-queued
-        let (rects3, _) =
+        let (res3, _, changed3) =
             dock.collect_work_area_updates(&cfg, &[mon.clone()], t0 + Duration::from_millis(1300));
-        assert_eq!(rects3.len(), 1);
+        assert!(changed3);
+        assert_eq!(res3.len(), 1);
 
         // Explicit change in desired work area (e.g., dock position) applies immediately
         cfg.dock.default_monitor.position = DockPosition::Top;
-        let (rects4, _) =
+        let (res4, _, changed4) =
             dock.collect_work_area_updates(&cfg, &[mon], t0 + Duration::from_millis(1350));
-        assert_eq!(rects4.len(), 1);
-        assert!(rects4[0].top > 0);
+        assert!(changed4);
+        assert_eq!(res4.len(), 1);
+        assert!(res4[0].work_rect.top > 0);
+        dock.any_work_reserved = false;
     }
 
     #[test]

@@ -34,7 +34,8 @@ use miniglass_core::{
     enable_per_monitor_dpi_v2, enforce_native_taskbars_hidden, ensure_taskbar_recovered_on_startup,
     enumerate_monitors, execute_power_action, hide_native_taskbar, is_system_audio_playing,
     open_windows_bluetooth_settings, open_windows_network_settings, query_fullscreen_report,
-    query_smtc_snapshot, restore_native_taskbar, smtc_snapshot_revision, AccentMode,
+    query_smtc_snapshot, remove_all_reserved_appbars, restore_native_taskbar,
+    smtc_snapshot_revision, AccentMode,
     BatterySnapshot, ConnectivityService, DockWidgetKind, FullscreenReport, MiniGlassConfig,
     MonitorInfo, PowerAction, Rgba, TelemetryCollector, ThemeId, ThemeTokens,
     WidgetInstanceConfig, WidgetKind,
@@ -126,6 +127,7 @@ fn show_fatal_error(msg: &str) {
 
 fn main() {
     if let Err(err) = run_app() {
+        remove_all_reserved_appbars();
         restore_native_taskbar();
         let msg = format!("MiniGlass failed to start:\n\n{err:#}");
         tracing::error!("{msg}");
@@ -161,6 +163,7 @@ fn run_app() -> Result<()> {
     // Guarantee native taskbar restoration on any panic
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        remove_all_reserved_appbars();
         restore_native_taskbar();
         prev_hook(info);
     }));
@@ -1440,6 +1443,7 @@ fn run_app() -> Result<()> {
         }
     }
     drop(host_state_box);
+    remove_all_reserved_appbars();
     restore_native_taskbar();
     let _ = cfg.save(&cfg_path);
     Ok(())

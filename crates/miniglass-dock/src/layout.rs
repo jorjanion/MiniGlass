@@ -65,14 +65,22 @@ pub fn compute_dock_rect(
     }
 }
 
+pub fn compute_dock_reserve_px(
+    monitor: &MonitorInfo,
+    cfg: &DockMonitorConfig,
+    dock_thickness_dip: f32,
+) -> i32 {
+    let scale = cfg.scale.clamp(0.65, 1.8) * monitor.scale_factor;
+    (dock_thickness_dip * scale).round() as i32
+        + (cfg.edge_margin as f32 * monitor.scale_factor).round() as i32 * 2
+}
+
 pub fn compute_reserved_work_area(
     monitor: &MonitorInfo,
     cfg: &DockMonitorConfig,
     dock_thickness_dip: f32,
 ) -> RECT {
-    let scale = cfg.scale.clamp(0.65, 1.8) * monitor.scale_factor;
-    let reserve_px = (dock_thickness_dip * scale).round() as i32
-        + (cfg.edge_margin as f32 * monitor.scale_factor).round() as i32 * 2;
+    let reserve_px = compute_dock_reserve_px(monitor, cfg, dock_thickness_dip);
 
     match cfg.position {
         DockPosition::Bottom => RECT {

@@ -61,9 +61,11 @@ pub use smtc::{
     MediaAction, MediaSnapshot,
 };
 pub use taskbar::{
-    apply_monitor_work_areas_async, current_work_area_for_monitor, enforce_native_taskbars_hidden,
+    appbar_edge_for_position, apply_monitor_work_areas_async, compute_appbar_edge_rect,
+    current_work_area_for_monitor, enforce_native_taskbars_hidden,
     ensure_taskbar_recovered_on_startup, hide_native_taskbar, is_native_taskbar_visible,
-    restore_all_work_areas, restore_native_taskbar, set_monitor_work_area,
+    remove_all_reserved_appbars, restore_all_work_areas, restore_native_taskbar,
+    set_monitor_work_area, sync_reserved_appbars_async, AppBarReservation,
 };
 pub use telemetry::{DiskVolumeInfo, HardwareSnapshot, TelemetryCollector};
 pub use theme::{
