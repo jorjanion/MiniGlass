@@ -208,24 +208,7 @@ fn run_app() -> Result<()> {
     let device = RenderDevice::new()?;
     let mut monitors = enumerate_monitors();
 
-    let mut telemetry = TelemetryCollector::new(cfg.enable_nvidia_nvml);
-    let mut hw = telemetry.sample();
-    let mut media = query_smtc_snapshot(cfg.widgets.enabled || cfg.dock.enabled);
-    let mut battery_engine: Option<BatteryEngine> = if cfg.battery.enabled {
-        Some(BatteryEngine::start(cfg.battery.clone()))
-    } else {
-        None
-    };
-    let mut battery_snap = battery_engine
-        .as_ref()
-        .map(BatteryEngine::snapshot)
-        .unwrap_or_default();
-    let mut last_battery_rev = battery_snap.revision;
-    let connectivity_svc = ConnectivityService::start();
-    let mut connectivity_snap = connectivity_svc.snapshot();
-    let mut last_connectivity_rev = connectivity_snap.revision;
-    let mut last_connectivity_popup_open = false;
-
+    // Bring up visible desktop surfaces (Dock, Wallpaper, Widgets, Hotkeys) first so boot feels instant.
     let mut dock = DockController::new(device.clone());
     if dock.sync_monitors(&cfg, &monitors)? {
         monitors = enumerate_monitors();
@@ -233,8 +216,6 @@ fn run_app() -> Result<()> {
     if cfg.taskbar.hide_native {
         enforce_native_taskbars_hidden();
     }
-    dock.refresh_running_windows();
-    dock.refresh_desktop_window_presence(&cfg);
 
     let mut launcher = LauncherController::new(device.clone());
     let (win_tx, win_rx) = mpsc::channel::<()>();
@@ -265,6 +246,37 @@ fn run_app() -> Result<()> {
         &mut widgets,
         &mut settings,
     );
+
+    // Initialize slower background polling services after desktop surfaces are ready.
+    let mut telemetry = TelemetryCollector::new(cfg.enable_nvidia_nvml);
+    let mut hw = telemetry.sample();
+    let mut media = query_smtc_snapshot(cfg.widgets.enabled || cfg.dock.enabled);
+    let mut battery_engine: Option<BatteryEngine> = if cfg.battery.enabled {
+        Some(BatteryEngine::start(cfg.battery.clone()))
+    } else {
+        None
+    };
+    let mut battery_snap = battery_engine
+        .as_ref()
+        .map(BatteryEngine::snapshot)
+        .unwrap_or_default();
+    let mut last_battery_rev = battery_snap.revision;
+    let connectivity_svc = ConnectivityService::start();
+    let mut connectivity_snap = connectivity_svc.snapshot();
+    let mut last_connectivity_rev = connectivity_snap.revision;
+    let mut last_connectivity_popup_open = false;
+
+    dock.refresh_running_windows();
+    dock.refresh_desktop_window_presence(&cfg);
+
+    if let Ok(exe_path) = std::env::current_exe() {
+        let exe_str = exe_path.to_string_lossy().into_owned();
+        let _ = std::thread::Builder::new()
+            .name("miniglass-autostart-migrate".into())
+            .spawn(move || {
+                miniglass_core::autostart::migrate_legacy_autostart_if_needed(&exe_str);
+            });
+    }
     tracing::info!(
         "MiniGlass started: desktop={}, monitors={}, hide_native={}, fullscreen_at_boot={}",
         current_desktop_name(),
