@@ -22,10 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_SETCURSOR,
 };
 
-use miniglass_core::config::{
-    LauncherHotkeyMode, LaunchpadSection, LaunchpadSectionKind, LaunchpadTile, ScreensaverStyle,
-    WallpaperPackMode,
-};
+use miniglass_core::config::{LauncherHotkeyMode, ScreensaverStyle, WallpaperPackMode};
 use miniglass_core::{
     autostart::{is_autostart_enabled, set_autostart},
     cursor_monitor, import_windows_pinned_taskbar_apps, AccentMode, BatterySnapshot,
@@ -70,6 +67,7 @@ pub enum SettingsEvent {
     SyncOnlineWallpaperPack,
     RefreshBattery,
     ExportBatteryDiagnostics,
+    OpenLaunchpadEdit,
     QuitApp,
 }
 
@@ -130,14 +128,7 @@ enum HitBtn {
     CycleHotkeyMode,
     ToggleCursorMonitor,
     CycleLaunchpadColumns,
-    AddLaunchpadSection,
-    RemoveLaunchpadSection { section_id: String },
-    MoveLaunchpadSection { section_id: String, delta: isize },
-    CycleLaunchpadSectionKind { section_id: String },
-    CycleLaunchpadSectionCols { section_id: String },
-    AddLaunchpadTile { section_id: String, tile_kind: &'static str },
-    MoveLaunchpadTile { section_id: String, tile_id: String, delta: isize },
-    RemoveLaunchpadTile { section_id: String, tile_id: String },
+    OpenLaunchpadEdit,
     ToggleWidgetEdit,
     ToggleWidgetSnap,
     CycleGridSize,
@@ -360,8 +351,6 @@ pub struct SettingsWindow {
     max_scroll_y: f32,
     highlighted_pinned_idx: Option<usize>,
     highlighted_dock_widget_id: Option<String>,
-    highlighted_launcher_section_id: Option<String>,
-    highlighted_launcher_tile_id: Option<String>,
     highlighted_desktop_widget_id: Option<String>,
     cached_backdrops: Vec<(MonitorInfo, SharedBackdrop)>,
     active_slider: Option<(GlassSliderKind, f32, f32)>,
@@ -399,8 +388,6 @@ impl SettingsWindow {
             max_scroll_y: 0.0,
             highlighted_pinned_idx: None,
             highlighted_dock_widget_id: None,
-            highlighted_launcher_section_id: None,
-            highlighted_launcher_tile_id: None,
             highlighted_desktop_widget_id: None,
             cached_backdrops: Vec::new(),
             active_slider: None,
@@ -669,11 +656,6 @@ impl SettingsWindow {
     pub fn focus_dock_widget(&mut self, widget_id: &str) {
         self.highlighted_dock_widget_id = Some(widget_id.to_string());
         self.highlighted_pinned_idx = None;
-    }
-
-    pub fn focus_launcher_target(&mut self, section_id: Option<&str>, tile_id: Option<&str>) {
-        self.highlighted_launcher_section_id = section_id.map(str::to_string);
-        self.highlighted_launcher_tile_id = tile_id.map(str::to_string);
     }
 
     pub fn focus_desktop_widget(&mut self, widget_id: &str) {
@@ -1407,145 +1389,7 @@ impl SettingsWindow {
                 };
                 SettingsEvent::ConfigChanged
             }
-            HitBtn::AddLaunchpadSection => {
-                cfg.launcher.ensure_sections_initialized();
-                let mut n = cfg.launcher.sections.len() + 1;
-                let sec_id = loop {
-                    let cand = format!("sec-custom-{n}");
-                    if !cfg.launcher.sections.iter().any(|s| s.id == cand) {
-                        break cand;
-                    }
-                    n += 1;
-                };
-                let order = cfg.launcher.sections.len();
-                cfg.launcher.sections.push(LaunchpadSection {
-                    id: sec_id.clone(),
-                    title: format!("Custom Section {n}"),
-                    kind: LaunchpadSectionKind::TileGrid,
-                    columns: cfg.launcher.columns.max(4),
-                    collapsed: false,
-                    order,
-                    tiles: Vec::new(),
-                });
-                self.highlighted_launcher_section_id = Some(sec_id);
-                SettingsEvent::ConfigChanged
-            }
-            HitBtn::RemoveLaunchpadSection { section_id } => {
-                cfg.launcher.ensure_sections_initialized();
-                if cfg.launcher.sections.len() > 1 {
-                    cfg.launcher.sections.retain(|s| s.id != section_id);
-                    reindex_sections(&mut cfg.launcher.sections);
-                    SettingsEvent::ConfigChanged
-                } else {
-                    self.status_banner = "Keep at least one Launchpad section".into();
-                    SettingsEvent::None
-                }
-            }
-            HitBtn::MoveLaunchpadSection { section_id, delta } => {
-                cfg.launcher.ensure_sections_initialized();
-                cfg.launcher.sections.sort_by_key(|s| s.order);
-                if let Some(pos) = cfg.launcher.sections.iter().position(|s| s.id == section_id) {
-                    let target = (pos as isize + delta)
-                        .clamp(0, cfg.launcher.sections.len().saturating_sub(1) as isize)
-                        as usize;
-                    if target != pos {
-                        let item = cfg.launcher.sections.remove(pos);
-                        cfg.launcher.sections.insert(target, item);
-                        reindex_sections(&mut cfg.launcher.sections);
-                        self.highlighted_launcher_section_id = Some(section_id);
-                        return SettingsEvent::ConfigChanged;
-                    }
-                }
-                SettingsEvent::None
-            }
-            HitBtn::CycleLaunchpadSectionKind { section_id } => {
-                cfg.launcher.ensure_sections_initialized();
-                if let Some(sec) = cfg.launcher.sections.iter_mut().find(|s| s.id == section_id) {
-                    sec.kind = match sec.kind {
-                        LaunchpadSectionKind::TileGrid => LaunchpadSectionKind::WidgetsStrip,
-                        LaunchpadSectionKind::WidgetsStrip => LaunchpadSectionKind::ShortcutsBar,
-                        LaunchpadSectionKind::ShortcutsBar => LaunchpadSectionKind::TileGrid,
-                    };
-                    SettingsEvent::ConfigChanged
-                } else {
-                    SettingsEvent::None
-                }
-            }
-            HitBtn::CycleLaunchpadSectionCols { section_id } => {
-                cfg.launcher.ensure_sections_initialized();
-                if let Some(sec) = cfg.launcher.sections.iter_mut().find(|s| s.id == section_id) {
-                    sec.columns = match sec.columns {
-                        3 => 4,
-                        4 => 5,
-                        5 => 6,
-                        6 => 8,
-                        _ => 3,
-                    };
-                    SettingsEvent::ConfigChanged
-                } else {
-                    SettingsEvent::None
-                }
-            }
-            HitBtn::AddLaunchpadTile {
-                section_id,
-                tile_kind,
-            } => {
-                cfg.launcher.ensure_sections_initialized();
-                if let Some(sec) = cfg.launcher.sections.iter_mut().find(|s| s.id == section_id) {
-                    let tile = next_preset_launchpad_tile(sec, tile_kind);
-                    self.highlighted_launcher_section_id = Some(section_id);
-                    self.highlighted_launcher_tile_id = Some(tile.id.clone());
-                    sec.tiles.push(tile);
-                    SettingsEvent::ConfigChanged
-                } else {
-                    SettingsEvent::None
-                }
-            }
-            HitBtn::MoveLaunchpadTile {
-                section_id,
-                tile_id,
-                delta,
-            } => {
-                cfg.launcher.ensure_sections_initialized();
-                if let Some(sec) = cfg.launcher.sections.iter_mut().find(|s| s.id == section_id) {
-                    sec.tiles.sort_by_key(|t| t.order);
-                    if let Some(pos) = sec.tiles.iter().position(|t| t.id == tile_id) {
-                        let target = (pos as isize + delta)
-                            .clamp(0, sec.tiles.len().saturating_sub(1) as isize)
-                            as usize;
-                        if target != pos {
-                            let item = sec.tiles.remove(pos);
-                            sec.tiles.insert(target, item);
-                            for (i, t) in sec.tiles.iter_mut().enumerate() {
-                                t.order = i;
-                            }
-                            self.highlighted_launcher_tile_id = Some(tile_id);
-                            return SettingsEvent::ConfigChanged;
-                        }
-                    }
-                }
-                SettingsEvent::None
-            }
-            HitBtn::RemoveLaunchpadTile {
-                section_id,
-                tile_id,
-            } => {
-                cfg.launcher.ensure_sections_initialized();
-                if let Some(sec) = cfg.launcher.sections.iter_mut().find(|s| s.id == section_id) {
-                    let prev_len = sec.tiles.len();
-                    sec.tiles.retain(|t| t.id != tile_id);
-                    if sec.tiles.len() != prev_len {
-                        for (i, t) in sec.tiles.iter_mut().enumerate() {
-                            t.order = i;
-                        }
-                        if self.highlighted_launcher_tile_id.as_deref() == Some(&tile_id) {
-                            self.highlighted_launcher_tile_id = None;
-                        }
-                        return SettingsEvent::ConfigChanged;
-                    }
-                }
-                SettingsEvent::None
-            }
+            HitBtn::OpenLaunchpadEdit => SettingsEvent::OpenLaunchpadEdit,
             HitBtn::ToggleWidgetEdit => {
                 cfg.widgets.edit_mode = !cfg.widgets.edit_mode;
                 SettingsEvent::ConfigChanged
@@ -1926,8 +1770,6 @@ impl SettingsWindow {
         let d2d_factory = surf.device.d2d_factory.clone();
         let banner = self.status_banner.clone();
         let hl_dock_wid = self.highlighted_dock_widget_id.clone();
-        let hl_l_sec = self.highlighted_launcher_section_id.clone();
-        let hl_l_tile = self.highlighted_launcher_tile_id.clone();
         let hl_desk_wid = self.highlighted_desktop_widget_id.clone();
         let edit_batt_id = self.editing_battery_device_id.clone();
         let edit_batt_buf = self.editing_battery_name_buf.clone();
@@ -1940,8 +1782,6 @@ impl SettingsWindow {
             scroll_y: self.scroll_y,
             highlighted_pinned_idx: self.highlighted_pinned_idx,
             highlighted_dock_widget_id: hl_dock_wid.as_deref(),
-            highlighted_launcher_section_id: hl_l_sec.as_deref(),
-            highlighted_launcher_tile_id: hl_l_tile.as_deref(),
             highlighted_desktop_widget_id: hl_desk_wid.as_deref(),
             editing_battery_device_id: edit_batt_id.as_deref(),
             editing_battery_name_buf: &edit_batt_buf,
@@ -2024,8 +1864,6 @@ struct SettingsViewState<'a> {
     scroll_y: f32,
     highlighted_pinned_idx: Option<usize>,
     highlighted_dock_widget_id: Option<&'a str>,
-    highlighted_launcher_section_id: Option<&'a str>,
-    highlighted_launcher_tile_id: Option<&'a str>,
     highlighted_desktop_widget_id: Option<&'a str>,
     editing_battery_device_id: Option<&'a str>,
     editing_battery_name_buf: &'a str,
@@ -2083,59 +1921,6 @@ fn sync_custom_buttons_into_monitor(mcfg: &mut DockMonitorConfig, custom_buttons
                 icon_path: btn.icon_path.clone(),
             });
         }
-    }
-}
-
-fn reindex_sections(sections: &mut [LaunchpadSection]) {
-    for (idx, sec) in sections.iter_mut().enumerate() {
-        sec.order = idx;
-    }
-}
-
-fn next_preset_launchpad_tile(sec: &LaunchpadSection, tile_kind: &str) -> LaunchpadTile {
-    let mut n = sec.tiles.len() + 1;
-    let id = loop {
-        let cand = format!("{}-tile-{n}", sec.id);
-        if !sec.tiles.iter().any(|t| t.id == cand) {
-            break cand;
-        }
-        n += 1;
-    };
-    let presets: &[(&str, &str)] = match tile_kind {
-        "widget" => &[
-            ("Clock", "widget:clock_calendar"),
-            ("Now Playing", "widget:media_player"),
-            ("System Stats", "widget:system_monitor"),
-            ("To-Dos", "widget:todo_notes"),
-            ("Calculator", "widget:calculator"),
-            ("Alarms", "widget:alarm_stopwatch"),
-        ],
-        "shortcut" => &[
-            ("DuckDuckGo", "https://duckduckgo.com"),
-            ("Downloads", "shell:Downloads"),
-            ("Settings", "miniglass://settings"),
-            ("Next Wall", "miniglass://next_wallpaper"),
-        ],
-        _ => &[
-            ("Files", "explorer.exe"),
-            ("Terminal", "wt.exe"),
-            ("Notepad", "notepad.exe"),
-            ("Calculator", "calc.exe"),
-            ("Task Manager", "taskmgr.exe"),
-        ],
-    };
-    let picked = presets
-        .iter()
-        .find(|(_, act)| !sec.tiles.iter().any(|t| t.action == *act))
-        .copied()
-        .unwrap_or(presets[sec.tiles.len() % presets.len()]);
-    LaunchpadTile {
-        id,
-        label: picked.0.to_string(),
-        action: picked.1.to_string(),
-        tile_kind: tile_kind.to_string(),
-        order: sec.tiles.len(),
-        ..Default::default()
     }
 }
 
@@ -3986,15 +3771,40 @@ fn draw_settings_d2d(
             push_clipped_hit(hits, r3, HitBtn::CycleLaunchpadColumns, vp.top, vp.bottom);
             cy += row_h + 16.0;
 
-            // Launchpad Sections & Tiles customization
-            draw_section_label(ctx, dwrite, "Launchpad Sections & Tiles", cx, cy, cw * 0.65, sec);
+            draw_section_label(ctx, dwrite, "Launchpad Layout & Tiles", cx, cy, cw, sec);
+            cy += 22.0;
+
+            let edit_card = [cx, cy, cw, 92.0];
+            draw_glass_pill(ctx, edit_card, 14.0, soft_group, card_border, 0.75);
+            draw_text(
+                ctx,
+                dwrite,
+                "Edit Sections & Tiles Directly in Launchpad",
+                [edit_card[0] + 16.0, edit_card[1] + 12.0, cw - 32.0, 20.0],
+                13.0,
+                600,
+                pri,
+                false,
+                false,
+            );
+            draw_text(
+                ctx,
+                dwrite,
+                "Add, rename, reorder, drag-and-drop, or right-click tiles and sections directly inside the Launchpad overlay.",
+                [edit_card[0] + 16.0, edit_card[1] + 32.0, cw - 240.0, 36.0],
+                11.4,
+                400,
+                sec,
+                false,
+                true,
+            );
             draw_compact_btn(
                 ctx,
                 dwrite,
                 hits,
-                [cx + cw - 120.0, cy - 4.0, 120.0, 24.0],
-                "+ Add Section",
-                HitBtn::AddLaunchpadSection,
+                [edit_card[0] + cw - 208.0, edit_card[1] + 30.0, 192.0, 32.0],
+                "Open Launchpad in Edit Mode",
+                HitBtn::OpenLaunchpadEdit,
                 tokens,
                 accent,
                 true,
@@ -4003,276 +3813,8 @@ fn draw_settings_d2d(
                 vp.top,
                 vp.bottom,
             );
-            cy += 24.0;
+            cy += 108.0;
 
-            let sections = cfg.launcher.resolved_sections();
-            let total_secs = sections.len();
-            for (si, sec_cfg) in sections.iter().enumerate() {
-                let tile_row_h = 34.0;
-                let header_h = 38.0;
-                let footer_h = 36.0;
-                let card_h = header_h + (sec_cfg.tiles.len() as f32 * tile_row_h) + footer_h;
-                let sec_hl = view.highlighted_launcher_section_id == Some(sec_cfg.id.as_str());
-                let sec_border = if sec_hl {
-                    [accent[0], accent[1], accent[2], 0.42]
-                } else {
-                    card_border
-                };
-                draw_glass_pill(ctx, [cx, cy, cw, card_h], 13.0, soft_group, sec_border, 0.8);
-
-                let hr = [cx, cy, cw, header_h];
-                draw_text(
-                    ctx,
-                    dwrite,
-                    &sec_cfg.title,
-                    [hr[0] + 14.0, hr[1] + 10.0, cw - 246.0, 18.0],
-                    12.8,
-                    600,
-                    pri,
-                    false,
-                    false,
-                );
-                let kind_lbl = match sec_cfg.kind {
-                    LaunchpadSectionKind::TileGrid => "Grid",
-                    LaunchpadSectionKind::WidgetsStrip => "Widgets",
-                    LaunchpadSectionKind::ShortcutsBar => "Bar",
-                };
-                draw_compact_btn(
-                    ctx,
-                    dwrite,
-                    hits,
-                    [hr[0] + cw - 224.0, hr[1] + 7.0, 58.0, 24.0],
-                    kind_lbl,
-                    HitBtn::CycleLaunchpadSectionKind {
-                        section_id: sec_cfg.id.clone(),
-                    },
-                    tokens,
-                    accent,
-                    false,
-                    false,
-                    cursor_dip,
-                    vp.top,
-                    vp.bottom,
-                );
-                draw_compact_btn(
-                    ctx,
-                    dwrite,
-                    hits,
-                    [hr[0] + cw - 162.0, hr[1] + 7.0, 42.0, 24.0],
-                    &format!("{}c", sec_cfg.columns.max(3)),
-                    HitBtn::CycleLaunchpadSectionCols {
-                        section_id: sec_cfg.id.clone(),
-                    },
-                    tokens,
-                    accent,
-                    false,
-                    false,
-                    cursor_dip,
-                    vp.top,
-                    vp.bottom,
-                );
-                draw_compact_btn(
-                    ctx,
-                    dwrite,
-                    hits,
-                    [hr[0] + cw - 116.0, hr[1] + 7.0, 28.0, 24.0],
-                    "Up",
-                    HitBtn::MoveLaunchpadSection {
-                        section_id: sec_cfg.id.clone(),
-                        delta: -1,
-                    },
-                    tokens,
-                    accent,
-                    false,
-                    si == 0,
-                    cursor_dip,
-                    vp.top,
-                    vp.bottom,
-                );
-                draw_compact_btn(
-                    ctx,
-                    dwrite,
-                    hits,
-                    [hr[0] + cw - 84.0, hr[1] + 7.0, 38.0, 24.0],
-                    "Dn",
-                    HitBtn::MoveLaunchpadSection {
-                        section_id: sec_cfg.id.clone(),
-                        delta: 1,
-                    },
-                    tokens,
-                    accent,
-                    false,
-                    si + 1 >= total_secs,
-                    cursor_dip,
-                    vp.top,
-                    vp.bottom,
-                );
-                draw_compact_btn(
-                    ctx,
-                    dwrite,
-                    hits,
-                    [hr[0] + cw - 42.0, hr[1] + 7.0, 28.0, 24.0],
-                    "x",
-                    HitBtn::RemoveLaunchpadSection {
-                        section_id: sec_cfg.id.clone(),
-                    },
-                    tokens,
-                    accent,
-                    false,
-                    total_secs <= 1,
-                    cursor_dip,
-                    vp.top,
-                    vp.bottom,
-                );
-                draw_hairline_h(ctx, cx + 14.0, cy + header_h, cw - 28.0, row_divider);
-                cy += header_h;
-
-                let tile_count = sec_cfg.tiles.len();
-                for (ti, tile) in sec_cfg.tiles.iter().enumerate() {
-                    let tr = [cx, cy, cw, tile_row_h];
-                    if view.highlighted_launcher_tile_id == Some(tile.id.as_str()) {
-                        draw_glass_pill(
-                            ctx,
-                            [tr[0] + 6.0, tr[1] + 2.0, tr[2] - 12.0, tr[3] - 4.0],
-                            8.0,
-                            [accent[0], accent[1], accent[2], if tokens.dark { 0.16 } else { 0.12 }],
-                            [accent[0], accent[1], accent[2], 0.30],
-                            0.75,
-                        );
-                    }
-                    let t_desc = format!("{}  [{}]  {}", tile.label, tile.tile_kind, tile.action);
-                    draw_text(
-                        ctx,
-                        dwrite,
-                        &t_desc,
-                        [tr[0] + 18.0, tr[1] + 8.0, cw - 124.0, 18.0],
-                        11.8,
-                        500,
-                        pri,
-                        false,
-                        false,
-                    );
-                    draw_compact_btn(
-                        ctx,
-                        dwrite,
-                        hits,
-                        [tr[0] + cw - 102.0, tr[1] + 5.0, 26.0, 24.0],
-                        "<",
-                        HitBtn::MoveLaunchpadTile {
-                            section_id: sec_cfg.id.clone(),
-                            tile_id: tile.id.clone(),
-                            delta: -1,
-                        },
-                        tokens,
-                        accent,
-                        false,
-                        ti == 0,
-                        cursor_dip,
-                        vp.top,
-                        vp.bottom,
-                    );
-                    draw_compact_btn(
-                        ctx,
-                        dwrite,
-                        hits,
-                        [tr[0] + cw - 72.0, tr[1] + 5.0, 26.0, 24.0],
-                        ">",
-                        HitBtn::MoveLaunchpadTile {
-                            section_id: sec_cfg.id.clone(),
-                            tile_id: tile.id.clone(),
-                            delta: 1,
-                        },
-                        tokens,
-                        accent,
-                        false,
-                        ti + 1 >= tile_count,
-                        cursor_dip,
-                        vp.top,
-                        vp.bottom,
-                    );
-                    draw_compact_btn(
-                        ctx,
-                        dwrite,
-                        hits,
-                        [tr[0] + cw - 42.0, tr[1] + 5.0, 28.0, 24.0],
-                        "x",
-                        HitBtn::RemoveLaunchpadTile {
-                            section_id: sec_cfg.id.clone(),
-                            tile_id: tile.id.clone(),
-                        },
-                        tokens,
-                        accent,
-                        false,
-                        false,
-                        cursor_dip,
-                        vp.top,
-                        vp.bottom,
-                    );
-                    draw_hairline_h(ctx, cx + 14.0, cy + tile_row_h, cw - 28.0, row_divider);
-                    cy += tile_row_h;
-                }
-
-                // Quick-add tile bar for this section
-                let fr = [cx, cy, cw, footer_h];
-                let bw = 104.0;
-                draw_compact_btn(
-                    ctx,
-                    dwrite,
-                    hits,
-                    [fr[0] + 14.0, fr[1] + 6.0, bw, 24.0],
-                    "+ App Tile",
-                    HitBtn::AddLaunchpadTile {
-                        section_id: sec_cfg.id.clone(),
-                        tile_kind: "app",
-                    },
-                    tokens,
-                    accent,
-                    false,
-                    false,
-                    cursor_dip,
-                    vp.top,
-                    vp.bottom,
-                );
-                draw_compact_btn(
-                    ctx,
-                    dwrite,
-                    hits,
-                    [fr[0] + 14.0 + bw + 8.0, fr[1] + 6.0, bw + 12.0, 24.0],
-                    "+ Shortcut Tile",
-                    HitBtn::AddLaunchpadTile {
-                        section_id: sec_cfg.id.clone(),
-                        tile_kind: "shortcut",
-                    },
-                    tokens,
-                    accent,
-                    false,
-                    false,
-                    cursor_dip,
-                    vp.top,
-                    vp.bottom,
-                );
-                draw_compact_btn(
-                    ctx,
-                    dwrite,
-                    hits,
-                    [fr[0] + 14.0 + (bw + 8.0) * 2.0 + 12.0, fr[1] + 6.0, bw + 8.0, 24.0],
-                    "+ Widget Tile",
-                    HitBtn::AddLaunchpadTile {
-                        section_id: sec_cfg.id.clone(),
-                        tile_kind: "widget",
-                    },
-                    tokens,
-                    accent,
-                    false,
-                    false,
-                    cursor_dip,
-                    vp.top,
-                    vp.bottom,
-                );
-                cy += footer_h + 12.0;
-            }
-
-            cy += 4.0;
             draw_section_label(ctx, dwrite, "Windows Shortcut Pass-Through", cx, cy, cw, sec);
             cy += 22.0;
             let info_r = [cx, cy, cw, 108.0];
@@ -5269,24 +4811,10 @@ mod tests {
         ));
         assert_eq!(cfg.dock.custom_buttons.len(), before_btns + 1);
 
-        // Launcher section & tile add
-        let before_secs = cfg.launcher.resolved_sections().len();
+        // Launcher edits directly in Launchpad Edit Mode
         assert!(matches!(
-            win.apply_btn(HitBtn::AddLaunchpadSection, &mut cfg, &monitors),
-            SettingsEvent::ConfigChanged
-        ));
-        assert_eq!(cfg.launcher.sections.len(), before_secs + 1);
-        let sec_id = cfg.launcher.sections.last().unwrap().id.clone();
-        assert!(matches!(
-            win.apply_btn(
-                HitBtn::AddLaunchpadTile {
-                    section_id: sec_id,
-                    tile_kind: "shortcut"
-                },
-                &mut cfg,
-                &monitors
-            ),
-            SettingsEvent::ConfigChanged
+            win.apply_btn(HitBtn::OpenLaunchpadEdit, &mut cfg, &monitors),
+            SettingsEvent::OpenLaunchpadEdit
         ));
 
         // Wallpaper transitions & screensaver styles

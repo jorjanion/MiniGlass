@@ -337,6 +337,19 @@ impl LauncherController {
         self.open(cfg, target_monitor_id)
     }
 
+    pub fn open_in_edit_mode(
+        &mut self,
+        cfg: &MiniGlassConfig,
+        target_monitor_id: Option<&str>,
+    ) -> Result<()> {
+        self.open(cfg, target_monitor_id)?;
+        if self.is_open && !self.is_closing {
+            self.edit_mode = true;
+            self.search_focused = false;
+        }
+        Ok(())
+    }
+
     fn sync_working_cfg<'a>(&'a mut self, external: &'a LauncherConfig) -> &'a LauncherConfig {
         if self.last_external_cfg.as_ref() != Some(external) {
             self.last_external_cfg = Some(external.clone());

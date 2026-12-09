@@ -491,6 +491,10 @@ fn run_app() -> Result<()> {
                                     }
                                 }
                             }
+                            SettingsEvent::OpenLaunchpadEdit => {
+                                settings.close();
+                                let _ = launcher.open_in_edit_mode(&cfg, None);
+                            }
                             SettingsEvent::QuitApp => {
                                 running = false;
                             }
@@ -1718,21 +1722,18 @@ fn handle_launcher_action(
             let _ = cfg.save(cfg_path);
         }
         LauncherAction::EditTileRequest {
-            section_id,
+            section_id: _,
             tile_id,
         } => {
-            settings.focus_launcher_target(Some(&section_id), Some(&tile_id));
-            settings.status_banner = format!("Edit Launchpad tile {tile_id}");
+            settings.status_banner = format!("Edit Launchpad tile {tile_id} directly in Launchpad");
             let _ = settings.open_tab(SettingsTab::Launcher, monitors);
         }
         LauncherAction::AddTileRequest { section_id } => {
-            settings.focus_launcher_target(Some(&section_id), None);
-            settings.status_banner = format!("Add Launchpad tile to section {section_id}");
+            settings.status_banner = format!("Add Launchpad tile to {section_id} directly in Launchpad");
             let _ = settings.open_tab(SettingsTab::Launcher, monitors);
         }
         LauncherAction::RenameSectionRequest { section_id } => {
-            settings.focus_launcher_target(Some(&section_id), None);
-            settings.status_banner = format!("Manage Launchpad section {section_id}");
+            settings.status_banner = format!("Manage Launchpad section {section_id} directly in Launchpad");
             let _ = settings.open_tab(SettingsTab::Launcher, monitors);
         }
         LauncherAction::LaunchWidget(action) => {
