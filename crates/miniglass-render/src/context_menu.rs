@@ -102,6 +102,13 @@ pub enum MenuIcon {
     Restore,
     External,
     Copy,
+    Cut,
+    Paste,
+    Archive,
+    Shield,
+    Info,
+    Undo,
+    Window,
     More,
     Exit,
 }
@@ -1434,6 +1441,119 @@ fn draw_menu_icon(
                     color,
                     1.15,
                 );
+            }
+            MenuIcon::Cut => {
+                ctx.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F {
+                            x: cx - sz * 0.16,
+                            y: cy + sz * 0.18,
+                        },
+                        radiusX: sz * 0.12,
+                        radiusY: sz * 0.12,
+                    },
+                    &brush,
+                    1.2,
+                    &stroke,
+                );
+                ctx.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F {
+                            x: cx + sz * 0.16,
+                            y: cy + sz * 0.18,
+                        },
+                        radiusX: sz * 0.12,
+                        radiusY: sz * 0.12,
+                    },
+                    &brush,
+                    1.2,
+                    &stroke,
+                );
+                line(cx - sz * 0.08, cy + sz * 0.08, cx + sz * 0.22, cy - sz * 0.28);
+                line(cx + sz * 0.08, cy + sz * 0.08, cx - sz * 0.22, cy - sz * 0.28);
+            }
+            MenuIcon::Paste => {
+                draw_glass_pill(
+                    ctx,
+                    [cx - sz * 0.24, cy - sz * 0.22, sz * 0.48, sz * 0.56],
+                    2.0,
+                    [0.0; 4],
+                    color,
+                    1.15,
+                );
+                draw_glass_pill(
+                    ctx,
+                    [cx - sz * 0.12, cy - sz * 0.32, sz * 0.24, sz * 0.14],
+                    1.5,
+                    color,
+                    [0.0; 4],
+                    0.0,
+                );
+            }
+            MenuIcon::Archive => {
+                draw_glass_pill(
+                    ctx,
+                    [cx - sz * 0.28, cy - sz * 0.26, sz * 0.56, sz * 0.52],
+                    2.0,
+                    [0.0; 4],
+                    color,
+                    1.2,
+                );
+                line(cx - sz * 0.28, cy - sz * 0.08, cx + sz * 0.28, cy - sz * 0.08);
+                line(cx, cy - sz * 0.08, cx, cy + sz * 0.24);
+                line(cx - sz * 0.06, cy + sz * 0.04, cx + sz * 0.06, cy + sz * 0.04);
+                line(cx - sz * 0.06, cy + sz * 0.14, cx + sz * 0.06, cy + sz * 0.14);
+            }
+            MenuIcon::Shield => {
+                line(cx, cy - sz * 0.30, cx + sz * 0.26, cy - sz * 0.18);
+                line(cx + sz * 0.26, cy - sz * 0.18, cx + sz * 0.22, cy + sz * 0.08);
+                line(cx + sz * 0.22, cy + sz * 0.08, cx, cy + sz * 0.30);
+                line(cx, cy + sz * 0.30, cx - sz * 0.22, cy + sz * 0.08);
+                line(cx - sz * 0.22, cy + sz * 0.08, cx - sz * 0.26, cy - sz * 0.18);
+                line(cx - sz * 0.26, cy - sz * 0.18, cx, cy - sz * 0.30);
+            }
+            MenuIcon::Info => {
+                ctx.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: cx, y: cy },
+                        radiusX: sz * 0.30,
+                        radiusY: sz * 0.30,
+                    },
+                    &brush,
+                    1.2,
+                    &stroke,
+                );
+                ctx.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F {
+                            x: cx,
+                            y: cy - sz * 0.13,
+                        },
+                        radiusX: 1.1,
+                        radiusY: 1.1,
+                    },
+                    &brush,
+                );
+                line(cx, cy - sz * 0.02, cx, cy + sz * 0.16);
+            }
+            MenuIcon::Undo => {
+                line(cx - sz * 0.26, cy - sz * 0.06, cx + sz * 0.08, cy - sz * 0.06);
+                line(cx + sz * 0.08, cy - sz * 0.06, cx + sz * 0.24, cy + sz * 0.10);
+                line(cx + sz * 0.24, cy + sz * 0.10, cx + sz * 0.08, cy + sz * 0.24);
+                line(cx + sz * 0.08, cy + sz * 0.24, cx - sz * 0.14, cy + sz * 0.24);
+                line(cx - sz * 0.26, cy - sz * 0.06, cx - sz * 0.12, cy - sz * 0.20);
+                line(cx - sz * 0.26, cy - sz * 0.06, cx - sz * 0.12, cy + sz * 0.08);
+            }
+            MenuIcon::Window => {
+                draw_glass_pill(
+                    ctx,
+                    [cx - sz * 0.30, cy - sz * 0.24, sz * 0.60, sz * 0.48],
+                    2.0,
+                    [0.0; 4],
+                    color,
+                    1.2,
+                );
+                line(cx - sz * 0.30, cy - sz * 0.08, cx + sz * 0.30, cy - sz * 0.08);
             }
             MenuIcon::More => {
                 for dx in [-0.24f32, 0.0, 0.24] {

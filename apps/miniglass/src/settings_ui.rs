@@ -95,6 +95,7 @@ enum HitBtn {
     ToggleScreensaver,
     ToggleBatteryModule,
     ToggleDesktopContextMenu,
+    CycleContextMenuScope,
     ToggleAutostart,
     ToggleUpdater,
     RestoreTaskbarNow,
@@ -1089,6 +1090,10 @@ impl SettingsWindow {
             }
             HitBtn::ToggleDesktopContextMenu => {
                 cfg.context_menu.desktop_enabled = !cfg.context_menu.desktop_enabled;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::CycleContextMenuScope => {
+                cfg.context_menu.scope = cfg.context_menu.scope.next();
                 SettingsEvent::ConfigChanged
             }
             HitBtn::ToggleAutostart => {
@@ -2851,13 +2856,14 @@ fn draw_settings_d2d(
                 ("mod_battery", "Peripheral Batteries Engine", cfg.battery.enabled, HitBtn::ToggleBatteryModule),
                 (
                     "mod_context_menu",
-                    "Liquid Glass Desktop Right-Click Menu",
+                    "Liquid Glass Right-Click Menu",
                     cfg.context_menu.desktop_enabled,
                     HitBtn::ToggleDesktopContextMenu,
                 ),
             ];
             let row_h = 43.0;
-            let group_h = items.len() as f32 * row_h;
+            let show_scope_row = cfg.context_menu.desktop_enabled;
+            let group_h = items.len() as f32 * row_h + if show_scope_row { row_h } else { 0.0 };
             draw_glass_pill(ctx, [cx, cy, cw, group_h], 14.0, soft_group, card_border, 0.75);
 
             for (idx, (tkey, lbl, on, act)) in items.iter().enumerate() {
@@ -2886,10 +2892,35 @@ fn draw_settings_d2d(
                 let sw_rect = [r[0] + cw - 58.0, r[1] + 10.5, 42.0, 22.0];
                 let sw_prog = step_toggle(toggle_anim, tkey, *on, dt, any_anim);
                 draw_toggle_switch_animated(ctx, sw_rect, sw_prog, accent, tokens);
-                if idx + 1 < items.len() {
+                if idx + 1 < items.len() || show_scope_row {
                     draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
                 }
                 push_clipped_hit(hits, r, act.clone(), vp.top, vp.bottom);
+                cy += row_h;
+            }
+            if show_scope_row {
+                let sr = [cx, cy, cw, row_h];
+                draw_text(
+                    ctx,
+                    dwrite,
+                    "Right-Click Menu Scope",
+                    [sr[0] + 16.0, sr[1] + 12.5, cw * 0.46, 20.0],
+                    13.0,
+                    500,
+                    pri,
+                    false,
+                    false,
+                );
+                draw_value_pill(
+                    ctx,
+                    dwrite,
+                    sr,
+                    cfg.context_menu.scope.display_name(),
+                    tokens,
+                    accent,
+                    true,
+                );
+                push_clipped_hit(hits, sr, HitBtn::CycleContextMenuScope, vp.top, vp.bottom);
                 cy += row_h;
             }
 

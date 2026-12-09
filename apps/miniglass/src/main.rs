@@ -54,7 +54,9 @@ use miniglass_widgets::{
     centered_widget_origin_dip, next_unique_widget_id, WidgetEvent, WidgetsController,
 };
 
-use crate::desktop_menu::{show_desktop_context_menu, DesktopContextHookGuard, DesktopMenuOutcome};
+use crate::desktop_menu::{
+    show_context_menu_for_trigger, ContextMenuTrigger, DesktopContextHookGuard, DesktopMenuOutcome,
+};
 use crate::settings_ui::{SettingsEvent, SettingsTab, SettingsWindow};
 use crate::tray::{TrayCommand, TrayIcon, WM_OPEN_SETTINGS, WM_TRAY_CALLBACK};
 
@@ -222,9 +224,10 @@ fn run_app() -> Result<()> {
     let hotkey_guard = WinHotkeyGuard::install(cfg.launcher.hotkey_mode, win_tx)?;
     hotkey_guard.set_enabled(cfg.launcher.enabled, cfg.launcher.hotkey_mode);
 
-    let (desktop_menu_tx, desktop_menu_rx) = mpsc::channel::<[i32; 2]>();
+    let (desktop_menu_tx, desktop_menu_rx) = mpsc::channel::<ContextMenuTrigger>();
     let desktop_hook = DesktopContextHookGuard::install(
         cfg.context_menu.desktop_enabled,
+        cfg.context_menu.scope,
         host_hwnd,
         desktop_menu_tx,
     )?;
@@ -947,6 +950,7 @@ fn run_app() -> Result<()> {
             break;
         }
 
+        desktop_hook.set_scope(cfg.context_menu.scope);
         desktop_hook.set_enabled(
             cfg.context_menu.desktop_enabled
                 && !fullscreen_report.is_any_fullscreen()
@@ -963,8 +967,8 @@ fn run_app() -> Result<()> {
             needs_redraw = true;
         }
 
-        // Check empty-desktop right-click menu trigger
-        while let Ok(anchor_px) = desktop_menu_rx.try_recv() {
+        // Check Liquid Glass right-click menu trigger (desktop, explorer, or system-wide)
+        while let Ok(trigger) = desktop_menu_rx.try_recv() {
             if !cfg.context_menu.desktop_enabled
                 || fullscreen_report.is_any_fullscreen()
                 || screensaver.is_active()
@@ -977,7 +981,8 @@ fn run_app() -> Result<()> {
                 accent: theme_anim.accent,
                 opacity: cfg.glass.effective_popups(),
             };
-            match show_desktop_context_menu(&device, &menu_theme, &cfg, anchor_px) {
+            let anchor_px = trigger.anchor_px;
+            match show_context_menu_for_trigger(&device, &menu_theme, &cfg, trigger) {
                 DesktopMenuOutcome::None | DesktopMenuOutcome::HandledLocally => {}
                 DesktopMenuOutcome::NextWallpaper => {
                     wallpaper.next_wallpaper();
@@ -1646,6 +1651,7 @@ fn apply_config_changes(
         }
     }
     hotkey_guard.set_enabled(cfg.launcher.enabled, cfg.launcher.hotkey_mode);
+    desktop_hook.set_scope(cfg.context_menu.scope);
     desktop_hook.set_enabled(cfg.context_menu.desktop_enabled && !is_fullscreen);
     sync_battery_engine(battery_engine, cfg, is_fullscreen);
     if dock.sync_monitors(cfg, monitors).unwrap_or(false) {

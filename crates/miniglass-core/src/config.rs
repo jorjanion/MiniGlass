@@ -1700,16 +1700,45 @@ impl BatteryConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextMenuScope {
+    DesktopOnly,
+    DesktopAndExplorer,
+    #[default]
+    SystemWide,
+}
+
+impl ContextMenuScope {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::DesktopOnly => "Desktop Only",
+            Self::DesktopAndExplorer => "Desktop & Explorer",
+            Self::SystemWide => "System-Wide (All Apps)",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::DesktopOnly => Self::DesktopAndExplorer,
+            Self::DesktopAndExplorer => Self::SystemWide,
+            Self::SystemWide => Self::DesktopOnly,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct ContextMenuConfig {
     pub desktop_enabled: bool,
+    pub scope: ContextMenuScope,
 }
 
 impl Default for ContextMenuConfig {
     fn default() -> Self {
         Self {
             desktop_enabled: true,
+            scope: ContextMenuScope::SystemWide,
         }
     }
 }
