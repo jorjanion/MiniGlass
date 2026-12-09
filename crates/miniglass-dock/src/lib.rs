@@ -659,7 +659,7 @@ pub struct DockController {
     running_windows: Vec<RunningWindow>,
     monitors_with_dock_overlap: HashSet<isize>,
     audio: AudioStatus,
-    last_applied_work_area: HashMap<String, [i32; 4]>,
+    last_work_area_applied_at: HashMap<String, (Instant, [i32; 4])>,
     any_work_reserved: bool,
     pub active_alarm_label: Option<String>,
     lyrics: LyricsService,
@@ -692,7 +692,7 @@ impl DockController {
             running_windows: Vec::new(),
             monitors_with_dock_overlap: HashSet::new(),
             audio: get_master_volume(),
-            last_applied_work_area: HashMap::new(),
+            last_work_area_applied_at: HashMap::new(),
             any_work_reserved: false,
             active_alarm_label: None,
             lyrics: LyricsService::new(),
@@ -741,15 +741,14 @@ impl DockController {
         changed
     }
 
-    pub fn sync_monitors(&mut self, cfg: &MiniGlassConfig, monitors: &[MonitorInfo]) -> Result<bool> {
-        self.cached_dock_cfg = cfg.dock.clone();
-        self.last_menu_theme = GlassMenuTheme {
-            tokens: ThemeTokens::from_preset(cfg.theme),
-            accent: self.last_menu_theme.accent,
-            opacity: cfg.glass.effective_popups(),
-        };
-        self.widgets_edit_mode = cfg.widgets.edit_mode;
-        self.last_applied_work_area
+    fn collect_work_area_updates(
+        &mut self,
+        cfg: &MiniGlassConfig,
+        monitors: &[MonitorInfo],
+        now: Instant,
+    ) -> (Vec<windows::Win32::Foundation::RECT>, bool) {
+        const REAPPLY_COOLDOWN: Duration = Duration::from_millis(1200);
+        self.last_work_area_applied_at
             .retain(|id, _| monitors.iter().any(|m| &m.id == id));
 
         let mut changed_rects = Vec::new();
@@ -765,17 +764,54 @@ impl DockController {
             if let Some(desired) = compute_desired_work_area(m, cfg, &mcfg) {
                 let desired_arr = rect_to_arr(desired);
                 let current_arr = rect_to_arr(current_work_area_for_monitor(m));
-                let already_applied =
-                    self.last_applied_work_area.get(&m.id).copied() == Some(desired_arr);
-                if current_arr != desired_arr && !already_applied {
-                    changed_rects.push(desired);
+                if current_arr != desired_arr {
+                    let should_apply = match self.last_work_area_applied_at.get(&m.id) {
+                        Some((last_at, last_rect)) => {
+                            *last_rect != desired_arr
+                                || now.saturating_duration_since(*last_at) >= REAPPLY_COOLDOWN
+                        }
+                        None => true,
+                    };
+                    if should_apply {
+                        changed_rects.push(desired);
+                        self.last_work_area_applied_at
+                            .insert(m.id.clone(), (now, desired_arr));
+                    }
+                } else {
+                    self.last_work_area_applied_at
+                        .insert(m.id.clone(), (now, desired_arr));
                 }
-                self.last_applied_work_area.insert(m.id.clone(), desired_arr);
             } else {
-                self.last_applied_work_area.remove(&m.id);
+                self.last_work_area_applied_at.remove(&m.id);
             }
         }
         self.any_work_reserved = any_reserved_now;
+        (changed_rects, any_reserved_now)
+    }
+
+    /// Re-enforces ReserveWorkArea when Windows Explorer or another shell event resets `rcWork`.
+    pub fn reconcile_work_areas(
+        &mut self,
+        cfg: &MiniGlassConfig,
+        monitors: &[MonitorInfo],
+    ) -> bool {
+        let (changed_rects, _) = self.collect_work_area_updates(cfg, monitors, Instant::now());
+        if changed_rects.is_empty() {
+            return false;
+        }
+        apply_monitor_work_areas_async(changed_rects, cfg.taskbar.hide_native);
+        true
+    }
+
+    pub fn sync_monitors(&mut self, cfg: &MiniGlassConfig, monitors: &[MonitorInfo]) -> Result<bool> {
+        self.cached_dock_cfg = cfg.dock.clone();
+        self.last_menu_theme = GlassMenuTheme {
+            tokens: ThemeTokens::from_preset(cfg.theme),
+            accent: self.last_menu_theme.accent,
+            opacity: cfg.glass.effective_popups(),
+        };
+        self.widgets_edit_mode = cfg.widgets.edit_mode;
+        let (changed_rects, _) = self.collect_work_area_updates(cfg, monitors, Instant::now());
 
         if !cfg.dock.enabled {
             self.instances.clear();
@@ -5693,6 +5729,45 @@ mod tests {
         cfg.taskbar.hide_native = false;
         cfg.dock.default_monitor.visibility = DockVisibilityMode::AutoHide;
         assert!(compute_desired_work_area(&mon, &cfg, &cfg.dock.default_monitor).is_none());
+    }
+
+    #[test]
+    fn collect_work_area_updates_detects_drift_after_cooldown_and_on_change() {
+        let mut mon = sample_monitor();
+        // Simulated live OS work area covering the full screen (e.g. Explorer reset rcWork)
+        mon.work_width = mon.width;
+        mon.work_height = mon.height;
+
+        let mut cfg = MiniGlassConfig::default();
+        cfg.dock.enabled = true;
+        cfg.dock.default_monitor.enabled = true;
+        cfg.dock.default_monitor.visibility = DockVisibilityMode::ReserveWorkArea;
+
+        let device = RenderDevice::new().expect("d3d device");
+        let mut dock = DockController::new(device);
+
+        let t0 = Instant::now();
+        let (rects1, reserved1) = dock.collect_work_area_updates(&cfg, &[mon.clone()], t0);
+        assert!(reserved1);
+        assert_eq!(rects1.len(), 1);
+        assert!(rects1[0].bottom < mon.y + mon.height);
+
+        // Immediately checking within cooldown suppresses duplicate SPI_SETWORKAREA
+        let (rects2, _) =
+            dock.collect_work_area_updates(&cfg, &[mon.clone()], t0 + Duration::from_millis(200));
+        assert!(rects2.is_empty());
+
+        // After cooldown, drift is detected and re-queued
+        let (rects3, _) =
+            dock.collect_work_area_updates(&cfg, &[mon.clone()], t0 + Duration::from_millis(1300));
+        assert_eq!(rects3.len(), 1);
+
+        // Explicit change in desired work area (e.g., dock position) applies immediately
+        cfg.dock.default_monitor.position = DockPosition::Top;
+        let (rects4, _) =
+            dock.collect_work_area_updates(&cfg, &[mon], t0 + Duration::from_millis(1350));
+        assert_eq!(rects4.len(), 1);
+        assert!(rects4[0].top > 0);
     }
 
     #[test]

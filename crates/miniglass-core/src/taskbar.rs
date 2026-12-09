@@ -105,13 +105,18 @@ fn work_area_sender() -> &'static mpsc::Sender<WorkAreaBatch> {
                         enforce_native_taskbars_hidden();
                     }
                     let updated = apply_work_areas_deduped(&batch.rects);
-                    if batch.rehide_taskbar && (updated > 0 || is_native_taskbar_visible()) {
-                        enforce_native_taskbars_hidden();
-                        if updated > 0 {
-                            for delay_ms in [16u64, 50, 120] {
-                                std::thread::sleep(Duration::from_millis(delay_ms));
+                    if (batch.rehide_taskbar && (updated > 0 || is_native_taskbar_visible()))
+                        || updated > 0
+                    {
+                        if batch.rehide_taskbar {
+                            enforce_native_taskbars_hidden();
+                        }
+                        for delay_ms in [50u64, 180, 450] {
+                            std::thread::sleep(Duration::from_millis(delay_ms));
+                            if batch.rehide_taskbar {
                                 enforce_native_taskbars_hidden();
                             }
+                            let _ = apply_work_areas_deduped(&batch.rects);
                         }
                     }
                 }

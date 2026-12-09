@@ -22,7 +22,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetWindowLongPtrW,
     SystemParametersInfoW, TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, MB_ICONERROR, MB_OK,
     MSG, PM_NOREMOVE, PM_REMOVE, QS_ALLINPUT, SPI_GETDESKWALLPAPER, SPI_SETDESKWALLPAPER,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
+    SPI_SETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR,
+    WM_CLOSE,
     WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_RBUTTONUP,
     WM_SETTINGCHANGE, WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW,
@@ -68,6 +69,7 @@ enum HostEvent {
     TrayClick(u32),
     OpenSettings,
     DisplayChanged,
+    WorkAreaChanged,
     WallpaperChanged,
     TaskbarCreated,
 }
@@ -866,6 +868,15 @@ fn run_app() -> Result<()> {
                     schedule_backdrop_refresh(&mut pending_backdrop_refreshes, Instant::now(), false);
                     needs_redraw = true;
                 }
+                HostEvent::WorkAreaChanged => {
+                    monitors = enumerate_monitors();
+                    if dock.reconcile_work_areas(&cfg, &monitors) {
+                        needs_redraw = true;
+                    }
+                    if cfg.taskbar.hide_native {
+                        enforce_native_taskbars_hidden();
+                    }
+                }
                 HostEvent::WallpaperChanged => {
                     schedule_backdrop_refresh(&mut pending_backdrop_refreshes, Instant::now(), true);
                 }
@@ -1061,6 +1072,10 @@ fn run_app() -> Result<()> {
             }
             if cfg.taskbar.hide_native {
                 enforce_native_taskbars_hidden();
+            }
+            if dock.reconcile_work_areas(&cfg, &monitors) {
+                monitors = enumerate_monitors();
+                needs_redraw = true;
             }
             let tel_rev = telemetry.revision();
             if tel_rev != last_telemetry_rev {
@@ -1886,6 +1901,9 @@ unsafe extern "system" fn host_wnd_proc(
         }
         if msg == WM_DISPLAYCHANGE || msg == WM_DPICHANGED {
             let _ = st.tx.send(HostEvent::DisplayChanged);
+        }
+        if msg == WM_SETTINGCHANGE && wparam.0 == SPI_SETWORKAREA.0 as usize {
+            let _ = st.tx.send(HostEvent::WorkAreaChanged);
         }
         if (msg == WM_SETTINGCHANGE && wparam.0 == SPI_SETDESKWALLPAPER.0 as usize)
             || msg == WM_THEMECHANGED
