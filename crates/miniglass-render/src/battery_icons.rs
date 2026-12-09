@@ -401,6 +401,15 @@ pub fn draw_charging_bolt_icon(
     }
 }
 
+pub fn compute_battery_fill_width(max_inner_w: f32, pct: u8) -> f32 {
+    if pct == 0 || max_inner_w <= 0.5 {
+        return 0.0;
+    }
+    let ratio = pct.min(100) as f32 / 100.0;
+    let min_w = (max_inner_w * 0.08).clamp(1.2, 2.2).min(max_inner_w);
+    (max_inner_w * ratio).max(min_w).min(max_inner_w)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn draw_battery_meter(
     ctx: &ID2D1DeviceContext,
@@ -449,14 +458,16 @@ pub fn draw_battery_meter(
     let pad = 1.6;
     let max_inner_w = (body_w - pad * 2.0).max(0.0);
     let inner_h = (body_h - pad * 2.0).max(2.0);
-    let ratio = pct_clamped as f32 / 100.0;
-    if pct_clamped > 0 && max_inner_w > 0.5 {
-        let fill_w = (max_inner_w * ratio).max(inner_h.min(max_inner_w));
+    let fill_w = compute_battery_fill_width(max_inner_w, pct_clamped);
+    if fill_w > 0.0 {
         let fill_rect = [rect[0] + pad, rect[1] + pad, fill_w, inner_h];
+        let fill_r = ((body_r - 1.0).max(1.0))
+            .min(fill_w * 0.5)
+            .min(inner_h * 0.5);
         draw_glass_pill(
             ctx,
             fill_rect,
-            (body_r - 1.0).max(1.0),
+            fill_r,
             fill_col,
             [0.0; 4],
             0.0,
@@ -571,5 +582,23 @@ mod tests {
         assert!(crit[0] > crit[1]);
         assert!(chg_light[2] > chg_light[0]);
         assert!(asleep[3] < high[3]);
+    }
+
+    #[test]
+    fn battery_fill_width_scales_proportionally_below_fifty_percent() {
+        let max_inner_w = 14.0;
+        assert_eq!(compute_battery_fill_width(max_inner_w, 0), 0.0);
+
+        let w5 = compute_battery_fill_width(max_inner_w, 5);
+        assert!(w5 >= 1.2 && w5 < 2.5, "5% fill width should be a small sliver, got {w5}");
+
+        let w20 = compute_battery_fill_width(max_inner_w, 20);
+        assert!((w20 - 2.8).abs() < 0.05 && w20 < 3.5, "20% fill width should be ~2.8, got {w20}");
+
+        let w50 = compute_battery_fill_width(max_inner_w, 50);
+        assert!((w50 - 7.0).abs() < 0.05, "50% fill width should be ~7.0, got {w50}");
+
+        let w100 = compute_battery_fill_width(max_inner_w, 100);
+        assert!((w100 - max_inner_w).abs() < 0.01, "100% fill width should equal max_inner_w, got {w100}");
     }
 }
