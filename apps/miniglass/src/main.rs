@@ -324,6 +324,12 @@ fn run_app() -> Result<()> {
     let mut audio_playing = false;
     let mut pending_backdrop_refreshes: Vec<Instant> = Vec::new();
     let mut last_native_wp_sig = native_wallpaper_signature();
+    let mut last_backdrop_cfg_key = (
+        cfg.wallpaper.enabled,
+        cfg.theme,
+        cfg.wallpaper.pack_mode,
+        cfg.wallpaper.folder_path.clone(),
+    );
     let mut needs_redraw = true;
     let mut running = true;
 
@@ -379,10 +385,15 @@ fn run_app() -> Result<()> {
                             | WM_CAPTURECHANGED
                     )
                 {
+                    let mut settings_redraw = msg.message != WM_MOUSEMOVE;
                     if msg.message == WM_MOUSEWHEEL {
                         settings.handle_mouse_wheel(wheel);
                     } else {
-                        match settings.handle_mouse(msg.message, lx, ly, &mut cfg, &monitors) {
+                        let ev = settings.handle_mouse(msg.message, lx, ly, &mut cfg, &monitors);
+                        if !matches!(ev, SettingsEvent::None) || settings.is_dirty() {
+                            settings_redraw = true;
+                        }
+                        match ev {
                             SettingsEvent::ConfigChanged => {
                                 apply_config_changes(
                                     &cfg,
@@ -401,17 +412,30 @@ fn run_app() -> Result<()> {
                                     battery_snap = BatterySnapshot::default();
                                     last_battery_rev = 0;
                                 }
-                                if !apply_clean_backdrops(
-                                    &cfg,
-                                    &device,
-                                    &monitors,
-                                    &wallpaper,
-                                    &mut dock,
-                                    &mut widgets,
-                                    &mut settings,
-                                ) && !cfg.wallpaper.enabled
-                                {
-                                    schedule_backdrop_refresh(&mut pending_backdrop_refreshes, now, false);
+                                let next_backdrop_cfg_key = (
+                                    cfg.wallpaper.enabled,
+                                    cfg.theme,
+                                    cfg.wallpaper.pack_mode,
+                                    cfg.wallpaper.folder_path.clone(),
+                                );
+                                if next_backdrop_cfg_key != last_backdrop_cfg_key {
+                                    last_backdrop_cfg_key = next_backdrop_cfg_key;
+                                    if !apply_clean_backdrops(
+                                        &cfg,
+                                        &device,
+                                        &monitors,
+                                        &wallpaper,
+                                        &mut dock,
+                                        &mut widgets,
+                                        &mut settings,
+                                    ) && !cfg.wallpaper.enabled
+                                    {
+                                        schedule_backdrop_refresh(
+                                            &mut pending_backdrop_refreshes,
+                                            now,
+                                            false,
+                                        );
+                                    }
                                 }
                             }
                             SettingsEvent::RestoreTaskbarNow => {
@@ -423,6 +447,12 @@ fn run_app() -> Result<()> {
                             SettingsEvent::RestoreAllDefaults => {
                                 cfg.restore_windows_defaults();
                                 last_hide_native = false;
+                                last_backdrop_cfg_key = (
+                                    cfg.wallpaper.enabled,
+                                    cfg.theme,
+                                    cfg.wallpaper.pack_mode,
+                                    cfg.wallpaper.folder_path.clone(),
+                                );
                                 restore_native_taskbar();
                                 hotkey_guard.set_enabled(false, cfg.launcher.hotkey_mode);
                                 desktop_hook.set_enabled(false);
@@ -510,7 +540,9 @@ fn run_app() -> Result<()> {
                             SettingsEvent::None => {}
                         }
                     }
-                    needs_redraw = true;
+                    if settings_redraw {
+                        needs_redraw = true;
+                    }
                 } else if settings.owns_hwnd(hwnd_raw)
                     && matches!(msg.message, WM_CHAR | WM_KEYDOWN)
                 {

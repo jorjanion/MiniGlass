@@ -1,4 +1,6 @@
-use windows::core::w;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use windows::core::{w, Interface};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
     D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
@@ -48,19 +50,70 @@ pub fn d2d_color(c: [f32; 4]) -> D2D1_COLOR_F {
     }
 }
 
-pub fn create_text_format(
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct TextFormatCacheKey {
+    factory_ptr: usize,
+    size_tenths: u32,
+    weight_bucket: u16,
+    text_align: u8, // 0 = leading, 1 = center, 2 = trailing, 3 = external leading, 4 = external center
+    wrap: bool,
+}
+
+thread_local! {
+    static TEXT_FORMAT_CACHE: RefCell<HashMap<TextFormatCacheKey, IDWriteTextFormat>> =
+        RefCell::new(HashMap::new());
+}
+
+fn create_text_format_cached(
     dwrite: &IDWriteFactory,
     size: f32,
     weight: u16,
     centered: bool,
     wrap: bool,
+    text_align_override: Option<u8>,
 ) -> Option<IDWriteTextFormat> {
-    let w = match weight {
-        600..=900 => DWRITE_FONT_WEIGHT_SEMI_BOLD,
-        500..=599 => DWRITE_FONT_WEIGHT_MEDIUM,
+    let weight_bucket = match weight {
+        600..=900 => 600,
+        500..=599 => 500,
+        _ => 400,
+    };
+    let size_tenths = (size.max(1.0) * 10.0).round() as u32;
+    let norm_size = size_tenths as f32 / 10.0;
+    let text_align = text_align_override.unwrap_or(if centered { 4 } else { 3 });
+    let key = TextFormatCacheKey {
+        factory_ptr: dwrite.as_raw() as usize,
+        size_tenths,
+        weight_bucket,
+        text_align,
+        wrap,
+    };
+
+    let cached = TEXT_FORMAT_CACHE.with(|cache| cache.borrow().get(&key).cloned());
+    if let Some(fmt) = cached {
+        // Restore canonical alignment in case a caller customized an external format object.
+        if text_align >= 3 {
+            unsafe {
+                let _ = fmt.SetTextAlignment(if centered {
+                    DWRITE_TEXT_ALIGNMENT_CENTER
+                } else {
+                    DWRITE_TEXT_ALIGNMENT_LEADING
+                });
+                let _ = fmt.SetParagraphAlignment(if centered {
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+                } else {
+                    DWRITE_PARAGRAPH_ALIGNMENT_NEAR
+                });
+            }
+        }
+        return Some(fmt);
+    }
+
+    let w = match weight_bucket {
+        600 => DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        500 => DWRITE_FONT_WEIGHT_MEDIUM,
         _ => DWRITE_FONT_WEIGHT_NORMAL,
     };
-    unsafe {
+    let fmt = unsafe {
         let fmt = dwrite
             .CreateTextFormat(
                 w!("Segoe UI Variable Text"),
@@ -68,7 +121,7 @@ pub fn create_text_format(
                 w,
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
-                size,
+                norm_size,
                 w!(""),
             )
             .or_else(|_| {
@@ -78,17 +131,18 @@ pub fn create_text_format(
                     w,
                     DWRITE_FONT_STYLE_NORMAL,
                     DWRITE_FONT_STRETCH_NORMAL,
-                    size,
+                    norm_size,
                     w!(""),
                 )
             })
             .ok()?;
 
-        let _ = fmt.SetTextAlignment(if centered {
-            DWRITE_TEXT_ALIGNMENT_CENTER
-        } else {
-            DWRITE_TEXT_ALIGNMENT_LEADING
-        });
+        let dwrite_align = match text_align {
+            1 | 4 => DWRITE_TEXT_ALIGNMENT_CENTER,
+            2 => DWRITE_TEXT_ALIGNMENT_TRAILING,
+            _ => DWRITE_TEXT_ALIGNMENT_LEADING,
+        };
+        let _ = fmt.SetTextAlignment(dwrite_align);
         let _ = fmt.SetParagraphAlignment(if centered {
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER
         } else {
@@ -109,8 +163,27 @@ pub fn create_text_format(
                 let _ = fmt.SetTrimming(&trimming, Some(&ellipsis));
             }
         }
-        Some(fmt)
-    }
+        fmt
+    };
+
+    TEXT_FORMAT_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if map.len() >= 256 {
+            map.clear();
+        }
+        map.insert(key, fmt.clone());
+    });
+    Some(fmt)
+}
+
+pub fn create_text_format(
+    dwrite: &IDWriteFactory,
+    size: f32,
+    weight: u16,
+    centered: bool,
+    wrap: bool,
+) -> Option<IDWriteTextFormat> {
+    create_text_format_cached(dwrite, size, weight, centered, wrap, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -125,13 +198,12 @@ pub fn draw_text(
     align_right: bool,
     wrap: bool,
 ) {
-    let Some(fmt) = create_text_format(dwrite, size, weight, false, wrap) else {
+    let align_code = if align_right { 2 } else { 0 };
+    let Some(fmt) = create_text_format_cached(dwrite, size, weight, false, wrap, Some(align_code))
+    else {
         return;
     };
     unsafe {
-        if align_right {
-            let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
-        }
         if let Ok(brush) = ctx.CreateSolidColorBrush(&d2d_color(color), None) {
             let wide: Vec<u16> = text.encode_utf16().collect();
             let drect = D2D_RECT_F {
@@ -162,7 +234,7 @@ pub fn draw_text_centered(
     weight: u16,
     color: [f32; 4],
 ) {
-    let Some(fmt) = create_text_format(dwrite, size, weight, true, false) else {
+    let Some(fmt) = create_text_format_cached(dwrite, size, weight, true, false, Some(1)) else {
         return;
     };
     unsafe {

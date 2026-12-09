@@ -1,7 +1,8 @@
 use anyhow::Result;
-use std::collections::HashMap;
+use std::collections::{hash_map::DefaultHasher, HashMap};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use windows::core::w;
 use windows::Foundation::Numerics::Matrix3x2;
@@ -352,6 +353,8 @@ pub struct SettingsWindow {
     scale: f32,
     cursor_dip: Option<[f32; 2]>,
     autostart_enabled: bool,
+    autostart_shared: Arc<AtomicBool>,
+    autostart_query_started: Arc<AtomicBool>,
     toggle_anim: HashMap<&'static str, f32>,
     scroll_y: f32,
     target_scroll_y: f32,
@@ -365,6 +368,11 @@ pub struct SettingsWindow {
     editing_battery_name_buf: String,
     wallpaper_paths: Vec<PathBuf>,
     current_wallpaper_path: Option<PathBuf>,
+    dirty: bool,
+    was_animating: bool,
+    last_hovered_hit: Option<usize>,
+    last_grip_hot: bool,
+    last_render_sig: u64,
     pub status_banner: String,
 }
 
@@ -391,6 +399,8 @@ impl SettingsWindow {
             scale: 1.0,
             cursor_dip: None,
             autostart_enabled: false,
+            autostart_shared: Arc::new(AtomicBool::new(false)),
+            autostart_query_started: Arc::new(AtomicBool::new(false)),
             toggle_anim: HashMap::new(),
             scroll_y: 0.0,
             target_scroll_y: 0.0,
@@ -404,8 +414,155 @@ impl SettingsWindow {
             editing_battery_name_buf: String::new(),
             wallpaper_paths: Vec::new(),
             current_wallpaper_path: None,
+            dirty: true,
+            was_animating: false,
+            last_hovered_hit: None,
+            last_grip_hot: false,
+            last_render_sig: 0,
             status_banner: String::new(),
         }
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    fn compute_render_sig(
+        &self,
+        cfg: &MiniGlassConfig,
+        monitors: &[MonitorInfo],
+        battery: &BatterySnapshot,
+        tokens: &ThemeTokens,
+        accent: [f32; 4],
+    ) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        std::mem::discriminant(&self.tab).hash(&mut hasher);
+        self.selected_monitor.hash(&mut hasher);
+        self.autostart_enabled.hash(&mut hasher);
+        self.scroll_y.to_bits().hash(&mut hasher);
+        self.target_scroll_y.to_bits().hash(&mut hasher);
+        self.open_spring.value.to_bits().hash(&mut hasher);
+        self.is_closing.hash(&mut hasher);
+        self.status_banner.hash(&mut hasher);
+        self.highlighted_pinned_idx.hash(&mut hasher);
+        self.highlighted_dock_widget_id.hash(&mut hasher);
+        self.highlighted_desktop_widget_id.hash(&mut hasher);
+        self.editing_battery_device_id.hash(&mut hasher);
+        self.editing_battery_name_buf.hash(&mut hasher);
+        self.wallpaper_paths.len().hash(&mut hasher);
+        self.current_wallpaper_path.hash(&mut hasher);
+        if let Some(surf) = &self.surface {
+            surf.width.hash(&mut hasher);
+            surf.height.hash(&mut hasher);
+        }
+        tokens.id.hash(&mut hasher);
+        for c in accent {
+            c.to_bits().hash(&mut hasher);
+        }
+        monitors.len().hash(&mut hasher);
+        for m in monitors {
+            m.id.hash(&mut hasher);
+            m.width.hash(&mut hasher);
+            m.height.hash(&mut hasher);
+        }
+        battery.devices.len().hash(&mut hasher);
+        for d in &battery.devices {
+            d.id.hash(&mut hasher);
+            d.percentage.hash(&mut hasher);
+            d.is_charging.hash(&mut hasher);
+            d.is_asleep.hash(&mut hasher);
+        }
+        // Hash active config sections quickly without heap allocation
+        std::mem::discriminant(&cfg.theme).hash(&mut hasher);
+        std::mem::discriminant(&cfg.accent_mode).hash(&mut hasher);
+        cfg.manual_accent_hex.hash(&mut hasher);
+        cfg.glass.sync_all.hash(&mut hasher);
+        cfg.glass.master.to_bits().hash(&mut hasher);
+        cfg.glass.dock.to_bits().hash(&mut hasher);
+        cfg.glass.widgets.to_bits().hash(&mut hasher);
+        cfg.glass.launcher.to_bits().hash(&mut hasher);
+        cfg.glass.popups.to_bits().hash(&mut hasher);
+        cfg.glass.settings.to_bits().hash(&mut hasher);
+        cfg.taskbar.hide_native.hash(&mut hasher);
+        cfg.dock.enabled.hash(&mut hasher);
+        cfg.dock.clock_24h.hash(&mut hasher);
+        cfg.dock.clock_show_seconds.hash(&mut hasher);
+        cfg.dock.show_lyrics_in_dock.hash(&mut hasher);
+        cfg.dock.weather_fahrenheit.hash(&mut hasher);
+        cfg.dock.pinned_apps.len().hash(&mut hasher);
+        let hash_mon = |h: &mut DefaultHasher, m: &DockMonitorConfig| {
+            m.enabled.hash(h);
+            std::mem::discriminant(&m.position).hash(h);
+            std::mem::discriminant(&m.visibility).hash(h);
+            m.auto_hide_show_on_desktop.hash(h);
+            m.widgets.len().hash(h);
+            for w in &m.widgets {
+                w.id.hash(h);
+                w.visible.hash(h);
+                std::mem::discriminant(&w.zone).hash(h);
+            }
+        };
+        hash_mon(&mut hasher, &cfg.dock.default_monitor);
+        cfg.dock.per_monitor.len().hash(&mut hasher);
+        for (id, m) in &cfg.dock.per_monitor {
+            id.hash(&mut hasher);
+            hash_mon(&mut hasher, m);
+        }
+        cfg.dock.custom_buttons.len().hash(&mut hasher);
+        cfg.launcher.enabled.hash(&mut hasher);
+        std::mem::discriminant(&cfg.launcher.hotkey_mode).hash(&mut hasher);
+        cfg.launcher.open_on_cursor_monitor.hash(&mut hasher);
+        cfg.launcher.columns.hash(&mut hasher);
+        cfg.widgets.enabled.hash(&mut hasher);
+        cfg.widgets.edit_mode.hash(&mut hasher);
+        cfg.widgets.snap_enabled.hash(&mut hasher);
+        cfg.widgets.grid_size.hash(&mut hasher);
+        cfg.widgets.instances.len().hash(&mut hasher);
+        for w in &cfg.widgets.instances {
+            w.id.hash(&mut hasher);
+            w.visible.hash(&mut hasher);
+        }
+        cfg.wallpaper.enabled.hash(&mut hasher);
+        std::mem::discriminant(&cfg.wallpaper.pack_mode).hash(&mut hasher);
+        cfg.wallpaper.folder_path.hash(&mut hasher);
+        cfg.wallpaper.rotate_interval_seconds.hash(&mut hasher);
+        cfg.wallpaper.transition_duration_ms.hash(&mut hasher);
+        std::mem::discriminant(&cfg.wallpaper.transition).hash(&mut hasher);
+        cfg.wallpaper.online_sync_enabled.hash(&mut hasher);
+        cfg.wallpaper.excluded_wallpapers.len().hash(&mut hasher);
+        cfg.screensaver.enabled.hash(&mut hasher);
+        std::mem::discriminant(&cfg.screensaver.style).hash(&mut hasher);
+        cfg.screensaver.idle_timeout_seconds.hash(&mut hasher);
+        cfg.screensaver.max_brightness.to_bits().hash(&mut hasher);
+        cfg.screensaver.show_date.hash(&mut hasher);
+        cfg.screensaver.show_seconds_arc.hash(&mut hasher);
+        cfg.screensaver.oled_pixel_shift.hash(&mut hasher);
+        cfg.battery.enabled.hash(&mut hasher);
+        cfg.battery.hide_when_empty.hash(&mut hasher);
+        cfg.battery.show_percentage_text.hash(&mut hasher);
+        cfg.battery.auto_compact_when_crowded.hash(&mut hasher);
+        cfg.battery.poll_interval_secs.hash(&mut hasher);
+        cfg.battery.low_battery_threshold.hash(&mut hasher);
+        cfg.battery.critical_battery_threshold.hash(&mut hasher);
+        cfg.battery.visual_alert_enabled.hash(&mut hasher);
+        cfg.battery.audio_alert_enabled.hash(&mut hasher);
+        cfg.battery.full_charge_alert_enabled.hash(&mut hasher);
+        cfg.battery.defer_alerts_in_fullscreen.hash(&mut hasher);
+        cfg.battery.device_order.hash(&mut hasher);
+        cfg.battery.device_configs.len().hash(&mut hasher);
+        for (id, dc) in &cfg.battery.device_configs {
+            id.hash(&mut hasher);
+            dc.hidden.hash(&mut hasher);
+            dc.mute_alerts.hash(&mut hasher);
+            dc.custom_name.hash(&mut hasher);
+            dc.low_threshold.hash(&mut hasher);
+            dc.critical_threshold.hash(&mut hasher);
+        }
+        cfg.context_menu.desktop_enabled.hash(&mut hasher);
+        std::mem::discriminant(&cfg.context_menu.scope).hash(&mut hasher);
+        cfg.updater.enabled.hash(&mut hasher);
+        cfg.updater.defer_in_fullscreen.hash(&mut hasher);
+        hasher.finish()
     }
 
     fn glass_slider_value_from_x(dip_x: f32, track_x: f32, track_w: f32) -> f32 {
@@ -419,15 +576,21 @@ impl SettingsWindow {
         dip_x: f32,
         track_x: f32,
         track_w: f32,
-    ) {
+    ) -> bool {
         let val = Self::glass_slider_value_from_x(dip_x, track_x, track_w);
-        match kind {
-            GlassSliderKind::Master => cfg.glass.master = val,
-            GlassSliderKind::Dock => cfg.glass.dock = val,
-            GlassSliderKind::Widgets => cfg.glass.widgets = val,
-            GlassSliderKind::Launcher => cfg.glass.launcher = val,
-            GlassSliderKind::Popups => cfg.glass.popups = val,
-            GlassSliderKind::Settings => cfg.glass.settings = val,
+        let slot = match kind {
+            GlassSliderKind::Master => &mut cfg.glass.master,
+            GlassSliderKind::Dock => &mut cfg.glass.dock,
+            GlassSliderKind::Widgets => &mut cfg.glass.widgets,
+            GlassSliderKind::Launcher => &mut cfg.glass.launcher,
+            GlassSliderKind::Popups => &mut cfg.glass.popups,
+            GlassSliderKind::Settings => &mut cfg.glass.settings,
+        };
+        if (*slot - val).abs() > 0.001 {
+            *slot = val;
+            true
+        } else {
+            false
         }
     }
 
@@ -461,6 +624,7 @@ impl SettingsWindow {
         }
         if let Some(surf) = &mut self.surface {
             surf.refresh_backdrop_blur(2);
+            self.dirty = true;
         }
     }
 
@@ -484,6 +648,7 @@ impl SettingsWindow {
                 surf.width as i32,
                 surf.height as i32,
             );
+            self.dirty = true;
         }
     }
 
@@ -509,6 +674,7 @@ impl SettingsWindow {
                 surf.width as i32,
                 surf.height as i32,
             );
+            self.dirty = true;
         }
     }
 
@@ -629,7 +795,15 @@ impl SettingsWindow {
             }
             self.surface = Some(surf);
         }
-        self.autostart_enabled = is_autostart_enabled();
+        self.dirty = true;
+        self.last_hovered_hit = None;
+        self.autostart_enabled = self.autostart_shared.load(Ordering::Relaxed);
+        if !self.autostart_query_started.swap(true, Ordering::AcqRel) {
+            let shared = self.autostart_shared.clone();
+            std::thread::spawn(move || {
+                shared.store(is_autostart_enabled(), Ordering::Relaxed);
+            });
+        }
         Ok(())
     }
 
@@ -651,6 +825,8 @@ impl SettingsWindow {
             self.scroll_y = 0.0;
             self.target_scroll_y = 0.0;
             self.max_scroll_y = 0.0;
+            self.dirty = true;
+            self.last_hovered_hit = None;
         }
         self.open(monitors)
     }
@@ -676,10 +852,12 @@ impl SettingsWindow {
     pub fn set_wallpaper_state(&mut self, paths: &[PathBuf], current: Option<&Path>) {
         if self.wallpaper_paths.as_slice() != paths {
             self.wallpaper_paths = paths.to_vec();
+            self.dirty = true;
         }
         let next_cur = current.map(Path::to_path_buf);
         if self.current_wallpaper_path != next_cur {
             self.current_wallpaper_path = next_cur;
+            self.dirty = true;
         }
     }
 
@@ -689,6 +867,7 @@ impl SettingsWindow {
         }
         let step = -(delta as f32 / 120.0) * 64.0;
         self.target_scroll_y = (self.target_scroll_y + step).clamp(0.0, self.max_scroll_y);
+        self.dirty = true;
     }
 
     pub fn close(&mut self) {
@@ -711,6 +890,7 @@ impl SettingsWindow {
             s.clear_live_drag_backdrop();
         }
         self.is_closing = true;
+        self.dirty = true;
         self.open_spring.stiffness = 460.0;
         self.open_spring.damping = 42.0;
         self.open_spring.set_target(0.0);
@@ -720,6 +900,8 @@ impl SettingsWindow {
         self.is_open = false;
         self.is_closing = false;
         self.active_slider = None;
+        self.dirty = false;
+        self.was_animating = false;
         self.open_spring.snap(0.0);
         if let Some(s) = &mut self.surface {
             s.clear_live_drag_backdrop();
@@ -733,13 +915,16 @@ impl SettingsWindow {
         }
         if ch == '\x08' {
             self.editing_battery_name_buf.pop();
+            self.dirty = true;
             return SettingsEvent::None;
         }
         if ch == '\r' || ch == '\n' {
+            self.dirty = true;
             return self.commit_battery_name_edit(cfg);
         }
         if !ch.is_control() && self.editing_battery_name_buf.chars().count() < 36 {
             self.editing_battery_name_buf.push(ch);
+            self.dirty = true;
         }
         SettingsEvent::None
     }
@@ -799,7 +984,9 @@ impl SettingsWindow {
 
         if msg == WM_MOUSEMOVE {
             if let Some((kind, track_x, track_w)) = self.active_slider {
-                Self::set_glass_slider(cfg, kind, dip_x, track_x, track_w);
+                if Self::set_glass_slider(cfg, kind, dip_x, track_x, track_w) {
+                    self.dirty = true;
+                }
                 return SettingsEvent::None;
             }
             if let Some(edge) = self.resizing {
@@ -833,6 +1020,7 @@ impl SettingsWindow {
                 {
                     self.win_pos = [next[0], next[1]];
                     self.win_size_dip = [next[2] as f32 / s, next[3] as f32 / s];
+                    self.dirty = true;
                     if let Some(surf) = &mut self.surface {
                         let _ = surf.set_bounds(next[0], next[1], next[2], next[3], self.scale);
                         if let Some(bd) = Self::backdrop_for_rect(
@@ -851,16 +1039,35 @@ impl SettingsWindow {
                 return SettingsEvent::None;
             }
             if !self.dragging {
-                let code = self
+                let hovered_hit = self.hits.iter().rposition(|h| {
+                    dip_x >= h.rect[0]
+                        && dip_x <= h.rect[0] + h.rect[2]
+                        && dip_y >= h.rect[1]
+                        && dip_y <= h.rect[1] + h.rect[3]
+                });
+                let (code, grip_hot) = self
                     .surface
                     .as_ref()
-                    .and_then(|sf| {
+                    .map(|sf| {
                         let s = self.scale.max(0.5);
-                        hit_test_resize_edge(dip_x, dip_y, sf.width as f32 / s, sf.height as f32 / s)
+                        let dw = sf.width as f32 / s;
+                        let dh = sf.height as f32 / s;
+                        let c = hit_test_resize_edge(dip_x, dip_y, dw, dh)
+                            .map(ResizeEdge::cursor_code)
+                            .unwrap_or(0);
+                        let g = dip_x >= dw - 28.0 && dip_y >= dh - 28.0;
+                        (c, g)
                     })
-                    .map(ResizeEdge::cursor_code)
-                    .unwrap_or(0);
-                self.resize_cursor_kind.store(code, Ordering::Relaxed);
+                    .unwrap_or((0, false));
+                let prev_code = self.resize_cursor_kind.swap(code, Ordering::Relaxed);
+                if hovered_hit != self.last_hovered_hit
+                    || grip_hot != self.last_grip_hot
+                    || code != prev_code
+                {
+                    self.last_hovered_hit = hovered_hit;
+                    self.last_grip_hot = grip_hot;
+                    self.dirty = true;
+                }
                 if let Some(idc) = cursor_resource_for_code(code) {
                     unsafe {
                         if let Ok(hc) = LoadCursorW(None, idc) {
@@ -877,10 +1084,12 @@ impl SettingsWindow {
                     }
                     Self::set_glass_slider(cfg, kind, dip_x, track_x, track_w);
                 }
+                self.dirty = true;
                 return SettingsEvent::ConfigChanged;
             }
             if self.resizing.take().is_some() {
                 self.resize_cursor_kind.store(0, Ordering::Relaxed);
+                self.dirty = true;
                 if msg == WM_LBUTTONUP {
                     unsafe {
                         let _ = ReleaseCapture();
@@ -907,6 +1116,7 @@ impl SettingsWindow {
         }
 
         if msg == WM_LBUTTONDOWN {
+            self.dirty = true;
             let edge_hit = self.surface.as_ref().and_then(|sf| {
                 let s = self.scale.max(0.5);
                 hit_test_resize_edge(dip_x, dip_y, sf.width as f32 / s, sf.height as f32 / s)
@@ -982,6 +1192,7 @@ impl SettingsWindow {
             let next_y = self.drag_start_win[1] + (pt.y - self.drag_start_cursor[1]);
             if next_x != self.win_pos[0] || next_y != self.win_pos[1] {
                 self.win_pos = [next_x, next_y];
+                self.dirty = true;
                 if let Some(s) = &mut self.surface {
                     s.set_position(self.win_pos[0], self.win_pos[1]);
                     if let Some(bd) = Self::backdrop_for_rect(
@@ -1007,6 +1218,7 @@ impl SettingsWindow {
             // Clear dragging before ReleaseCapture so the synchronous WM_CAPTURECHANGED
             // does not re-enter and trigger a duplicate backdrop recapture.
             self.dragging = false;
+            self.dirty = true;
             let moved = self.win_pos != self.drag_start_win;
             if msg == WM_LBUTTONUP {
                 unsafe {
@@ -1059,6 +1271,8 @@ impl SettingsWindow {
                     self.scroll_y = 0.0;
                     self.target_scroll_y = 0.0;
                     self.max_scroll_y = 0.0;
+                    self.dirty = true;
+                    self.last_hovered_hit = None;
                 }
                 SettingsEvent::None
             }
@@ -1099,12 +1313,19 @@ impl SettingsWindow {
                 SettingsEvent::ConfigChanged
             }
             HitBtn::ToggleAutostart => {
-                let cur = self.autostart_enabled;
+                let next = !self.autostart_enabled;
+                self.autostart_enabled = next;
+                self.autostart_shared.store(next, Ordering::Relaxed);
+                let shared = self.autostart_shared.clone();
                 if let Ok(exe) = std::env::current_exe() {
-                    if set_autostart(!cur, &exe.to_string_lossy()).is_ok() {
-                        self.autostart_enabled = !cur;
-                    }
+                    let exe_s = exe.to_string_lossy().into_owned();
+                    std::thread::spawn(move || {
+                        if set_autostart(next, &exe_s).is_err() {
+                            shared.store(!next, Ordering::Relaxed);
+                        }
+                    });
                 }
+                self.dirty = true;
                 SettingsEvent::None
             }
             HitBtn::ToggleUpdater => {
@@ -1755,6 +1976,23 @@ impl SettingsWindow {
             return Ok(false);
         }
 
+        let latest_auto = self.autostart_shared.load(Ordering::Relaxed);
+        if latest_auto != self.autostart_enabled {
+            self.autostart_enabled = latest_auto;
+            self.dirty = true;
+        }
+        let sig = self.compute_render_sig(cfg, monitors, battery, tokens, accent);
+        let animating_scroll = (self.scroll_y - self.target_scroll_y).abs() > 0.35;
+        let animating_spring = self.open_spring.is_active() || self.is_closing;
+        if !self.dirty
+            && !self.was_animating
+            && !animating_scroll
+            && !animating_spring
+            && sig == self.last_render_sig
+        {
+            return Ok(false);
+        }
+
         let mut any_anim = self.open_spring.step(dt);
         if self.is_closing && self.open_spring.value <= 0.02 {
             self.finish_close();
@@ -1912,6 +2150,9 @@ impl SettingsWindow {
         self.max_scroll_y = next_max_scroll;
         self.target_scroll_y = self.target_scroll_y.clamp(0.0, self.max_scroll_y);
         self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
+        self.dirty = false;
+        self.was_animating = any_anim;
+        self.last_render_sig = sig;
         Ok(any_anim)
     }
 }
