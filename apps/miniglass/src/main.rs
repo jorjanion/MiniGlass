@@ -1014,7 +1014,7 @@ fn run_app() -> Result<()> {
             let menu_theme = GlassMenuTheme {
                 tokens: theme_anim.tokens.clone(),
                 accent: theme_anim.accent,
-                opacity: cfg.glass.effective_popups(),
+                opacity: cfg.glass.effective_context_menu(),
             };
             let anchor_px = trigger.anchor_px;
             match show_context_menu_for_trigger(&device, &menu_theme, &cfg, trigger) {

@@ -52,6 +52,7 @@ pub enum SettingsTab {
     Dock,
     Launcher,
     Widgets,
+    ContextMenu,
     Battery,
     WallpaperOled,
     Updates,
@@ -82,6 +83,7 @@ enum GlassSliderKind {
     Widgets,
     Launcher,
     Popups,
+    ContextMenu,
     Settings,
 }
 
@@ -98,6 +100,14 @@ enum HitBtn {
     ToggleBatteryModule,
     ToggleDesktopContextMenu,
     CycleContextMenuScope,
+    ToggleContextMenuOpen,
+    ToggleContextMenuClipboard,
+    ToggleContextMenuArchive,
+    ToggleContextMenuManage,
+    ToggleContextMenuWindow,
+    ToggleContextMenuTools,
+    ToggleContextMenuMiniGlass,
+    ToggleContextMenuClassicFallback,
     ToggleAutostart,
     ToggleUpdater,
     RestoreTaskbarNow,
@@ -482,6 +492,7 @@ impl SettingsWindow {
         cfg.glass.widgets.to_bits().hash(&mut hasher);
         cfg.glass.launcher.to_bits().hash(&mut hasher);
         cfg.glass.popups.to_bits().hash(&mut hasher);
+        cfg.glass.context_menu.to_bits().hash(&mut hasher);
         cfg.glass.settings.to_bits().hash(&mut hasher);
         cfg.taskbar.hide_native.hash(&mut hasher);
         cfg.dock.enabled.hash(&mut hasher);
@@ -560,6 +571,14 @@ impl SettingsWindow {
         }
         cfg.context_menu.desktop_enabled.hash(&mut hasher);
         std::mem::discriminant(&cfg.context_menu.scope).hash(&mut hasher);
+        cfg.context_menu.show_open_section.hash(&mut hasher);
+        cfg.context_menu.show_clipboard_section.hash(&mut hasher);
+        cfg.context_menu.show_archive_section.hash(&mut hasher);
+        cfg.context_menu.show_manage_section.hash(&mut hasher);
+        cfg.context_menu.show_window_section.hash(&mut hasher);
+        cfg.context_menu.show_tools_section.hash(&mut hasher);
+        cfg.context_menu.show_miniglass_section.hash(&mut hasher);
+        cfg.context_menu.show_classic_fallback.hash(&mut hasher);
         cfg.updater.enabled.hash(&mut hasher);
         cfg.updater.defer_in_fullscreen.hash(&mut hasher);
         hasher.finish()
@@ -584,6 +603,7 @@ impl SettingsWindow {
             GlassSliderKind::Widgets => &mut cfg.glass.widgets,
             GlassSliderKind::Launcher => &mut cfg.glass.launcher,
             GlassSliderKind::Popups => &mut cfg.glass.popups,
+            GlassSliderKind::ContextMenu => &mut cfg.glass.context_menu,
             GlassSliderKind::Settings => &mut cfg.glass.settings,
         };
         if (*slot - val).abs() > 0.001 {
@@ -1310,6 +1330,38 @@ impl SettingsWindow {
             }
             HitBtn::CycleContextMenuScope => {
                 cfg.context_menu.scope = cfg.context_menu.scope.next();
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::ToggleContextMenuOpen => {
+                cfg.context_menu.show_open_section = !cfg.context_menu.show_open_section;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::ToggleContextMenuClipboard => {
+                cfg.context_menu.show_clipboard_section = !cfg.context_menu.show_clipboard_section;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::ToggleContextMenuArchive => {
+                cfg.context_menu.show_archive_section = !cfg.context_menu.show_archive_section;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::ToggleContextMenuManage => {
+                cfg.context_menu.show_manage_section = !cfg.context_menu.show_manage_section;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::ToggleContextMenuWindow => {
+                cfg.context_menu.show_window_section = !cfg.context_menu.show_window_section;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::ToggleContextMenuTools => {
+                cfg.context_menu.show_tools_section = !cfg.context_menu.show_tools_section;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::ToggleContextMenuMiniGlass => {
+                cfg.context_menu.show_miniglass_section = !cfg.context_menu.show_miniglass_section;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::ToggleContextMenuClassicFallback => {
+                cfg.context_menu.show_classic_fallback = !cfg.context_menu.show_classic_fallback;
                 SettingsEvent::ConfigChanged
             }
             HitBtn::ToggleAutostart => {
@@ -2576,6 +2628,24 @@ fn draw_tab_icon(
         SettingsTab::Widgets => {
             draw_widget_icon(ctx, [rect[0] - 2.0, rect[1] - 2.0, rect[2] + 4.0, rect[3] + 4.0], color);
         }
+        SettingsTab::ContextMenu => {
+            let mw = s * 0.72;
+            let mh = s * 0.80;
+            let x0 = cx - mw * 0.5;
+            let y0 = cy - mh * 0.5;
+            draw_glass_pill(ctx, [x0, y0, mw, mh], 2.8, [0.0; 4], color, 1.3);
+            for i in 0..3 {
+                let ly = y0 + mh * (0.28 + i as f32 * 0.22);
+                draw_glass_pill(
+                    ctx,
+                    [x0 + 2.6, ly, mw - 5.2, 1.6],
+                    0.8,
+                    color,
+                    [0.0; 4],
+                    0.0,
+                );
+            }
+        }
         SettingsTab::Battery => {
             let bw = s * 0.72;
             let bh = s * 0.48;
@@ -2965,6 +3035,7 @@ fn draw_settings_d2d(
         (SettingsTab::Dock, "Dock & Monitors"),
         (SettingsTab::Launcher, "Launcher & Win Key"),
         (SettingsTab::Widgets, "Widgets & Snap"),
+        (SettingsTab::ContextMenu, "Right-Click Menu"),
         (SettingsTab::Battery, "Peripherals & Battery"),
         (SettingsTab::WallpaperOled, "Wallpaper & OLED"),
         (SettingsTab::Updates, "Updates & About"),
@@ -3071,6 +3142,10 @@ fn draw_settings_d2d(
             "Widgets & Snap",
             "Floating glass desktop widgets with magnetic grid alignment",
         ),
+        SettingsTab::ContextMenu => (
+            "Right-Click Menu",
+            "Customize Liquid Glass context menu scope, categories, and opacity",
+        ),
         SettingsTab::Battery => (
             "Peripherals & Battery",
             "Wireless mice, headsets, keyboards, and gamepads battery monitor",
@@ -3126,8 +3201,7 @@ fn draw_settings_d2d(
                 ),
             ];
             let row_h = 43.0;
-            let show_scope_row = cfg.context_menu.desktop_enabled;
-            let group_h = items.len() as f32 * row_h + if show_scope_row { row_h } else { 0.0 };
+            let group_h = items.len() as f32 * row_h;
             draw_glass_pill(ctx, [cx, cy, cw, group_h], 14.0, soft_group, card_border, 0.75);
 
             for (idx, (tkey, lbl, on, act)) in items.iter().enumerate() {
@@ -3156,35 +3230,10 @@ fn draw_settings_d2d(
                 let sw_rect = [r[0] + cw - 58.0, r[1] + 10.5, 42.0, 22.0];
                 let sw_prog = step_toggle(toggle_anim, tkey, *on, dt, any_anim);
                 draw_toggle_switch_animated(ctx, sw_rect, sw_prog, accent, tokens);
-                if idx + 1 < items.len() || show_scope_row {
+                if idx + 1 < items.len() {
                     draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
                 }
                 push_clipped_hit(hits, r, act.clone(), vp.top, vp.bottom);
-                cy += row_h;
-            }
-            if show_scope_row {
-                let sr = [cx, cy, cw, row_h];
-                draw_text(
-                    ctx,
-                    dwrite,
-                    "Right-Click Menu Scope",
-                    [sr[0] + 16.0, sr[1] + 12.5, cw * 0.46, 20.0],
-                    13.0,
-                    500,
-                    pri,
-                    false,
-                    false,
-                );
-                draw_value_pill(
-                    ctx,
-                    dwrite,
-                    sr,
-                    cfg.context_menu.scope.display_name(),
-                    tokens,
-                    accent,
-                    true,
-                );
-                push_clipped_hit(hits, sr, HitBtn::CycleContextMenuScope, vp.top, vp.bottom);
                 cy += row_h;
             }
 
@@ -3528,6 +3577,11 @@ fn draw_settings_d2d(
                         "Tray & Dock Popups",
                         cfg.glass.popups,
                         GlassSliderKind::Popups,
+                    ),
+                    (
+                        "Right-Click Menu",
+                        cfg.glass.context_menu,
+                        GlassSliderKind::ContextMenu,
                     ),
                     ("Settings Window", cfg.glass.settings, GlassSliderKind::Settings),
                 ]
@@ -4462,6 +4516,240 @@ fn draw_settings_d2d(
                 }
                 cy += 12.0;
             }
+        }
+        SettingsTab::ContextMenu => {
+            draw_section_label(ctx, dwrite, "Activation & Scope", cx, cy, cw, sec);
+            cy += 22.0;
+            let row_h = 44.0;
+            let tip_h = 34.0;
+            draw_glass_pill(
+                ctx,
+                [cx, cy, cw, row_h * 2.0 + tip_h],
+                14.0,
+                soft_group,
+                card_border,
+                0.75,
+            );
+
+            let r1 = [cx, cy, cw, row_h];
+            draw_text(
+                ctx,
+                dwrite,
+                "Enable Liquid Glass Right-Click Menu",
+                [r1[0] + 16.0, r1[1] + 13.0, cw - 92.0, 20.0],
+                13.0,
+                500,
+                pri,
+                false,
+                false,
+            );
+            let cm_on_prog = step_toggle(
+                toggle_anim,
+                "cm_enabled",
+                cfg.context_menu.desktop_enabled,
+                dt,
+                any_anim,
+            );
+            draw_toggle_switch_animated(
+                ctx,
+                [r1[0] + cw - 58.0, r1[1] + 11.0, 42.0, 22.0],
+                cm_on_prog,
+                accent,
+                tokens,
+            );
+            draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
+            push_clipped_hit(hits, r1, HitBtn::ToggleDesktopContextMenu, vp.top, vp.bottom);
+            cy += row_h;
+
+            let r2 = [cx, cy, cw, row_h];
+            draw_text(
+                ctx,
+                dwrite,
+                "Active Menu Scope",
+                [r2[0] + 16.0, r2[1] + 13.0, cw * 0.48, 20.0],
+                13.0,
+                500,
+                pri,
+                false,
+                false,
+            );
+            draw_value_pill(
+                ctx,
+                dwrite,
+                r2,
+                cfg.context_menu.scope.display_name(),
+                tokens,
+                accent,
+                true,
+            );
+            draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
+            push_clipped_hit(hits, r2, HitBtn::CycleContextMenuScope, vp.top, vp.bottom);
+            cy += row_h;
+
+            draw_text(
+                ctx,
+                dwrite,
+                "Tip: Hold Shift + Right-Click anywhere to open the classic Windows menu directly.",
+                [cx + 16.0, cy + 9.0, cw - 32.0, 18.0],
+                11.2,
+                400,
+                sec,
+                false,
+                false,
+            );
+            cy += tip_h + 18.0;
+
+            draw_section_label(ctx, dwrite, "Glass Opacity", cx, cy, cw, sec);
+            cy += 22.0;
+            let slider_h = 52.0;
+            draw_glass_pill(ctx, [cx, cy, cw, slider_h], 14.0, soft_group, card_border, 0.75);
+            let (sl_lbl, sl_val, sl_kind) = if cfg.glass.sync_all {
+                (
+                    "Right-Click Menu Opacity (Synced with Master)",
+                    cfg.glass.master,
+                    GlassSliderKind::Master,
+                )
+            } else {
+                (
+                    "Right-Click Menu Opacity",
+                    cfg.glass.context_menu,
+                    GlassSliderKind::ContextMenu,
+                )
+            };
+            draw_glass_opacity_slider_row(
+                ctx,
+                dwrite,
+                hits,
+                [cx, cy, cw, slider_h],
+                sl_lbl,
+                sl_val,
+                sl_kind,
+                tokens,
+                accent,
+                cursor_dip,
+                vp.top,
+                vp.bottom,
+            );
+            cy += slider_h + 18.0;
+
+            draw_section_label(ctx, dwrite, "Visible Menu Categories", cx, cy, cw, sec);
+            cy += 22.0;
+            let cat_rows = [
+                (
+                    "cm_cat_open",
+                    "Open & Launch Actions",
+                    "Open, Open With, Run as Administrator, Open in Terminal",
+                    cfg.context_menu.show_open_section,
+                    HitBtn::ToggleContextMenuOpen,
+                ),
+                (
+                    "cm_cat_clip",
+                    "Clipboard & Copy Path",
+                    "Cut, Copy, Paste, Copy Path, Undo, Select All",
+                    cfg.context_menu.show_clipboard_section,
+                    HitBtn::ToggleContextMenuClipboard,
+                ),
+                (
+                    "cm_cat_arch",
+                    "Archive & Compression (ZIP)",
+                    "Extract Here, Extract to Folder, Compress to ZIP",
+                    cfg.context_menu.show_archive_section,
+                    HitBtn::ToggleContextMenuArchive,
+                ),
+                (
+                    "cm_cat_manage",
+                    "File & Desktop Management",
+                    "New Folder/File, Rename, Duplicate, Delete, View, Sort, Properties",
+                    cfg.context_menu.show_manage_section,
+                    HitBtn::ToggleContextMenuManage,
+                ),
+                (
+                    "cm_cat_window",
+                    "App Window Controls",
+                    "Always on Top, Maximize/Restore, Minimize, Center, Close Window",
+                    cfg.context_menu.show_window_section,
+                    HitBtn::ToggleContextMenuWindow,
+                ),
+                (
+                    "cm_cat_tools",
+                    "Quick Tools & System Shortcuts",
+                    "Screenshot, Clipboard History, Terminal, Task Manager, Display Settings",
+                    cfg.context_menu.show_tools_section,
+                    HitBtn::ToggleContextMenuTools,
+                ),
+                (
+                    "cm_cat_miniglass",
+                    "MiniGlass Actions & Theme Switcher",
+                    "Next/Prev Wallpaper, Exclude Wallpaper, Widgets, Themes, Preferences",
+                    cfg.context_menu.show_miniglass_section,
+                    HitBtn::ToggleContextMenuMiniGlass,
+                ),
+                (
+                    "cm_cat_classic",
+                    "Classic Windows Menu Fallback",
+                    "Show button at bottom of menu to forward click to Windows native menu",
+                    cfg.context_menu.show_classic_fallback,
+                    HitBtn::ToggleContextMenuClassicFallback,
+                ),
+            ];
+            let cat_h = 48.0;
+            draw_glass_pill(
+                ctx,
+                [cx, cy, cw, cat_rows.len() as f32 * cat_h],
+                14.0,
+                soft_group,
+                card_border,
+                0.75,
+            );
+            for (idx, (tkey, title, desc, on, btn)) in cat_rows.iter().enumerate() {
+                let r = [cx, cy, cw, cat_h];
+                if pt_in(cursor_dip, r) {
+                    draw_glass_pill(
+                        ctx,
+                        [r[0] + 4.0, r[1] + 3.0, r[2] - 8.0, r[3] - 6.0],
+                        10.0,
+                        surface_fill(tokens, 0.045),
+                        [0.0; 4],
+                        0.0,
+                    );
+                }
+                draw_text(
+                    ctx,
+                    dwrite,
+                    title,
+                    [r[0] + 16.0, r[1] + 7.5, cw - 92.0, 18.0],
+                    12.8,
+                    600,
+                    pri,
+                    false,
+                    false,
+                );
+                draw_text(
+                    ctx,
+                    dwrite,
+                    desc,
+                    [r[0] + 16.0, r[1] + 25.5, cw - 92.0, 15.0],
+                    10.6,
+                    400,
+                    sec,
+                    false,
+                    false,
+                );
+                let sw_prog = step_toggle(toggle_anim, tkey, *on, dt, any_anim);
+                draw_toggle_switch_animated(
+                    ctx,
+                    [r[0] + cw - 58.0, r[1] + 13.0, 42.0, 22.0],
+                    sw_prog,
+                    accent,
+                    tokens,
+                );
+                if idx + 1 < cat_rows.len() {
+                    draw_hairline_h(ctx, cx + 16.0, cy + cat_h, cw - 32.0, row_divider);
+                }
+                push_clipped_hit(hits, r, btn.clone(), vp.top, vp.bottom);
+                cy += cat_h;
+            }
+            cy += 14.0;
         }
         SettingsTab::WallpaperOled => {
             draw_section_label(ctx, dwrite, "Wallpaper Pack Source", cx, cy, cw, sec);
@@ -5510,6 +5798,9 @@ mod tests {
         SettingsWindow::set_glass_slider(&mut cfg, GlassSliderKind::Launcher, 200.0, 100.0, 200.0);
         assert!((cfg.glass.launcher - 0.5).abs() < 1e-6);
 
+        SettingsWindow::set_glass_slider(&mut cfg, GlassSliderKind::ContextMenu, 250.0, 100.0, 200.0);
+        assert!((cfg.glass.context_menu - 0.75).abs() < 1e-6);
+
         // Switching theme while on a preset auto-applies that theme's recommended opacity preset
         assert!(matches!(
             win.apply_btn(HitBtn::ApplyThemeGlassPreset(1), &mut cfg, &monitors),
@@ -5667,6 +5958,52 @@ mod tests {
             .render(&cfg, &monitors, &BatterySnapshot::default(), &tokens, tokens.default_accent, 0.0, 0.016)
             .expect("render modules");
         assert!(win.max_scroll_y <= 1.0, "Modules tab should fit without scrolling, got max_scroll_y={}", win.max_scroll_y);
+        win.close();
+    }
+
+    #[test]
+    fn context_menu_settings_tab_toggles_categories_and_renders() {
+        let dev = RenderDevice::new().expect("render device");
+        let mut win = SettingsWindow::new(dev);
+        let monitors = vec![MonitorInfo {
+            id: "DISPLAY1".into(),
+            is_primary: true,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            work_x: 0,
+            work_y: 0,
+            work_width: 1920,
+            work_height: 1040,
+            dpi_x: 96,
+            dpi_y: 96,
+            scale_factor: 1.0,
+            refresh_hz: 60,
+            is_portrait: false,
+            hmonitor_raw: 0,
+        }];
+        let mut cfg = MiniGlassConfig::default();
+        let tokens = ThemeTokens::from_preset(cfg.theme);
+
+        win.open_tab(SettingsTab::ContextMenu, &monitors).expect("open context menu tab");
+        let _ = win
+            .render(&cfg, &monitors, &BatterySnapshot::default(), &tokens, tokens.default_accent, 0.0, 0.016)
+            .expect("render context menu tab");
+        assert!(!win.hits.is_empty());
+
+        assert!(matches!(
+            win.apply_btn(HitBtn::ToggleContextMenuArchive, &mut cfg, &monitors),
+            SettingsEvent::ConfigChanged
+        ));
+        assert!(!cfg.context_menu.show_archive_section);
+
+        assert!(matches!(
+            win.apply_btn(HitBtn::ToggleContextMenuWindow, &mut cfg, &monitors),
+            SettingsEvent::ConfigChanged
+        ));
+        assert!(!cfg.context_menu.show_window_section);
+
         win.close();
     }
 }

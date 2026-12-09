@@ -1500,6 +1500,7 @@ fn make_theme_submenu(cfg: &MiniGlassConfig) -> Vec<MenuItem> {
 fn show_file_items_menu(
     device: &Arc<RenderDevice>,
     theme: &GlassMenuTheme,
+    cfg: &MiniGlassConfig,
     anchor_px: [i32; 2],
     paths: &[PathBuf],
     root_hwnd: HWND,
@@ -1595,18 +1596,30 @@ fn show_file_items_menu(
             .with_shortcut("Alt+Enter"),
     );
 
-    let items = vec![
-        MenuItem::header(header_title),
-        MenuItem::separator(),
-        MenuItem::submenu("Open", open_items).with_icon(MenuIcon::External),
-        MenuItem::submenu("Clipboard", clip_items).with_icon(MenuIcon::Copy),
-        MenuItem::submenu("Archive", archive_items).with_icon(MenuIcon::Archive),
-        MenuItem::submenu("Manage", manage_items).with_icon(MenuIcon::Edit),
-        MenuItem::separator(),
-        MenuItem::action(CMD_CLASSIC_WINDOWS_MENU, "Classic Windows Menu")
-            .with_icon(MenuIcon::More)
-            .with_shortcut("Shift+RClick"),
-    ];
+    let mut items = Vec::with_capacity(10);
+    items.push(MenuItem::header(header_title));
+    items.push(MenuItem::separator());
+    if cfg.context_menu.show_open_section {
+        items.push(MenuItem::submenu("Open", open_items).with_icon(MenuIcon::External));
+    }
+    if cfg.context_menu.show_clipboard_section {
+        items.push(MenuItem::submenu("Clipboard", clip_items).with_icon(MenuIcon::Copy));
+    }
+    if cfg.context_menu.show_archive_section {
+        items.push(MenuItem::submenu("Archive", archive_items).with_icon(MenuIcon::Archive));
+    }
+    if cfg.context_menu.show_manage_section {
+        items.push(MenuItem::submenu("Manage", manage_items).with_icon(MenuIcon::Edit));
+    }
+    if cfg.context_menu.show_classic_fallback {
+        items.push(MenuItem::separator());
+        items.push(
+            MenuItem::action(CMD_CLASSIC_WINDOWS_MENU, "Classic Windows Menu")
+                .with_icon(MenuIcon::More)
+                .with_shortcut("Shift+RClick"),
+        );
+    }
+    let items = cleanup_separators(items);
 
     let Some(cmd) = show_glass_context_menu(device, theme, &items, Some(anchor_px)) else {
         return DesktopMenuOutcome::None;
@@ -1702,6 +1715,7 @@ fn show_file_items_menu(
 fn show_explorer_bg_menu(
     device: &Arc<RenderDevice>,
     theme: &GlassMenuTheme,
+    cfg: &MiniGlassConfig,
     anchor_px: [i32; 2],
     folder: &Path,
     root_hwnd: HWND,
@@ -1718,26 +1732,45 @@ fn show_explorer_bg_menu(
         MenuItem::action(CMD_NEW_TEXT_DOC, "New Text Document").with_icon(MenuIcon::FileText),
     ];
 
-    let items = vec![
-        MenuItem::header(format!("{} · MiniGlass", truncate_header(&folder_name, 20))),
-        MenuItem::separator(),
-        MenuItem::submenu("New", new_items).with_icon(MenuIcon::Plus),
-        MenuItem::action(CMD_ITEM_PASTE, "Paste")
-            .with_icon(MenuIcon::Paste)
-            .with_shortcut("Ctrl+V")
-            .enabled(has_clip),
-        MenuItem::separator(),
-        MenuItem::action(CMD_OPEN_TERMINAL, "Open in Terminal").with_icon(MenuIcon::Terminal),
-        MenuItem::action(CMD_ITEM_COPY_PATH, "Copy Folder Path").with_icon(MenuIcon::Copy),
-        MenuItem::action(CMD_EXPLORER_REFRESH, "Refresh")
-            .with_icon(MenuIcon::Refresh)
-            .with_shortcut("F5"),
-        MenuItem::action(CMD_EXPLORER_PROPERTIES, "Folder Properties").with_icon(MenuIcon::Info),
-        MenuItem::separator(),
-        MenuItem::action(CMD_CLASSIC_WINDOWS_MENU, "Classic Windows Menu")
-            .with_icon(MenuIcon::More)
-            .with_shortcut("Shift+RClick"),
-    ];
+    let mut items = Vec::with_capacity(12);
+    items.push(MenuItem::header(format!(
+        "{} · MiniGlass",
+        truncate_header(&folder_name, 20)
+    )));
+    items.push(MenuItem::separator());
+    if cfg.context_menu.show_manage_section {
+        items.push(MenuItem::submenu("New", new_items).with_icon(MenuIcon::Plus));
+    }
+    if cfg.context_menu.show_clipboard_section {
+        items.push(
+            MenuItem::action(CMD_ITEM_PASTE, "Paste")
+                .with_icon(MenuIcon::Paste)
+                .with_shortcut("Ctrl+V")
+                .enabled(has_clip),
+        );
+        items.push(MenuItem::action(CMD_ITEM_COPY_PATH, "Copy Folder Path").with_icon(MenuIcon::Copy));
+    }
+    if cfg.context_menu.show_tools_section {
+        items.push(MenuItem::separator());
+        items.push(MenuItem::action(CMD_OPEN_TERMINAL, "Open in Terminal").with_icon(MenuIcon::Terminal));
+    }
+    if cfg.context_menu.show_manage_section {
+        items.push(
+            MenuItem::action(CMD_EXPLORER_REFRESH, "Refresh")
+                .with_icon(MenuIcon::Refresh)
+                .with_shortcut("F5"),
+        );
+        items.push(MenuItem::action(CMD_EXPLORER_PROPERTIES, "Folder Properties").with_icon(MenuIcon::Info));
+    }
+    if cfg.context_menu.show_classic_fallback {
+        items.push(MenuItem::separator());
+        items.push(
+            MenuItem::action(CMD_CLASSIC_WINDOWS_MENU, "Classic Windows Menu")
+                .with_icon(MenuIcon::More)
+                .with_shortcut("Shift+RClick"),
+        );
+    }
+    let items = cleanup_separators(items);
 
     let Some(cmd) = show_glass_context_menu(device, theme, &items, Some(anchor_px)) else {
         return DesktopMenuOutcome::None;
@@ -1797,17 +1830,12 @@ fn show_explorer_bg_menu(
     }
 }
 
-fn show_app_window_menu(
-    device: &Arc<RenderDevice>,
-    theme: &GlassMenuTheme,
+fn build_app_window_menu_items(
     cfg: &MiniGlassConfig,
-    anchor_px: [i32; 2],
-    root_hwnd: HWND,
     title: &str,
-) -> DesktopMenuOutcome {
-    let topmost = is_window_topmost(root_hwnd);
-    let zoomed = unsafe { IsZoomed(root_hwnd).as_bool() };
-
+    topmost: bool,
+    zoomed: bool,
+) -> Vec<MenuItem> {
     let edit_items = vec![
         MenuItem::action(CMD_APP_CUT, "Cut")
             .with_icon(MenuIcon::Cut)
@@ -1863,18 +1891,43 @@ fn show_app_window_menu(
             .with_icon(MenuIcon::Settings),
     ];
 
-    let items = vec![
-        MenuItem::header(truncate_header(title, 24)),
-        MenuItem::separator(),
-        MenuItem::submenu("Edit & Clipboard", edit_items).with_icon(MenuIcon::Edit),
-        MenuItem::submenu("Window", window_items).with_icon(MenuIcon::Window),
-        MenuItem::submenu("Quick Tools", tools_items).with_icon(MenuIcon::Sparkles),
-        MenuItem::submenu("MiniGlass", miniglass_items).with_icon(MenuIcon::Settings),
-        MenuItem::separator(),
-        MenuItem::action(CMD_CLASSIC_WINDOWS_MENU, "Native App Menu")
-            .with_icon(MenuIcon::More)
-            .with_shortcut("Shift+RClick"),
-    ];
+    let mut items = Vec::with_capacity(8);
+    items.push(MenuItem::header(truncate_header(title, 24)));
+    items.push(MenuItem::separator());
+    if cfg.context_menu.show_clipboard_section {
+        items.push(MenuItem::submenu("Edit & Clipboard", edit_items).with_icon(MenuIcon::Edit));
+    }
+    if cfg.context_menu.show_window_section {
+        items.push(MenuItem::submenu("Window", window_items).with_icon(MenuIcon::Window));
+    }
+    if cfg.context_menu.show_tools_section {
+        items.push(MenuItem::submenu("Quick Tools", tools_items).with_icon(MenuIcon::Sparkles));
+    }
+    if cfg.context_menu.show_miniglass_section {
+        items.push(MenuItem::submenu("MiniGlass", miniglass_items).with_icon(MenuIcon::Settings));
+    }
+    if cfg.context_menu.show_classic_fallback {
+        items.push(MenuItem::separator());
+        items.push(
+            MenuItem::action(CMD_CLASSIC_WINDOWS_MENU, "Native App Menu")
+                .with_icon(MenuIcon::More)
+                .with_shortcut("Shift+RClick"),
+        );
+    }
+    cleanup_separators(items)
+}
+
+fn show_app_window_menu(
+    device: &Arc<RenderDevice>,
+    theme: &GlassMenuTheme,
+    cfg: &MiniGlassConfig,
+    anchor_px: [i32; 2],
+    root_hwnd: HWND,
+    title: &str,
+) -> DesktopMenuOutcome {
+    let topmost = is_window_topmost(root_hwnd);
+    let zoomed = unsafe { IsZoomed(root_hwnd).as_bool() };
+    let items = build_app_window_menu_items(cfg, title, topmost, zoomed);
 
     let Some(cmd) = show_glass_context_menu(device, theme, &items, Some(anchor_px)) else {
         return DesktopMenuOutcome::None;
@@ -2015,33 +2068,50 @@ fn show_desktop_empty_menu(
             .with_icon(MenuIcon::Sparkles),
     ];
 
-    let items = vec![
-        MenuItem::header("Desktop · MiniGlass"),
-        MenuItem::separator(),
-        MenuItem::submenu("New", new_items).with_icon(MenuIcon::Plus),
-        MenuItem::action(CMD_ITEM_PASTE, "Paste")
-            .with_icon(MenuIcon::Paste)
-            .with_shortcut("Ctrl+V")
-            .enabled(has_clip),
-        MenuItem::action(CMD_REFRESH_DESKTOP, "Refresh Desktop").with_icon(MenuIcon::Refresh),
-        MenuItem::submenu("View", view_items).with_icon(MenuIcon::Eye),
-        MenuItem::submenu("Sort By", sort_items).with_icon(MenuIcon::Sort),
-        MenuItem::separator(),
-        MenuItem::action(CMD_OPEN_TERMINAL, "Open in Terminal").with_icon(MenuIcon::Terminal),
-        MenuItem::action(CMD_OPEN_FOLDER, "Open Desktop Folder").with_icon(MenuIcon::Folder),
-        MenuItem::separator(),
-        MenuItem::submenu("Wallpaper & Widgets", customize_items).with_icon(MenuIcon::Widgets),
-        MenuItem::submenu("Theme", make_theme_submenu(cfg)).with_icon(MenuIcon::Palette),
-        MenuItem::separator(),
-        MenuItem::action(CMD_DISPLAY_SETTINGS, "Display Settings").with_icon(MenuIcon::Monitor),
-        MenuItem::action(CMD_PERSONALIZE, "Personalize").with_icon(MenuIcon::Palette),
-        MenuItem::action(CMD_MINIGLASS_SETTINGS, "MiniGlass Settings...")
-            .with_icon(MenuIcon::Settings),
-        MenuItem::separator(),
-        MenuItem::action(CMD_CLASSIC_WINDOWS_MENU, "Classic Windows Menu")
-            .with_icon(MenuIcon::More)
-            .with_shortcut("Shift+RClick"),
-    ];
+    let mut items = Vec::with_capacity(20);
+    items.push(MenuItem::header("Desktop · MiniGlass"));
+    items.push(MenuItem::separator());
+    if cfg.context_menu.show_manage_section {
+        items.push(MenuItem::submenu("New", new_items).with_icon(MenuIcon::Plus));
+    }
+    if cfg.context_menu.show_clipboard_section {
+        items.push(
+            MenuItem::action(CMD_ITEM_PASTE, "Paste")
+                .with_icon(MenuIcon::Paste)
+                .with_shortcut("Ctrl+V")
+                .enabled(has_clip),
+        );
+    }
+    if cfg.context_menu.show_manage_section {
+        items.push(MenuItem::action(CMD_REFRESH_DESKTOP, "Refresh Desktop").with_icon(MenuIcon::Refresh));
+        items.push(MenuItem::submenu("View", view_items).with_icon(MenuIcon::Eye));
+        items.push(MenuItem::submenu("Sort By", sort_items).with_icon(MenuIcon::Sort));
+    }
+    if cfg.context_menu.show_tools_section {
+        items.push(MenuItem::separator());
+        items.push(MenuItem::action(CMD_OPEN_TERMINAL, "Open in Terminal").with_icon(MenuIcon::Terminal));
+        items.push(MenuItem::action(CMD_OPEN_FOLDER, "Open Desktop Folder").with_icon(MenuIcon::Folder));
+        items.push(MenuItem::action(CMD_DISPLAY_SETTINGS, "Display Settings").with_icon(MenuIcon::Monitor));
+        items.push(MenuItem::action(CMD_PERSONALIZE, "Personalize").with_icon(MenuIcon::Palette));
+    }
+    if cfg.context_menu.show_miniglass_section {
+        items.push(MenuItem::separator());
+        items.push(MenuItem::submenu("Wallpaper & Widgets", customize_items).with_icon(MenuIcon::Widgets));
+        items.push(MenuItem::submenu("Theme", make_theme_submenu(cfg)).with_icon(MenuIcon::Palette));
+        items.push(
+            MenuItem::action(CMD_MINIGLASS_SETTINGS, "MiniGlass Settings...")
+                .with_icon(MenuIcon::Settings),
+        );
+    }
+    if cfg.context_menu.show_classic_fallback {
+        items.push(MenuItem::separator());
+        items.push(
+            MenuItem::action(CMD_CLASSIC_WINDOWS_MENU, "Classic Windows Menu")
+                .with_icon(MenuIcon::More)
+                .with_shortcut("Shift+RClick"),
+        );
+    }
+    let items = cleanup_separators(items);
 
     let Some(cmd) = show_glass_context_menu(device, theme, &items, Some(anchor_px)) else {
         return DesktopMenuOutcome::None;
@@ -2189,6 +2259,22 @@ fn show_desktop_empty_menu(
     }
 }
 
+pub fn cleanup_separators(items: Vec<MenuItem>) -> Vec<MenuItem> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        if matches!(item, MenuItem::Separator)
+            && (out.is_empty() || matches!(out.last(), Some(MenuItem::Separator)))
+        {
+            continue;
+        }
+        out.push(item);
+    }
+    while matches!(out.last(), Some(MenuItem::Separator)) {
+        out.pop();
+    }
+    out
+}
+
 pub fn show_context_menu_for_trigger(
     device: &Arc<RenderDevice>,
     theme: &GlassMenuTheme,
@@ -2200,13 +2286,13 @@ pub fn show_context_menu_for_trigger(
             show_desktop_empty_menu(device, theme, cfg, trigger.anchor_px)
         }
         ContextTarget::DesktopItem { path, root_hwnd } => {
-            show_file_items_menu(device, theme, trigger.anchor_px, &[path], root_hwnd)
+            show_file_items_menu(device, theme, cfg, trigger.anchor_px, &[path], root_hwnd)
         }
         ContextTarget::ExplorerItems { paths, root_hwnd } => {
-            show_file_items_menu(device, theme, trigger.anchor_px, &paths, root_hwnd)
+            show_file_items_menu(device, theme, cfg, trigger.anchor_px, &paths, root_hwnd)
         }
         ContextTarget::ExplorerBackground { folder, root_hwnd } => {
-            show_explorer_bg_menu(device, theme, trigger.anchor_px, &folder, root_hwnd)
+            show_explorer_bg_menu(device, theme, cfg, trigger.anchor_px, &folder, root_hwnd)
         }
         ContextTarget::AppWindow { root_hwnd, title } => {
             show_app_window_menu(device, theme, cfg, trigger.anchor_px, root_hwnd, &title)
@@ -2295,5 +2381,33 @@ mod tests {
         assert!(is_run_as_admin_supported(Path::new(r"C:\Tools\app.exe")));
         assert!(!is_run_as_admin_supported(Path::new(r"C:\Docs\notes.txt")));
         assert!(!is_archive_path(Path::new(r"C:\NonExistent\pack.zip")));
+    }
+
+    #[test]
+    fn context_menu_category_filters_and_cleanup_separators_work() {
+        let mut cfg = MiniGlassConfig::default();
+        cfg.context_menu.show_clipboard_section = false;
+        cfg.context_menu.show_tools_section = false;
+        cfg.context_menu.show_classic_fallback = false;
+        let built = build_app_window_menu_items(&cfg, "Notepad", false, false);
+        assert!(built.iter().any(|m| matches!(m, MenuItem::Submenu { label, .. } if label == "Window")));
+        assert!(built.iter().any(|m| matches!(m, MenuItem::Submenu { label, .. } if label == "MiniGlass")));
+        assert!(!built.iter().any(|m| matches!(m, MenuItem::Submenu { label, .. } if label == "Edit & Clipboard")));
+        assert!(!built.iter().any(|m| matches!(m, MenuItem::Submenu { label, .. } if label == "Quick Tools")));
+        assert!(!built.iter().any(|m| matches!(m, MenuItem::Action { id, .. } if *id == CMD_CLASSIC_WINDOWS_MENU)));
+        assert!(!matches!(built.last(), Some(MenuItem::Separator)));
+
+        let cleaned = cleanup_separators(vec![
+            MenuItem::separator(),
+            MenuItem::header("Head"),
+            MenuItem::separator(),
+            MenuItem::separator(),
+            MenuItem::action(1, "One"),
+            MenuItem::separator(),
+        ]);
+        assert_eq!(cleaned.len(), 3);
+        assert!(matches!(cleaned[0], MenuItem::Header(_)));
+        assert!(matches!(cleaned[1], MenuItem::Separator));
+        assert!(matches!(cleaned[2], MenuItem::Action { .. }));
     }
 }

@@ -77,6 +77,7 @@ pub struct ThemeGlassPreset {
     pub widgets: f32,
     pub launcher: f32,
     pub popups: f32,
+    pub context_menu: f32,
     pub settings: f32,
 }
 
@@ -89,6 +90,7 @@ impl ThemeGlassPreset {
             widgets: self.widgets,
             launcher: self.launcher,
             popups: self.popups,
+            context_menu: self.context_menu,
             settings: self.settings,
         }
     }
@@ -100,6 +102,7 @@ impl ThemeGlassPreset {
             && (g.effective_widgets() - self.widgets).abs() <= eps
             && (g.effective_launcher() - self.launcher).abs() <= eps
             && (g.effective_popups() - self.popups).abs() <= eps
+            && (g.effective_context_menu() - self.context_menu).abs() <= eps
             && (g.effective_settings() - self.settings).abs() <= eps
     }
 }
@@ -114,6 +117,7 @@ const LIQUID_GLASS_PRESETS: [ThemeGlassPreset; 3] = [
         widgets: 0.45,
         launcher: 0.72,
         popups: 0.72,
+        context_menu: 0.74,
         settings: 0.76,
     },
     ThemeGlassPreset {
@@ -125,6 +129,7 @@ const LIQUID_GLASS_PRESETS: [ThemeGlassPreset; 3] = [
         widgets: 0.62,
         launcher: 0.84,
         popups: 0.84,
+        context_menu: 0.86,
         settings: 0.86,
     },
     ThemeGlassPreset {
@@ -136,6 +141,7 @@ const LIQUID_GLASS_PRESETS: [ThemeGlassPreset; 3] = [
         widgets: 0.80,
         launcher: 0.92,
         popups: 0.92,
+        context_menu: 0.93,
         settings: 0.94,
     },
 ];
@@ -150,6 +156,7 @@ const FROSTED_MATTE_PRESETS: [ThemeGlassPreset; 3] = [
         widgets: 0.60,
         launcher: 0.78,
         popups: 0.80,
+        context_menu: 0.82,
         settings: 0.82,
     },
     ThemeGlassPreset {
@@ -161,6 +168,7 @@ const FROSTED_MATTE_PRESETS: [ThemeGlassPreset; 3] = [
         widgets: 0.74,
         launcher: 0.88,
         popups: 0.88,
+        context_menu: 0.90,
         settings: 0.90,
     },
     ThemeGlassPreset {
@@ -172,6 +180,7 @@ const FROSTED_MATTE_PRESETS: [ThemeGlassPreset; 3] = [
         widgets: 0.90,
         launcher: 0.96,
         popups: 0.96,
+        context_menu: 0.96,
         settings: 0.96,
     },
 ];
@@ -186,6 +195,7 @@ const OLED_PURE_PRESETS: [ThemeGlassPreset; 3] = [
         widgets: 0.74,
         launcher: 0.86,
         popups: 0.86,
+        context_menu: 0.88,
         settings: 0.88,
     },
     ThemeGlassPreset {
@@ -197,6 +207,7 @@ const OLED_PURE_PRESETS: [ThemeGlassPreset; 3] = [
         widgets: 0.88,
         launcher: 0.94,
         popups: 0.94,
+        context_menu: 0.95,
         settings: 0.95,
     },
     ThemeGlassPreset {
@@ -208,6 +219,7 @@ const OLED_PURE_PRESETS: [ThemeGlassPreset; 3] = [
         widgets: 0.98,
         launcher: 1.00,
         popups: 1.00,
+        context_menu: 1.00,
         settings: 1.00,
     },
 ];
@@ -222,6 +234,7 @@ const CRYSTAL_LIGHT_PRESETS: [ThemeGlassPreset; 3] = [
         widgets: 0.50,
         launcher: 0.76,
         popups: 0.76,
+        context_menu: 0.78,
         settings: 0.80,
     },
     ThemeGlassPreset {
@@ -233,6 +246,7 @@ const CRYSTAL_LIGHT_PRESETS: [ThemeGlassPreset; 3] = [
         widgets: 0.68,
         launcher: 0.86,
         popups: 0.86,
+        context_menu: 0.88,
         settings: 0.88,
     },
     ThemeGlassPreset {
@@ -244,6 +258,7 @@ const CRYSTAL_LIGHT_PRESETS: [ThemeGlassPreset; 3] = [
         widgets: 0.84,
         launcher: 0.94,
         popups: 0.94,
+        context_menu: 0.95,
         settings: 0.95,
     },
 ];
@@ -433,7 +448,15 @@ mod tests {
             assert_eq!(presets.len(), 3);
             for p in presets {
                 assert!(!p.name.is_empty());
-                for v in [p.master, p.dock, p.widgets, p.launcher, p.popups, p.settings] {
+                for v in [
+                    p.master,
+                    p.dock,
+                    p.widgets,
+                    p.launcher,
+                    p.popups,
+                    p.context_menu,
+                    p.settings,
+                ] {
                     assert!((0.0..=1.0).contains(&v));
                 }
                 let cfg = p.to_glass_config();

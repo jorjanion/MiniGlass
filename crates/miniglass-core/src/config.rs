@@ -1496,6 +1496,7 @@ pub struct GlassOpacityConfig {
     pub widgets: f32,
     pub launcher: f32,
     pub popups: f32,
+    pub context_menu: f32,
     pub settings: f32,
 }
 
@@ -1508,6 +1509,7 @@ impl Default for GlassOpacityConfig {
             widgets: 0.62,
             launcher: 0.84,
             popups: 0.84,
+            context_menu: 0.86,
             settings: 0.86,
         }
     }
@@ -1540,6 +1542,14 @@ impl GlassOpacityConfig {
 
     pub fn effective_popups(&self) -> f32 {
         Self::clamp_opacity(if self.sync_all { self.master } else { self.popups })
+    }
+
+    pub fn effective_context_menu(&self) -> f32 {
+        Self::clamp_opacity(if self.sync_all {
+            self.master
+        } else {
+            self.context_menu
+        })
     }
 
     pub fn effective_settings(&self) -> f32 {
@@ -1732,6 +1742,14 @@ impl ContextMenuScope {
 pub struct ContextMenuConfig {
     pub desktop_enabled: bool,
     pub scope: ContextMenuScope,
+    pub show_open_section: bool,
+    pub show_clipboard_section: bool,
+    pub show_archive_section: bool,
+    pub show_manage_section: bool,
+    pub show_window_section: bool,
+    pub show_tools_section: bool,
+    pub show_miniglass_section: bool,
+    pub show_classic_fallback: bool,
 }
 
 impl Default for ContextMenuConfig {
@@ -1739,6 +1757,14 @@ impl Default for ContextMenuConfig {
         Self {
             desktop_enabled: true,
             scope: ContextMenuScope::SystemWide,
+            show_open_section: true,
+            show_clipboard_section: true,
+            show_archive_section: true,
+            show_manage_section: true,
+            show_window_section: true,
+            show_tools_section: true,
+            show_miniglass_section: true,
+            show_classic_fallback: true,
         }
     }
 }
@@ -2015,7 +2041,13 @@ mod tests {
         assert!((g.effective_widgets() - 0.90).abs() < 1e-6);
         assert!((g.effective_launcher() - 0.90).abs() < 1e-6);
         assert!((g.effective_popups() - 0.90).abs() < 1e-6);
+        assert!((g.effective_context_menu() - 0.90).abs() < 1e-6);
         assert!((g.effective_settings() - 0.90).abs() < 1e-6);
+
+        g.sync_all = false;
+        g.context_menu = 0.65;
+        assert!((g.effective_context_menu() - 0.65).abs() < 1e-6);
+        g.sync_all = true;
 
         g.master = 0.0;
         assert!((g.effective_dock() - 0.0).abs() < 1e-6);
