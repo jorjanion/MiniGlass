@@ -66,7 +66,10 @@ pub use taskbar::{
     restore_all_work_areas, restore_native_taskbar, set_monitor_work_area,
 };
 pub use telemetry::{DiskVolumeInfo, HardwareSnapshot, TelemetryCollector};
-pub use theme::{extract_adaptive_palette, AdaptivePalette, Rgba, ThemeTokens};
+pub use theme::{
+    extract_adaptive_palette, glass_presets_for_theme, recommended_glass_preset, AdaptivePalette,
+    Rgba, ThemeGlassPreset, ThemeTokens,
+};
 pub use tray_apps::{
     close_tray_app, enumerate_system_tray_apps, invoke_tray_app, open_native_tray_overflow,
     SystemTrayApp,

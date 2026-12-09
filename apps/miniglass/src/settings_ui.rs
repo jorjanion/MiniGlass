@@ -26,10 +26,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use miniglass_core::config::{LauncherHotkeyMode, ScreensaverStyle, WallpaperPackMode};
 use miniglass_core::{
     autostart::{is_autostart_enabled, set_autostart},
-    cursor_monitor, import_windows_pinned_taskbar_apps, AccentMode, BatterySnapshot,
-    CustomDockButton, DockMonitorConfig, DockPosition, DockVisibilityMode, DockWidgetConfig,
-    DockWidgetKind, DockZone, MiniGlassConfig, MonitorInfo, ThemeId, ThemeTokens,
-    WallpaperTransition, WidgetInstanceConfig, WidgetKind,
+    cursor_monitor, glass_presets_for_theme, import_windows_pinned_taskbar_apps,
+    recommended_glass_preset, AccentMode, BatterySnapshot, CustomDockButton, DockMonitorConfig,
+    DockPosition, DockVisibilityMode, DockWidgetConfig, DockWidgetKind, DockZone,
+    GlassOpacityConfig, MiniGlassConfig, MonitorInfo, ThemeId, ThemeTokens, WallpaperTransition,
+    WidgetInstanceConfig, WidgetKind,
 };
 use miniglass_render::surface::make_glass_uniforms_from_theme;
 use miniglass_render::{
@@ -102,6 +103,7 @@ enum HitBtn {
     RestoreAllDefaults,
     QuitApp,
     SetTheme(ThemeId),
+    ApplyThemeGlassPreset(usize),
     SetAccentMode(AccentMode),
     SetManualAccent(String),
     ToggleGlassSyncAll,
@@ -1113,8 +1115,29 @@ impl SettingsWindow {
             HitBtn::RestoreAllDefaults => SettingsEvent::RestoreAllDefaults,
             HitBtn::QuitApp => SettingsEvent::QuitApp,
             HitBtn::SetTheme(t) => {
+                let prev_theme = cfg.theme;
+                let was_using_preset = cfg.glass == GlassOpacityConfig::default()
+                    || glass_presets_for_theme(prev_theme)
+                        .iter()
+                        .any(|p| p.matches(&cfg.glass));
                 cfg.theme = t;
+                if was_using_preset {
+                    cfg.glass = recommended_glass_preset(t).to_glass_config();
+                }
                 SettingsEvent::ConfigChanged
+            }
+            HitBtn::ApplyThemeGlassPreset(idx) => {
+                if let Some(preset) = glass_presets_for_theme(cfg.theme).get(idx) {
+                    cfg.glass = preset.to_glass_config();
+                    self.status_banner = format!(
+                        "Applied '{}' glass preset for {}",
+                        preset.name,
+                        cfg.theme.display_name()
+                    );
+                    SettingsEvent::ConfigChanged
+                } else {
+                    SettingsEvent::None
+                }
             }
             HitBtn::SetAccentMode(m) => {
                 cfg.accent_mode = m;
@@ -3160,6 +3183,86 @@ fn draw_settings_d2d(
             draw_text_centered(ctx, dwrite, &badge_txt, badge_r, 11.5, 600, sec);
             cy += 48.0;
 
+            draw_section_label(
+                ctx,
+                dwrite,
+                &format!("Glass Presets for {}", cfg.theme.display_name()),
+                cx,
+                cy,
+                cw,
+                sec,
+            );
+            cy += 22.0;
+
+            let presets = glass_presets_for_theme(cfg.theme);
+            let pw = (cw - 16.0) / 3.0;
+            let ph = 74.0;
+            for (i, preset) in presets.iter().enumerate() {
+                let pr = [cx + i as f32 * (pw + 8.0), cy, pw, ph];
+                let active = preset.matches(&cfg.glass);
+                let hovered = pt_in(cursor_dip, pr);
+                let fill = if active {
+                    [accent[0], accent[1], accent[2], if tokens.dark { 0.20 } else { 0.14 }]
+                } else if hovered {
+                    surface_fill(tokens, 0.10)
+                } else {
+                    soft_group
+                };
+                let border = if active {
+                    [accent[0], accent[1], accent[2], 0.48]
+                } else {
+                    card_border
+                };
+                draw_glass_pill(ctx, pr, 12.0, fill, border, if active { 1.1 } else { 0.75 });
+                draw_text(
+                    ctx,
+                    dwrite,
+                    preset.name,
+                    [pr[0] + 12.0, pr[1] + 9.0, pw - 24.0, 18.0],
+                    12.4,
+                    600,
+                    pri,
+                    false,
+                    true,
+                );
+                draw_text(
+                    ctx,
+                    dwrite,
+                    preset.subtitle,
+                    [pr[0] + 12.0, pr[1] + 27.0, pw - 24.0, 15.0],
+                    10.2,
+                    400,
+                    sec,
+                    false,
+                    true,
+                );
+                let stats_lbl = format!(
+                    "Dock {:.0}% · UI {:.0}%",
+                    preset.dock * 100.0,
+                    preset.launcher * 100.0
+                );
+                let pill_r = [pr[0] + 10.0, pr[1] + 46.0, pw - 20.0, 20.0];
+                draw_glass_pill(
+                    ctx,
+                    pill_r,
+                    6.0,
+                    surface_fill(tokens, if active { 0.12 } else { 0.06 }),
+                    [0.0; 4],
+                    0.0,
+                );
+                draw_text_centered(
+                    ctx,
+                    dwrite,
+                    &stats_lbl,
+                    pill_r,
+                    10.2,
+                    600,
+                    if active { pri } else { sec },
+                );
+                push_clipped_hit(hits, pr, HitBtn::ApplyThemeGlassPreset(i), vp.top, vp.bottom);
+            }
+            cy += ph + 16.0;
+
             draw_section_label(ctx, dwrite, "Glass Opacity & Transparency", cx, cy, cw, sec);
             cy += 22.0;
 
@@ -5165,6 +5268,25 @@ mod tests {
 
         SettingsWindow::set_glass_slider(&mut cfg, GlassSliderKind::Launcher, 200.0, 100.0, 200.0);
         assert!((cfg.glass.launcher - 0.5).abs() < 1e-6);
+
+        // Switching theme while on a preset auto-applies that theme's recommended opacity preset
+        assert!(matches!(
+            win.apply_btn(HitBtn::ApplyThemeGlassPreset(1), &mut cfg, &monitors),
+            SettingsEvent::ConfigChanged
+        ));
+        assert!(matches!(
+            win.apply_btn(HitBtn::SetTheme(ThemeId::OledPure), &mut cfg, &monitors),
+            SettingsEvent::ConfigChanged
+        ));
+        assert!(recommended_glass_preset(ThemeId::OledPure).matches(&cfg.glass));
+
+        // Custom slider tweaks are preserved across theme changes
+        cfg.glass.dock = 0.37;
+        assert!(matches!(
+            win.apply_btn(HitBtn::SetTheme(ThemeId::CrystalLight), &mut cfg, &monitors),
+            SettingsEvent::ConfigChanged
+        ));
+        assert!((cfg.glass.dock - 0.37).abs() < 1e-6);
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use crate::config::{GlassOpacityConfig, ThemeId};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -64,6 +65,200 @@ pub struct ThemeTokens {
     pub blur_radius: f32,
     pub corner_radius: f32,
     pub oled_pure: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ThemeGlassPreset {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub subtitle: &'static str,
+    pub master: f32,
+    pub dock: f32,
+    pub widgets: f32,
+    pub launcher: f32,
+    pub popups: f32,
+    pub settings: f32,
+}
+
+impl ThemeGlassPreset {
+    pub fn to_glass_config(self) -> GlassOpacityConfig {
+        GlassOpacityConfig {
+            sync_all: false,
+            master: self.master,
+            dock: self.dock,
+            widgets: self.widgets,
+            launcher: self.launcher,
+            popups: self.popups,
+            settings: self.settings,
+        }
+    }
+
+    pub fn matches(self, g: &GlassOpacityConfig) -> bool {
+        let eps = 0.015;
+        !g.sync_all
+            && (g.effective_dock() - self.dock).abs() <= eps
+            && (g.effective_widgets() - self.widgets).abs() <= eps
+            && (g.effective_launcher() - self.launcher).abs() <= eps
+            && (g.effective_popups() - self.popups).abs() <= eps
+            && (g.effective_settings() - self.settings).abs() <= eps
+    }
+}
+
+const LIQUID_GLASS_PRESETS: [ThemeGlassPreset; 3] = [
+    ThemeGlassPreset {
+        id: "lg_clear",
+        name: "Clear Glass",
+        subtitle: "Airy refractive translucency",
+        master: 0.56,
+        dock: 0.42,
+        widgets: 0.45,
+        launcher: 0.72,
+        popups: 0.72,
+        settings: 0.76,
+    },
+    ThemeGlassPreset {
+        id: "lg_balanced",
+        name: "Balanced Liquid",
+        subtitle: "Recommended everyday clarity",
+        master: 0.74,
+        dock: 0.62,
+        widgets: 0.62,
+        launcher: 0.84,
+        popups: 0.84,
+        settings: 0.86,
+    },
+    ThemeGlassPreset {
+        id: "lg_deep",
+        name: "Deep Refraction",
+        subtitle: "Rich contrast over bright walls",
+        master: 0.86,
+        dock: 0.78,
+        widgets: 0.80,
+        launcher: 0.92,
+        popups: 0.92,
+        settings: 0.94,
+    },
+];
+
+const FROSTED_MATTE_PRESETS: [ThemeGlassPreset; 3] = [
+    ThemeGlassPreset {
+        id: "fm_mist",
+        name: "Soft Mist",
+        subtitle: "Light diffused matte veil",
+        master: 0.68,
+        dock: 0.58,
+        widgets: 0.60,
+        launcher: 0.78,
+        popups: 0.80,
+        settings: 0.82,
+    },
+    ThemeGlassPreset {
+        id: "fm_studio",
+        name: "Studio Matte",
+        subtitle: "Balanced calm focus",
+        master: 0.82,
+        dock: 0.74,
+        widgets: 0.74,
+        launcher: 0.88,
+        popups: 0.88,
+        settings: 0.90,
+    },
+    ThemeGlassPreset {
+        id: "fm_solid",
+        name: "Solid Slate",
+        subtitle: "High-opacity matte surfaces",
+        master: 0.93,
+        dock: 0.90,
+        widgets: 0.90,
+        launcher: 0.96,
+        popups: 0.96,
+        settings: 0.96,
+    },
+];
+
+const OLED_PURE_PRESETS: [ThemeGlassPreset; 3] = [
+    ThemeGlassPreset {
+        id: "oled_stealth",
+        name: "Stealth Glass",
+        subtitle: "Subtle dark tint on OLED",
+        master: 0.80,
+        dock: 0.72,
+        widgets: 0.74,
+        launcher: 0.86,
+        popups: 0.86,
+        settings: 0.88,
+    },
+    ThemeGlassPreset {
+        id: "oled_true",
+        name: "True Black",
+        subtitle: "Recommended deep OLED contrast",
+        master: 0.92,
+        dock: 0.88,
+        widgets: 0.88,
+        launcher: 0.94,
+        popups: 0.94,
+        settings: 0.95,
+    },
+    ThemeGlassPreset {
+        id: "oled_void",
+        name: "Pitch Void",
+        subtitle: "Near-pure #000000 canvas",
+        master: 0.99,
+        dock: 0.98,
+        widgets: 0.98,
+        launcher: 1.00,
+        popups: 1.00,
+        settings: 1.00,
+    },
+];
+
+const CRYSTAL_LIGHT_PRESETS: [ThemeGlassPreset; 3] = [
+    ThemeGlassPreset {
+        id: "cl_airy",
+        name: "Airy Crystal",
+        subtitle: "Luminous daylight transparency",
+        master: 0.62,
+        dock: 0.48,
+        widgets: 0.50,
+        launcher: 0.76,
+        popups: 0.76,
+        settings: 0.80,
+    },
+    ThemeGlassPreset {
+        id: "cl_daylight",
+        name: "Daylight Frost",
+        subtitle: "Balanced light readability",
+        master: 0.78,
+        dock: 0.68,
+        widgets: 0.68,
+        launcher: 0.86,
+        popups: 0.86,
+        settings: 0.88,
+    },
+    ThemeGlassPreset {
+        id: "cl_porcelain",
+        name: "Porcelain Solid",
+        subtitle: "Clean crisp porcelain finish",
+        master: 0.90,
+        dock: 0.84,
+        widgets: 0.84,
+        launcher: 0.94,
+        popups: 0.94,
+        settings: 0.95,
+    },
+];
+
+pub fn glass_presets_for_theme(theme: ThemeId) -> &'static [ThemeGlassPreset] {
+    match theme {
+        ThemeId::LiquidGlass => &LIQUID_GLASS_PRESETS,
+        ThemeId::FrostedMatte => &FROSTED_MATTE_PRESETS,
+        ThemeId::OledPure => &OLED_PURE_PRESETS,
+        ThemeId::CrystalLight => &CRYSTAL_LIGHT_PRESETS,
+    }
+}
+
+pub fn recommended_glass_preset(theme: ThemeId) -> &'static ThemeGlassPreset {
+    &glass_presets_for_theme(theme)[1]
 }
 
 impl ThemeTokens {
@@ -229,5 +424,23 @@ mod tests {
         let pal = extract_adaptive_palette(&buf, 4, 4);
         assert!(pal.accent.b > pal.accent.r);
         assert!(pal.accent.g > pal.accent.r);
+    }
+
+    #[test]
+    fn theme_glass_presets_are_valid_and_round_trip() {
+        for theme in ThemeId::all() {
+            let presets = glass_presets_for_theme(theme);
+            assert_eq!(presets.len(), 3);
+            for p in presets {
+                assert!(!p.name.is_empty());
+                for v in [p.master, p.dock, p.widgets, p.launcher, p.popups, p.settings] {
+                    assert!((0.0..=1.0).contains(&v));
+                }
+                let cfg = p.to_glass_config();
+                assert!(p.matches(&cfg));
+            }
+            let rec = recommended_glass_preset(theme);
+            assert!(rec.matches(&rec.to_glass_config()));
+        }
     }
 }
