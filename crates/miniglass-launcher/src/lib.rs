@@ -20,13 +20,20 @@ use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS,
 };
+use windows::Win32::Foundation::HWND;
+use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SetActiveWindow, SetFocus, VK_BACK, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_TAB, VK_UP,
+    GetKeyState, SetActiveWindow, SetFocus, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_RETURN,
+    VK_TAB, VK_UP,
+};
+use windows::Win32::UI::Shell::{
+    FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PICKFOLDERS,
+    SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId,
@@ -57,10 +64,12 @@ use miniglass_render::{
 use crate::apps_index::{index_installed_apps, AppIconCache, IndexedApp};
 use crate::launchpad::{
     add_section, compute_drop_target, compute_launchpad_plan, delete_section, duplicate_tile,
-    move_section, move_tile_in_section, move_tile_to_section, parse_accent_hex, remove_tile,
-    rename_section, set_section_kind_and_cols, show_section_context_menu, show_tile_context_menu,
-    toggle_section_collapsed, upsert_tile, ContextMenuOutcome, DragTileState, LaunchpadLayoutPlan,
-    LaunchpadModal, ModalMode,
+    infer_label_from_target, infer_shortcut_kind, move_section, move_tile_in_section,
+    move_tile_to_section, parse_accent_hex, quick_shortcut_presets, remove_tile, rename_section,
+    set_section_kind_and_cols, show_section_context_menu, show_tile_context_menu,
+    toggle_section_collapsed, upsert_tile, AddTileStep, ContextMenuOutcome, DragTileState,
+    LaunchpadLayoutPlan, LaunchpadModal, ModalMode, TileWizardKind, ACCENT_SWATCHES,
+    SYSTEM_ACTION_PRESETS, WIDGET_PRESETS,
 };
 use crate::search::{build_spotlight_results, SearchResult, SearchResultKind};
 
@@ -106,8 +115,25 @@ enum ClickTarget {
     },
     ToggleEditMode,
     AddSection,
+    QuickDeleteTile {
+        section_id: String,
+        tile_id: String,
+    },
+    ModalNoop,
     ModalField(usize),
-    ModalKindCycle,
+    ModalSelectKind(TileWizardKind),
+    ModalBack,
+    ModalPickPreset {
+        label: String,
+        action: String,
+        tile_kind: String,
+    },
+    ModalBrowseFile,
+    ModalBrowseFolder,
+    ModalClearSearch,
+    ModalSetAccent(String),
+    ModalDeleteTile,
+    ModalSwitchToWizard,
     ModalSave,
     ModalCancel,
     TogglePowerMenu,
@@ -376,33 +402,69 @@ impl LauncherController {
         LauncherAction::None
     }
 
+    fn open_add_tile_modal(&mut self, cfg: &MiniGlassConfig, section_id: String) {
+        let sec_title = self
+            .sync_working_cfg(&cfg.launcher)
+            .resolved_sections()
+            .into_iter()
+            .find(|s| s.id == section_id)
+            .map(|s| s.title)
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| "Section".to_string());
+        self.modal = Some(LaunchpadModal::for_add_tile(section_id, sec_title));
+        self.reset_caret_blink();
+    }
+
+    fn apply_modal_tile_pick(
+        &mut self,
+        cfg: &MiniGlassConfig,
+        section_id: &str,
+        replace_tile_id: Option<&str>,
+        mut tile: LaunchpadTile,
+    ) -> LauncherAction {
+        tile.id = replace_tile_id.unwrap_or_default().to_string();
+        let sid = section_id.to_string();
+        let rep = replace_tile_id.map(str::to_string);
+        self.modal = None;
+        self.mutate_launcher_cfg(cfg, |lc| upsert_tile(lc, &sid, rep.as_deref(), tile))
+    }
+
     fn commit_modal(&mut self, cfg: &MiniGlassConfig) -> LauncherAction {
         let Some(modal) = self.modal.take() else {
             return LauncherAction::None;
         };
         match modal.mode {
-            ModalMode::RenameSection { section_id } => {
-                self.mutate_launcher_cfg(cfg, |lc| rename_section(lc, &section_id, &modal.label))
+            ModalMode::RenameSection { ref section_id } => {
+                if modal.label.trim().is_empty() {
+                    self.modal = Some(modal);
+                    return LauncherAction::None;
+                }
+                let sid = section_id.clone();
+                let label = modal.label;
+                self.mutate_launcher_cfg(cfg, |lc| rename_section(lc, &sid, &label))
             }
             ModalMode::EditTile {
-                section_id,
-                tile_id,
+                ref section_id,
+                ref tile_id,
             } => {
+                let action = modal.action.trim().to_string();
                 let label = if modal.label.trim().is_empty() {
-                    modal.action.trim().to_string()
+                    infer_label_from_target(&action)
                 } else {
                     modal.label.trim().to_string()
                 };
-                let action = modal.action.trim().to_string();
                 if label.is_empty() || action.is_empty() {
+                    self.modal = Some(modal);
                     return LauncherAction::None;
                 }
+                let sid = section_id.clone();
+                let tid = tile_id.clone();
                 let icon_path = (!modal.icon_path.trim().is_empty())
                     .then(|| modal.icon_path.trim().to_string());
                 let accent_hex = (!modal.accent_hex.trim().is_empty())
                     .then(|| modal.accent_hex.trim().to_string());
                 let tile = LaunchpadTile {
-                    id: tile_id.clone(),
+                    id: tid.clone(),
                     label,
                     action,
                     tile_kind: modal.tile_kind,
@@ -410,33 +472,76 @@ impl LauncherController {
                     accent_hex,
                     ..Default::default()
                 };
-                self.mutate_launcher_cfg(cfg, |lc| {
-                    upsert_tile(lc, &section_id, Some(&tile_id), tile)
-                })
+                self.mutate_launcher_cfg(cfg, |lc| upsert_tile(lc, &sid, Some(&tid), tile))
             }
-            ModalMode::AddTile { section_id } => {
-                let action = modal.action.trim().to_string();
+            ModalMode::AddTile {
+                ref section_id,
+                step: AddTileStep::Pick(TileWizardKind::App),
+                ref replace_tile_id,
+                ..
+            } => {
+                let first_match = filter_apps(&self.apps, &modal.search_query)
+                    .into_iter()
+                    .next()
+                    .cloned();
+                if let Some(app) = first_match {
+                    let sid = section_id.clone();
+                    let rep = replace_tile_id.clone();
+                    let accent = (!modal.accent_hex.trim().is_empty())
+                        .then(|| modal.accent_hex.trim().to_string());
+                    return self.apply_modal_tile_pick(
+                        cfg,
+                        &sid,
+                        rep.as_deref(),
+                        LaunchpadTile {
+                            label: app.name,
+                            action: app.exec_path,
+                            tile_kind: "app".to_string(),
+                            accent_hex: accent,
+                            ..Default::default()
+                        },
+                    );
+                }
+                self.modal = Some(modal);
+                LauncherAction::None
+            }
+            ModalMode::AddTile {
+                ref section_id,
+                step: AddTileStep::Pick(TileWizardKind::Shortcut),
+                ref replace_tile_id,
+                ..
+            } => {
+                let action = modal.action.trim().trim_matches('"').to_string();
                 let label = if modal.label.trim().is_empty() {
-                    action.clone()
+                    infer_label_from_target(&action)
                 } else {
                     modal.label.trim().to_string()
                 };
                 if label.is_empty() || action.is_empty() {
+                    self.modal = Some(modal);
                     return LauncherAction::None;
                 }
-                let icon_path = (!modal.icon_path.trim().is_empty())
-                    .then(|| modal.icon_path.trim().to_string());
-                let accent_hex = (!modal.accent_hex.trim().is_empty())
+                let sid = section_id.clone();
+                let rep = replace_tile_id.clone();
+                let tile_kind = infer_shortcut_kind(&action).to_string();
+                let accent = (!modal.accent_hex.trim().is_empty())
                     .then(|| modal.accent_hex.trim().to_string());
-                let tile = LaunchpadTile {
-                    label,
-                    action,
-                    tile_kind: modal.tile_kind,
-                    icon_path,
-                    accent_hex,
-                    ..Default::default()
-                };
-                self.mutate_launcher_cfg(cfg, |lc| upsert_tile(lc, &section_id, None, tile))
+                self.apply_modal_tile_pick(
+                    cfg,
+                    &sid,
+                    rep.as_deref(),
+                    LaunchpadTile {
+                        label,
+                        action,
+                        tile_kind,
+                        accent_hex: accent,
+                        ..Default::default()
+                    },
+                )
+            }
+            ModalMode::AddTile { .. } => {
+                self.modal = Some(modal);
+                LauncherAction::None
             }
         }
     }
@@ -591,9 +696,43 @@ impl LauncherController {
                 self.reset_caret_blink();
                 return LauncherAction::None;
             }
+            let ctrl_down = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+            if ctrl_down && vk == b'V' as u16 {
+                if let Some(pasted) = read_clipboard_text() {
+                    if let Some(modal) = &mut self.modal {
+                        modal.push_str(&pasted);
+                    }
+                    self.reset_caret_blink();
+                }
+                return LauncherAction::None;
+            }
+            if let Some(ModalMode::AddTile {
+                step: AddTileStep::ChooseKind,
+                ..
+            }) = self.modal.as_ref().map(|m| &m.mode)
+            {
+                let picked = match vk {
+                    0x31 | 0x61 => Some(TileWizardKind::App),
+                    0x32 | 0x62 => Some(TileWizardKind::Widget),
+                    0x33 | 0x63 => Some(TileWizardKind::Shortcut),
+                    0x34 | 0x64 => Some(TileWizardKind::Action),
+                    _ => None,
+                };
+                if let Some(kind) = picked {
+                    if let Some(modal) = &mut self.modal {
+                        modal.select_wizard_kind(kind);
+                    }
+                    self.reset_caret_blink();
+                    return LauncherAction::None;
+                }
+            }
             if vk == VK_BACK.0 {
                 if let Some(modal) = &mut self.modal {
-                    modal.pop_char();
+                    if !modal.accepts_text_input() {
+                        modal.back_to_kind_picker();
+                    } else {
+                        modal.pop_char();
+                    }
                 }
                 self.reset_caret_blink();
                 return LauncherAction::None;
@@ -662,10 +801,17 @@ impl LauncherController {
     }
 
     pub fn handle_mouse_wheel(&mut self, delta: i16) {
-        if !self.is_open || self.is_closing || !self.results.is_empty() || self.modal.is_some() {
+        if !self.is_open || self.is_closing {
             return;
         }
         let step = -(delta as f32 / 120.0) * 52.0;
+        if let Some(modal) = &mut self.modal {
+            modal.scroll_y = (modal.scroll_y + step).clamp(0.0, modal.max_scroll_y);
+            return;
+        }
+        if !self.results.is_empty() {
+            return;
+        }
         self.scroll_y = (self.scroll_y + step).clamp(0.0, self.max_scroll_y);
     }
 
@@ -707,6 +853,15 @@ impl LauncherController {
 
         if msg == WM_LBUTTONDOWN {
             if self.modal.is_none() && self.results.is_empty() {
+                let top_hit = self
+                    .hits
+                    .iter()
+                    .rev()
+                    .find(|h| point_in_rect(dx, dy, h.rect))
+                    .map(|h| &h.action);
+                if matches!(top_hit, Some(ClickTarget::QuickDeleteTile { .. })) {
+                    return LauncherAction::None;
+                }
                 if let Some(plan) = &self.last_plan {
                     for sec in &plan.sections {
                         for t in &sec.tiles {
@@ -771,6 +926,7 @@ impl LauncherController {
         };
 
         match target {
+            ClickTarget::ModalNoop => LauncherAction::None,
             ClickTarget::ModalField(idx) => {
                 if let Some(modal) = &mut self.modal {
                     modal.active_field = idx;
@@ -778,11 +934,156 @@ impl LauncherController {
                 self.reset_caret_blink();
                 LauncherAction::None
             }
-            ClickTarget::ModalKindCycle => {
+            ClickTarget::ModalSelectKind(kind) => {
                 if let Some(modal) = &mut self.modal {
-                    modal.cycle_kind();
+                    modal.select_wizard_kind(kind);
                 }
                 self.reset_caret_blink();
+                LauncherAction::None
+            }
+            ClickTarget::ModalBack => {
+                if let Some(modal) = &mut self.modal {
+                    modal.back_to_kind_picker();
+                }
+                self.reset_caret_blink();
+                LauncherAction::None
+            }
+            ClickTarget::ModalClearSearch => {
+                if let Some(modal) = &mut self.modal {
+                    modal.search_query.clear();
+                    modal.scroll_y = 0.0;
+                }
+                self.reset_caret_blink();
+                LauncherAction::None
+            }
+            ClickTarget::ModalSetAccent(hex) => {
+                if let Some(modal) = &mut self.modal {
+                    modal.accent_hex = hex;
+                }
+                LauncherAction::None
+            }
+            ClickTarget::ModalPickPreset {
+                label,
+                action,
+                tile_kind,
+            } => {
+                if let Some(ModalMode::AddTile {
+                    section_id,
+                    replace_tile_id,
+                    ..
+                }) = self.modal.as_ref().map(|m| m.mode.clone())
+                {
+                    let accent = self
+                        .modal
+                        .as_ref()
+                        .and_then(|m| (!m.accent_hex.trim().is_empty()).then(|| m.accent_hex.clone()));
+                    return self.apply_modal_tile_pick(
+                        cfg,
+                        &section_id,
+                        replace_tile_id.as_deref(),
+                        LaunchpadTile {
+                            label,
+                            action,
+                            tile_kind,
+                            accent_hex: accent,
+                            ..Default::default()
+                        },
+                    );
+                }
+                LauncherAction::None
+            }
+            ClickTarget::ModalBrowseFile | ClickTarget::ModalBrowseFolder => {
+                let pick_folder = matches!(target, ClickTarget::ModalBrowseFolder);
+                let owner = self
+                    .surface
+                    .as_ref()
+                    .map(|s| s.hwnd)
+                    .unwrap_or_default();
+                if let Some(chosen) = pick_path_dialog(owner, pick_folder) {
+                    if let Some(modal) = &self.modal {
+                        if let ModalMode::AddTile {
+                            section_id,
+                            step: AddTileStep::Pick(TileWizardKind::App),
+                            replace_tile_id,
+                            ..
+                        } = &modal.mode
+                        {
+                            let section_id = section_id.clone();
+                            let replace_tile_id = replace_tile_id.clone();
+                            let label = infer_label_from_target(&chosen);
+                            return self.apply_modal_tile_pick(
+                                cfg,
+                                &section_id,
+                                replace_tile_id.as_deref(),
+                                LaunchpadTile {
+                                    label,
+                                    action: chosen,
+                                    tile_kind: "app".to_string(),
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                    }
+                    if let Some(modal) = &mut self.modal {
+                        modal.action = chosen.clone();
+                        if modal.label.trim().is_empty() {
+                            modal.label = infer_label_from_target(&chosen);
+                        }
+                        if matches!(
+                            modal.mode,
+                            ModalMode::AddTile {
+                                step: AddTileStep::Pick(TileWizardKind::Shortcut),
+                                ..
+                            }
+                        ) {
+                            modal.tile_kind = infer_shortcut_kind(&chosen).to_string();
+                        }
+                        modal.active_field = 1;
+                    }
+                    self.reset_caret_blink();
+                }
+                LauncherAction::None
+            }
+            ClickTarget::ModalDeleteTile => {
+                if let Some(ModalMode::EditTile {
+                    section_id,
+                    tile_id,
+                }) = self.modal.take().map(|m| m.mode)
+                {
+                    return self.mutate_launcher_cfg(cfg, |lc| remove_tile(lc, &section_id, &tile_id));
+                }
+                LauncherAction::None
+            }
+            ClickTarget::ModalSwitchToWizard => {
+                if let Some(ModalMode::EditTile {
+                    section_id,
+                    tile_id,
+                }) = self.modal.as_ref().map(|m| m.mode.clone())
+                {
+                    let sec_title = self
+                        .sync_working_cfg(&cfg.launcher)
+                        .resolved_sections()
+                        .into_iter()
+                        .find(|s| s.id == section_id)
+                        .map(|s| s.title)
+                        .filter(|t| !t.trim().is_empty())
+                        .unwrap_or_else(|| "Section".to_string());
+                    let existing_accent = self
+                        .modal
+                        .as_ref()
+                        .map(|m| m.accent_hex.clone())
+                        .unwrap_or_default();
+                    let mut next = LaunchpadModal::for_add_tile(section_id, sec_title);
+                    if let ModalMode::AddTile {
+                        replace_tile_id, ..
+                    } = &mut next.mode
+                    {
+                        *replace_tile_id = Some(tile_id);
+                    }
+                    next.accent_hex = existing_accent;
+                    self.modal = Some(next);
+                    self.reset_caret_blink();
+                }
                 LauncherAction::None
             }
             ClickTarget::ModalSave => self.commit_modal(cfg),
@@ -790,6 +1091,10 @@ impl LauncherController {
                 self.modal = None;
                 LauncherAction::None
             }
+            ClickTarget::QuickDeleteTile {
+                section_id,
+                tile_id,
+            } => self.mutate_launcher_cfg(cfg, |lc| remove_tile(lc, &section_id, &tile_id)),
             ClickTarget::TogglePowerMenu => {
                 self.power_menu_open = !self.power_menu_open;
                 if !self.power_menu_open {
@@ -842,8 +1147,7 @@ impl LauncherController {
                 self.mutate_launcher_cfg(cfg, |lc| toggle_section_collapsed(lc, &section_id))
             }
             ClickTarget::SectionAddTile { section_id } => {
-                self.modal = Some(LaunchpadModal::for_add_tile(section_id));
-                self.reset_caret_blink();
+                self.open_add_tile_modal(cfg, section_id);
                 LauncherAction::None
             }
             ClickTarget::ToggleEditMode => {
@@ -1004,8 +1308,7 @@ impl LauncherController {
         match outcome
         {
             ContextMenuOutcome::AddCustomTile(sid) => {
-                self.modal = Some(LaunchpadModal::for_add_tile(sid));
-                self.reset_caret_blink();
+                self.open_add_tile_modal(cfg, sid);
             }
             ContextMenuOutcome::AddPresetTile {
                 section_id,
@@ -1240,7 +1543,9 @@ impl LauncherController {
         let selected_idx = self.selected_idx;
         let edit_mode = self.edit_mode;
         let drag_state = self.drag_state.clone();
-        let modal = self.modal.clone();
+        let apps = &self.apps;
+        let mut modal_max_scroll_y = 0.0f32;
+        let modal = self.modal.as_ref();
         let power_menu_open = self.power_menu_open;
         let pending_power_confirm = self.pending_power_confirm;
         let hits = &mut self.hits;
@@ -1249,7 +1554,7 @@ impl LauncherController {
         hits.clear();
 
         surf.render_frame(&panels, |ctx, dip_w, dip_h| {
-            draw_launcher_d2d(
+            modal_max_scroll_y = draw_launcher_d2d(
                 ctx,
                 &dwrite,
                 &d2d_factory,
@@ -1273,7 +1578,8 @@ impl LauncherController {
                 &plan,
                 edit_mode,
                 drag_state.as_ref(),
-                modal.as_ref(),
+                apps,
+                modal,
                 power_menu_open,
                 pending_power_confirm,
                 hover_dip,
@@ -1282,6 +1588,11 @@ impl LauncherController {
                 hits,
             );
         })?;
+
+        if let Some(m) = &mut self.modal {
+            m.max_scroll_y = modal_max_scroll_y;
+            m.scroll_y = m.scroll_y.clamp(0.0, modal_max_scroll_y);
+        }
 
         self.last_plan = Some(plan);
 
@@ -1320,11 +1631,20 @@ fn apply_launcher_panel_opacity(g: &mut GlassUniforms, tokens: &ThemeTokens, lau
 }
 
 fn modal_rect_dip(dip_w: f32, dip_h: f32, modal: &LaunchpadModal) -> [f32; 4] {
-    let w = (460.0f32).min(dip_w * 0.84);
-    let h = match modal.mode {
-        ModalMode::RenameSection { .. } => 176.0,
-        ModalMode::EditTile { .. } | ModalMode::AddTile { .. } => 380.0,
+    let (target_w, target_h): (f32, f32) = match &modal.mode {
+        ModalMode::RenameSection { .. } => (440.0, 184.0),
+        ModalMode::EditTile { .. } => (500.0, 368.0),
+        ModalMode::AddTile {
+            step: AddTileStep::ChooseKind,
+            ..
+        } => (580.0, 386.0),
+        ModalMode::AddTile {
+            step: AddTileStep::Pick(_),
+            ..
+        } => (640.0, 500.0),
     };
+    let w = target_w.min((dip_w * 0.90).max(320.0));
+    let h = target_h.min((dip_h * 0.86).max(260.0));
     [(dip_w - w) * 0.5, (dip_h - h) * 0.45, w, h]
 }
 
@@ -1591,6 +1911,7 @@ fn draw_launcher_d2d(
     plan: &LaunchpadLayoutPlan,
     edit_mode: bool,
     drag_state: Option<&DragTileState>,
+    apps: &[IndexedApp],
     modal: Option<&LaunchpadModal>,
     power_menu_open: bool,
     pending_power_confirm: Option<PowerAction>,
@@ -1598,9 +1919,9 @@ fn draw_launcher_d2d(
     icon_rgba_cache: &mut AppIconCache,
     icon_bmp_cache: &mut HashMap<String, Option<ID2D1Bitmap1>>,
     hits: &mut Vec<HitRect>,
-) {
+) -> f32 {
     if alpha <= 0.005 {
-        return;
+        return 0.0;
     }
 
     hits.push(HitRect {
@@ -1764,10 +2085,16 @@ fn draw_launcher_d2d(
         }
     }
 
+    let mut modal_max_scroll_y = 0.0f32;
     if let Some(m) = modal {
-        draw_launchpad_modal(
+        hits.push(HitRect {
+            rect: [0.0, 0.0, dip_w, dip_h],
+            action: ClickTarget::BackgroundDismiss,
+        });
+        modal_max_scroll_y = draw_launchpad_modal(
             ctx,
             dwrite,
+            d2d_factory,
             dip_w,
             dip_h,
             m,
@@ -1775,6 +2102,9 @@ fn draw_launcher_d2d(
             tokens,
             accent,
             hover_dip,
+            apps,
+            icon_rgba_cache,
+            icon_bmp_cache,
             hits,
         );
     }
@@ -1800,6 +2130,8 @@ fn draw_launcher_d2d(
             ctx.SetTransform(&Matrix3x2::identity());
         }
     }
+
+    modal_max_scroll_y
 }
 
 fn power_glyph_for(action: PowerAction) -> PowerGlyph {
@@ -2429,6 +2761,32 @@ fn draw_launchpad_sections(
     icon_bmp_cache: &mut HashMap<String, Option<ID2D1Bitmap1>>,
     hits: &mut Vec<HitRect>,
 ) {
+    if edit_mode {
+        let badge_w = ((plan.add_section_btn_rect.map(|r| r[0]).unwrap_or(plan.edit_btn_rect[0])
+            - plan.grid_x
+            - 12.0)
+            .clamp(160.0, 420.0))
+        .max(160.0);
+        let status_r = [plan.grid_x, plan.edit_btn_rect[1], badge_w, plan.edit_btn_rect[3]];
+        draw_glass_pill(
+            ctx,
+            status_r,
+            13.0,
+            [accent[0], accent[1], accent[2], 0.14],
+            [accent[0], accent[1], accent[2], 0.34],
+            0.85,
+        );
+        draw_text_left_vcentered(
+            ctx,
+            dwrite,
+            "Edit Mode  ·  Click tile to edit or + Add Tile",
+            [status_r[0] + 12.0, status_r[1], status_r[2] - 20.0, status_r[3]],
+            11.0,
+            600,
+            tokens.text_primary,
+        );
+    }
+
     // Top Launchpad toolbar: Edit Layout + Add Section (in edit mode)
     let edit_hovered = hover_dip.is_some_and(|[hx, hy]| point_in_rect(hx, hy, plan.edit_btn_rect));
     let (edit_fill, edit_border, edit_text_col) = if edit_mode {
@@ -2660,6 +3018,41 @@ fn draw_launchpad_sections(
                         section_len: sec_len,
                     },
                 });
+
+                if edit_mode && !is_dragged {
+                    let del_r = [
+                        item.rect[0] + item.rect[2] - 22.0,
+                        item.rect[1] + 5.0,
+                        17.0,
+                        17.0,
+                    ];
+                    let del_hov = hover_dip.is_some_and(|[hx, hy]| point_in_rect(hx, hy, del_r));
+                    draw_glass_pill(
+                        ctx,
+                        del_r,
+                        8.5,
+                        if del_hov {
+                            [0.92, 0.26, 0.28, 0.90]
+                        } else {
+                            [0.85, 0.24, 0.26, 0.42]
+                        },
+                        [1.0, 0.55, 0.55, if del_hov { 0.85 } else { 0.45 }],
+                        0.85,
+                    );
+                    draw_close_icon(
+                        ctx,
+                        d2d_factory,
+                        inset_rect(del_r, 4.5),
+                        [1.0, 1.0, 1.0, 0.96],
+                    );
+                    hits.push(HitRect {
+                        rect: del_r,
+                        action: ClickTarget::QuickDeleteTile {
+                            section_id: item.section_id.clone(),
+                            tile_id: item.tile_id.clone(),
+                        },
+                    });
+                }
             }
 
             if let Some(slot_r) = sec.add_slot_rect {
@@ -2668,26 +3061,31 @@ fn draw_launchpad_sections(
                     ctx,
                     slot_r,
                     16.0,
-                    surface_fill(tokens, if slot_hov { 0.12 } else { 0.05 }),
                     [
                         accent[0],
                         accent[1],
                         accent[2],
-                        if slot_hov { 0.55 } else { 0.28 },
+                        if slot_hov { 0.18 } else { 0.08 },
+                    ],
+                    [
+                        accent[0],
+                        accent[1],
+                        accent[2],
+                        if slot_hov { 0.65 } else { 0.36 },
                     ],
                     1.0,
                 );
                 draw_text_centered(
                     ctx,
                     dwrite,
-                    "+ Add",
+                    "+ Add Tile",
                     slot_r,
                     12.0,
                     600,
                     if slot_hov {
                         tokens.text_primary
                     } else {
-                        tokens.text_secondary
+                        [accent[0], accent[1], accent[2], 0.95]
                     },
                 );
                 hits.push(HitRect {
@@ -3326,10 +3724,176 @@ fn draw_shortcut_chip(
     );
 }
 
+fn filter_apps<'a>(apps: &'a [IndexedApp], query: &str) -> Vec<&'a IndexedApp> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return apps.iter().collect();
+    }
+    let mut prefix = Vec::new();
+    let mut contains = Vec::new();
+    for app in apps {
+        let name_l = app.name.to_ascii_lowercase();
+        let cat_l = app.category.to_ascii_lowercase();
+        if name_l.starts_with(&q) {
+            prefix.push(app);
+        } else if name_l.contains(&q) || cat_l.contains(&q) {
+            contains.push(app);
+        }
+    }
+    prefix.extend(contains);
+    prefix
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_modal_text_input(
+    ctx: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    rect: [f32; 4],
+    value: &str,
+    placeholder: &str,
+    active: bool,
+    caret_on: bool,
+    tokens: &ThemeTokens,
+    accent: [f32; 4],
+    field_idx: usize,
+    hits: &mut Vec<HitRect>,
+) {
+    let border = if active {
+        [accent[0], accent[1], accent[2], 0.72]
+    } else {
+        hairline_color(tokens, 0.18)
+    };
+    draw_glass_pill(
+        ctx,
+        rect,
+        10.0,
+        surface_fill(tokens, if active { 0.14 } else { 0.08 }),
+        border,
+        if active { 1.15 } else { 0.85 },
+    );
+    let show_placeholder = value.is_empty() && !active;
+    let disp = if show_placeholder {
+        placeholder.to_string()
+    } else if active && caret_on {
+        format!("{value}|")
+    } else {
+        value.to_string()
+    };
+    let text_col = if show_placeholder {
+        [
+            tokens.text_secondary[0],
+            tokens.text_secondary[1],
+            tokens.text_secondary[2],
+            tokens.text_secondary[3] * 0.65,
+        ]
+    } else {
+        tokens.text_primary
+    };
+    draw_text_left_vcentered(
+        ctx,
+        dwrite,
+        &disp,
+        [rect[0] + 12.0, rect[1], (rect[2] - 24.0).max(20.0), rect[3]],
+        12.5,
+        500,
+        text_col,
+    );
+    hits.push(HitRect {
+        rect,
+        action: ClickTarget::ModalField(field_idx),
+    });
+}
+
+fn draw_wizard_kind_icon(
+    ctx: &ID2D1DeviceContext,
+    d2d_factory: &ID2D1Factory1,
+    kind: TileWizardKind,
+    rect: [f32; 4],
+    col: [f32; 4],
+) {
+    match kind {
+        TileWizardKind::App => draw_app_icon_fallback(ctx, rect, col),
+        TileWizardKind::Widget => draw_widget_icon(ctx, rect, col),
+        TileWizardKind::Shortcut => draw_external_icon(ctx, d2d_factory, rect, col),
+        TileWizardKind::Action => draw_gear_icon(ctx, d2d_factory, rect, col),
+    }
+}
+
+fn draw_action_preset_icon(
+    ctx: &ID2D1DeviceContext,
+    d2d_factory: &ID2D1Factory1,
+    action: &str,
+    rect: [f32; 4],
+    col: [f32; 4],
+) {
+    if let Some(id) = action.strip_prefix("miniglass://") {
+        if let Some(pa) = PowerAction::from_id(id) {
+            draw_power_action_icon(ctx, d2d_factory, rect, power_glyph_for(pa), col);
+            return;
+        }
+        match id {
+            "settings" => draw_gear_icon(ctx, d2d_factory, rect, col),
+            "edit_widgets" => draw_widget_icon(ctx, rect, col),
+            "screensaver" => draw_timer_icon(ctx, d2d_factory, rect, col),
+            _ => draw_brand_mark(ctx, rect, col, col),
+        }
+    } else {
+        draw_gear_icon(ctx, d2d_factory, rect, col);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_modal_button(
+    ctx: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    rect: [f32; 4],
+    label: &str,
+    primary: bool,
+    danger: bool,
+    tokens: &ThemeTokens,
+    accent: [f32; 4],
+    hover_dip: Option<[f32; 2]>,
+    action: ClickTarget,
+    hits: &mut Vec<HitRect>,
+) {
+    let hovered = hover_dip.is_some_and(|[hx, hy]| point_in_rect(hx, hy, rect));
+    let (fill, border, text_col) = if danger {
+        (
+            [0.92, 0.28, 0.30, if hovered { 0.32 } else { 0.18 }],
+            [0.95, 0.40, 0.42, if hovered { 0.72 } else { 0.44 }],
+            [1.0, 0.80, 0.80, 1.0],
+        )
+    } else if primary {
+        (
+            [accent[0], accent[1], accent[2], if hovered { 0.44 } else { 0.28 }],
+            [accent[0], accent[1], accent[2], 0.68],
+            tokens.text_primary,
+        )
+    } else {
+        (
+            surface_fill(tokens, if hovered { 0.18 } else { 0.10 }),
+            hairline_color(tokens, if hovered { 0.32 } else { 0.18 }),
+            tokens.text_primary,
+        )
+    };
+    draw_glass_pill(ctx, rect, 10.0, fill, border, 0.95);
+    draw_text_centered(
+        ctx,
+        dwrite,
+        label,
+        rect,
+        12.0,
+        if primary { 600 } else { 500 },
+        text_col,
+    );
+    hits.push(HitRect { rect, action });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_launchpad_modal(
     ctx: &ID2D1DeviceContext,
     dwrite: &IDWriteFactory,
+    d2d_factory: &ID2D1Factory1,
     dip_w: f32,
     dip_h: f32,
     modal: &LaunchpadModal,
@@ -3337,32 +3901,404 @@ fn draw_launchpad_modal(
     tokens: &ThemeTokens,
     accent: [f32; 4],
     hover_dip: Option<[f32; 2]>,
+    apps: &[IndexedApp],
+    icon_rgba_cache: &mut AppIconCache,
+    icon_bmp_cache: &mut HashMap<String, Option<ID2D1Bitmap1>>,
     hits: &mut Vec<HitRect>,
-) {
+) -> f32 {
+    unsafe {
+        let scrim_col = if tokens.dark {
+            [0.0, 0.0, 0.0, 0.44]
+        } else {
+            [0.05, 0.08, 0.14, 0.26]
+        };
+        if let Ok(brush) = ctx.CreateSolidColorBrush(&d2d_color(scrim_col), None) {
+            ctx.FillRectangle(
+                &D2D_RECT_F {
+                    left: 0.0,
+                    top: 0.0,
+                    right: dip_w,
+                    bottom: dip_h,
+                },
+                &brush,
+            );
+        }
+    }
+
     let mr = modal_rect_dip(dip_w, dip_h, modal);
     draw_glass_pill(
         ctx,
         mr,
         22.0,
-        surface_fill(tokens, if tokens.dark { 0.24 } else { 0.72 }),
-        hairline_color(tokens, 0.26),
-        1.1,
+        surface_fill(tokens, if tokens.dark { 0.28 } else { 0.80 }),
+        hairline_color(tokens, 0.28),
+        1.15,
     );
     hits.push(HitRect {
         rect: mr,
-        action: ClickTarget::ModalField(modal.active_field),
+        action: ClickTarget::ModalNoop,
     });
 
-    let title = match modal.mode {
-        ModalMode::EditTile { .. } => "Edit Launchpad Tile",
-        ModalMode::AddTile { .. } => "Add Launchpad Tile",
-        ModalMode::RenameSection { .. } => "Rename Section",
+    let close_r = [mr[0] + mr[2] - 46.0, mr[1] + 18.0, 28.0, 28.0];
+    let close_hov = hover_dip.is_some_and(|[hx, hy]| point_in_rect(hx, hy, close_r));
+    draw_glass_pill(
+        ctx,
+        close_r,
+        14.0,
+        surface_fill(tokens, if close_hov { 0.18 } else { 0.08 }),
+        hairline_color(tokens, if close_hov { 0.30 } else { 0.14 }),
+        0.8,
+    );
+    draw_close_icon(
+        ctx,
+        d2d_factory,
+        inset_rect(close_r, 8.0),
+        tokens.text_secondary,
+    );
+    hits.push(HitRect {
+        rect: close_r,
+        action: ClickTarget::ModalCancel,
+    });
+
+    match &modal.mode {
+        ModalMode::RenameSection { .. } => {
+            draw_text(
+                ctx,
+                dwrite,
+                "Rename Section",
+                [mr[0] + 22.0, mr[1] + 20.0, mr[2] - 80.0, 24.0],
+                16.0,
+                600,
+                tokens.text_primary,
+                false,
+                false,
+            );
+            let fx = mr[0] + 22.0;
+            let fw = mr[2] - 44.0;
+            draw_text(
+                ctx,
+                dwrite,
+                "Section Title",
+                [fx, mr[1] + 58.0, fw, 15.0],
+                11.0,
+                500,
+                tokens.text_secondary,
+                false,
+                false,
+            );
+            draw_modal_text_input(
+                ctx,
+                dwrite,
+                [fx, mr[1] + 76.0, fw, 34.0],
+                &modal.label,
+                "e.g. Work Apps, Quick Tools...",
+                true,
+                caret_on,
+                tokens,
+                accent,
+                0,
+                hits,
+            );
+            let btn_y = mr[1] + mr[3] - 48.0;
+            draw_modal_button(
+                ctx,
+                dwrite,
+                [mr[0] + mr[2] - 196.0, btn_y, 84.0, 30.0],
+                "Cancel",
+                false,
+                false,
+                tokens,
+                accent,
+                hover_dip,
+                ClickTarget::ModalCancel,
+                hits,
+            );
+            draw_modal_button(
+                ctx,
+                dwrite,
+                [mr[0] + mr[2] - 104.0, btn_y, 82.0, 30.0],
+                "Save",
+                true,
+                false,
+                tokens,
+                accent,
+                hover_dip,
+                ClickTarget::ModalSave,
+                hits,
+            );
+            0.0
+        }
+        ModalMode::EditTile { .. } => {
+            draw_modal_edit_tile(
+                ctx,
+                dwrite,
+                d2d_factory,
+                mr,
+                modal,
+                caret_on,
+                tokens,
+                accent,
+                hover_dip,
+                hits,
+            );
+            0.0
+        }
+        ModalMode::AddTile {
+            section_title,
+            step: AddTileStep::ChooseKind,
+            replace_tile_id,
+            ..
+        } => {
+            draw_modal_choose_kind(
+                ctx,
+                dwrite,
+                d2d_factory,
+                mr,
+                section_title,
+                replace_tile_id.is_some(),
+                tokens,
+                accent,
+                hover_dip,
+                hits,
+            );
+            0.0
+        }
+        ModalMode::AddTile {
+            section_title,
+            step: AddTileStep::Pick(kind),
+            replace_tile_id,
+            ..
+        } => draw_modal_pick_kind(
+            ctx,
+            dwrite,
+            d2d_factory,
+            mr,
+            *kind,
+            section_title,
+            replace_tile_id.is_some(),
+            modal,
+            caret_on,
+            tokens,
+            accent,
+            hover_dip,
+            apps,
+            icon_rgba_cache,
+            icon_bmp_cache,
+            hits,
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_modal_choose_kind(
+    ctx: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    d2d_factory: &ID2D1Factory1,
+    mr: [f32; 4],
+    section_title: &str,
+    replacing: bool,
+    tokens: &ThemeTokens,
+    accent: [f32; 4],
+    hover_dip: Option<[f32; 2]>,
+    hits: &mut Vec<HitRect>,
+) {
+    let title = if replacing {
+        "Replace Tile  ·  Choose Type"
+    } else {
+        "Add Tile  ·  What would you like to add?"
     };
     draw_text(
         ctx,
         dwrite,
         title,
-        [mr[0] + 22.0, mr[1] + 18.0, mr[2] - 44.0, 24.0],
+        [mr[0] + 24.0, mr[1] + 20.0, mr[2] - 150.0, 24.0],
+        16.5,
+        600,
+        tokens.text_primary,
+        false,
+        false,
+    );
+    let step_r = [mr[0] + mr[2] - 134.0, mr[1] + 20.0, 78.0, 24.0];
+    draw_glass_pill(
+        ctx,
+        step_r,
+        12.0,
+        [accent[0], accent[1], accent[2], 0.16],
+        [accent[0], accent[1], accent[2], 0.42],
+        0.8,
+    );
+    draw_text_centered(
+        ctx,
+        dwrite,
+        "Step 1 / 2",
+        step_r,
+        10.5,
+        600,
+        tokens.text_primary,
+    );
+
+    draw_text(
+        ctx,
+        dwrite,
+        &format!("Destination section: {section_title}"),
+        [mr[0] + 24.0, mr[1] + 46.0, mr[2] - 48.0, 18.0],
+        12.0,
+        400,
+        tokens.text_secondary,
+        false,
+        false,
+    );
+
+    let pad_x = mr[0] + 24.0;
+    let start_y = mr[1] + 78.0;
+    let gap = 14.0;
+    let card_w = (mr[2] - 48.0 - gap) * 0.5;
+    let card_h = 112.0;
+
+    for (idx, kind) in TileWizardKind::ALL.iter().copied().enumerate() {
+        let col_i = idx % 2;
+        let row_i = idx / 2;
+        let card_r = [
+            pad_x + col_i as f32 * (card_w + gap),
+            start_y + row_i as f32 * (card_h + gap),
+            card_w,
+            card_h,
+        ];
+        let hovered = hover_dip.is_some_and(|[hx, hy]| point_in_rect(hx, hy, card_r));
+        draw_glass_pill(
+            ctx,
+            card_r,
+            16.0,
+            if hovered {
+                [accent[0], accent[1], accent[2], 0.20]
+            } else {
+                surface_fill(tokens, 0.08)
+            },
+            if hovered {
+                [accent[0], accent[1], accent[2], 0.65]
+            } else {
+                hairline_color(tokens, 0.18)
+            },
+            if hovered { 1.15 } else { 0.9 },
+        );
+
+        let icon_box = [card_r[0] + 16.0, card_r[1] + 18.0, 44.0, 44.0];
+        draw_glass_pill(
+            ctx,
+            icon_box,
+            12.0,
+            [accent[0], accent[1], accent[2], if hovered { 0.30 } else { 0.18 }],
+            [accent[0], accent[1], accent[2], 0.45],
+            0.85,
+        );
+        draw_wizard_kind_icon(
+            ctx,
+            d2d_factory,
+            kind,
+            inset_rect(icon_box, 10.0),
+            tokens.text_primary,
+        );
+
+        let key_badge = [card_r[0] + card_r[2] - 32.0, card_r[1] + 14.0, 20.0, 20.0];
+        draw_glass_pill(
+            ctx,
+            key_badge,
+            6.0,
+            surface_fill(tokens, 0.10),
+            hairline_color(tokens, 0.16),
+            0.7,
+        );
+        draw_text_centered(
+            ctx,
+            dwrite,
+            &format!("{}", idx + 1),
+            key_badge,
+            10.5,
+            600,
+            tokens.text_secondary,
+        );
+
+        let text_x = icon_box[0] + icon_box[2] + 14.0;
+        let text_w = (card_r[0] + card_r[2] - 14.0 - text_x).max(60.0);
+        draw_text(
+            ctx,
+            dwrite,
+            kind.title(),
+            [text_x, card_r[1] + 18.0, (text_w - 26.0).max(40.0), 22.0],
+            14.5,
+            600,
+            tokens.text_primary,
+            false,
+            false,
+        );
+        draw_text(
+            ctx,
+            dwrite,
+            kind.subtitle(),
+            [text_x, card_r[1] + 44.0, text_w, 54.0],
+            11.5,
+            400,
+            tokens.text_secondary,
+            true,
+            false,
+        );
+
+        hits.push(HitRect {
+            rect: card_r,
+            action: ClickTarget::ModalSelectKind(kind),
+        });
+    }
+
+    draw_text_centered(
+        ctx,
+        dwrite,
+        "Click a category or press 1-4  ·  Esc to cancel",
+        [mr[0] + 24.0, mr[1] + mr[3] - 36.0, mr[2] - 48.0, 20.0],
+        11.5,
+        400,
+        tokens.text_secondary,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_modal_pick_kind(
+    ctx: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    d2d_factory: &ID2D1Factory1,
+    mr: [f32; 4],
+    kind: TileWizardKind,
+    section_title: &str,
+    replacing: bool,
+    modal: &LaunchpadModal,
+    caret_on: bool,
+    tokens: &ThemeTokens,
+    accent: [f32; 4],
+    hover_dip: Option<[f32; 2]>,
+    apps: &[IndexedApp],
+    icon_rgba_cache: &mut AppIconCache,
+    icon_bmp_cache: &mut HashMap<String, Option<ID2D1Bitmap1>>,
+    hits: &mut Vec<HitRect>,
+) -> f32 {
+    let back_r = [mr[0] + 22.0, mr[1] + 18.0, 72.0, 28.0];
+    draw_modal_button(
+        ctx,
+        dwrite,
+        back_r,
+        "< Back",
+        false,
+        false,
+        tokens,
+        accent,
+        hover_dip,
+        ClickTarget::ModalBack,
+        hits,
+    );
+
+    draw_text(
+        ctx,
+        dwrite,
+        kind.step2_title(),
+        [mr[0] + 106.0, mr[1] + 20.0, mr[2] - 246.0, 24.0],
         16.0,
         600,
         tokens.text_primary,
@@ -3370,124 +4306,1093 @@ fn draw_launchpad_modal(
         false,
     );
 
-    let mut fy = mr[1] + 54.0;
-    let fw = mr[2] - 44.0;
-    let fx = mr[0] + 22.0;
-
-    let fields: Vec<(&str, &str, bool)> = match modal.mode {
-        ModalMode::RenameSection { .. } => vec![("Section Title", &modal.label, false)],
-        ModalMode::EditTile { .. } | ModalMode::AddTile { .. } => vec![
-            ("Label", &modal.label, false),
-            ("Action / Path / URL", &modal.action, false),
-            ("Kind (click or press key to cycle)", &modal.tile_kind, true),
-            ("Icon Path (optional)", &modal.icon_path, false),
-            ("Accent Hex (optional, e.g. #38BDF8)", &modal.accent_hex, false),
-        ],
-    };
-
-    for (idx, (caption, val, is_kind)) in fields.iter().enumerate() {
-        let active = modal.active_field == idx;
-        draw_text(
-            ctx,
-            dwrite,
-            caption,
-            [fx, fy, fw, 15.0],
-            11.0,
-            500,
-            tokens.text_secondary,
-            false,
-            false,
-        );
-        let box_r = [fx, fy + 17.0, fw, 32.0];
-        let box_border = if active {
-            [accent[0], accent[1], accent[2], 0.65]
-        } else {
-            hairline_color(tokens, 0.16)
-        };
-        draw_glass_pill(
-            ctx,
-            box_r,
-            9.0,
-            surface_fill(tokens, if active { 0.14 } else { 0.08 }),
-            box_border,
-            if active { 1.1 } else { 0.8 },
-        );
-        let disp = if *is_kind {
-            format!("{}  (cycle)", val)
-        } else if active && caret_on {
-            format!("{val}|")
-        } else {
-            val.to_string()
-        };
-        draw_text_left_vcentered(
-            ctx,
-            dwrite,
-            &disp,
-            [box_r[0] + 10.0, box_r[1], box_r[2] - 20.0, box_r[3]],
-            12.5,
-            500,
-            tokens.text_primary,
-        );
-        hits.push(HitRect {
-            rect: box_r,
-            action: if *is_kind {
-                ClickTarget::ModalKindCycle
-            } else {
-                ClickTarget::ModalField(idx)
-            },
-        });
-        fy += 54.0;
-    }
-
-    let btn_y = mr[1] + mr[3] - 48.0;
-    let cancel_r = [mr[0] + mr[2] - 194.0, btn_y, 82.0, 30.0];
-    let save_r = [mr[0] + mr[2] - 104.0, btn_y, 82.0, 30.0];
-    let cancel_hov = hover_dip.is_some_and(|[hx, hy]| point_in_rect(hx, hy, cancel_r));
-    let save_hov = hover_dip.is_some_and(|[hx, hy]| point_in_rect(hx, hy, save_r));
-
+    let step_r = [mr[0] + mr[2] - 134.0, mr[1] + 20.0, 78.0, 24.0];
     draw_glass_pill(
         ctx,
-        cancel_r,
-        10.0,
-        surface_fill(tokens, if cancel_hov { 0.16 } else { 0.09 }),
-        hairline_color(tokens, 0.18),
+        step_r,
+        12.0,
+        [accent[0], accent[1], accent[2], 0.16],
+        [accent[0], accent[1], accent[2], 0.42],
         0.8,
     );
     draw_text_centered(
         ctx,
         dwrite,
-        "Cancel",
-        cancel_r,
-        12.0,
-        500,
-        tokens.text_secondary,
+        "Step 2 / 2",
+        step_r,
+        10.5,
+        600,
+        tokens.text_primary,
     );
-    hits.push(HitRect {
-        rect: cancel_r,
-        action: ClickTarget::ModalCancel,
-    });
 
+    draw_text(
+        ctx,
+        dwrite,
+        &format!("Adding to: {section_title}"),
+        [mr[0] + 22.0, mr[1] + 50.0, mr[2] - 44.0, 16.0],
+        11.5,
+        400,
+        tokens.text_secondary,
+        false,
+        false,
+    );
+
+    match kind {
+        TileWizardKind::App => draw_modal_pick_app(
+            ctx,
+            dwrite,
+            d2d_factory,
+            mr,
+            modal,
+            caret_on,
+            tokens,
+            accent,
+            hover_dip,
+            apps,
+            icon_rgba_cache,
+            icon_bmp_cache,
+            hits,
+        ),
+        TileWizardKind::Widget => {
+            draw_modal_pick_widget(ctx, dwrite, d2d_factory, mr, modal, tokens, accent, hover_dip, hits)
+        }
+        TileWizardKind::Action => {
+            draw_modal_pick_action(ctx, dwrite, d2d_factory, mr, modal, tokens, accent, hover_dip, hits)
+        }
+        TileWizardKind::Shortcut => {
+            draw_modal_pick_shortcut(
+                ctx,
+                dwrite,
+                mr,
+                replacing,
+                modal,
+                caret_on,
+                tokens,
+                accent,
+                hover_dip,
+                hits,
+            );
+            0.0
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_modal_pick_app(
+    ctx: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    d2d_factory: &ID2D1Factory1,
+    mr: [f32; 4],
+    modal: &LaunchpadModal,
+    caret_on: bool,
+    tokens: &ThemeTokens,
+    accent: [f32; 4],
+    hover_dip: Option<[f32; 2]>,
+    apps: &[IndexedApp],
+    icon_rgba_cache: &mut AppIconCache,
+    icon_bmp_cache: &mut HashMap<String, Option<ID2D1Bitmap1>>,
+    hits: &mut Vec<HitRect>,
+) -> f32 {
+    let fx = mr[0] + 22.0;
+    let fw = mr[2] - 44.0;
+    let search_r = [fx, mr[1] + 74.0, fw, 36.0];
     draw_glass_pill(
         ctx,
-        save_r,
+        search_r,
         10.0,
-        [accent[0], accent[1], accent[2], if save_hov { 0.42 } else { 0.28 }],
+        surface_fill(tokens, 0.13),
         [accent[0], accent[1], accent[2], 0.65],
-        1.0,
+        1.1,
+    );
+    draw_search_icon(
+        ctx,
+        d2d_factory,
+        [search_r[0] + 11.0, search_r[1] + 10.0, 16.0, 16.0],
+        tokens.text_secondary,
+    );
+    let disp = if modal.search_query.is_empty() {
+        if caret_on {
+            "|".to_string()
+        } else {
+            "Search installed Windows apps...".to_string()
+        }
+    } else if caret_on {
+        format!("{}|", modal.search_query)
+    } else {
+        modal.search_query.clone()
+    };
+    let text_col = if modal.search_query.is_empty() && !caret_on {
+        [
+            tokens.text_secondary[0],
+            tokens.text_secondary[1],
+            tokens.text_secondary[2],
+            tokens.text_secondary[3] * 0.65,
+        ]
+    } else {
+        tokens.text_primary
+    };
+    let text_w = if modal.search_query.is_empty() {
+        fw - 46.0
+    } else {
+        fw - 78.0
+    };
+    draw_text_left_vcentered(
+        ctx,
+        dwrite,
+        &disp,
+        [search_r[0] + 34.0, search_r[1], text_w.max(60.0), search_r[3]],
+        13.0,
+        500,
+        text_col,
+    );
+    if !modal.search_query.is_empty() {
+        let clr_r = [search_r[0] + search_r[2] - 32.0, search_r[1] + 6.0, 24.0, 24.0];
+        let clr_hov = hover_dip.is_some_and(|[hx, hy]| point_in_rect(hx, hy, clr_r));
+        draw_glass_pill(
+            ctx,
+            clr_r,
+            12.0,
+            surface_fill(tokens, if clr_hov { 0.18 } else { 0.08 }),
+            [0.0; 4],
+            0.0,
+        );
+        draw_close_icon(ctx, d2d_factory, inset_rect(clr_r, 7.0), tokens.text_secondary);
+        hits.push(HitRect {
+            rect: clr_r,
+            action: ClickTarget::ModalClearSearch,
+        });
+    }
+
+    let list_top = mr[1] + 120.0;
+    let list_bottom = (mr[1] + mr[3] - 58.0).max(list_top + 60.0);
+    let list_h = list_bottom - list_top;
+
+    let filtered = filter_apps(apps, &modal.search_query);
+    let cols = 2usize;
+    let gap = 10.0f32;
+    let card_w = (fw - gap) * 0.5;
+    let card_h = 54.0f32;
+    let total_rows = filtered.len().div_ceil(cols);
+    let content_h = if total_rows == 0 {
+        0.0
+    } else {
+        total_rows as f32 * card_h + (total_rows.saturating_sub(1)) as f32 * gap
+    };
+    let max_scroll_y = (content_h - list_h).max(0.0);
+    let scroll_y = modal.scroll_y.clamp(0.0, max_scroll_y);
+
+    unsafe {
+        ctx.PushAxisAlignedClip(
+            &D2D_RECT_F {
+                left: fx - 2.0,
+                top: list_top,
+                right: fx + fw + 2.0,
+                bottom: list_bottom,
+            },
+            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+        );
+    }
+
+    if filtered.is_empty() {
+        let empty_msg = if apps.is_empty() {
+            "Indexing installed Windows apps... or use Browse .exe below."
+        } else {
+            "No installed apps match that search. Try Browse .exe below."
+        };
+        draw_text_centered(
+            ctx,
+            dwrite,
+            empty_msg,
+            [fx, list_top + 20.0, fw, 50.0],
+            12.5,
+            400,
+            tokens.text_secondary,
+        );
+    } else {
+        for (idx, app) in filtered.iter().enumerate() {
+            let r = idx / cols;
+            let c = idx % cols;
+            let cx = fx + c as f32 * (card_w + gap);
+            let cy = list_top + r as f32 * (card_h + gap) - scroll_y;
+            if cy + card_h < list_top - 4.0 || cy > list_bottom + 4.0 {
+                continue;
+            }
+            let card_r = [cx, cy, card_w, card_h];
+            let vis_top = cy.max(list_top);
+            let vis_bot = (cy + card_h).min(list_bottom);
+            let hit_r = [cx, vis_top, card_w, (vis_bot - vis_top).max(0.0)];
+            let hovered = hover_dip.is_some_and(|[hx, hy]| point_in_rect(hx, hy, hit_r));
+
+            draw_glass_pill(
+                ctx,
+                card_r,
+                12.0,
+                if hovered {
+                    [accent[0], accent[1], accent[2], 0.20]
+                } else {
+                    surface_fill(tokens, 0.07)
+                },
+                if hovered {
+                    [accent[0], accent[1], accent[2], 0.62]
+                } else {
+                    hairline_color(tokens, 0.14)
+                },
+                if hovered { 1.05 } else { 0.8 },
+            );
+
+            let icon_r = [cx + 10.0, cy + (card_h - 32.0) * 0.5, 32.0, 32.0];
+            if !draw_cached_bitmap_icon(
+                ctx,
+                icon_r,
+                &app.exec_path,
+                48,
+                icon_rgba_cache,
+                icon_bmp_cache,
+            ) {
+                draw_glass_pill(
+                    ctx,
+                    icon_r,
+                    8.0,
+                    [accent[0], accent[1], accent[2], 0.18],
+                    [accent[0], accent[1], accent[2], 0.36],
+                    0.8,
+                );
+                draw_app_icon_fallback(
+                    ctx,
+                    inset_rect(icon_r, 6.0),
+                    tokens.text_primary,
+                );
+            }
+
+            let tx = icon_r[0] + icon_r[2] + 10.0;
+            let tw = (cx + card_w - 10.0 - tx).max(40.0);
+            draw_text(
+                ctx,
+                dwrite,
+                &app.name,
+                [tx, cy + 9.0, tw, 18.0],
+                12.5,
+                600,
+                tokens.text_primary,
+                false,
+                false,
+            );
+            let sub = if app.category.is_empty() {
+                "Application"
+            } else {
+                app.category.as_str()
+            };
+            draw_text(
+                ctx,
+                dwrite,
+                sub,
+                [tx, cy + 29.0, tw, 16.0],
+                10.5,
+                400,
+                tokens.text_secondary,
+                false,
+                false,
+            );
+
+            if hit_r[3] > 2.0 {
+                hits.push(HitRect {
+                    rect: hit_r,
+                    action: ClickTarget::ModalPickPreset {
+                        label: app.name.clone(),
+                        action: app.exec_path.clone(),
+                        tile_kind: "app".to_string(),
+                    },
+                });
+            }
+        }
+    }
+
+    unsafe {
+        ctx.PopAxisAlignedClip();
+    }
+
+    let btn_y = mr[1] + mr[3] - 46.0;
+    draw_text_left_vcentered(
+        ctx,
+        dwrite,
+        &format!("{} apps  ·  Click to add or press Enter", filtered.len()),
+        [fx, btn_y, (fw - 210.0).max(80.0), 30.0],
+        11.0,
+        400,
+        tokens.text_secondary,
+    );
+    draw_modal_button(
+        ctx,
+        dwrite,
+        [mr[0] + mr[2] - 216.0, btn_y, 110.0, 30.0],
+        "Browse .exe...",
+        false,
+        false,
+        tokens,
+        accent,
+        hover_dip,
+        ClickTarget::ModalBrowseFile,
+        hits,
+    );
+    draw_modal_button(
+        ctx,
+        dwrite,
+        [mr[0] + mr[2] - 98.0, btn_y, 76.0, 30.0],
+        "Cancel",
+        false,
+        false,
+        tokens,
+        accent,
+        hover_dip,
+        ClickTarget::ModalCancel,
+        hits,
+    );
+
+    max_scroll_y
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_modal_pick_widget(
+    ctx: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    d2d_factory: &ID2D1Factory1,
+    mr: [f32; 4],
+    modal: &LaunchpadModal,
+    tokens: &ThemeTokens,
+    accent: [f32; 4],
+    hover_dip: Option<[f32; 2]>,
+    hits: &mut Vec<HitRect>,
+) -> f32 {
+    let fx = mr[0] + 22.0;
+    let fw = mr[2] - 44.0;
+    let list_top = mr[1] + 76.0;
+    let list_bottom = (mr[1] + mr[3] - 56.0).max(list_top + 60.0);
+    let list_h = list_bottom - list_top;
+
+    let cols = 2usize;
+    let gap = 12.0f32;
+    let card_w = (fw - gap) * 0.5;
+    let card_h = 74.0f32;
+    let total_rows = WIDGET_PRESETS.len().div_ceil(cols);
+    let content_h = total_rows as f32 * card_h + (total_rows.saturating_sub(1)) as f32 * gap;
+    let max_scroll_y = (content_h - list_h).max(0.0);
+    let scroll_y = modal.scroll_y.clamp(0.0, max_scroll_y);
+
+    unsafe {
+        ctx.PushAxisAlignedClip(
+            &D2D_RECT_F {
+                left: fx - 2.0,
+                top: list_top,
+                right: fx + fw + 2.0,
+                bottom: list_bottom,
+            },
+            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+        );
+    }
+
+    for (idx, preset) in WIDGET_PRESETS.iter().enumerate() {
+        let r = idx / cols;
+        let c = idx % cols;
+        let cx = fx + c as f32 * (card_w + gap);
+        let cy = list_top + r as f32 * (card_h + gap) - scroll_y;
+        if cy + card_h < list_top - 4.0 || cy > list_bottom + 4.0 {
+            continue;
+        }
+        let card_r = [cx, cy, card_w, card_h];
+        let vis_top = cy.max(list_top);
+        let vis_bot = (cy + card_h).min(list_bottom);
+        let hit_r = [cx, vis_top, card_w, (vis_bot - vis_top).max(0.0)];
+        let hovered = hover_dip.is_some_and(|[hx, hy]| point_in_rect(hx, hy, hit_r));
+
+        draw_glass_pill(
+            ctx,
+            card_r,
+            14.0,
+            if hovered {
+                [accent[0], accent[1], accent[2], 0.20]
+            } else {
+                surface_fill(tokens, 0.08)
+            },
+            if hovered {
+                [accent[0], accent[1], accent[2], 0.62]
+            } else {
+                hairline_color(tokens, 0.16)
+            },
+            if hovered { 1.1 } else { 0.85 },
+        );
+
+        let icon_r = [cx + 12.0, cy + (card_h - 38.0) * 0.5, 38.0, 38.0];
+        draw_glass_pill(
+            ctx,
+            icon_r,
+            10.0,
+            [accent[0], accent[1], accent[2], 0.20],
+            [accent[0], accent[1], accent[2], 0.42],
+            0.8,
+        );
+        let ir = inset_rect(icon_r, 8.0);
+        match preset.action {
+            "widget:clock_calendar" | "widget:alarm_stopwatch" => {
+                draw_timer_icon(ctx, d2d_factory, ir, tokens.text_primary)
+            }
+            "widget:media_player" => draw_music_icon(ctx, d2d_factory, ir, tokens.text_primary),
+            "widget:system_monitor" | "widget:battery" => {
+                draw_telemetry_icon(ctx, ir, tokens.text_primary)
+            }
+            _ => draw_widget_icon(ctx, ir, tokens.text_primary),
+        }
+
+        let tx = icon_r[0] + icon_r[2] + 12.0;
+        let tw = (cx + card_w - 12.0 - tx).max(40.0);
+        draw_text(
+            ctx,
+            dwrite,
+            preset.label,
+            [tx, cy + 12.0, tw, 20.0],
+            13.0,
+            600,
+            tokens.text_primary,
+            false,
+            false,
+        );
+        draw_text(
+            ctx,
+            dwrite,
+            preset.description,
+            [tx, cy + 33.0, tw, 32.0],
+            11.0,
+            400,
+            tokens.text_secondary,
+            true,
+            false,
+        );
+
+        if hit_r[3] > 2.0 {
+            hits.push(HitRect {
+                rect: hit_r,
+                action: ClickTarget::ModalPickPreset {
+                    label: preset.label.to_string(),
+                    action: preset.action.to_string(),
+                    tile_kind: "widget".to_string(),
+                },
+            });
+        }
+    }
+
+    unsafe {
+        ctx.PopAxisAlignedClip();
+    }
+
+    let btn_y = mr[1] + mr[3] - 46.0;
+    draw_text_left_vcentered(
+        ctx,
+        dwrite,
+        "Click any widget card to add it",
+        [fx, btn_y, fw - 96.0, 30.0],
+        11.5,
+        400,
+        tokens.text_secondary,
+    );
+    draw_modal_button(
+        ctx,
+        dwrite,
+        [mr[0] + mr[2] - 104.0, btn_y, 82.0, 30.0],
+        "Cancel",
+        false,
+        false,
+        tokens,
+        accent,
+        hover_dip,
+        ClickTarget::ModalCancel,
+        hits,
+    );
+
+    max_scroll_y
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_modal_pick_action(
+    ctx: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    d2d_factory: &ID2D1Factory1,
+    mr: [f32; 4],
+    modal: &LaunchpadModal,
+    tokens: &ThemeTokens,
+    accent: [f32; 4],
+    hover_dip: Option<[f32; 2]>,
+    hits: &mut Vec<HitRect>,
+) -> f32 {
+    let fx = mr[0] + 22.0;
+    let fw = mr[2] - 44.0;
+    let list_top = mr[1] + 76.0;
+    let list_bottom = (mr[1] + mr[3] - 56.0).max(list_top + 60.0);
+    let list_h = list_bottom - list_top;
+
+    let cols = 2usize;
+    let gap = 10.0f32;
+    let card_w = (fw - gap) * 0.5;
+    let card_h = 62.0f32;
+    let total_rows = SYSTEM_ACTION_PRESETS.len().div_ceil(cols);
+    let content_h = total_rows as f32 * card_h + (total_rows.saturating_sub(1)) as f32 * gap;
+    let max_scroll_y = (content_h - list_h).max(0.0);
+    let scroll_y = modal.scroll_y.clamp(0.0, max_scroll_y);
+
+    unsafe {
+        ctx.PushAxisAlignedClip(
+            &D2D_RECT_F {
+                left: fx - 2.0,
+                top: list_top,
+                right: fx + fw + 2.0,
+                bottom: list_bottom,
+            },
+            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+        );
+    }
+
+    for (idx, preset) in SYSTEM_ACTION_PRESETS.iter().enumerate() {
+        let r = idx / cols;
+        let c = idx % cols;
+        let cx = fx + c as f32 * (card_w + gap);
+        let cy = list_top + r as f32 * (card_h + gap) - scroll_y;
+        if cy + card_h < list_top - 4.0 || cy > list_bottom + 4.0 {
+            continue;
+        }
+        let card_r = [cx, cy, card_w, card_h];
+        let vis_top = cy.max(list_top);
+        let vis_bot = (cy + card_h).min(list_bottom);
+        let hit_r = [cx, vis_top, card_w, (vis_bot - vis_top).max(0.0)];
+        let hovered = hover_dip.is_some_and(|[hx, hy]| point_in_rect(hx, hy, hit_r));
+
+        draw_glass_pill(
+            ctx,
+            card_r,
+            13.0,
+            if hovered {
+                [accent[0], accent[1], accent[2], 0.20]
+            } else {
+                surface_fill(tokens, 0.08)
+            },
+            if hovered {
+                [accent[0], accent[1], accent[2], 0.62]
+            } else {
+                hairline_color(tokens, 0.16)
+            },
+            if hovered { 1.1 } else { 0.85 },
+        );
+
+        let icon_r = [cx + 12.0, cy + (card_h - 34.0) * 0.5, 34.0, 34.0];
+        draw_glass_pill(
+            ctx,
+            icon_r,
+            9.0,
+            [accent[0], accent[1], accent[2], 0.18],
+            [accent[0], accent[1], accent[2], 0.38],
+            0.8,
+        );
+        draw_action_preset_icon(
+            ctx,
+            d2d_factory,
+            preset.action,
+            inset_rect(icon_r, 8.0),
+            tokens.text_primary,
+        );
+
+        let tx = icon_r[0] + icon_r[2] + 10.0;
+        let tw = (cx + card_w - 10.0 - tx).max(40.0);
+        draw_text(
+            ctx,
+            dwrite,
+            preset.label,
+            [tx, cy + 10.0, tw, 18.0],
+            12.5,
+            600,
+            tokens.text_primary,
+            false,
+            false,
+        );
+        draw_text(
+            ctx,
+            dwrite,
+            preset.description,
+            [tx, cy + 29.0, tw, 28.0],
+            10.5,
+            400,
+            tokens.text_secondary,
+            true,
+            false,
+        );
+
+        if hit_r[3] > 2.0 {
+            hits.push(HitRect {
+                rect: hit_r,
+                action: ClickTarget::ModalPickPreset {
+                    label: preset.label.to_string(),
+                    action: preset.action.to_string(),
+                    tile_kind: preset.tile_kind.to_string(),
+                },
+            });
+        }
+    }
+
+    unsafe {
+        ctx.PopAxisAlignedClip();
+    }
+
+    let btn_y = mr[1] + mr[3] - 46.0;
+    draw_text_left_vcentered(
+        ctx,
+        dwrite,
+        "Scroll to see all actions  ·  Click any card to add",
+        [fx, btn_y, fw - 96.0, 30.0],
+        11.5,
+        400,
+        tokens.text_secondary,
+    );
+    draw_modal_button(
+        ctx,
+        dwrite,
+        [mr[0] + mr[2] - 104.0, btn_y, 82.0, 30.0],
+        "Cancel",
+        false,
+        false,
+        tokens,
+        accent,
+        hover_dip,
+        ClickTarget::ModalCancel,
+        hits,
+    );
+
+    max_scroll_y
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_modal_pick_shortcut(
+    ctx: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    mr: [f32; 4],
+    replacing: bool,
+    modal: &LaunchpadModal,
+    caret_on: bool,
+    tokens: &ThemeTokens,
+    accent: [f32; 4],
+    hover_dip: Option<[f32; 2]>,
+    hits: &mut Vec<HitRect>,
+) {
+    let fx = mr[0] + 22.0;
+    let fw = mr[2] - 44.0;
+    let mut y = mr[1] + 78.0;
+
+    draw_text(
+        ctx,
+        dwrite,
+        "Quick Presets (1-click add)",
+        [fx, y, fw, 16.0],
+        11.5,
+        600,
+        tokens.text_secondary,
+        false,
+        false,
+    );
+    y += 22.0;
+
+    let presets = quick_shortcut_presets();
+    let cols = 3usize;
+    let gap = 8.0f32;
+    let chip_w = (fw - gap * (cols as f32 - 1.0)) / cols as f32;
+    let chip_h = 32.0f32;
+    for (idx, (label, action, tile_kind)) in presets.iter().enumerate() {
+        let r = idx / cols;
+        let c = idx % cols;
+        let chip_r = [
+            fx + c as f32 * (chip_w + gap),
+            y + r as f32 * (chip_h + gap),
+            chip_w,
+            chip_h,
+        ];
+        draw_modal_button(
+            ctx,
+            dwrite,
+            chip_r,
+            label,
+            false,
+            false,
+            tokens,
+            accent,
+            hover_dip,
+            ClickTarget::ModalPickPreset {
+                label: label.clone(),
+                action: action.clone(),
+                tile_kind: tile_kind.clone(),
+            },
+            hits,
+        );
+    }
+
+    let rows = presets.len().div_ceil(cols);
+    y += rows as f32 * chip_h + rows.saturating_sub(1) as f32 * gap + 18.0;
+
+    draw_hairline_h(ctx, fx, y, fw, hairline_color(tokens, 0.14));
+    y += 12.0;
+
+    draw_text(
+        ctx,
+        dwrite,
+        "Or create a custom folder, file, or website URL",
+        [fx, y, fw, 16.0],
+        11.5,
+        600,
+        tokens.text_secondary,
+        false,
+        false,
+    );
+    y += 22.0;
+
+    draw_text(
+        ctx,
+        dwrite,
+        "Display Name (optional - auto-detected if empty)",
+        [fx, y, fw, 15.0],
+        11.0,
+        500,
+        tokens.text_secondary,
+        false,
+        false,
+    );
+    draw_modal_text_input(
+        ctx,
+        dwrite,
+        [fx, y + 18.0, fw, 32.0],
+        &modal.label,
+        "e.g. Projects, YouTube, Steam...",
+        modal.active_field == 0,
+        caret_on,
+        tokens,
+        accent,
+        0,
+        hits,
+    );
+    y += 58.0;
+
+    draw_text(
+        ctx,
+        dwrite,
+        "Target Path or URL (Ctrl+V to paste)",
+        [fx, y, fw, 15.0],
+        11.0,
+        500,
+        tokens.text_secondary,
+        false,
+        false,
+    );
+    let browse_pair_w = 176.0;
+    let input_w = (fw - browse_pair_w - 8.0).max(160.0);
+    draw_modal_text_input(
+        ctx,
+        dwrite,
+        [fx, y + 18.0, input_w, 32.0],
+        &modal.action,
+        "https://...  or  C:\\Users\\...",
+        modal.active_field == 1,
+        caret_on,
+        tokens,
+        accent,
+        1,
+        hits,
+    );
+    draw_modal_button(
+        ctx,
+        dwrite,
+        [fx + input_w + 8.0, y + 18.0, 82.0, 32.0],
+        "File...",
+        false,
+        false,
+        tokens,
+        accent,
+        hover_dip,
+        ClickTarget::ModalBrowseFile,
+        hits,
+    );
+    draw_modal_button(
+        ctx,
+        dwrite,
+        [fx + input_w + 96.0, y + 18.0, 82.0, 32.0],
+        "Folder...",
+        false,
+        false,
+        tokens,
+        accent,
+        hover_dip,
+        ClickTarget::ModalBrowseFolder,
+        hits,
+    );
+
+    let btn_y = mr[1] + mr[3] - 46.0;
+    draw_modal_button(
+        ctx,
+        dwrite,
+        [mr[0] + mr[2] - 210.0, btn_y, 82.0, 30.0],
+        "Cancel",
+        false,
+        false,
+        tokens,
+        accent,
+        hover_dip,
+        ClickTarget::ModalCancel,
+        hits,
+    );
+    draw_modal_button(
+        ctx,
+        dwrite,
+        [mr[0] + mr[2] - 120.0, btn_y, 98.0, 30.0],
+        if replacing {
+            "Replace Tile"
+        } else {
+            "Add Tile"
+        },
+        true,
+        false,
+        tokens,
+        accent,
+        hover_dip,
+        ClickTarget::ModalSave,
+        hits,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_modal_edit_tile(
+    ctx: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    d2d_factory: &ID2D1Factory1,
+    mr: [f32; 4],
+    modal: &LaunchpadModal,
+    caret_on: bool,
+    tokens: &ThemeTokens,
+    accent: [f32; 4],
+    hover_dip: Option<[f32; 2]>,
+    hits: &mut Vec<HitRect>,
+) {
+    let wkind = TileWizardKind::from_tile_kind(&modal.tile_kind, &modal.action);
+    draw_text(
+        ctx,
+        dwrite,
+        "Edit Tile",
+        [mr[0] + 22.0, mr[1] + 20.0, 120.0, 24.0],
+        16.0,
+        600,
+        tokens.text_primary,
+        false,
+        false,
+    );
+
+    let badge_r = [mr[0] + 104.0, mr[1] + 21.0, 62.0, 22.0];
+    draw_glass_pill(
+        ctx,
+        badge_r,
+        11.0,
+        [accent[0], accent[1], accent[2], 0.18],
+        [accent[0], accent[1], accent[2], 0.44],
+        0.8,
     );
     draw_text_centered(
         ctx,
         dwrite,
-        "Save",
-        save_r,
-        12.0,
+        wkind.badge_tag(),
+        badge_r,
+        10.0,
         600,
         tokens.text_primary,
     );
-    hits.push(HitRect {
-        rect: save_r,
-        action: ClickTarget::ModalSave,
-    });
+
+    let change_r = [mr[0] + mr[2] - 166.0, mr[1] + 18.0, 112.0, 28.0];
+    draw_modal_button(
+        ctx,
+        dwrite,
+        change_r,
+        "Change Type...",
+        false,
+        false,
+        tokens,
+        accent,
+        hover_dip,
+        ClickTarget::ModalSwitchToWizard,
+        hits,
+    );
+
+    let fx = mr[0] + 22.0;
+    let fw = mr[2] - 44.0;
+    let mut fy = mr[1] + 64.0;
+
+    draw_text(
+        ctx,
+        dwrite,
+        "Display Name",
+        [fx, fy, fw, 15.0],
+        11.0,
+        500,
+        tokens.text_secondary,
+        false,
+        false,
+    );
+    draw_modal_text_input(
+        ctx,
+        dwrite,
+        [fx, fy + 18.0, fw, 32.0],
+        &modal.label,
+        "Tile name",
+        modal.active_field == 0,
+        caret_on,
+        tokens,
+        accent,
+        0,
+        hits,
+    );
+    fy += 60.0;
+
+    draw_text(
+        ctx,
+        dwrite,
+        "Target (App, Folder, URL or Command)",
+        [fx, fy, fw, 15.0],
+        11.0,
+        500,
+        tokens.text_secondary,
+        false,
+        false,
+    );
+    let can_browse = !matches!(wkind, TileWizardKind::Widget | TileWizardKind::Action);
+    let target_w = if can_browse { (fw - 92.0).max(160.0) } else { fw };
+    draw_modal_text_input(
+        ctx,
+        dwrite,
+        [fx, fy + 18.0, target_w, 32.0],
+        &modal.action,
+        "Path, URL or action",
+        modal.active_field == 1,
+        caret_on,
+        tokens,
+        accent,
+        1,
+        hits,
+    );
+    if can_browse {
+        draw_modal_button(
+            ctx,
+            dwrite,
+            [fx + target_w + 8.0, fy + 18.0, 84.0, 32.0],
+            "Browse...",
+            false,
+            false,
+            tokens,
+            accent,
+            hover_dip,
+            ClickTarget::ModalBrowseFile,
+            hits,
+        );
+    }
+    fy += 64.0;
+
+    draw_text(
+        ctx,
+        dwrite,
+        "Tile Accent Color",
+        [fx, fy, fw, 15.0],
+        11.0,
+        500,
+        tokens.text_secondary,
+        false,
+        false,
+    );
+    fy += 20.0;
+
+    let swatch_w = 54.0f32;
+    let swatch_h = 28.0f32;
+    let swatch_gap = 8.0f32;
+    for (idx, (name, hex)) in ACCENT_SWATCHES.iter().enumerate() {
+        let sx = fx + idx as f32 * (swatch_w + swatch_gap);
+        if sx + swatch_w > fx + fw + 2.0 {
+            break;
+        }
+        let sr = [sx, fy, swatch_w, swatch_h];
+        let selected = modal.accent_hex.eq_ignore_ascii_case(hex);
+        let swatch_col = parse_accent_hex(hex).unwrap_or(accent);
+        draw_glass_pill(
+            ctx,
+            sr,
+            9.0,
+            if hex.is_empty() {
+                surface_fill(tokens, if selected { 0.22 } else { 0.10 })
+            } else {
+                [
+                    swatch_col[0],
+                    swatch_col[1],
+                    swatch_col[2],
+                    if selected { 0.48 } else { 0.24 },
+                ]
+            },
+            if selected {
+                [1.0, 1.0, 1.0, 0.86]
+            } else {
+                [swatch_col[0], swatch_col[1], swatch_col[2], 0.45]
+            },
+            if selected { 1.4 } else { 0.8 },
+        );
+        draw_text_centered(
+            ctx,
+            dwrite,
+            name,
+            sr,
+            10.5,
+            if selected { 600 } else { 500 },
+            tokens.text_primary,
+        );
+        hits.push(HitRect {
+            rect: sr,
+            action: ClickTarget::ModalSetAccent((*hex).to_string()),
+        });
+    }
+
+    let _ = d2d_factory;
+    let btn_y = mr[1] + mr[3] - 48.0;
+    draw_modal_button(
+        ctx,
+        dwrite,
+        [fx, btn_y, 108.0, 30.0],
+        "Remove Tile",
+        false,
+        true,
+        tokens,
+        accent,
+        hover_dip,
+        ClickTarget::ModalDeleteTile,
+        hits,
+    );
+    draw_modal_button(
+        ctx,
+        dwrite,
+        [mr[0] + mr[2] - 196.0, btn_y, 84.0, 30.0],
+        "Cancel",
+        false,
+        false,
+        tokens,
+        accent,
+        hover_dip,
+        ClickTarget::ModalCancel,
+        hits,
+    );
+    draw_modal_button(
+        ctx,
+        dwrite,
+        [mr[0] + mr[2] - 104.0, btn_y, 82.0, 30.0],
+        "Save",
+        true,
+        false,
+        tokens,
+        accent,
+        hover_dip,
+        ClickTarget::ModalSave,
+        hits,
+    );
 }
 
 fn draw_cached_bitmap_icon(
@@ -3945,6 +5850,55 @@ fn copy_to_clipboard(text: &str) {
             }
             let _ = CloseClipboard();
         }
+    }
+}
+
+fn read_clipboard_text() -> Option<String> {
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return None;
+        }
+        let mut out = None;
+        if let Ok(h) = GetClipboardData(13) {
+            let hmem = windows::Win32::Foundation::HGLOBAL(h.0);
+            let ptr = GlobalLock(hmem);
+            if !ptr.is_null() {
+                if let Ok(text) = PCWSTR(ptr as *const u16).to_string() {
+                    let cleaned = text.trim().to_string();
+                    if !cleaned.is_empty() {
+                        out = Some(cleaned);
+                    }
+                }
+                let _ = GlobalUnlock(hmem);
+            }
+        }
+        let _ = CloseClipboard();
+        out
+    }
+}
+
+fn pick_path_dialog(owner: HWND, pick_folder: bool) -> Option<String> {
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let mut opts = dialog.GetOptions().unwrap_or_default();
+        opts |= FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR;
+        if pick_folder {
+            opts |= FOS_PICKFOLDERS;
+        }
+        let _ = dialog.SetOptions(opts);
+        let res = dialog.Show(owner);
+        if !owner.0.is_null() {
+            let _ = SetForegroundWindow(owner);
+        }
+        if res.is_err() {
+            return None;
+        }
+        let item = dialog.GetResult().ok()?;
+        let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path = pwstr.to_string().ok();
+        CoTaskMemFree(Some(pwstr.0 as *const std::ffi::c_void));
+        path.filter(|p| !p.trim().is_empty())
     }
 }
 

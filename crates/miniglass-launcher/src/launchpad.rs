@@ -64,6 +64,293 @@ pub struct DragTileState {
     pub drop_target: Option<DropTarget>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TileWizardKind {
+    App,
+    Widget,
+    Shortcut,
+    Action,
+}
+
+impl TileWizardKind {
+    pub const ALL: [Self; 4] = [Self::App, Self::Widget, Self::Shortcut, Self::Action];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::App => "Application",
+            Self::Widget => "Live Widget",
+            Self::Shortcut => "Folder or Website",
+            Self::Action => "System Action",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            Self::App => "Pick from installed Windows apps or browse an .exe",
+            Self::Widget => "Pin Clock, Now Playing, System Stats, Battery & more",
+            Self::Shortcut => "Open a local folder, website URL, or custom command",
+            Self::Action => "Wallpaper, themes, screensaver & Windows power controls",
+        }
+    }
+
+    pub fn badge_tag(self) -> &'static str {
+        match self {
+            Self::App => "APP",
+            Self::Widget => "WIDGET",
+            Self::Shortcut => "LINK",
+            Self::Action => "CMD",
+        }
+    }
+
+    pub fn step2_title(self) -> &'static str {
+        match self {
+            Self::App => "Choose an Application",
+            Self::Widget => "Choose a Live Widget",
+            Self::Shortcut => "Folder, Website or Custom Path",
+            Self::Action => "Choose a System Action",
+        }
+    }
+
+    pub fn from_tile_kind(kind: &str, action: &str) -> Self {
+        if kind == "widget" || action.starts_with("widget:") {
+            Self::Widget
+        } else if action.starts_with("miniglass://") || kind == "command" || kind == "button" {
+            Self::Action
+        } else if kind == "url" || kind == "shortcut" || action.starts_with("http") {
+            Self::Shortcut
+        } else {
+            Self::App
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddTileStep {
+    ChooseKind,
+    Pick(TileWizardKind),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct WidgetPreset {
+    pub label: &'static str,
+    pub description: &'static str,
+    pub action: &'static str,
+}
+
+pub const WIDGET_PRESETS: [WidgetPreset; 7] = [
+    WidgetPreset {
+        label: "Clock & Calendar",
+        description: "Live local time and date tile or desktop widget",
+        action: "widget:clock_calendar",
+    },
+    WidgetPreset {
+        label: "Now Playing",
+        description: "Shows active track, artist & playback controls",
+        action: "widget:media_player",
+    },
+    WidgetPreset {
+        label: "System Monitor",
+        description: "Live CPU, GPU and memory telemetry",
+        action: "widget:system_monitor",
+    },
+    WidgetPreset {
+        label: "Peripheral Batteries",
+        description: "Battery levels for wireless headsets & mice",
+        action: "widget:battery",
+    },
+    WidgetPreset {
+        label: "To-Dos & Notes",
+        description: "Quick tasks and sticky desktop notes",
+        action: "widget:todo_notes",
+    },
+    WidgetPreset {
+        label: "Calculator",
+        description: "Compact floating glass calculator",
+        action: "widget:calculator",
+    },
+    WidgetPreset {
+        label: "Alarms & Stopwatch",
+        description: "Timers, stopwatch and desktop alarms",
+        action: "widget:alarm_stopwatch",
+    },
+];
+
+#[derive(Debug, Clone, Copy)]
+pub struct SystemActionPreset {
+    pub label: &'static str,
+    pub description: &'static str,
+    pub action: &'static str,
+    pub tile_kind: &'static str,
+}
+
+pub const SYSTEM_ACTION_PRESETS: [SystemActionPreset; 14] = [
+    SystemActionPreset {
+        label: "MiniGlass Settings",
+        description: "Open Control Center & configuration",
+        action: "miniglass://settings",
+        tile_kind: "command",
+    },
+    SystemActionPreset {
+        label: "Next Wallpaper",
+        description: "Switch to the next curated wallpaper",
+        action: "miniglass://next_wallpaper",
+        tile_kind: "button",
+    },
+    SystemActionPreset {
+        label: "Previous Wallpaper",
+        description: "Go back to the previous wallpaper",
+        action: "miniglass://prev_wallpaper",
+        tile_kind: "button",
+    },
+    SystemActionPreset {
+        label: "Toggle Edit Widgets",
+        description: "Enable or exit desktop widget layout mode",
+        action: "miniglass://edit_widgets",
+        tile_kind: "button",
+    },
+    SystemActionPreset {
+        label: "Preview Screensaver",
+        description: "Launch OLED animated screensaver right away",
+        action: "miniglass://screensaver",
+        tile_kind: "button",
+    },
+    SystemActionPreset {
+        label: "Liquid Glass Theme",
+        description: "Switch MiniGlass look to Liquid Glass",
+        action: "miniglass://theme_liquid",
+        tile_kind: "button",
+    },
+    SystemActionPreset {
+        label: "Frosted Matte Theme",
+        description: "Switch MiniGlass look to Frosted Matte",
+        action: "miniglass://theme_matte",
+        tile_kind: "button",
+    },
+    SystemActionPreset {
+        label: "OLED Pure Theme",
+        description: "Switch to true black OLED Pure theme",
+        action: "miniglass://theme_oled",
+        tile_kind: "button",
+    },
+    SystemActionPreset {
+        label: "Crystal Light Theme",
+        description: "Switch to bright Crystal Light theme",
+        action: "miniglass://theme_light",
+        tile_kind: "button",
+    },
+    SystemActionPreset {
+        label: "Restore Taskbar",
+        description: "Bring back the native Windows taskbar",
+        action: "miniglass://restore_taskbar",
+        tile_kind: "command",
+    },
+    SystemActionPreset {
+        label: "Lock PC",
+        description: "Lock the current Windows session",
+        action: "miniglass://lock",
+        tile_kind: "command",
+    },
+    SystemActionPreset {
+        label: "Sleep",
+        description: "Put the computer to sleep",
+        action: "miniglass://sleep",
+        tile_kind: "command",
+    },
+    SystemActionPreset {
+        label: "Restart PC",
+        description: "Reboot Windows",
+        action: "miniglass://restart",
+        tile_kind: "command",
+    },
+    SystemActionPreset {
+        label: "Shut Down PC",
+        description: "Power off Windows",
+        action: "miniglass://shutdown",
+        tile_kind: "command",
+    },
+];
+
+pub const ACCENT_SWATCHES: [(&str, &str); 7] = [
+    ("Auto", ""),
+    ("Sky", "#38BDF8"),
+    ("Violet", "#A855F7"),
+    ("Rose", "#EC4899"),
+    ("Emerald", "#22C55E"),
+    ("Amber", "#F59E0B"),
+    ("Red", "#EF4444"),
+];
+
+pub fn quick_shortcut_presets() -> Vec<(String, String, String)> {
+    let profile = std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\Users\\Public".to_string());
+    let join = |sub: &str| {
+        std::path::Path::new(&profile)
+            .join(sub)
+            .to_string_lossy()
+            .into_owned()
+    };
+    vec![
+        ("Downloads".into(), join("Downloads"), "shortcut".into()),
+        ("Documents".into(), join("Documents"), "shortcut".into()),
+        ("Desktop".into(), join("Desktop"), "shortcut".into()),
+        ("Pictures".into(), join("Pictures"), "shortcut".into()),
+        ("User Home".into(), profile, "shortcut".into()),
+        ("Google".into(), "https://www.google.com".into(), "url".into()),
+        ("YouTube".into(), "https://www.youtube.com".into(), "url".into()),
+        ("GitHub".into(), "https://github.com".into(), "url".into()),
+        ("ChatGPT".into(), "https://chatgpt.com".into(), "url".into()),
+    ]
+}
+
+pub fn infer_shortcut_kind(target: &str) -> &'static str {
+    let t = target.trim().to_ascii_lowercase();
+    if t.starts_with("http://") || t.starts_with("https://") {
+        "url"
+    } else if t.ends_with(".exe") {
+        "app"
+    } else {
+        "shortcut"
+    }
+}
+
+pub fn infer_label_from_target(target: &str) -> String {
+    let trimmed = target.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        let without_scheme = trimmed
+            .split_once("://")
+            .map(|(_, rest)| rest)
+            .unwrap_or(trimmed);
+        let host = without_scheme
+            .split('/')
+            .next()
+            .unwrap_or(without_scheme)
+            .trim_start_matches("www.");
+        if !host.is_empty() {
+            return host.to_string();
+        }
+    }
+    if let Some(stem) = std::path::Path::new(trimmed)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return stem.to_string();
+    }
+    if let Some(name) = std::path::Path::new(trimmed)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return name.to_string();
+    }
+    trimmed.to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModalMode {
     EditTile {
@@ -72,6 +359,9 @@ pub enum ModalMode {
     },
     AddTile {
         section_id: String,
+        section_title: String,
+        step: AddTileStep,
+        replace_tile_id: Option<String>,
     },
     RenameSection {
         section_id: String,
@@ -82,6 +372,9 @@ pub enum ModalMode {
 pub struct LaunchpadModal {
     pub mode: ModalMode,
     pub active_field: usize,
+    pub search_query: String,
+    pub scroll_y: f32,
+    pub max_scroll_y: f32,
     pub label: String,
     pub action: String,
     pub tile_kind: String,
@@ -97,6 +390,9 @@ impl LaunchpadModal {
                 tile_id: tile.id.clone(),
             },
             active_field: 0,
+            search_query: String::new(),
+            scroll_y: 0.0,
+            max_scroll_y: 0.0,
             label: tile.label.clone(),
             action: tile.action.clone(),
             tile_kind: if tile.tile_kind.is_empty() {
@@ -109,10 +405,18 @@ impl LaunchpadModal {
         }
     }
 
-    pub fn for_add_tile(section_id: String) -> Self {
+    pub fn for_add_tile(section_id: String, section_title: String) -> Self {
         Self {
-            mode: ModalMode::AddTile { section_id },
+            mode: ModalMode::AddTile {
+                section_id,
+                section_title,
+                step: AddTileStep::ChooseKind,
+                replace_tile_id: None,
+            },
             active_field: 0,
+            search_query: String::new(),
+            scroll_y: 0.0,
+            max_scroll_y: 0.0,
             label: String::new(),
             action: String::new(),
             tile_kind: "app".into(),
@@ -125,6 +429,9 @@ impl LaunchpadModal {
         Self {
             mode: ModalMode::RenameSection { section_id },
             active_field: 0,
+            search_query: String::new(),
+            scroll_y: 0.0,
+            max_scroll_y: 0.0,
             label: current_title.to_string(),
             action: String::new(),
             tile_kind: String::new(),
@@ -133,55 +440,118 @@ impl LaunchpadModal {
         }
     }
 
-    pub fn field_count(&self) -> usize {
-        match self.mode {
-            ModalMode::RenameSection { .. } => 1,
-            ModalMode::EditTile { .. } | ModalMode::AddTile { .. } => 5,
+    pub fn select_wizard_kind(&mut self, kind: TileWizardKind) {
+        if let ModalMode::AddTile { step, .. } = &mut self.mode {
+            *step = AddTileStep::Pick(kind);
+            self.active_field = 0;
+            self.search_query.clear();
+            self.scroll_y = 0.0;
+            self.max_scroll_y = 0.0;
+            self.label.clear();
+            self.action.clear();
+            self.tile_kind = match kind {
+                TileWizardKind::App => "app",
+                TileWizardKind::Widget => "widget",
+                TileWizardKind::Shortcut => "shortcut",
+                TileWizardKind::Action => "command",
+            }
+            .to_string();
         }
     }
 
-    pub fn cycle_kind(&mut self) {
-        const KINDS: [&str; 6] = ["app", "shortcut", "url", "command", "button", "widget"];
-        let idx = KINDS
-            .iter()
-            .position(|k| *k == self.tile_kind)
-            .map(|i| (i + 1) % KINDS.len())
-            .unwrap_or(0);
-        self.tile_kind = KINDS[idx].to_string();
+    pub fn back_to_kind_picker(&mut self) {
+        if let ModalMode::AddTile { step, .. } = &mut self.mode {
+            *step = AddTileStep::ChooseKind;
+            self.scroll_y = 0.0;
+            self.max_scroll_y = 0.0;
+        }
+    }
+
+    pub fn field_count(&self) -> usize {
+        match &self.mode {
+            ModalMode::RenameSection { .. } => 1,
+            ModalMode::EditTile { .. } => 2,
+            ModalMode::AddTile { step, .. } => match step {
+                AddTileStep::ChooseKind => 0,
+                AddTileStep::Pick(TileWizardKind::App) => 1,
+                AddTileStep::Pick(TileWizardKind::Shortcut) => 2,
+                AddTileStep::Pick(TileWizardKind::Widget | TileWizardKind::Action) => 0,
+            },
+        }
+    }
+
+    pub fn accepts_text_input(&self) -> bool {
+        self.field_count() > 0
+    }
+
+    pub fn can_submit(&self) -> bool {
+        match &self.mode {
+            ModalMode::RenameSection { .. } => !self.label.trim().is_empty(),
+            ModalMode::EditTile { .. } => !self.action.trim().is_empty(),
+            ModalMode::AddTile { step, .. } => match step {
+                AddTileStep::Pick(TileWizardKind::Shortcut) => !self.action.trim().is_empty(),
+                _ => false,
+            },
+        }
     }
 
     pub fn push_char(&mut self, ch: char) {
-        match self.mode {
+        match &self.mode {
             ModalMode::RenameSection { .. } => self.label.push(ch),
-            ModalMode::EditTile { .. } | ModalMode::AddTile { .. } => match self.active_field {
+            ModalMode::EditTile { .. } => match self.active_field {
                 0 => self.label.push(ch),
                 1 => self.action.push(ch),
-                2 => self.cycle_kind(),
-                3 => self.icon_path.push(ch),
-                4 => self.accent_hex.push(ch),
+                _ => {}
+            },
+            ModalMode::AddTile { step, .. } => match step {
+                AddTileStep::Pick(TileWizardKind::App) => {
+                    self.search_query.push(ch);
+                    self.scroll_y = 0.0;
+                }
+                AddTileStep::Pick(TileWizardKind::Shortcut) => match self.active_field {
+                    0 => self.label.push(ch),
+                    1 => self.action.push(ch),
+                    _ => {}
+                },
                 _ => {}
             },
         }
     }
 
+    pub fn push_str(&mut self, text: &str) {
+        for ch in text.chars().filter(|c| !c.is_control()) {
+            self.push_char(ch);
+        }
+    }
+
     pub fn pop_char(&mut self) {
-        match self.mode {
+        match &self.mode {
             ModalMode::RenameSection { .. } => {
                 self.label.pop();
             }
-            ModalMode::EditTile { .. } | ModalMode::AddTile { .. } => match self.active_field {
+            ModalMode::EditTile { .. } => match self.active_field {
                 0 => {
                     self.label.pop();
                 }
                 1 => {
                     self.action.pop();
                 }
-                3 => {
-                    self.icon_path.pop();
+                _ => {}
+            },
+            ModalMode::AddTile { step, .. } => match step {
+                AddTileStep::Pick(TileWizardKind::App) => {
+                    self.search_query.pop();
+                    self.scroll_y = 0.0;
                 }
-                4 => {
-                    self.accent_hex.pop();
-                }
+                AddTileStep::Pick(TileWizardKind::Shortcut) => match self.active_field {
+                    0 => {
+                        self.label.pop();
+                    }
+                    1 => {
+                        self.action.pop();
+                    }
+                    _ => {}
+                },
                 _ => {}
             },
         }
@@ -189,16 +559,20 @@ impl LaunchpadModal {
 
     pub fn next_field(&mut self) {
         let n = self.field_count();
-        self.active_field = (self.active_field + 1) % n;
+        if n > 0 {
+            self.active_field = (self.active_field + 1) % n;
+        }
     }
 
     pub fn prev_field(&mut self) {
         let n = self.field_count();
-        self.active_field = if self.active_field == 0 {
-            n - 1
-        } else {
-            self.active_field - 1
-        };
+        if n > 0 {
+            self.active_field = if self.active_field == 0 {
+                n - 1
+            } else {
+                self.active_field - 1
+            };
+        }
     }
 }
 
@@ -885,14 +1259,14 @@ pub fn show_section_context_menu(
         ("Clock Widget", "widget:clock_calendar", "widget"),
         ("Now Playing Widget", "widget:media_player", "widget"),
         ("System Stats Widget", "widget:system_monitor", "widget"),
-        ("Weather Preview Widget", "widget:weather", "widget"),
+        ("Peripheral Batteries Widget", "widget:battery", "widget"),
         ("Timer & Alarm Widget", "widget:alarm_stopwatch", "widget"),
         ("MiniGlass Settings Button", "miniglass://settings", "command"),
         ("Next Wallpaper Button", "miniglass://next_wallpaper", "button"),
     ];
 
     let mut add_items = vec![
-        MenuItem::action(CMD_ADD_CUSTOM, "Custom App / URL / Command...")
+        MenuItem::action(CMD_ADD_CUSTOM, "Add Tile Wizard...")
             .with_icon(MenuIcon::Plus),
         MenuItem::separator(),
     ];
@@ -1072,5 +1446,104 @@ tile_kind = "app"
         assert!(cfg.sections.iter().any(|s| s.id == new_sec && s.title == "Dev Tools"));
         assert!(delete_section(&mut cfg, &new_sec));
         assert!(!cfg.sections.iter().any(|s| s.id == new_sec));
+    }
+
+    #[test]
+    fn guided_add_tile_wizard_transitions_and_input_routing() {
+        let mut modal = LaunchpadModal::for_add_tile("sec-pinned".into(), "Pinned & Apps".into());
+        assert!(matches!(
+            modal.mode,
+            ModalMode::AddTile {
+                step: AddTileStep::ChooseKind,
+                ..
+            }
+        ));
+        assert!(!modal.accepts_text_input());
+        assert!(!modal.can_submit());
+
+        // App kind uses search_query and resets scroll_y
+        modal.select_wizard_kind(TileWizardKind::App);
+        assert!(matches!(
+            modal.mode,
+            ModalMode::AddTile {
+                step: AddTileStep::Pick(TileWizardKind::App),
+                ..
+            }
+        ));
+        assert!(modal.accepts_text_input());
+        modal.scroll_y = 120.0;
+        modal.push_str("dis");
+        assert_eq!(modal.search_query, "dis");
+        assert_eq!(modal.scroll_y, 0.0);
+        modal.pop_char();
+        assert_eq!(modal.search_query, "di");
+
+        // Back returns to ChooseKind
+        modal.back_to_kind_picker();
+        assert!(matches!(
+            modal.mode,
+            ModalMode::AddTile {
+                step: AddTileStep::ChooseKind,
+                ..
+            }
+        ));
+
+        // Shortcut kind edits label (field 0) and action (field 1)
+        modal.select_wizard_kind(TileWizardKind::Shortcut);
+        assert_eq!(modal.field_count(), 2);
+        modal.push_str("Docs");
+        assert_eq!(modal.label, "Docs");
+        modal.next_field();
+        modal.push_str("https://docs.rs");
+        assert_eq!(modal.action, "https://docs.rs");
+        assert!(modal.can_submit());
+    }
+
+    #[test]
+    fn edit_tile_input_and_target_inference() {
+        let tile = LaunchpadTile {
+            id: "tile-1".into(),
+            label: "Old".into(),
+            action: "notepad.exe".into(),
+            tile_kind: "app".into(),
+            ..Default::default()
+        };
+        let mut edit = LaunchpadModal::for_edit_tile("sec-pinned".into(), &tile);
+        assert_eq!(edit.field_count(), 2);
+        edit.pop_char();
+        edit.push_char('k');
+        assert_eq!(edit.label, "Olk");
+        edit.next_field();
+        edit.push_str(" --fast");
+        assert_eq!(edit.action, "notepad.exe --fast");
+        assert!(edit.can_submit());
+
+        assert_eq!(infer_shortcut_kind("https://www.github.com/rust"), "url");
+        assert_eq!(infer_shortcut_kind("C:\\Tools\\app.exe"), "app");
+        assert_eq!(infer_shortcut_kind("C:\\Users\\jorge\\Desktop"), "shortcut");
+        assert_eq!(
+            infer_label_from_target("https://www.youtube.com/watch?v=1"),
+            "youtube.com"
+        );
+        assert_eq!(infer_label_from_target("C:\\Program Files\\App\\MyApp.exe"), "MyApp");
+        assert_eq!(infer_label_from_target("C:\\Users\\jorge\\Downloads"), "Downloads");
+    }
+
+    #[test]
+    fn wizard_preset_catalogs_are_valid() {
+        assert_eq!(WIDGET_PRESETS.len(), 7);
+        for w in &WIDGET_PRESETS {
+            assert!(!w.label.is_empty());
+            assert!(w.action.starts_with("widget:"));
+        }
+        assert!(!SYSTEM_ACTION_PRESETS.is_empty());
+        for a in &SYSTEM_ACTION_PRESETS {
+            assert!(!a.label.is_empty());
+            assert!(a.action.starts_with("miniglass://"));
+            assert!(matches!(a.tile_kind, "command" | "button"));
+        }
+        let quick = quick_shortcut_presets();
+        assert!(quick.iter().any(|(_, act, kind)| act.starts_with("https://") && kind == "url"));
+        assert!(quick.iter().any(|(lbl, _, kind)| lbl == "Downloads" && kind == "shortcut"));
     }
 }
