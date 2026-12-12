@@ -1,0 +1,41 @@
+{
+    "version": "1.0.0",
+    "description": "GPU-accelerated Liquid Glass desktop suite for Windows 11: dock, launcher, widgets and wallpapers.",
+    "homepage": "https://github.com/jorjanion/MiniGlass",
+    "license": "GPL-3.0-only",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/jorjanion/MiniGlass/releases/download/v1.0.0/MiniGlass-v1.0.0-x64-portable.zip",
+            "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+        }
+    },
+    "bin": "miniglass.exe",
+    "shortcuts": [
+        [
+            "miniglass.exe",
+            "MiniGlass"
+        ]
+    ],
+    "pre_install": "if (-not (Test-Path \"$dir\\portable.flag\")) { 'portable=1' | Out-File \"$dir\\portable.flag\" -Encoding ascii }",
+    "uninstaller": {
+        "script": "& \"$dir\\miniglass.exe\" --restore-taskbar"
+    },
+    "persist": [
+        "themes",
+        "logs"
+    ],
+    "checkver": {
+        "github": "https://github.com/jorjanion/MiniGlass"
+    },
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/jorjanion/MiniGlass/releases/download/v$version/MiniGlass-v$version-x64-portable.zip"
+            }
+        },
+        "hash": {
+            "url": "https://github.com/jorjanion/MiniGlass/releases/download/v$version/SHA256SUMS.txt"
+        }
+    }
+}
+
