@@ -8,7 +8,10 @@ pub mod shaders;
 pub mod surface;
 pub mod tokens;
 
-pub use animation::{ease_in_out_cubic, ease_out_cubic, SpringValue};
+pub use animation::{
+    ease_in_out_cubic, ease_out_cubic, OriginTransition, OriginTransitionSample, Spring2D,
+    SpringValue,
+};
 pub use battery_icons::{
     battery_status_color, draw_battery_meter, draw_battery_sparkline, draw_charging_bolt_icon,
     draw_peripheral_icon,
