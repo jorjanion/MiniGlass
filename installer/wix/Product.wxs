@@ -124,7 +124,7 @@
       </Directory>
     </StandardDirectory>
 
-    <!-- Guarantee native Windows taskbar restoration on uninstall -->
+    <!-- Guarantee native Windows taskbar restoration and autostart task cleanup on uninstall -->
     <CustomAction Id="RestoreWindowsTaskbar"
                   FileRef="MiniGlassExe"
                   ExeCommand="--restore-taskbar"
@@ -132,8 +132,18 @@
                   Impersonate="yes"
                   Return="ignore" />
 
+    <CustomAction Id="DisableAutostartOnUninstall"
+                  FileRef="MiniGlassExe"
+                  ExeCommand="--disable-autostart"
+                  Execute="deferred"
+                  Impersonate="yes"
+                  Return="ignore" />
+
     <InstallExecuteSequence>
       <Custom Action="RestoreWindowsTaskbar"
+              Before="RemoveFiles"
+              Condition='REMOVE="ALL"' />
+      <Custom Action="DisableAutostartOnUninstall"
               Before="RemoveFiles"
               Condition='REMOVE="ALL"' />
     </InstallExecuteSequence>
