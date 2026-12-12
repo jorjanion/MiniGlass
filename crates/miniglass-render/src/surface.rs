@@ -42,6 +42,27 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::device::RenderDevice;
 use crate::shaders::GlassUniforms;
 
+const DXGI_ERR_DEVICE_REMOVED: i32 = 0x887A_0005u32 as i32;
+const DXGI_ERR_DEVICE_HUNG: i32 = 0x887A_0006u32 as i32;
+const DXGI_ERR_DEVICE_RESET: i32 = 0x887A_0007u32 as i32;
+const D2D_ERR_RECREATE_TARGET: i32 = 0x8899_000Cu32 as i32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenderOutcome {
+    Presented,
+    DeviceLost,
+}
+
+pub fn is_device_lost_hresult(code: i32) -> bool {
+    matches!(
+        code,
+        DXGI_ERR_DEVICE_REMOVED
+            | DXGI_ERR_DEVICE_HUNG
+            | DXGI_ERR_DEVICE_RESET
+            | D2D_ERR_RECREATE_TARGET
+    )
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct WindowPlacement {
     pub x: i32,
@@ -395,6 +416,12 @@ impl CompositionSurface {
         }
     }
 
+    pub fn enable_drop_files(&self, enabled: bool) {
+        unsafe {
+            windows::Win32::UI::Shell::DragAcceptFiles(self.hwnd, enabled);
+        }
+    }
+
     /// Captures and Dual-Kawase blurs the desktop area behind this window so the
     /// Liquid Glass shader refracts real underlying desktop content.
     pub fn refresh_backdrop_blur(&mut self, passes: u32) {
@@ -671,12 +698,17 @@ impl CompositionSurface {
         ])
     }
 
-    pub fn render_frame<F>(&mut self, glass_panels: &[GlassUniforms], draw_d2d: F) -> Result<()>
+    fn render_frame_inner<F>(
+        &mut self,
+        glass_panels: &[GlassUniforms],
+        draw_d2d: F,
+        commit_now: bool,
+    ) -> Result<RenderOutcome>
     where
         F: FnOnce(&ID2D1DeviceContext, f32, f32),
     {
         let (Some(rtv), Some(target_bmp)) = (&self.rtv, &self.target_bitmap) else {
-            return Ok(());
+            return Ok(RenderOutcome::Presented);
         };
         let live_uv = self.compute_live_uv_rect();
         let active_backdrop = self
@@ -708,16 +740,58 @@ impl CompositionSurface {
             self.d2d_ctx.SetTarget(target_bmp);
             self.d2d_ctx.BeginDraw();
             draw_d2d(&self.d2d_ctx, dip_w, dip_h);
-            self.d2d_ctx.EndDraw(None, None)?;
+            if let Err(err) = self.d2d_ctx.EndDraw(None, None) {
+                if is_device_lost_hresult(err.code().0) {
+                    self.device.note_device_lost();
+                    return Ok(RenderOutcome::DeviceLost);
+                }
+                return Err(err.into());
+            }
 
             // Present(0, 0): DirectComposition commits synchronize with DWM VSync without
             // blocking sequentially per swapchain across multi-monitor/multi-widget surfaces.
-            let _ = self
+            let hr = self
                 .swapchain
                 .Present(0, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0));
-            let _ = self.device.dcomp_device.Commit();
+            if is_device_lost_hresult(hr.0) {
+                self.device.note_device_lost();
+                return Ok(RenderOutcome::DeviceLost);
+            }
+            if commit_now {
+                let _ = self.device.dcomp_device.Commit();
+            }
         }
+        Ok(RenderOutcome::Presented)
+    }
+
+    pub fn render_frame<F>(&mut self, glass_panels: &[GlassUniforms], draw_d2d: F) -> Result<()>
+    where
+        F: FnOnce(&ID2D1DeviceContext, f32, f32),
+    {
+        self.render_frame_inner(glass_panels, draw_d2d, true)?;
         Ok(())
+    }
+
+    pub fn render_frame_with_outcome<F>(
+        &mut self,
+        glass_panels: &[GlassUniforms],
+        draw_d2d: F,
+    ) -> Result<RenderOutcome>
+    where
+        F: FnOnce(&ID2D1DeviceContext, f32, f32),
+    {
+        self.render_frame_inner(glass_panels, draw_d2d, true)
+    }
+
+    pub fn render_frame_deferred_commit<F>(
+        &mut self,
+        glass_panels: &[GlassUniforms],
+        draw_d2d: F,
+    ) -> Result<RenderOutcome>
+    where
+        F: FnOnce(&ID2D1DeviceContext, f32, f32),
+    {
+        self.render_frame_inner(glass_panels, draw_d2d, false)
     }
 }
 
@@ -1240,5 +1314,54 @@ mod tests {
 
         apply_surface_opacity(&mut u_oled, &oled, 0.20);
         assert!(u_oled.tint_color[3] > 0.15 && u_oled.tint_color[3] <= 1.0);
+    }
+
+    #[test]
+    fn is_device_lost_hresult_matches_expected_codes() {
+        assert!(is_device_lost_hresult(0x887A_0005u32 as i32));
+        assert!(is_device_lost_hresult(0x887A_0006u32 as i32));
+        assert!(is_device_lost_hresult(0x887A_0007u32 as i32));
+        assert!(is_device_lost_hresult(0x8899_000Cu32 as i32));
+
+        assert!(!is_device_lost_hresult(0));
+        assert!(!is_device_lost_hresult(0x8000_4005u32 as i32));
+        assert!(!is_device_lost_hresult(0x087A_0001u32 as i32));
+    }
+
+    #[test]
+    fn render_frame_outcomes_and_deferred_commit_succeed() {
+        let dev = RenderDevice::new().expect("render device");
+        let mut surf = CompositionSurface::new(
+            dev.clone(),
+            "MiniGlassTestSurfaceOutcome",
+            "TestOutcome",
+            WindowPlacement {
+                x: 0,
+                y: 0,
+                width: 200,
+                height: 80,
+                topmost: false,
+                click_through: true,
+                no_activate: true,
+            },
+            1.0,
+            None,
+        )
+        .expect("create surface");
+
+        surf.enable_drop_files(true);
+        surf.enable_drop_files(false);
+
+        let uni = GlassUniforms::default();
+        let outcome = surf
+            .render_frame_with_outcome(&[uni], |_ctx, _w, _h| {})
+            .expect("render with outcome");
+        assert_eq!(outcome, RenderOutcome::Presented);
+
+        let deferred = surf
+            .render_frame_deferred_commit(&[uni], |_ctx, _w, _h| {})
+            .expect("render deferred commit");
+        assert_eq!(deferred, RenderOutcome::Presented);
+        dev.commit_frame();
     }
 }

@@ -7,25 +7,11 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D_POINT_2F, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory1, ID2D1RenderTarget, ID2D1StrokeStyle1,
-    D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND,
+    ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory1, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    ID2D1StrokeStyle1, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND,
     D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE,
     D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1,
 };
-
-unsafe fn create_round_stroke(d2d_factory: &ID2D1Factory1) -> Option<ID2D1StrokeStyle1> {
-    d2d_factory
-        .CreateStrokeStyle(
-            &D2D1_STROKE_STYLE_PROPERTIES1 {
-                startCap: D2D1_CAP_STYLE_ROUND,
-                endCap: D2D1_CAP_STYLE_ROUND,
-                lineJoin: D2D1_LINE_JOIN_ROUND,
-                ..Default::default()
-            },
-            None,
-        )
-        .ok()
-}
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteTextFormat, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
@@ -62,6 +48,65 @@ struct TextFormatCacheKey {
 thread_local! {
     static TEXT_FORMAT_CACHE: RefCell<HashMap<TextFormatCacheKey, IDWriteTextFormat>> =
         RefCell::new(HashMap::new());
+    static SOLID_BRUSH_CACHE: RefCell<HashMap<usize, ID2D1SolidColorBrush>> =
+        RefCell::new(HashMap::new());
+    static ROUND_STROKE_CACHE: RefCell<HashMap<usize, ID2D1StrokeStyle1>> =
+        RefCell::new(HashMap::new());
+}
+
+unsafe fn cached_solid_brush(
+    ctx: &ID2D1DeviceContext,
+    color: [f32; 4],
+) -> Option<ID2D1SolidColorBrush> {
+    let key = ctx.as_raw() as usize;
+    let d2d_col = d2d_color(color);
+    if let Some(brush) = SOLID_BRUSH_CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
+        brush.SetColor(&d2d_col);
+        return Some(brush);
+    }
+    let brush = ctx.CreateSolidColorBrush(&d2d_col, None).ok()?;
+    SOLID_BRUSH_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if map.len() >= 64 {
+            map.clear();
+        }
+        map.insert(key, brush.clone());
+    });
+    Some(brush)
+}
+
+unsafe fn cached_round_stroke(d2d_factory: &ID2D1Factory1) -> Option<ID2D1StrokeStyle1> {
+    let key = d2d_factory.as_raw() as usize;
+    if let Some(stroke) = ROUND_STROKE_CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
+        return Some(stroke);
+    }
+    let stroke = d2d_factory
+        .CreateStrokeStyle(
+            &D2D1_STROKE_STYLE_PROPERTIES1 {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                lineJoin: D2D1_LINE_JOIN_ROUND,
+                ..Default::default()
+            },
+            None,
+        )
+        .ok()?;
+    ROUND_STROKE_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if map.len() >= 64 {
+            map.clear();
+        }
+        map.insert(key, stroke.clone());
+    });
+    Some(stroke)
+}
+
+/// Clears all thread-local Direct2D and DirectWrite resource caches.
+/// Call on GPU device recreation so stale brushes, stroke styles, and text formats are released.
+pub fn clear_d2d_resource_caches() {
+    SOLID_BRUSH_CACHE.with(|cache| cache.borrow_mut().clear());
+    ROUND_STROKE_CACHE.with(|cache| cache.borrow_mut().clear());
+    TEXT_FORMAT_CACHE.with(|cache| cache.borrow_mut().clear());
 }
 
 fn create_text_format_cached(
@@ -204,7 +249,7 @@ pub fn draw_text(
         return;
     };
     unsafe {
-        if let Ok(brush) = ctx.CreateSolidColorBrush(&d2d_color(color), None) {
+        if let Some(brush) = cached_solid_brush(ctx, color) {
             let wide: Vec<u16> = text.encode_utf16().collect();
             let drect = D2D_RECT_F {
                 left: rect[0],
@@ -238,7 +283,7 @@ pub fn draw_text_centered(
         return;
     };
     unsafe {
-        if let Ok(brush) = ctx.CreateSolidColorBrush(&d2d_color(color), None) {
+        if let Some(brush) = cached_solid_brush(ctx, color) {
             let wide: Vec<u16> = text.encode_utf16().collect();
             let drect = D2D_RECT_F {
                 left: rect[0],
@@ -279,12 +324,12 @@ pub fn draw_glass_pill(
             radiusY: radius,
         };
         if fill[3] > 0.002 {
-            if let Ok(b) = ctx.CreateSolidColorBrush(&d2d_color(fill), None) {
+            if let Some(b) = cached_solid_brush(ctx, fill) {
                 ctx.FillRoundedRectangle(&rr, &b);
             }
         }
         if border[3] > 0.002 && border_width > 0.0 {
-            if let Ok(b) = ctx.CreateSolidColorBrush(&d2d_color(border), None) {
+            if let Some(b) = cached_solid_brush(ctx, border) {
                 ctx.DrawRoundedRectangle(&rr, &b, border_width, None);
             }
         }
@@ -597,8 +642,8 @@ pub fn draw_terminal_vector_icon(ctx: &ID2D1DeviceContext, d2d_factory: &ID2D1Fa
     let h = rect[3] * 0.34;
     unsafe {
         if let (Some(brush), Some(stroke)) = (
-            ctx.CreateSolidColorBrush(&d2d_color([accent[0].max(0.45), accent[1].max(0.82), 1.0, 0.96]), None).ok(),
-            create_round_stroke(d2d_factory),
+            cached_solid_brush(ctx, [accent[0].max(0.45), accent[1].max(0.82), 1.0, 0.96]),
+            cached_round_stroke(d2d_factory),
         ) {
             let sw = (rect[2] * 0.075).max(1.5);
             ctx.DrawLine(
@@ -638,29 +683,28 @@ pub fn draw_speaker_icon(
     let cy = rect[1] + rect[3] * 0.5;
     let s = rect[2].min(rect[3]) * 0.45;
     unsafe {
-        let Ok(brush) = ctx.CreateSolidColorBrush(&d2d_color(color), None) else {
+        let Some(stroke) = cached_round_stroke(d2d_factory) else {
             return;
         };
-        let Some(stroke) = create_round_stroke(d2d_factory) else {
-            return;
-        };
-        if let Ok(geom) = d2d_factory.CreatePathGeometry() {
-            if let Ok(sink) = geom.Open() {
-                sink.BeginFigure(D2D_POINT_2F { x: cx - s * 0.85, y: cy - s * 0.30 }, D2D1_FIGURE_BEGIN_FILLED);
-                sink.AddLines(&[
-                    D2D_POINT_2F { x: cx - s * 0.42, y: cy - s * 0.30 },
-                    D2D_POINT_2F { x: cx + s * 0.05, y: cy - s * 0.72 },
-                    D2D_POINT_2F { x: cx + s * 0.05, y: cy + s * 0.72 },
-                    D2D_POINT_2F { x: cx - s * 0.42, y: cy + s * 0.30 },
-                    D2D_POINT_2F { x: cx - s * 0.85, y: cy + s * 0.30 },
-                ]);
-                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                let _ = sink.Close();
-                ctx.FillGeometry(&geom, &brush, None);
+        if let Some(brush) = cached_solid_brush(ctx, color) {
+            if let Ok(geom) = d2d_factory.CreatePathGeometry() {
+                if let Ok(sink) = geom.Open() {
+                    sink.BeginFigure(D2D_POINT_2F { x: cx - s * 0.85, y: cy - s * 0.30 }, D2D1_FIGURE_BEGIN_FILLED);
+                    sink.AddLines(&[
+                        D2D_POINT_2F { x: cx - s * 0.42, y: cy - s * 0.30 },
+                        D2D_POINT_2F { x: cx + s * 0.05, y: cy - s * 0.72 },
+                        D2D_POINT_2F { x: cx + s * 0.05, y: cy + s * 0.72 },
+                        D2D_POINT_2F { x: cx - s * 0.42, y: cy + s * 0.30 },
+                        D2D_POINT_2F { x: cx - s * 0.85, y: cy + s * 0.30 },
+                    ]);
+                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                    let _ = sink.Close();
+                    ctx.FillGeometry(&geom, &brush, None);
+                }
             }
         }
         if muted {
-            if let Ok(red) = ctx.CreateSolidColorBrush(&d2d_color([0.96, 0.42, 0.45, 0.95]), None) {
+            if let Some(red) = cached_solid_brush(ctx, [0.96, 0.42, 0.45, 0.95]) {
                 ctx.DrawLine(
                     D2D_POINT_2F { x: cx + s * 0.32, y: cy - s * 0.34 },
                     D2D_POINT_2F { x: cx + s * 0.88, y: cy + s * 0.34 },
@@ -679,7 +723,7 @@ pub fn draw_speaker_icon(
         } else {
             // Subtle dual sound waves
             for (r, op) in [(s * 0.48, 0.90), (s * 0.82, 0.55)] {
-                if let Ok(wb) = ctx.CreateSolidColorBrush(&d2d_color([color[0], color[1], color[2], color[3] * op]), None) {
+                if let Some(wb) = cached_solid_brush(ctx, [color[0], color[1], color[2], color[3] * op]) {
                     if let Ok(geom) = d2d_factory.CreatePathGeometry() {
                         if let Ok(sink) = geom.Open() {
                             sink.BeginFigure(D2D_POINT_2F { x: cx + r * 0.55, y: cy - r * 0.62 }, D2D1_FIGURE_BEGIN_HOLLOW);
@@ -711,10 +755,10 @@ pub fn draw_search_icon(
     let cy = rect[1] + rect[3] * 0.43;
     let r = rect[2].min(rect[3]) * 0.25;
     unsafe {
-        let Ok(brush) = ctx.CreateSolidColorBrush(&d2d_color(color), None) else {
+        let Some(brush) = cached_solid_brush(ctx, color) else {
             return;
         };
-        let Some(stroke) = create_round_stroke(d2d_factory) else {
+        let Some(stroke) = cached_round_stroke(d2d_factory) else {
             return;
         };
         let sw = (rect[2].min(rect[3]) * 0.085).clamp(1.4, 2.4);
@@ -753,10 +797,10 @@ pub fn draw_close_icon(
     let cy = rect[1] + rect[3] * 0.5;
     let half = rect[2].min(rect[3]) * 0.22;
     unsafe {
-        let Ok(brush) = ctx.CreateSolidColorBrush(&d2d_color(color), None) else {
+        let Some(brush) = cached_solid_brush(ctx, color) else {
             return;
         };
-        let Some(stroke) = create_round_stroke(d2d_factory) else {
+        let Some(stroke) = cached_round_stroke(d2d_factory) else {
             return;
         };
         let sw = (rect[2].min(rect[3]) * 0.075).clamp(1.3, 2.2);
@@ -795,9 +839,9 @@ pub fn draw_checkbox_icon(
     if checked {
         draw_glass_pill(ctx, box_r, radius, accent, accent, 1.0);
         unsafe {
-            if let (Ok(brush), Some(stroke)) = (
-                ctx.CreateSolidColorBrush(&d2d_color([0.98, 0.99, 1.0, 0.98]), None),
-                create_round_stroke(d2d_factory),
+            if let (Some(brush), Some(stroke)) = (
+                cached_solid_brush(ctx, [0.98, 0.99, 1.0, 0.98]),
+                cached_round_stroke(d2d_factory),
             ) {
                 let sw = (sz * 0.12).clamp(1.4, 2.2);
                 ctx.DrawLine(
@@ -844,10 +888,10 @@ pub fn draw_music_icon(
     let cy = rect[1] + rect[3] * 0.5;
     let s = rect[2].min(rect[3]) * 0.38;
     unsafe {
-        let Ok(brush) = ctx.CreateSolidColorBrush(&d2d_color(color), None) else {
+        let Some(brush) = cached_solid_brush(ctx, color) else {
             return;
         };
-        let Some(stroke) = create_round_stroke(d2d_factory) else {
+        let Some(stroke) = cached_round_stroke(d2d_factory) else {
             return;
         };
         let sw = (s * 0.16).clamp(1.4, 2.6);
@@ -929,10 +973,10 @@ pub fn draw_timer_icon(
     let cy = rect[1] + rect[3] * 0.53;
     let r = rect[2].min(rect[3]) * 0.34;
     unsafe {
-        let Ok(brush) = ctx.CreateSolidColorBrush(&d2d_color(color), None) else {
+        let Some(brush) = cached_solid_brush(ctx, color) else {
             return;
         };
-        let Some(stroke) = create_round_stroke(d2d_factory) else {
+        let Some(stroke) = cached_round_stroke(d2d_factory) else {
             return;
         };
         let sw = (r * 0.22).clamp(1.2, 2.0);
@@ -997,10 +1041,10 @@ pub fn draw_external_icon(
     let cy = rect[1] + rect[3] * 0.5;
     let s = rect[2].min(rect[3]) * 0.24;
     unsafe {
-        let Ok(brush) = ctx.CreateSolidColorBrush(&d2d_color(color), None) else {
+        let Some(brush) = cached_solid_brush(ctx, color) else {
             return;
         };
-        let Some(stroke) = create_round_stroke(d2d_factory) else {
+        let Some(stroke) = cached_round_stroke(d2d_factory) else {
             return;
         };
         let sw = (s * 0.22).clamp(1.4, 2.2);
@@ -1088,10 +1132,10 @@ pub fn draw_gear_icon(
     let cy = rect[1] + rect[3] * 0.5;
     let r = rect[2].min(rect[3]) * 0.28;
     unsafe {
-        let Ok(brush) = ctx.CreateSolidColorBrush(&d2d_color(color), None) else {
+        let Some(brush) = cached_solid_brush(ctx, color) else {
             return;
         };
-        let Some(stroke) = create_round_stroke(d2d_factory) else {
+        let Some(stroke) = cached_round_stroke(d2d_factory) else {
             return;
         };
         // Outer gear body ring + inner hub
@@ -1184,11 +1228,11 @@ pub fn draw_media_glyph(
     let cy = rect[1] + rect[3] * 0.5;
     let s = rect[2].min(rect[3]) * 0.34;
     unsafe {
-        let Ok(brush) = ctx.CreateSolidColorBrush(&d2d_color(color), None) else {
-            return;
-        };
         match kind {
             MediaGlyph::Play => {
+                let Some(brush) = cached_solid_brush(ctx, color) else {
+                    return;
+                };
                 if let Ok(geom) = d2d_factory.CreatePathGeometry() {
                     if let Ok(sink) = geom.Open() {
                         sink.BeginFigure(D2D_POINT_2F { x: cx - s * 0.55, y: cy - s * 0.82 }, D2D1_FIGURE_BEGIN_FILLED);
@@ -1209,32 +1253,36 @@ pub fn draw_media_glyph(
                 draw_glass_pill(ctx, [cx + 1.3, cy - bh * 0.5, bw, bh], 1.0, color, [0.0; 4], 0.0);
             }
             MediaGlyph::Next => {
-                if let Ok(geom) = d2d_factory.CreatePathGeometry() {
-                    if let Ok(sink) = geom.Open() {
-                        sink.BeginFigure(D2D_POINT_2F { x: cx - s * 0.75, y: cy - s * 0.65 }, D2D1_FIGURE_BEGIN_FILLED);
-                        sink.AddLines(&[
-                            D2D_POINT_2F { x: cx + s * 0.38, y: cy },
-                            D2D_POINT_2F { x: cx - s * 0.75, y: cy + s * 0.65 },
-                        ]);
-                        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                        let _ = sink.Close();
-                        ctx.FillGeometry(&geom, &brush, None);
+                if let Some(brush) = cached_solid_brush(ctx, color) {
+                    if let Ok(geom) = d2d_factory.CreatePathGeometry() {
+                        if let Ok(sink) = geom.Open() {
+                            sink.BeginFigure(D2D_POINT_2F { x: cx - s * 0.75, y: cy - s * 0.65 }, D2D1_FIGURE_BEGIN_FILLED);
+                            sink.AddLines(&[
+                                D2D_POINT_2F { x: cx + s * 0.38, y: cy },
+                                D2D_POINT_2F { x: cx - s * 0.75, y: cy + s * 0.65 },
+                            ]);
+                            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                            let _ = sink.Close();
+                            ctx.FillGeometry(&geom, &brush, None);
+                        }
                     }
                 }
                 draw_glass_pill(ctx, [cx + s * 0.45, cy - s * 0.62, 1.8, s * 1.24], 0.9, color, [0.0; 4], 0.0);
             }
             MediaGlyph::Prev => {
                 draw_glass_pill(ctx, [cx - s * 0.65, cy - s * 0.62, 1.8, s * 1.24], 0.9, color, [0.0; 4], 0.0);
-                if let Ok(geom) = d2d_factory.CreatePathGeometry() {
-                    if let Ok(sink) = geom.Open() {
-                        sink.BeginFigure(D2D_POINT_2F { x: cx + s * 0.75, y: cy - s * 0.65 }, D2D1_FIGURE_BEGIN_FILLED);
-                        sink.AddLines(&[
-                            D2D_POINT_2F { x: cx - s * 0.38, y: cy },
-                            D2D_POINT_2F { x: cx + s * 0.75, y: cy + s * 0.65 },
-                        ]);
-                        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                        let _ = sink.Close();
-                        ctx.FillGeometry(&geom, &brush, None);
+                if let Some(brush) = cached_solid_brush(ctx, color) {
+                    if let Ok(geom) = d2d_factory.CreatePathGeometry() {
+                        if let Ok(sink) = geom.Open() {
+                            sink.BeginFigure(D2D_POINT_2F { x: cx + s * 0.75, y: cy - s * 0.65 }, D2D1_FIGURE_BEGIN_FILLED);
+                            sink.AddLines(&[
+                                D2D_POINT_2F { x: cx - s * 0.38, y: cy },
+                                D2D_POINT_2F { x: cx + s * 0.75, y: cy + s * 0.65 },
+                            ]);
+                            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                            let _ = sink.Close();
+                            ctx.FillGeometry(&geom, &brush, None);
+                        }
                     }
                 }
             }
@@ -1261,7 +1309,7 @@ pub fn draw_wifi_icon(
     let dot_r = (sz * 0.09).clamp(1.2, 2.0);
 
     unsafe {
-        let Some(stroke) = create_round_stroke(d2d_factory) else {
+        let Some(stroke) = cached_round_stroke(d2d_factory) else {
             return;
         };
         let active_bars = if !enabled || !connected {
@@ -1279,7 +1327,7 @@ pub fn draw_wifi_icon(
         } else {
             muted_color
         };
-        if let Ok(b) = ctx.CreateSolidColorBrush(&d2d_color(dot_col), None) {
+        if let Some(b) = cached_solid_brush(ctx, dot_col) {
             ctx.FillEllipse(
                 &D2D1_ELLIPSE {
                     point: D2D_POINT_2F { x: cx, y: base_y },
@@ -1297,7 +1345,7 @@ pub fn draw_wifi_icon(
         ];
         for (hw, h, idx) in arcs {
             let arc_col = if idx <= active_bars { color } else { muted_color };
-            if let Ok(wb) = ctx.CreateSolidColorBrush(&d2d_color(arc_col), None) {
+            if let Some(wb) = cached_solid_brush(ctx, arc_col) {
                 if let Ok(geom) = d2d_factory.CreatePathGeometry() {
                     if let Ok(sink) = geom.Open() {
                         let y_end = base_y - h * 0.62;
@@ -1327,7 +1375,7 @@ pub fn draw_wifi_icon(
         }
 
         if !enabled {
-            if let Ok(slash_b) = ctx.CreateSolidColorBrush(&d2d_color([0.96, 0.44, 0.46, 0.92]), None) {
+            if let Some(slash_b) = cached_solid_brush(ctx, [0.96, 0.44, 0.46, 0.92]) {
                 let pad = sz * 0.16;
                 ctx.DrawLine(
                     D2D_POINT_2F {
@@ -1397,9 +1445,9 @@ pub fn draw_ethernet_icon(
     );
 
     unsafe {
-        if let (Ok(brush), Some(stroke)) = (
-            ctx.CreateSolidColorBrush(&d2d_color(col), None),
-            create_round_stroke(d2d_factory),
+        if let (Some(brush), Some(stroke)) = (
+            cached_solid_brush(ctx, col),
+            cached_round_stroke(d2d_factory),
         ) {
             ctx.DrawLine(
                 D2D_POINT_2F { x: cx, y: top_y + node_h },
@@ -1461,10 +1509,10 @@ pub fn draw_bluetooth_icon(
     };
 
     unsafe {
-        let Some(stroke) = create_round_stroke(d2d_factory) else {
+        let Some(stroke) = cached_round_stroke(d2d_factory) else {
             return;
         };
-        if let Ok(brush) = ctx.CreateSolidColorBrush(&d2d_color(rune_col), None) {
+        if let Some(brush) = cached_solid_brush(ctx, rune_col) {
             if let Ok(geom) = d2d_factory.CreatePathGeometry() {
                 if let Ok(sink) = geom.Open() {
                     sink.BeginFigure(
@@ -1497,7 +1545,7 @@ pub fn draw_bluetooth_icon(
             }
         }
         if !enabled {
-            if let Ok(slash_b) = ctx.CreateSolidColorBrush(&d2d_color([0.96, 0.44, 0.46, 0.90]), None) {
+            if let Some(slash_b) = cached_solid_brush(ctx, [0.96, 0.44, 0.46, 0.90]) {
                 let pad = sz * 0.17;
                 ctx.DrawLine(
                     D2D_POINT_2F {
@@ -1541,10 +1589,10 @@ pub fn draw_power_icon(
     let sw = (sz * 0.095).clamp(1.3, 2.1);
 
     unsafe {
-        let Ok(brush) = ctx.CreateSolidColorBrush(&d2d_color(color), None) else {
+        let Some(brush) = cached_solid_brush(ctx, color) else {
             return;
         };
-        let Some(stroke) = create_round_stroke(d2d_factory) else {
+        let Some(stroke) = cached_round_stroke(d2d_factory) else {
             return;
         };
 
@@ -1601,24 +1649,27 @@ pub fn draw_power_action_icon(
     let cy = rect[1] + rect[3] * 0.5;
     let sw = (sz * 0.092).clamp(1.25, 2.0);
 
+    if glyph == PowerGlyph::Power {
+        draw_power_icon(ctx, d2d_factory, rect, color);
+        return;
+    }
+
     unsafe {
-        let Ok(brush) = ctx.CreateSolidColorBrush(&d2d_color(color), None) else {
-            return;
-        };
-        let Some(stroke) = create_round_stroke(d2d_factory) else {
+        let Some(stroke) = cached_round_stroke(d2d_factory) else {
             return;
         };
 
         match glyph {
-            PowerGlyph::Power => {
-                draw_power_icon(ctx, d2d_factory, rect, color);
-            }
+            PowerGlyph::Power => unreachable!(),
             PowerGlyph::Lock => {
                 let bw = sz * 0.54;
                 let bh = sz * 0.40;
                 let bx = cx - bw * 0.5;
                 let by = cy - sz * 0.04;
                 draw_glass_pill(ctx, [bx, by, bw, bh], 2.5, [0.0; 4], color, sw);
+                let Some(brush) = cached_solid_brush(ctx, color) else {
+                    return;
+                };
                 let sr = sz * 0.16;
                 if let Ok(geom) = d2d_factory.CreatePathGeometry() {
                     if let Ok(sink) = geom.Open() {
@@ -1647,6 +1698,9 @@ pub fn draw_power_action_icon(
                 }
             }
             PowerGlyph::SwitchUser => {
+                let Some(brush) = cached_solid_brush(ctx, color) else {
+                    return;
+                };
                 // Person head + shoulders on left
                 let ux = cx - sz * 0.14;
                 ctx.DrawEllipse(
@@ -1699,6 +1753,9 @@ pub fn draw_power_action_icon(
                 ctx.DrawLine(D2D_POINT_2F { x: ax0 + sz * 0.09, y: ay2 + sz * 0.08 }, D2D_POINT_2F { x: ax0, y: ay2 }, &brush, sw, &stroke);
             }
             PowerGlyph::SignOut => {
+                let Some(brush) = cached_solid_brush(ctx, color) else {
+                    return;
+                };
                 // Left door frame
                 let x0 = cx - sz * 0.30;
                 let x1 = cx - sz * 0.02;
@@ -1737,6 +1794,9 @@ pub fn draw_power_action_icon(
                 );
             }
             PowerGlyph::Sleep => {
+                let Some(brush) = cached_solid_brush(ctx, color) else {
+                    return;
+                };
                 let r = sz * 0.32;
                 let outer = D2D1_ELLIPSE {
                     point: D2D_POINT_2F { x: cx - sz * 0.04, y: cy + sz * 0.02 },
@@ -1777,6 +1837,9 @@ pub fn draw_power_action_icon(
                 ctx.DrawEllipse(&outer, &brush, sw, &stroke);
             }
             PowerGlyph::Restart => {
+                let Some(brush) = cached_solid_brush(ctx, color) else {
+                    return;
+                };
                 let r = sz * 0.32;
                 let start_deg = -45.0f32;
                 let end_deg = 245.0f32;
@@ -1820,5 +1883,51 @@ pub fn draw_power_action_icon(
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::RenderDevice;
+    use windows::Win32::Graphics::Direct2D::D2D1_DEVICE_CONTEXT_OPTIONS_NONE;
+
+    #[test]
+    fn d2d_resource_caches_reuse_and_clear_cleanly() {
+        clear_d2d_resource_caches();
+        let dev = RenderDevice::new().expect("render device");
+        let ctx = unsafe {
+            dev.d2d_device
+                .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+        }
+        .expect("d2d device context");
+
+        unsafe {
+            let b1 = cached_solid_brush(&ctx, [0.2, 0.4, 0.6, 0.8]).expect("first brush");
+            let b2 = cached_solid_brush(&ctx, [0.9, 0.1, 0.3, 1.0]).expect("second brush");
+            assert_eq!(b1.as_raw(), b2.as_raw(), "brush must be reused per context");
+            let col = b2.GetColor();
+            assert!((col.r - 0.9).abs() < 1e-5);
+            assert!((col.g - 0.1).abs() < 1e-5);
+            assert!((col.b - 0.3).abs() < 1e-5);
+            assert!((col.a - 1.0).abs() < 1e-5);
+
+            let s1 = cached_round_stroke(&dev.d2d_factory).expect("first stroke");
+            let s2 = cached_round_stroke(&dev.d2d_factory).expect("second stroke");
+            assert_eq!(s1.as_raw(), s2.as_raw(), "round stroke must be reused per factory");
+        }
+
+        let _fmt = create_text_format(&dev.dwrite_factory, 13.0, 500, false, false)
+            .expect("cached text format");
+
+        SOLID_BRUSH_CACHE.with(|c| assert!(!c.borrow().is_empty()));
+        ROUND_STROKE_CACHE.with(|c| assert!(!c.borrow().is_empty()));
+        TEXT_FORMAT_CACHE.with(|c| assert!(!c.borrow().is_empty()));
+
+        clear_d2d_resource_caches();
+
+        SOLID_BRUSH_CACHE.with(|c| assert!(c.borrow().is_empty()));
+        ROUND_STROKE_CACHE.with(|c| assert!(c.borrow().is_empty()));
+        TEXT_FORMAT_CACHE.with(|c| assert!(c.borrow().is_empty()));
     }
 }

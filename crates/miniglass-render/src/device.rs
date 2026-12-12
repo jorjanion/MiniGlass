@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct2D::{
@@ -49,6 +50,7 @@ pub struct RenderDevice {
     pub premul_blend: ID3D11BlendState,
     pub default_backdrop_srv: ID3D11ShaderResourceView,
     pub lock: Mutex<()>,
+    device_lost: AtomicBool,
 }
 
 impl RenderDevice {
@@ -139,6 +141,7 @@ impl RenderDevice {
                 premul_blend,
                 default_backdrop_srv,
                 lock: Mutex::new(()),
+                device_lost: AtomicBool::new(false),
             }))
         }
     }
@@ -404,6 +407,27 @@ impl RenderDevice {
             ctx.OMSetRenderTargets(None, None);
         }
     }
+
+    pub fn note_device_lost(&self) {
+        self.device_lost.store(true, Ordering::Release);
+    }
+
+    pub fn is_device_lost(&self) -> bool {
+        if self.device_lost.load(Ordering::Acquire) {
+            return true;
+        }
+        let removed = unsafe { self.d3d_device.GetDeviceRemovedReason().is_err() };
+        if removed {
+            self.device_lost.store(true, Ordering::Release);
+        }
+        removed
+    }
+
+    pub fn commit_frame(&self) {
+        unsafe {
+            let _ = self.dcomp_device.Commit();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -422,5 +446,15 @@ mod tests {
             dev.draw_glass_panel(&rtv, 256, 128, Some(&blurred), &uni);
             dev.d3d_context.Flush();
         }
+    }
+
+    #[test]
+    fn render_device_tracks_device_lost_and_commits_frame() {
+        let dev = RenderDevice::new().expect("D3D11 + DComp + D2D device creation");
+        assert!(!dev.is_device_lost());
+        dev.commit_frame();
+        assert!(!dev.is_device_lost());
+        dev.note_device_lost();
+        assert!(dev.is_device_lost());
     }
 }

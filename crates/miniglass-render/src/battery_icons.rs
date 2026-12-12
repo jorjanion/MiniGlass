@@ -590,7 +590,10 @@ mod tests {
         assert_eq!(compute_battery_fill_width(max_inner_w, 0), 0.0);
 
         let w5 = compute_battery_fill_width(max_inner_w, 5);
-        assert!(w5 >= 1.2 && w5 < 2.5, "5% fill width should be a small sliver, got {w5}");
+        assert!(
+            (1.2..2.5).contains(&w5),
+            "5% fill width should be a small sliver, got {w5}"
+        );
 
         let w20 = compute_battery_fill_width(max_inner_w, 20);
         assert!((w20 - 2.8).abs() < 0.05 && w20 < 3.5, "20% fill width should be ~2.8, got {w20}");
