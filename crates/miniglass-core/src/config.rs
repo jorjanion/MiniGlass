@@ -746,6 +746,10 @@ pub struct LaunchpadSection {
     pub columns: usize,
     pub collapsed: bool,
     pub order: usize,
+    pub x: Option<f32>,
+    pub y: Option<f32>,
+    pub width: Option<f32>,
+    pub height: Option<f32>,
     pub tiles: Vec<LaunchpadTile>,
 }
 
@@ -831,6 +835,10 @@ impl Default for LauncherConfig {
                 columns: 3,
                 collapsed: false,
                 order: 0,
+                x: None,
+                y: None,
+                width: None,
+                height: None,
                 tiles: vec![
                     LaunchpadTile {
                         id: "tile-clock".into(),
@@ -865,6 +873,10 @@ impl Default for LauncherConfig {
                 columns: 6,
                 collapsed: false,
                 order: 1,
+                x: None,
+                y: None,
+                width: None,
+                height: None,
                 tiles: vec![
                     LaunchpadTile {
                         id: "tile-explorer".into(),
@@ -907,6 +919,10 @@ impl Default for LauncherConfig {
                 columns: 6,
                 collapsed: false,
                 order: 2,
+                x: None,
+                y: None,
+                width: None,
+                height: None,
                 tiles: vec![
                     LaunchpadTile {
                         id: "tile-settings".into(),
@@ -989,6 +1005,10 @@ impl LauncherConfig {
                 columns: 3,
                 collapsed: false,
                 order: 0,
+                x: None,
+                y: None,
+                width: None,
+                height: None,
                 tiles: widgets,
             });
         }
@@ -1000,6 +1020,10 @@ impl LauncherConfig {
                 columns: self.columns.max(3),
                 collapsed: false,
                 order: 1,
+                x: None,
+                y: None,
+                width: None,
+                height: None,
                 tiles: pinned,
             });
         }
@@ -1011,6 +1035,10 @@ impl LauncherConfig {
                 columns: self.columns.max(3),
                 collapsed: false,
                 order: 2,
+                x: None,
+                y: None,
+                width: None,
+                height: None,
                 tiles: actions,
             });
         }

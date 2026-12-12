@@ -9,6 +9,33 @@ use miniglass_render::{
 
 use crate::apps_index::IndexedApp;
 
+pub const BLOCK_PAD_X: f32 = 16.0;
+pub const BLOCK_PAD_TOP: f32 = 12.0;
+pub const BLOCK_PAD_BOTTOM: f32 = 14.0;
+pub const BLOCK_HEADER_H: f32 = 28.0;
+pub const BLOCK_GAP: f32 = 16.0;
+pub const MIN_BLOCK_W: f32 = 240.0;
+pub const MIN_BLOCK_H: f32 = 148.0;
+pub const SECTION_SNAP_GRID: f32 = 16.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SectionDragKind {
+    Move,
+    ResizeE,
+    ResizeS,
+    ResizeSE,
+}
+
+#[derive(Debug, Clone)]
+pub struct SectionDragState {
+    pub section_id: String,
+    pub kind: SectionDragKind,
+    pub start_dip: [f32; 2],
+    pub curr_dip: [f32; 2],
+    pub orig_rel_rect: [f32; 4],
+    pub active: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct TileLayoutItem {
     pub section_id: String,
@@ -26,8 +53,10 @@ pub struct SectionLayoutItem {
     pub kind: LaunchpadSectionKind,
     pub columns: usize,
     pub collapsed: bool,
+    pub rel_rect: [f32; 4],
     pub header_rect: [f32; 4],
     pub add_btn_rect: Option<[f32; 4]>,
+    pub resize_handle_rect: Option<[f32; 4]>,
     pub bounds_rect: [f32; 4],
     pub tiles: Vec<TileLayoutItem>,
     pub add_slot_rect: Option<[f32; 4]>,
@@ -597,9 +626,34 @@ pub enum ContextMenuOutcome {
     SetSectionKind(String, LaunchpadSectionKind),
     SetSectionCols(String, usize),
     MoveSection(String, isize),
+    ResetSectionGeometry(String),
     DeleteSection(String),
     ToggleEditMode,
     OpenLauncherSettings,
+}
+
+pub fn hit_test_section_resize(
+    sec: &SectionLayoutItem,
+    dx: f32,
+    dy: f32,
+) -> Option<SectionDragKind> {
+    if sec.collapsed {
+        return None;
+    }
+    let [bx, by, bw, bh] = sec.bounds_rect;
+    if dx < bx || dx > bx + bw + 6.0 || dy < by || dy > by + bh + 6.0 {
+        return None;
+    }
+    if dx >= bx + bw - 22.0 && dy >= by + bh - 22.0 {
+        return Some(SectionDragKind::ResizeSE);
+    }
+    if dx >= bx + bw - 10.0 && dy >= by + 12.0 && dy <= by + bh {
+        return Some(SectionDragKind::ResizeE);
+    }
+    if dy >= by + bh - 10.0 && dx >= bx + 12.0 && dx <= bx + bw {
+        return Some(SectionDragKind::ResizeS);
+    }
+    None
 }
 
 pub fn is_widget_tile(tile: &LaunchpadTile) -> bool {
@@ -631,8 +685,10 @@ pub fn compute_launchpad_plan(
     edit_mode: bool,
     scroll_y: f32,
 ) -> LaunchpadLayoutPlan {
-    let cols_cap = base_cols.clamp(3, 8);
-    let grid_w = (cols_cap as f32 * 138.0).min(dip_w * 0.88).max(search_rect[2]);
+    let _ = base_cols;
+    let canvas_margin_x = (dip_w * 0.03).clamp(24.0, 48.0);
+    let grid_w = (dip_w - canvas_margin_x * 2.0)
+        .max(search_rect[2].min((dip_w - 32.0).max(280.0)));
     let grid_x = (dip_w - grid_w) * 0.5;
     let toolbar_y = search_rect[1] + search_rect[3] + 16.0;
 
@@ -645,77 +701,81 @@ pub fn compute_launchpad_plan(
     };
 
     let content_top = toolbar_y + 34.0;
-    let mut cur_y = content_top - scroll_y;
     let mut out_sections = Vec::with_capacity(sections.len());
+    let mut auto_x = 0.0f32;
+    let mut auto_y = 0.0f32;
+    let mut auto_row_h = 0.0f32;
+    let mut max_bottom_rel = 0.0f32;
+    let any_manual_pos = sections.iter().any(|s| s.x.is_some() && s.y.is_some());
 
     for sec in sections {
-        let header_h = 26.0;
-        let header_rect = [grid_x, cur_y, grid_w, header_h];
-        let add_btn_rect = if edit_mode {
-            Some([grid_x + grid_w - 78.0, cur_y + 2.0, 78.0, 22.0])
+        let min_w = MIN_BLOCK_W.min(grid_w);
+        let bw = if let Some(w) = sec.width {
+            w.clamp(min_w, grid_w)
+        } else if sections.len() > 1 && grid_w >= 880.0 {
+            ((grid_w - BLOCK_GAP) * 0.5).floor()
         } else {
-            None
+            grid_w
         };
-        cur_y += header_h + 8.0;
+        let inner_w = (bw - BLOCK_PAD_X * 2.0).max(160.0);
 
-        let mut sec_tiles = Vec::new();
-        let mut add_slot_rect = None;
-        let sec_start_y = header_rect[1];
+        // Compute inner tiles relative to (0.0, 0.0) of the inner content region
+        let mut local_tiles: Vec<(usize, &LaunchpadTile, [f32; 4])> =
+            Vec::with_capacity(sec.tiles.len());
+        let mut local_add_slot: Option<[f32; 4]> = None;
+        let mut content_h = 0.0f32;
 
         if !sec.collapsed {
             match sec.kind {
                 LaunchpadSectionKind::WidgetsStrip => {
-                    let cols = sec.columns.clamp(1, 4);
-                    let card_gap = 14.0;
-                    let card_w = (grid_w - card_gap * (cols.saturating_sub(1) as f32)) / cols as f32;
+                    let cols = ((inner_w + 12.0) / 228.0).floor().clamp(1.0, 6.0) as usize;
+                    let card_gap = 12.0;
+                    let card_w =
+                        (inner_w - card_gap * (cols.saturating_sub(1) as f32)) / cols as f32;
                     let card_h = 98.0;
-                    let row_gap = 14.0;
+                    let row_gap = 12.0;
                     let count = sec.tiles.len();
                     for (idx, tile) in sec.tiles.iter().enumerate() {
                         let r = idx / cols;
                         let c = idx % cols;
-                        let rect = [
-                            grid_x + c as f32 * (card_w + card_gap),
-                            cur_y + r as f32 * (card_h + row_gap),
-                            card_w,
-                            card_h,
-                        ];
-                        sec_tiles.push(TileLayoutItem {
-                            section_id: sec.id.clone(),
-                            tile_id: tile.id.clone(),
-                            tile: tile.clone(),
-                            rect,
-                            index_in_section: idx,
-                            section_kind: sec.kind,
-                        });
+                        local_tiles.push((
+                            idx,
+                            tile,
+                            [
+                                c as f32 * (card_w + card_gap),
+                                r as f32 * (card_h + row_gap),
+                                card_w,
+                                card_h,
+                            ],
+                        ));
                     }
                     let total_items = count + usize::from(edit_mode);
                     if edit_mode {
                         let r = count / cols;
                         let c = count % cols;
-                        add_slot_rect = Some([
-                            grid_x + c as f32 * (card_w + card_gap),
-                            cur_y + r as f32 * (card_h + row_gap),
+                        local_add_slot = Some([
+                            c as f32 * (card_w + card_gap),
+                            r as f32 * (card_h + row_gap),
                             card_w,
                             card_h,
                         ]);
                     }
                     let rows = total_items.max(1).div_ceil(cols);
-                    cur_y += rows as f32 * card_h + rows.saturating_sub(1) as f32 * row_gap;
+                    content_h = rows as f32 * card_h + rows.saturating_sub(1) as f32 * row_gap;
                 }
                 LaunchpadSectionKind::TileGrid => {
-                    let cols = sec.columns.clamp(3, 8);
-                    let min_gap = 12.0;
-                    let tile_w = ((grid_w - min_gap * (cols.saturating_sub(1) as f32))
+                    let cols = ((inner_w + 10.0) / 112.0).floor().clamp(2.0, 12.0) as usize;
+                    let min_gap = 10.0;
+                    let tile_w = ((inner_w - min_gap * (cols.saturating_sub(1) as f32))
                         / cols as f32)
-                        .clamp(84.0, 128.0);
+                        .clamp(76.0, 126.0);
                     let tile_h = 112.0;
                     let tile_gap = if cols > 1 {
-                        (grid_w - cols as f32 * tile_w) / (cols - 1) as f32
+                        (inner_w - cols as f32 * tile_w) / (cols - 1) as f32
                     } else {
                         0.0
                     };
-                    let row_gap = 14.0;
+                    let row_gap = 12.0;
                     let mut cur_col = 0usize;
                     let mut cur_row = 0usize;
                     for (idx, tile) in sec.tiles.iter().enumerate() {
@@ -729,20 +789,16 @@ pub fn compute_launchpad_plan(
                             cur_row += 1;
                         }
                         let w = tile_w * span as f32 + tile_gap * (span.saturating_sub(1) as f32);
-                        let rect = [
-                            grid_x + cur_col as f32 * (tile_w + tile_gap),
-                            cur_y + cur_row as f32 * (tile_h + row_gap),
-                            w,
-                            tile_h,
-                        ];
-                        sec_tiles.push(TileLayoutItem {
-                            section_id: sec.id.clone(),
-                            tile_id: tile.id.clone(),
-                            tile: tile.clone(),
-                            rect,
-                            index_in_section: idx,
-                            section_kind: sec.kind,
-                        });
+                        local_tiles.push((
+                            idx,
+                            tile,
+                            [
+                                cur_col as f32 * (tile_w + tile_gap),
+                                cur_row as f32 * (tile_h + row_gap),
+                                w,
+                                tile_h,
+                            ],
+                        ));
                         cur_col += span;
                         if cur_col >= cols {
                             cur_col = 0;
@@ -754,68 +810,128 @@ pub fn compute_launchpad_plan(
                             cur_col = 0;
                             cur_row += 1;
                         }
-                        add_slot_rect = Some([
-                            grid_x + cur_col as f32 * (tile_w + tile_gap),
-                            cur_y + cur_row as f32 * (tile_h + row_gap),
+                        local_add_slot = Some([
+                            cur_col as f32 * (tile_w + tile_gap),
+                            cur_row as f32 * (tile_h + row_gap),
                             tile_w,
                             tile_h,
                         ]);
                         cur_col += 1;
                     }
                     let rows = (cur_row + usize::from(cur_col > 0)).max(1);
-                    cur_y += rows as f32 * tile_h + rows.saturating_sub(1) as f32 * row_gap;
+                    content_h = rows as f32 * tile_h + rows.saturating_sub(1) as f32 * row_gap;
                 }
                 LaunchpadSectionKind::ShortcutsBar => {
-                    let cols = sec.columns.clamp(2, 6);
-                    let gap = 12.0;
-                    let chip_w = (grid_w - gap * (cols.saturating_sub(1) as f32)) / cols as f32;
+                    let cols = ((inner_w + 10.0) / 156.0).floor().clamp(1.0, 8.0) as usize;
+                    let gap = 10.0;
+                    let chip_w = (inner_w - gap * (cols.saturating_sub(1) as f32)) / cols as f32;
                     let chip_h = 46.0;
                     let row_gap = 10.0;
                     let count = sec.tiles.len();
                     for (idx, tile) in sec.tiles.iter().enumerate() {
                         let r = idx / cols;
                         let c = idx % cols;
-                        let rect = [
-                            grid_x + c as f32 * (chip_w + gap),
-                            cur_y + r as f32 * (chip_h + row_gap),
-                            chip_w,
-                            chip_h,
-                        ];
-                        sec_tiles.push(TileLayoutItem {
-                            section_id: sec.id.clone(),
-                            tile_id: tile.id.clone(),
-                            tile: tile.clone(),
-                            rect,
-                            index_in_section: idx,
-                            section_kind: sec.kind,
-                        });
+                        local_tiles.push((
+                            idx,
+                            tile,
+                            [
+                                c as f32 * (chip_w + gap),
+                                r as f32 * (chip_h + row_gap),
+                                chip_w,
+                                chip_h,
+                            ],
+                        ));
                     }
                     let total_items = count + usize::from(edit_mode);
                     if edit_mode {
                         let r = count / cols;
                         let c = count % cols;
-                        add_slot_rect = Some([
-                            grid_x + c as f32 * (chip_w + gap),
-                            cur_y + r as f32 * (chip_h + row_gap),
+                        local_add_slot = Some([
+                            c as f32 * (chip_w + gap),
+                            r as f32 * (chip_h + row_gap),
                             chip_w,
                             chip_h,
                         ]);
                     }
                     let rows = total_items.max(1).div_ceil(cols);
-                    cur_y += rows as f32 * chip_h + rows.saturating_sub(1) as f32 * row_gap;
+                    content_h = rows as f32 * chip_h + rows.saturating_sub(1) as f32 * row_gap;
                 }
             }
-            cur_y += 18.0;
-        } else {
-            cur_y += 8.0;
         }
 
-        let bounds_rect = [
-            grid_x - 6.0,
-            sec_start_y - 4.0,
-            grid_w + 12.0,
-            (cur_y - sec_start_y).max(header_h + 8.0),
+        let natural_h = if sec.collapsed {
+            BLOCK_PAD_TOP + BLOCK_HEADER_H + BLOCK_PAD_BOTTOM
+        } else {
+            BLOCK_PAD_TOP + BLOCK_HEADER_H + 8.0 + content_h + BLOCK_PAD_BOTTOM
+        };
+        let bh = if sec.collapsed {
+            natural_h
+        } else if let Some(h) = sec.height {
+            h.max(MIN_BLOCK_H)
+        } else {
+            natural_h
+        };
+
+        let (rel_x, rel_y) = match (sec.x, sec.y) {
+            (Some(sx), Some(sy)) => (sx.clamp(0.0, (grid_w - bw).max(0.0)), sy.max(0.0)),
+            _ => {
+                if any_manual_pos && auto_x == 0.0 && auto_y == 0.0 && max_bottom_rel > 0.0 {
+                    auto_y = max_bottom_rel + BLOCK_GAP;
+                }
+                if auto_x > 0.0 && auto_x + bw > grid_w + 0.5 {
+                    auto_x = 0.0;
+                    auto_y += auto_row_h + BLOCK_GAP;
+                    auto_row_h = 0.0;
+                }
+                let rx = auto_x;
+                let ry = auto_y;
+                auto_x += bw + BLOCK_GAP;
+                auto_row_h = auto_row_h.max(bh);
+                (rx, ry)
+            }
+        };
+
+        max_bottom_rel = max_bottom_rel.max(rel_y + bh);
+
+        let bx = grid_x + rel_x;
+        let by = content_top + rel_y - scroll_y;
+        let bounds_rect = [bx, by, bw, bh];
+        let header_rect = [
+            bx + BLOCK_PAD_X,
+            by + BLOCK_PAD_TOP,
+            (bw - BLOCK_PAD_X * 2.0).max(120.0),
+            BLOCK_HEADER_H,
         ];
+        let add_btn_rect = if edit_mode {
+            Some([
+                header_rect[0] + header_rect[2] - 78.0,
+                header_rect[1] + 3.0,
+                78.0,
+                22.0,
+            ])
+        } else {
+            None
+        };
+        let resize_handle_rect = if edit_mode && !sec.collapsed {
+            Some([bx + bw - 20.0, by + bh - 20.0, 16.0, 16.0])
+        } else {
+            None
+        };
+
+        let tiles_ox = bx + BLOCK_PAD_X;
+        let tiles_oy = by + BLOCK_PAD_TOP + BLOCK_HEADER_H + 8.0;
+        let sec_tiles = local_tiles
+            .into_iter()
+            .map(|(idx, tile, r)| TileLayoutItem {
+                section_id: sec.id.clone(),
+                tile_id: tile.id.clone(),
+                tile: tile.clone(),
+                rect: [tiles_ox + r[0], tiles_oy + r[1], r[2], r[3]],
+                index_in_section: idx,
+                section_kind: sec.kind,
+            })
+            .collect();
+        let add_slot_rect = local_add_slot.map(|r| [tiles_ox + r[0], tiles_oy + r[1], r[2], r[3]]);
 
         out_sections.push(SectionLayoutItem {
             section_id: sec.id.clone(),
@@ -823,15 +939,17 @@ pub fn compute_launchpad_plan(
             kind: sec.kind,
             columns: sec.columns,
             collapsed: sec.collapsed,
+            rel_rect: [rel_x, rel_y, bw, bh],
             header_rect,
             add_btn_rect,
+            resize_handle_rect,
             bounds_rect,
             tiles: sec_tiles,
             add_slot_rect,
         });
     }
 
-    let unscrolled_bottom = cur_y + scroll_y;
+    let unscrolled_bottom = content_top + max_bottom_rel + 16.0;
     let viewport_bottom = (dip_h - 38.0).max(content_top + 120.0);
     let max_scroll_y = (unscrolled_bottom - viewport_bottom).max(0.0);
 
@@ -853,14 +971,22 @@ pub fn compute_drop_target(plan: &LaunchpadLayoutPlan, cursor_dip: [f32; 2]) -> 
     let sec = plan
         .sections
         .iter()
-        .find(|s| !s.collapsed && cy >= s.bounds_rect[1] && cy <= s.bounds_rect[1] + s.bounds_rect[3])
+        .find(|s| {
+            !s.collapsed
+                && cx >= s.bounds_rect[0]
+                && cx <= s.bounds_rect[0] + s.bounds_rect[2]
+                && cy >= s.bounds_rect[1]
+                && cy <= s.bounds_rect[1] + s.bounds_rect[3]
+        })
         .or_else(|| {
             plan.sections
                 .iter()
                 .filter(|s| !s.collapsed)
                 .min_by(|a, b| {
-                    let da = (cy - (a.bounds_rect[1] + a.bounds_rect[3] * 0.5)).abs();
-                    let db = (cy - (b.bounds_rect[1] + b.bounds_rect[3] * 0.5)).abs();
+                    let da = (cx - (a.bounds_rect[0] + a.bounds_rect[2] * 0.5))
+                        .hypot(cy - (a.bounds_rect[1] + a.bounds_rect[3] * 0.5));
+                    let db = (cx - (b.bounds_rect[0] + b.bounds_rect[2] * 0.5))
+                        .hypot(cy - (b.bounds_rect[1] + b.bounds_rect[3] * 0.5));
                     da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
                 })
         })?;
@@ -1073,6 +1199,10 @@ pub fn add_section(
         columns,
         collapsed: false,
         order: cfg.sections.len(),
+        x: None,
+        y: None,
+        width: None,
+        height: None,
         tiles: Vec::new(),
     });
     normalize_orders(cfg);
@@ -1130,6 +1260,39 @@ pub fn move_section(cfg: &mut LauncherConfig, section_id: &str, delta: isize) ->
     cfg.sections.insert(new_idx, sec);
     normalize_orders(cfg);
     true
+}
+
+pub fn set_section_geometry(
+    cfg: &mut LauncherConfig,
+    section_id: &str,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: Option<f32>,
+) -> bool {
+    cfg.ensure_sections_initialized();
+    let Some(sec) = cfg.sections.iter_mut().find(|s| s.id == section_id) else {
+        return false;
+    };
+    sec.x = Some(x);
+    sec.y = Some(y);
+    sec.width = Some(width);
+    sec.height = height;
+    true
+}
+
+pub fn reset_section_geometry(cfg: &mut LauncherConfig, section_id: &str) -> bool {
+    cfg.ensure_sections_initialized();
+    let Some(sec) = cfg.sections.iter_mut().find(|s| s.id == section_id) else {
+        return false;
+    };
+    let changed =
+        sec.x.is_some() || sec.y.is_some() || sec.width.is_some() || sec.height.is_some();
+    sec.x = None;
+    sec.y = None;
+    sec.width = None;
+    sec.height = None;
+    changed
 }
 
 pub fn delete_section(cfg: &mut LauncherConfig, section_id: &str) -> bool {
@@ -1250,6 +1413,7 @@ pub fn show_section_context_menu(
     const CMD_MOVE_UP: u32 = 3006;
     const CMD_MOVE_DOWN: u32 = 3007;
     const CMD_OPEN_SETTINGS: u32 = 3008;
+    const CMD_RESET_GEOMETRY: u32 = 3009;
     const CMD_KIND_GRID: u32 = 3010;
     const CMD_KIND_STRIP: u32 = 3011;
     const CMD_KIND_BAR: u32 = 3012;
@@ -1274,6 +1438,9 @@ pub fn show_section_context_menu(
         .map(|s| s.kind)
         .unwrap_or(LaunchpadSectionKind::TileGrid);
     let sec_cols = sections.get(sec_idx).map(|s| s.columns).unwrap_or(6);
+    let has_custom_geom = sections
+        .get(sec_idx)
+        .is_some_and(|s| s.x.is_some() || s.y.is_some() || s.width.is_some() || s.height.is_some());
 
     let presets: [(&str, &str, &str); 7] = [
         ("Clock Widget", "widget:clock_calendar", "widget"),
@@ -1339,6 +1506,9 @@ pub fn show_section_context_menu(
         MenuItem::action(CMD_MOVE_DOWN, "Move Section Down")
             .with_icon(MenuIcon::ArrowDown)
             .enabled(sec_idx + 1 < sections.len()),
+        MenuItem::action(CMD_RESET_GEOMETRY, "Reset Block Size & Position")
+            .with_icon(MenuIcon::Refresh)
+            .enabled(has_custom_geom),
         MenuItem::action(CMD_DELETE_SECTION, "Delete Section")
             .with_icon(MenuIcon::Trash)
             .enabled(sections.len() > 1)
@@ -1364,6 +1534,7 @@ pub fn show_section_context_menu(
         CMD_TOGGLE_EDIT => ContextMenuOutcome::ToggleEditMode,
         CMD_MOVE_UP => ContextMenuOutcome::MoveSection(sid, -1),
         CMD_MOVE_DOWN => ContextMenuOutcome::MoveSection(sid, 1),
+        CMD_RESET_GEOMETRY => ContextMenuOutcome::ResetSectionGeometry(sid),
         CMD_OPEN_SETTINGS => ContextMenuOutcome::OpenLauncherSettings,
         CMD_KIND_GRID => ContextMenuOutcome::SetSectionKind(sid, LaunchpadSectionKind::TileGrid),
         CMD_KIND_STRIP => {
@@ -1576,6 +1747,10 @@ tile_kind = "app"
             columns: 3,
             collapsed: false,
             order: 0,
+            x: None,
+            y: None,
+            width: Some(380.0),
+            height: None,
             tiles: vec![
                 LaunchpadTile {
                     id: "t1".into(),
@@ -1619,5 +1794,108 @@ tile_kind = "app"
         // t3 (span 1) fits in col 2 on row 1 next to t2
         assert!((tiles[2].rect[1] - tiles[1].rect[1]).abs() < 0.01);
         assert!(tiles[2].rect[0] >= tiles[1].rect[0] + tiles[1].rect[2]);
+    }
+
+    #[test]
+    fn full_screen_section_blocks_pack_resize_and_route_drops() {
+        let s1 = LaunchpadSection {
+            id: "s1".into(),
+            title: "Left".into(),
+            kind: LaunchpadSectionKind::TileGrid,
+            columns: 4,
+            collapsed: false,
+            order: 0,
+            x: None,
+            y: None,
+            width: None,
+            height: None,
+            tiles: (0..4)
+                .map(|i| LaunchpadTile {
+                    id: format!("a{i}"),
+                    label: format!("App {i}"),
+                    action: "notepad.exe".into(),
+                    tile_kind: "app".into(),
+                    ..Default::default()
+                })
+                .collect(),
+        };
+        let s2 = LaunchpadSection {
+            id: "s2".into(),
+            title: "Right".into(),
+            kind: LaunchpadSectionKind::TileGrid,
+            columns: 4,
+            collapsed: false,
+            order: 1,
+            x: None,
+            y: None,
+            width: None,
+            height: None,
+            tiles: vec![LaunchpadTile {
+                id: "b0".into(),
+                label: "Calc".into(),
+                action: "calc.exe".into(),
+                tile_kind: "app".into(),
+                ..Default::default()
+            }],
+        };
+
+        // On 1920x1080, two auto-placed sections sit side-by-side across full screen
+        let plan = compute_launchpad_plan(
+            1920.0,
+            1080.0,
+            [600.0, 80.0, 720.0, 52.0],
+            6,
+            &[s1.clone(), s2.clone()],
+            true,
+            0.0,
+        );
+        assert!(plan.grid_w > 1700.0);
+        let b1 = plan.sections[0].bounds_rect;
+        let b2 = plan.sections[1].bounds_rect;
+        assert!((b1[1] - b2[1]).abs() < 0.5);
+        assert!(b2[0] > b1[0] + b1[2]);
+
+        // Drop target distinguishes side-by-side blocks
+        let drop_right = compute_drop_target(&plan, [b2[0] + 40.0, b2[1] + 60.0]).unwrap();
+        assert_eq!(drop_right.section_id, "s2");
+        let drop_left = compute_drop_target(&plan, [b1[0] + 40.0, b1[1] + 60.0]).unwrap();
+        assert_eq!(drop_left.section_id, "s1");
+
+        // Resize hit-testing detects SE corner, E edge, and S edge
+        assert_eq!(
+            hit_test_section_resize(&plan.sections[0], b1[0] + b1[2] - 4.0, b1[1] + b1[3] - 4.0),
+            Some(SectionDragKind::ResizeSE)
+        );
+        assert_eq!(
+            hit_test_section_resize(&plan.sections[0], b1[0] + b1[2] - 3.0, b1[1] + 40.0),
+            Some(SectionDragKind::ResizeE)
+        );
+        assert_eq!(
+            hit_test_section_resize(&plan.sections[0], b1[0] + 40.0, b1[1] + b1[3] - 3.0),
+            Some(SectionDragKind::ResizeS)
+        );
+
+        // Custom geometry positions & resizes block and reflows tiles dynamically
+        let mut custom = s1;
+        custom.x = Some(128.0);
+        custom.y = Some(64.0);
+        custom.width = Some(300.0);
+        custom.height = Some(340.0);
+        let plan_custom = compute_launchpad_plan(
+            1920.0,
+            1080.0,
+            [600.0, 80.0, 720.0, 52.0],
+            6,
+            &[custom],
+            true,
+            0.0,
+        );
+        let cb = plan_custom.sections[0].bounds_rect;
+        assert!((cb[0] - (plan_custom.grid_x + 128.0)).abs() < 0.5);
+        assert!((cb[1] - (plan_custom.content_top + 64.0)).abs() < 0.5);
+        assert!((cb[2] - 300.0).abs() < 0.5);
+        assert!((cb[3] - 340.0).abs() < 0.5);
+        // Narrow 300px block (inner 268px -> 2 cols) wraps 4 tiles onto 2 rows
+        assert!(plan_custom.sections[0].tiles[2].rect[1] > plan_custom.sections[0].tiles[0].rect[1]);
     }
 }

@@ -64,12 +64,14 @@ use miniglass_render::{
 use crate::apps_index::{index_installed_apps, AppIconCache, IndexedApp};
 use crate::launchpad::{
     add_section, compute_drop_target, compute_launchpad_plan, delete_section, duplicate_tile,
-    infer_label_from_target, infer_shortcut_kind, is_widget_tile, move_section,
-    move_tile_in_section, move_tile_to_section, parse_accent_hex, quick_shortcut_presets,
-    remove_tile, rename_section, set_section_kind_and_cols, show_section_context_menu,
+    hit_test_section_resize, infer_label_from_target, infer_shortcut_kind, is_widget_tile,
+    move_section, move_tile_in_section, move_tile_to_section, parse_accent_hex,
+    quick_shortcut_presets, remove_tile, rename_section, reset_section_geometry,
+    set_section_geometry, set_section_kind_and_cols, show_section_context_menu,
     show_tile_context_menu, toggle_section_collapsed, upsert_tile, AddTileStep,
     ContextMenuOutcome, DragTileState, LaunchpadLayoutPlan, LaunchpadModal, ModalMode,
-    TileWizardKind, ACCENT_SWATCHES, SYSTEM_ACTION_PRESETS, WIDGET_PRESETS,
+    SectionDragKind, SectionDragState, TileWizardKind, ACCENT_SWATCHES, MIN_BLOCK_H, MIN_BLOCK_W,
+    SECTION_SNAP_GRID, SYSTEM_ACTION_PRESETS, WIDGET_PRESETS,
 };
 use crate::search::{build_spotlight_results, SearchResult, SearchResultKind};
 
@@ -245,6 +247,7 @@ pub struct LauncherController {
     working_cfg: Option<LauncherConfig>,
     last_external_cfg: Option<LauncherConfig>,
     drag_state: Option<DragTileState>,
+    section_drag: Option<SectionDragState>,
     modal: Option<LaunchpadModal>,
     last_plan: Option<LaunchpadLayoutPlan>,
     power_menu_open: bool,
@@ -289,6 +292,7 @@ impl LauncherController {
             working_cfg: None,
             last_external_cfg: None,
             drag_state: None,
+            section_drag: None,
             modal: None,
             last_plan: None,
             power_menu_open: false,
@@ -578,6 +582,7 @@ impl LauncherController {
             self.results.clear();
             self.scroll_y = 0.0;
             self.drag_state = None;
+            self.section_drag = None;
             self.modal = None;
             self.power_menu_open = false;
             self.pending_power_confirm = None;
@@ -634,6 +639,7 @@ impl LauncherController {
         self.is_closing = true;
         self.search_focused = false;
         self.drag_state = None;
+        self.section_drag = None;
         self.modal = None;
         self.power_menu_open = false;
         self.pending_power_confirm = None;
@@ -651,6 +657,7 @@ impl LauncherController {
         self.search_focused = false;
         self.edit_mode = false;
         self.drag_state = None;
+        self.section_drag = None;
         self.modal = None;
         self.power_menu_open = false;
         self.pending_power_confirm = None;
@@ -835,6 +842,113 @@ impl LauncherController {
 
         if msg == WM_MOUSEMOVE {
             self.hover_pos_px = Some([x_px as f32, y_px as f32]);
+            if let Some(mut sdrag) = self.section_drag.take() {
+                sdrag.curr_dip = [dx, dy];
+                let thresh = if sdrag.kind == SectionDragKind::Move {
+                    4.5
+                } else {
+                    2.0
+                };
+                if !sdrag.active
+                    && (dx - sdrag.start_dip[0]).hypot(dy - sdrag.start_dip[1]) > thresh
+                {
+                    sdrag.active = true;
+                    // Freeze any auto-placed sibling sections at their current rel_rect so they don't jump
+                    if self.last_external_cfg.as_ref() != Some(&cfg.launcher)
+                        || self.working_cfg.is_none()
+                    {
+                        self.last_external_cfg = Some(cfg.launcher.clone());
+                        self.working_cfg = Some(cfg.launcher.clone());
+                    }
+                    if let (Some(working), Some(plan)) =
+                        (self.working_cfg.as_mut(), self.last_plan.as_ref())
+                    {
+                        working.ensure_sections_initialized();
+                        for lay in &plan.sections {
+                            if let Some(sec) =
+                                working.sections.iter_mut().find(|s| s.id == lay.section_id)
+                            {
+                                if sec.x.is_none() || sec.y.is_none() {
+                                    sec.x = Some(lay.rel_rect[0]);
+                                    sec.y = Some(lay.rel_rect[1]);
+                                    if sec.width.is_none() {
+                                        sec.width = Some(lay.rel_rect[2]);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if sdrag.active {
+                    let grid_w = self
+                        .last_plan
+                        .as_ref()
+                        .map(|p| p.grid_w)
+                        .unwrap_or(1200.0);
+                    let snap = |v: f32| (v / SECTION_SNAP_GRID).round() * SECTION_SNAP_GRID;
+                    let ddx = dx - sdrag.start_dip[0];
+                    let ddy = dy - sdrag.start_dip[1];
+                    let [ox, oy, ow, oh] = sdrag.orig_rel_rect;
+                    if let Some(working) = self.working_cfg.as_mut() {
+                        let min_w = MIN_BLOCK_W.min(grid_w);
+                        let existing_h = working
+                            .sections
+                            .iter()
+                            .find(|s| s.id == sdrag.section_id)
+                            .and_then(|s| s.height);
+                        match sdrag.kind {
+                            SectionDragKind::Move => {
+                                let nx = snap(ox + ddx).clamp(0.0, (grid_w - ow).max(0.0));
+                                let ny = snap(oy + ddy).max(0.0);
+                                set_section_geometry(
+                                    working,
+                                    &sdrag.section_id,
+                                    nx,
+                                    ny,
+                                    ow,
+                                    existing_h,
+                                );
+                            }
+                            SectionDragKind::ResizeE => {
+                                let nw = snap(ow + ddx).clamp(min_w, (grid_w - ox).max(min_w));
+                                set_section_geometry(
+                                    working,
+                                    &sdrag.section_id,
+                                    ox,
+                                    oy,
+                                    nw,
+                                    existing_h,
+                                );
+                            }
+                            SectionDragKind::ResizeS => {
+                                let nh = snap(oh + ddy).max(MIN_BLOCK_H);
+                                set_section_geometry(
+                                    working,
+                                    &sdrag.section_id,
+                                    ox,
+                                    oy,
+                                    ow,
+                                    Some(nh),
+                                );
+                            }
+                            SectionDragKind::ResizeSE => {
+                                let nw = snap(ow + ddx).clamp(min_w, (grid_w - ox).max(min_w));
+                                let nh = snap(oh + ddy).max(MIN_BLOCK_H);
+                                set_section_geometry(
+                                    working,
+                                    &sdrag.section_id,
+                                    ox,
+                                    oy,
+                                    nw,
+                                    Some(nh),
+                                );
+                            }
+                        }
+                    }
+                }
+                self.section_drag = Some(sdrag);
+                return LauncherAction::None;
+            }
             let threshold = if self.edit_mode { 4.5 } else { 8.0 };
             if let Some(drag) = &mut self.drag_state {
                 drag.curr_dip = [dx, dy];
@@ -859,8 +973,54 @@ impl LauncherController {
                     .rev()
                     .find(|h| point_in_rect(dx, dy, h.rect))
                     .map(|h| &h.action);
-                if matches!(top_hit, Some(ClickTarget::QuickDeleteTile { .. })) {
+                if matches!(
+                    top_hit,
+                    Some(
+                        ClickTarget::QuickDeleteTile { .. }
+                            | ClickTarget::ToggleEditMode
+                            | ClickTarget::AddSection
+                    )
+                ) {
                     return LauncherAction::None;
+                }
+                if self.edit_mode {
+                    if let Some(plan) = &self.last_plan {
+                        for sec in plan.sections.iter().rev() {
+                            if let Some(rkind) = hit_test_section_resize(sec, dx, dy) {
+                                self.section_drag = Some(SectionDragState {
+                                    section_id: sec.section_id.clone(),
+                                    kind: rkind,
+                                    start_dip: [dx, dy],
+                                    curr_dip: [dx, dy],
+                                    orig_rel_rect: sec.rel_rect,
+                                    active: false,
+                                });
+                                return LauncherAction::None;
+                            }
+                        }
+                    }
+                }
+                if matches!(top_hit, Some(ClickTarget::SectionAddTile { .. })) {
+                    return LauncherAction::None;
+                }
+                if self.edit_mode {
+                    if let Some(plan) = &self.last_plan {
+                        for sec in plan.sections.iter().rev() {
+                            if point_in_rect(dx, dy, sec.header_rect)
+                                && !sec.add_btn_rect.is_some_and(|r| point_in_rect(dx, dy, r))
+                            {
+                                self.section_drag = Some(SectionDragState {
+                                    section_id: sec.section_id.clone(),
+                                    kind: SectionDragKind::Move,
+                                    start_dip: [dx, dy],
+                                    curr_dip: [dx, dy],
+                                    orig_rel_rect: sec.rel_rect,
+                                    active: false,
+                                });
+                                return LauncherAction::None;
+                            }
+                        }
+                    }
                 }
                 if let Some(plan) = &self.last_plan {
                     for sec in &plan.sections {
@@ -886,6 +1046,7 @@ impl LauncherController {
 
         if msg == WM_RBUTTONUP {
             self.drag_state = None;
+            self.section_drag = None;
             if self.modal.is_some() || !self.results.is_empty() {
                 return LauncherAction::None;
             }
@@ -894,6 +1055,16 @@ impl LauncherController {
 
         if msg != WM_LBUTTONUP {
             return LauncherAction::None;
+        }
+
+        if let Some(sdrag) = self.section_drag.take() {
+            if sdrag.active {
+                if let Some(ref working) = self.working_cfg {
+                    self.last_external_cfg = Some(working.clone());
+                    return LauncherAction::ConfigUpdated(working.clone());
+                }
+                return LauncherAction::None;
+            }
         }
 
         if let Some(drag) = self.drag_state.take() {
@@ -1359,6 +1530,9 @@ impl LauncherController {
             ContextMenuOutcome::MoveSection(sid, delta) => {
                 return self.mutate_launcher_cfg(cfg, |lc| move_section(lc, &sid, delta));
             }
+            ContextMenuOutcome::ResetSectionGeometry(sid) => {
+                return self.mutate_launcher_cfg(cfg, |lc| reset_section_geometry(lc, &sid));
+            }
             ContextMenuOutcome::DeleteSection(sid) => {
                 return self.mutate_launcher_cfg(cfg, |lc| delete_section(lc, &sid));
             }
@@ -1543,6 +1717,11 @@ impl LauncherController {
         let selected_idx = self.selected_idx;
         let edit_mode = self.edit_mode;
         let drag_state = self.drag_state.clone();
+        let active_section_drag_id = self
+            .section_drag
+            .as_ref()
+            .filter(|d| d.active)
+            .map(|d| d.section_id.clone());
         let apps = &self.apps;
         let mut modal_max_scroll_y = 0.0f32;
         let modal = self.modal.as_ref();
@@ -1578,6 +1757,7 @@ impl LauncherController {
                 &plan,
                 edit_mode,
                 drag_state.as_ref(),
+                active_section_drag_id.as_deref(),
                 apps,
                 modal,
                 power_menu_open,
@@ -1776,14 +1956,52 @@ fn make_launcher_glass_panels(
 
     let lp_t = 1.0 - res_t;
     if lp_t > 0.02 {
+        let clip_top = plan.content_top - 4.0;
+        let clip_bottom = (dip_h - 34.0).max(clip_top + 60.0);
         for sec in &plan.sections {
+            let b = sec.bounds_rect;
+            if b[1] + b[3] > clip_top && b[1] < clip_bottom {
+                let vis_top = b[1].max(clip_top);
+                let vis_bot = (b[1] + b[3]).min(clip_bottom);
+                if vis_bot - vis_top > 12.0 {
+                    let sec_dip = transform_rect_around(
+                        [b[0], vis_top, b[2], vis_bot - vis_top],
+                        origin_cx,
+                        origin_cy,
+                        panel_scale,
+                        panel_slide_y,
+                    );
+                    let mut sec_glass = make_glass_uniforms_from_theme(
+                        tokens,
+                        accent,
+                        sw,
+                        sh,
+                        scale_rect(sec_dip, scale),
+                        18.0 * panel_scale * scale,
+                        time_sec,
+                        0.04 * alpha * lp_t,
+                        cursor_px,
+                    );
+                    apply_launcher_panel_opacity(&mut sec_glass, tokens, launcher_op);
+                    sec_glass.tint_color[3] *= 0.42;
+                    apply_glass_opacity(&mut sec_glass, alpha * lp_t);
+                    panels.push(sec_glass);
+                }
+            }
             if sec.collapsed {
                 continue;
             }
+            let sec_inner_top = (sec.header_rect[1] + sec.header_rect[3] + 2.0).max(clip_top);
+            let sec_inner_bot = (b[1] + b[3] - 4.0).min(clip_bottom);
             match sec.kind {
                 LaunchpadSectionKind::WidgetsStrip | LaunchpadSectionKind::TileGrid => {
                     for item in &sec.tiles {
                         if sec.kind == LaunchpadSectionKind::TileGrid && !is_widget_tile(&item.tile) {
+                            continue;
+                        }
+                        if item.rect[1] + item.rect[3] <= sec_inner_top
+                            || item.rect[1] >= sec_inner_bot
+                        {
                             continue;
                         }
                         let card_dip = transform_rect_around(
@@ -1817,6 +2035,11 @@ fn make_launcher_glass_panels(
                 }
                 LaunchpadSectionKind::ShortcutsBar => {
                     for item in &sec.tiles {
+                        if item.rect[1] + item.rect[3] <= sec_inner_top
+                            || item.rect[1] >= sec_inner_bot
+                        {
+                            continue;
+                        }
                         let chip_dip = transform_rect_around(
                             item.rect,
                             origin_cx,
@@ -1913,6 +2136,7 @@ fn draw_launcher_d2d(
     plan: &LaunchpadLayoutPlan,
     edit_mode: bool,
     drag_state: Option<&DragTileState>,
+    active_section_drag_id: Option<&str>,
     apps: &[IndexedApp],
     modal: Option<&LaunchpadModal>,
     power_menu_open: bool,
@@ -2074,6 +2298,7 @@ fn draw_launcher_d2d(
             media,
             edit_mode,
             drag_state,
+            active_section_drag_id,
             hover_dip,
             icon_rgba_cache,
             icon_bmp_cache,
@@ -2758,6 +2983,7 @@ fn draw_launchpad_sections(
     media: &MediaSnapshot,
     edit_mode: bool,
     drag_state: Option<&DragTileState>,
+    active_section_drag_id: Option<&str>,
     hover_dip: Option<[f32; 2]>,
     icon_rgba_cache: &mut AppIconCache,
     icon_bmp_cache: &mut HashMap<String, Option<ID2D1Bitmap1>>,
@@ -2767,7 +2993,7 @@ fn draw_launchpad_sections(
         let badge_w = ((plan.add_section_btn_rect.map(|r| r[0]).unwrap_or(plan.edit_btn_rect[0])
             - plan.grid_x
             - 12.0)
-            .clamp(160.0, 420.0))
+            .clamp(160.0, 560.0))
         .max(160.0);
         let status_r = [plan.grid_x, plan.edit_btn_rect[1], badge_w, plan.edit_btn_rect[3]];
         draw_glass_pill(
@@ -2781,7 +3007,7 @@ fn draw_launchpad_sections(
         draw_text_left_vcentered(
             ctx,
             dwrite,
-            "Edit Mode  ·  Click tile to edit or + Add Tile",
+            "Edit Mode  ·  Drag header to move block · Drag corner/edges to resize · Click tile to edit",
             [status_r[0] + 12.0, status_r[1], status_r[2] - 20.0, status_r[3]],
             11.0,
             600,
@@ -2862,16 +3088,33 @@ fn draw_launchpad_sections(
             continue;
         }
 
-        if edit_mode {
-            draw_glass_pill(
-                ctx,
-                sec.bounds_rect,
-                16.0,
-                surface_fill(tokens, 0.025),
-                hairline_color(tokens, 0.12),
+        let is_sec_dragged = active_section_drag_id == Some(sec.section_id.as_str());
+        let resize_hov = edit_mode
+            && hover_dip.is_some_and(|[hx, hy]| hit_test_section_resize(sec, hx, hy).is_some());
+        let (blk_fill, blk_border, blk_bw) = if is_sec_dragged {
+            (
+                surface_fill(tokens, 0.05),
+                [accent[0], accent[1], accent[2], 0.72],
+                1.4,
+            )
+        } else if edit_mode {
+            (
+                surface_fill(tokens, 0.035),
+                if resize_hov {
+                    [accent[0], accent[1], accent[2], 0.48]
+                } else {
+                    hairline_color(tokens, 0.22)
+                },
+                0.95,
+            )
+        } else {
+            (
+                surface_fill(tokens, 0.02),
+                hairline_color(tokens, 0.11),
                 0.75,
-            );
-        }
+            )
+        };
+        draw_glass_pill(ctx, sec.bounds_rect, 18.0, blk_fill, blk_border, blk_bw);
 
         let header_hov = hover_dip.is_some_and(|[hx, hy]| point_in_rect(hx, hy, sec.header_rect));
         let chevron = if sec.collapsed { ">" } else { "v" };
@@ -2944,6 +3187,16 @@ fn draw_launchpad_sections(
         }
 
         if !sec.collapsed {
+            let sec_clip = D2D_RECT_F {
+                left: sec.bounds_rect[0] + 4.0,
+                top: sec.header_rect[1] + sec.header_rect[3] + 2.0,
+                right: sec.bounds_rect[0] + sec.bounds_rect[2] - 4.0,
+                bottom: (sec.bounds_rect[1] + sec.bounds_rect[3] - 4.0)
+                    .max(sec.header_rect[1] + sec.header_rect[3] + 10.0),
+            };
+            unsafe {
+                ctx.PushAxisAlignedClip(&sec_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            }
             let sec_len = sec.tiles.len();
             for item in &sec.tiles {
                 let hovered = hover_dip.is_some_and(|[hx, hy]| point_in_rect(hx, hy, item.rect));
@@ -3114,6 +3367,36 @@ fn draw_launchpad_sections(
                         section_id: sec.section_id.clone(),
                     },
                 });
+            }
+            unsafe {
+                ctx.PopAxisAlignedClip();
+            }
+
+            if let Some(rh) = sec.resize_handle_rect {
+                let rh_hov = hover_dip.is_some_and(|[hx, hy]| {
+                    hit_test_section_resize(sec, hx, hy).is_some()
+                });
+                let grip_col = if is_sec_dragged || rh_hov {
+                    [accent[0], accent[1], accent[2], 0.92]
+                } else {
+                    hairline_color(tokens, 0.42)
+                };
+                for step in 0..3 {
+                    let offset = step as f32 * 4.5;
+                    draw_glass_pill(
+                        ctx,
+                        [
+                            rh[0] + 3.0 + offset,
+                            rh[1] + rh[3] - 3.5 - offset * 0.4,
+                            (10.0 - offset).max(3.0),
+                            2.0,
+                        ],
+                        1.0,
+                        grip_col,
+                        [0.0; 4],
+                        0.0,
+                    );
+                }
             }
         }
     }
