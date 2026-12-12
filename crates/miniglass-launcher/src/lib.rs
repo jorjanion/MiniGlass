@@ -3953,33 +3953,52 @@ fn draw_modal_text_input(
         border,
         if active { 1.15 } else { 0.85 },
     );
-    let show_placeholder = value.is_empty() && !active;
-    let disp = if show_placeholder {
-        placeholder.to_string()
-    } else if active && caret_on {
-        format!("{value}|")
+    if value.is_empty() {
+        draw_text_left_vcentered(
+            ctx,
+            dwrite,
+            placeholder,
+            [rect[0] + 14.0, rect[1], (rect[2] - 26.0).max(20.0), rect[3]],
+            12.5,
+            500,
+            [
+                tokens.text_secondary[0],
+                tokens.text_secondary[1],
+                tokens.text_secondary[2],
+                tokens.text_secondary[3] * 0.65,
+            ],
+        );
+        if active && caret_on {
+            draw_glass_pill(
+                ctx,
+                [
+                    rect[0] + 11.0,
+                    rect[1] + 7.0,
+                    1.5,
+                    (rect[3] - 14.0).max(12.0),
+                ],
+                0.75,
+                accent,
+                [0.0; 4],
+                0.0,
+            );
+        }
     } else {
-        value.to_string()
-    };
-    let text_col = if show_placeholder {
-        [
-            tokens.text_secondary[0],
-            tokens.text_secondary[1],
-            tokens.text_secondary[2],
-            tokens.text_secondary[3] * 0.65,
-        ]
-    } else {
-        tokens.text_primary
-    };
-    draw_text_left_vcentered(
-        ctx,
-        dwrite,
-        &disp,
-        [rect[0] + 12.0, rect[1], (rect[2] - 24.0).max(20.0), rect[3]],
-        12.5,
-        500,
-        text_col,
-    );
+        let disp = if active && caret_on {
+            format!("{value}|")
+        } else {
+            value.to_string()
+        };
+        draw_text_left_vcentered(
+            ctx,
+            dwrite,
+            &disp,
+            [rect[0] + 12.0, rect[1], (rect[2] - 24.0).max(20.0), rect[3]],
+            12.5,
+            500,
+            tokens.text_primary,
+        );
+    }
     hits.push(HitRect {
         rect,
         action: ClickTarget::ModalField(field_idx),
@@ -4592,41 +4611,52 @@ fn draw_modal_pick_app(
         [search_r[0] + 11.0, search_r[1] + 10.0, 16.0, 16.0],
         tokens.text_secondary,
     );
-    let disp = if modal.search_query.is_empty() {
-        if caret_on {
-            "|".to_string()
-        } else {
-            "Search installed Windows apps...".to_string()
-        }
-    } else if caret_on {
-        format!("{}|", modal.search_query)
-    } else {
-        modal.search_query.clone()
-    };
-    let text_col = if modal.search_query.is_empty() && !caret_on {
-        [
-            tokens.text_secondary[0],
-            tokens.text_secondary[1],
-            tokens.text_secondary[2],
-            tokens.text_secondary[3] * 0.65,
-        ]
-    } else {
-        tokens.text_primary
-    };
     let text_w = if modal.search_query.is_empty() {
         fw - 46.0
     } else {
         fw - 78.0
     };
-    draw_text_left_vcentered(
-        ctx,
-        dwrite,
-        &disp,
-        [search_r[0] + 34.0, search_r[1], text_w.max(60.0), search_r[3]],
-        13.0,
-        500,
-        text_col,
-    );
+    if modal.search_query.is_empty() {
+        draw_text_left_vcentered(
+            ctx,
+            dwrite,
+            "Search installed Windows apps...",
+            [search_r[0] + 37.0, search_r[1], text_w.max(60.0), search_r[3]],
+            13.0,
+            500,
+            [
+                tokens.text_secondary[0],
+                tokens.text_secondary[1],
+                tokens.text_secondary[2],
+                tokens.text_secondary[3] * 0.65,
+            ],
+        );
+        if caret_on {
+            draw_glass_pill(
+                ctx,
+                [search_r[0] + 34.0, search_r[1] + 9.0, 1.5, 18.0],
+                0.75,
+                accent,
+                [0.0; 4],
+                0.0,
+            );
+        }
+    } else {
+        let disp = if caret_on {
+            format!("{}|", modal.search_query)
+        } else {
+            modal.search_query.clone()
+        };
+        draw_text_left_vcentered(
+            ctx,
+            dwrite,
+            &disp,
+            [search_r[0] + 34.0, search_r[1], text_w.max(60.0), search_r[3]],
+            13.0,
+            500,
+            tokens.text_primary,
+        );
+    }
     if !modal.search_query.is_empty() {
         let clr_r = [search_r[0] + search_r[2] - 32.0, search_r[1] + 6.0, 24.0, 24.0];
         let clr_hov = hover_dip.is_some_and(|[hx, hy]| point_in_rect(hx, hy, clr_r));
