@@ -28,7 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use miniglass_core::{cursor_monitor, enumerate_monitors, MiniGlassConfig, MonitorInfo, ThemeTokens};
 
-use crate::animation::SpringValue;
+use crate::animation::{OriginTransition, SpringValue};
 use crate::d2d_helpers::{
     create_text_format, d2d_color, draw_folder_icon, draw_gear_icon, draw_glass_pill,
     draw_power_icon, draw_text, draw_widget_icon,
@@ -560,8 +560,7 @@ struct PanelState {
     items: Vec<MenuItem>,
     layout: PanelLayout,
     placement: MenuPlacement,
-    is_submenu: bool,
-    open_spring: SpringValue,
+    transition: OriginTransition,
     closing: bool,
     hover_index: Option<usize>,
     hover_y: SpringValue,
@@ -668,15 +667,13 @@ impl PanelState {
     fn start_close(&mut self) {
         if !self.closing {
             self.closing = true;
-            self.open_spring.stiffness = 620.0;
-            self.open_spring.damping = 38.0;
-            self.open_spring.set_target(0.0);
+            self.transition.close();
             self.dirty = true;
         }
     }
 
     fn is_animating(&self) -> bool {
-        self.open_spring.is_active()
+        self.transition.is_active()
             || self.hover_y.is_active()
             || self.hover_alpha.is_active()
             || self.closing
@@ -690,31 +687,22 @@ impl PanelState {
         time_sec: f32,
         cursor_screen_px: [i32; 2],
     ) {
-        let _ = self.open_spring.step(dt);
+        let _ = self.transition.step(dt);
         let _ = self.hover_y.step(dt);
         let _ = self.hover_alpha.step(dt);
         self.dirty = false;
 
-        let raw_t = self.open_spring.value;
-        let t = raw_t.clamp(0.0, 1.0);
-        let s = 0.90 + 0.10 * raw_t.clamp(0.0, 1.04);
-        let slide_dip = if self.is_submenu {
-            let dir = if self.placement.opens_left { 10.0 } else { -10.0 };
-            [dir * (1.0 - t), 0.0]
-        } else {
-            let dir = if self.placement.opens_upward { 8.0 } else { -8.0 };
-            [0.0, dir * (1.0 - t)]
-        };
+        let sample = self.transition.sample();
+        let t = sample.opacity;
+        let s = sample.scale;
 
         let scale = self.placement.scale;
         let card = self.card_rect_dip();
-        let ox = self.placement.origin_dip[0];
-        let oy = self.placement.origin_dip[1];
-
-        let anim_card_x = ox + (card[0] - ox) * s + slide_dip[0];
-        let anim_card_y = oy + (card[1] - oy) * s + slide_dip[1];
-        let anim_card_w = card[2] * s;
-        let anim_card_h = card[3] * s;
+        let anim_card = sample.transform_rect(card);
+        let anim_card_x = anim_card[0];
+        let anim_card_y = anim_card[1];
+        let anim_card_w = anim_card[2];
+        let anim_card_h = anim_card[3];
 
         let local_cx = (cursor_screen_px[0] - self.placement.x_px) as f32;
         let local_cy = (cursor_screen_px[1] - self.placement.y_px) as f32;
@@ -766,8 +754,8 @@ impl PanelState {
                 M12: 0.0,
                 M21: 0.0,
                 M22: s,
-                M31: ox * (1.0 - s) + slide_dip[0],
-                M32: oy * (1.0 - s) + slide_dip[1],
+                M31: sample.offset[0],
+                M32: sample.offset[1],
             };
             ctx.SetTransform(&xform);
 
@@ -1587,6 +1575,15 @@ fn draw_menu_icon(
     }
 }
 
+fn menu_origin_transition(placement: &MenuPlacement, is_submenu: bool) -> OriginTransition {
+    let slide = if is_submenu {
+        [if placement.opens_left { 10.0 } else { -10.0 }, 0.0]
+    } else {
+        [0.0, if placement.opens_upward { 8.0 } else { -8.0 }]
+    };
+    OriginTransition::new(placement.origin_dip).with_slide(slide)
+}
+
 fn spawn_panel(
     device: &Arc<RenderDevice>,
     items: Vec<MenuItem>,
@@ -1664,16 +1661,15 @@ fn spawn_panel(
         2,
     );
 
-    let mut open_spring = SpringValue::with_params(0.0, 440.0, 28.0);
-    open_spring.set_target(1.0);
+    let mut transition = menu_origin_transition(&placement, is_submenu);
+    transition.open();
 
     let mut panel = PanelState {
         surface,
         items,
         layout,
         placement,
-        is_submenu,
-        open_spring,
+        transition,
         closing: false,
         hover_index: None,
         hover_y: SpringValue::with_params(SHADOW_PAD_DIP + MENU_PAD_Y, 520.0, 34.0),
@@ -2016,7 +2012,7 @@ pub fn show_glass_context_menu(
         if dismissing
             && panels
                 .iter()
-                .all(|p| p.closing && p.open_spring.value <= 0.02)
+                .all(|p| p.closing && p.transition.is_closed())
         {
             break;
         }
@@ -2169,5 +2165,28 @@ mod tests {
         assert_eq!(find_next_interactive_index(&items, Some(3), 1), Some(5));
         assert_eq!(find_next_interactive_index(&items, Some(5), 1), Some(3));
         assert_eq!(find_next_interactive_index(&items, Some(3), -1), Some(5));
+    }
+
+    #[test]
+    fn menu_origin_transition_springs_open_and_closes_from_anchor() {
+        let mon = test_monitor(0, 0, 1920, 1080, 1.0);
+        let placement = compute_menu_placement(&mon, [300, 200], 220.0, 180.0);
+        let mut tr = menu_origin_transition(&placement, false);
+        assert_eq!(tr.anchor, placement.origin_dip);
+        assert_eq!(tr.slide_from, [0.0, -8.0]);
+
+        tr.open();
+        for _ in 0..360 {
+            tr.step(1.0 / 180.0);
+        }
+        let open = tr.sample();
+        assert!((open.scale - 1.0).abs() < 1e-3);
+        assert!((open.opacity - 1.0).abs() < 1e-3);
+
+        tr.close();
+        for _ in 0..360 {
+            tr.step(1.0 / 180.0);
+        }
+        assert!(tr.is_closed());
     }
 }
