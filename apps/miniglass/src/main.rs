@@ -33,12 +33,11 @@ use miniglass_battery::{build_hardware_diagnostics_report, BatteryEngine};
 use miniglass_core::{
     enable_per_monitor_dpi_v2, enforce_native_taskbars_hidden, ensure_taskbar_recovered_on_startup,
     enumerate_monitors, execute_power_action, hide_native_taskbar, is_system_audio_playing,
-    open_windows_bluetooth_settings, open_windows_network_settings, query_fullscreen_report,
-    query_smtc_snapshot, remove_all_reserved_appbars, restore_native_taskbar,
-    smtc_snapshot_revision, AccentMode,
-    BatterySnapshot, ConnectivityService, DockWidgetKind, FullscreenReport, MiniGlassConfig,
-    MonitorInfo, PowerAction, Rgba, TelemetryCollector, ThemeId, ThemeTokens,
-    WidgetInstanceConfig, WidgetKind,
+    open_windows_bluetooth_settings, open_windows_network_settings, open_windows_power_settings,
+    query_fullscreen_report, query_smtc_snapshot, remove_all_reserved_appbars,
+    restore_native_taskbar, smtc_snapshot_revision, AccentMode, BatterySnapshot,
+    ConnectivityService, DockWidgetKind, FullscreenReport, MiniGlassConfig, MonitorInfo,
+    PowerAction, Rgba, TelemetryCollector, ThemeId, ThemeTokens, WidgetInstanceConfig, WidgetKind,
 };
 use miniglass_dock::{DockController, DockEvent};
 use miniglass_launcher::win_hook::WinHotkeyGuard;
@@ -880,6 +879,10 @@ fn run_app() -> Result<()> {
                             DockEvent::OpenWindowsBluetoothSettings => {
                                 dock.close_all_popups();
                                 open_windows_bluetooth_settings();
+                            }
+                            DockEvent::OpenWindowsPowerSettings => {
+                                dock.close_all_popups();
+                                open_windows_power_settings();
                             }
                             DockEvent::PowerAction(action) => {
                                 dock.close_all_popups();

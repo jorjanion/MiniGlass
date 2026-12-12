@@ -35,25 +35,26 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use miniglass_core::{
     adjust_master_volume, appbar_edge_for_position, current_work_area_for_monitor,
     extract_aumid_from_exec_path, extract_store_app_icon_bgra, get_master_volume,
-    remove_all_reserved_appbars, restore_all_work_areas, send_media_action,
-    sync_reserved_appbars_async, AppBarReservation, AudioStatus, BatterySnapshot,
-    ConnectivitySnapshot, DockAlarmItem, DockConfig, DockMonitorConfig, DockPosition,
-    DockVisibilityMode, DockWidgetConfig, DockWidgetKind, DockZone, FullscreenReport,
-    HardwareSnapshot, LyricsService, LyricsState, MediaAction, MediaSnapshot, MiniGlassConfig,
-    MonitorInfo, NetworkKind, PinnedApp, PowerAction, ThemeId, ThemeTokens, WeatherService,
-    WeatherSnapshot, WorldClockEntry,
+    query_system_battery_status, remove_all_reserved_appbars, restore_all_work_areas,
+    send_media_action, set_power_performance_mode, sync_reserved_appbars_async, AppBarReservation,
+    AudioStatus, BatterySnapshot, ConnectivitySnapshot, DockAlarmItem, DockConfig,
+    DockMonitorConfig, DockPosition, DockVisibilityMode, DockWidgetConfig, DockWidgetKind,
+    DockZone, FullscreenReport, HardwareSnapshot, LyricsService, LyricsState, MediaAction,
+    MediaSnapshot, MiniGlassConfig, MonitorInfo, NetworkKind, PinnedApp, PowerAction,
+    SystemBatteryStatus, ThemeId, ThemeTokens, WeatherService, WeatherSnapshot, WorldClockEntry,
 };
 use miniglass_render::d2d_helpers::{
     create_text_format, d2d_color, draw_app_icon_fallback, draw_external_icon,
 };
 use miniglass_render::surface::make_glass_uniforms_from_theme;
 use miniglass_render::{
-    apply_surface_opacity, create_bitmap_from_bgra, create_bitmap_from_hicon,
-    create_bitmap_from_rgba, draw_bluetooth_icon, draw_ethernet_icon, draw_gear_icon,
-    draw_glass_pill, draw_hairline_h, draw_hairline_v, draw_media_glyph, draw_power_icon,
-    draw_speaker_icon, draw_text, draw_text_centered, draw_timer_icon, draw_wifi_icon,
-    draw_win11_logo, hairline_color, surface_fill, CompositionSurface, GlassMenuTheme,
-    GlassUniforms, MediaGlyph, RenderDevice, SharedBackdrop, SpringValue, WindowPlacement,
+    apply_surface_opacity, battery_status_color, create_bitmap_from_bgra, create_bitmap_from_hicon,
+    create_bitmap_from_rgba, draw_battery_meter, draw_bluetooth_icon, draw_charging_bolt_icon,
+    draw_ethernet_icon, draw_gear_icon, draw_glass_pill, draw_hairline_h, draw_hairline_v,
+    draw_media_glyph, draw_power_icon, draw_speaker_icon, draw_text, draw_text_centered,
+    draw_timer_icon, draw_wifi_icon, draw_win11_logo, hairline_color, surface_fill,
+    CompositionSurface, GlassMenuTheme, GlassUniforms, MediaGlyph, RenderDevice, SharedBackdrop,
+    SpringValue, WindowPlacement,
 };
 
 use crate::context_menu::{
@@ -248,6 +249,7 @@ pub enum DockEvent {
     ToggleBluetooth(bool),
     OpenWindowsNetworkSettings,
     OpenWindowsBluetoothSettings,
+    OpenWindowsPowerSettings,
     PowerAction(PowerAction),
 }
 
@@ -445,6 +447,9 @@ enum HitAction {
         widget_id: String,
     },
     Battery {
+        widget_id: String,
+    },
+    SystemBattery {
         widget_id: String,
     },
     Connectivity {
@@ -673,6 +678,8 @@ pub struct DockController {
     widget_popup: DockWidgetPopup,
     last_weather: WeatherSnapshot,
     last_lyrics: LyricsState,
+    last_system_battery: SystemBatteryStatus,
+    last_system_battery_poll: Instant,
     cached_dock_cfg: DockConfig,
     last_menu_theme: GlassMenuTheme,
     widgets_edit_mode: bool,
@@ -708,6 +715,8 @@ impl DockController {
             widget_popup: DockWidgetPopup::default(),
             last_weather: WeatherSnapshot::default(),
             last_lyrics: LyricsState::default(),
+            last_system_battery: query_system_battery_status(),
+            last_system_battery_poll: Instant::now(),
             cached_dock_cfg: DockConfig::default(),
             last_menu_theme: GlassMenuTheme {
                 tokens: ThemeTokens::from_preset(ThemeId::LiquidGlass),
@@ -899,6 +908,7 @@ impl DockController {
                 None,
                 &self.last_weather,
                 &BatterySnapshot::default(),
+                &self.last_system_battery,
                 None,
             );
             let scfg = surface_cfg(&mcfg);
@@ -1143,6 +1153,10 @@ impl DockController {
 
     pub fn is_connectivity_popup_open(&self) -> bool {
         self.widget_popup.open_kind() == Some(WidgetPopupKind::Connectivity)
+    }
+
+    pub fn is_system_battery_popup_open(&self) -> bool {
+        self.widget_popup.open_kind() == Some(WidgetPopupKind::SystemBattery)
     }
 
     pub fn is_power_popup_open(&self) -> bool {
@@ -1566,6 +1580,14 @@ impl DockController {
                 PopupOutcome::UnhideAllBatteryDevices => {
                     out.push(DockEvent::UnhideAllBatteryDevices);
                 }
+                PopupOutcome::SetPowerPerformanceMode(mode) => {
+                    let _ = set_power_performance_mode(mode);
+                    self.last_system_battery = query_system_battery_status();
+                    self.last_system_battery_poll = Instant::now();
+                }
+                PopupOutcome::OpenWindowsPowerSettings => {
+                    out.push(DockEvent::OpenWindowsPowerSettings);
+                }
                 PopupOutcome::RefreshConnectivity => {
                     out.push(DockEvent::RefreshConnectivity);
                 }
@@ -1655,6 +1677,9 @@ impl DockController {
                         }
                         Some(HitAction::Battery { .. }) => {
                             popup_kind_active == Some(WidgetPopupKind::Battery)
+                        }
+                        Some(HitAction::SystemBattery { .. }) => {
+                            popup_kind_active == Some(WidgetPopupKind::SystemBattery)
                         }
                         Some(HitAction::Connectivity { .. }) => {
                             popup_kind_active == Some(WidgetPopupKind::Connectivity)
@@ -1846,6 +1871,18 @@ impl DockController {
                             if let Some(rect) = inst.last_rect {
                                 toggle_widget_popup_req = Some((
                                     WidgetPopupKind::Battery,
+                                    inst.monitor.clone(),
+                                    inst.cached_mcfg.position,
+                                    rect,
+                                    h.rect[0] + h.rect[2] * 0.5,
+                                    h.rect[1] + h.rect[3] * 0.5,
+                                ));
+                            }
+                        }
+                        HitAction::SystemBattery { .. } => {
+                            if let Some(rect) = inst.last_rect {
+                                toggle_widget_popup_req = Some((
+                                    WidgetPopupKind::SystemBattery,
                                     inst.monitor.clone(),
                                     inst.cached_mcfg.position,
                                     rect,
@@ -2087,6 +2124,7 @@ impl DockController {
                         | HitAction::AlarmsTimers { .. }
                         | HitAction::HardwareStats { .. }
                         | HitAction::Battery { .. }
+                        | HitAction::SystemBattery { .. }
                         | HitAction::Connectivity { .. }
                         | HitAction::VolumeMute { .. }
                         | HitAction::Clock { .. }
@@ -2116,6 +2154,9 @@ impl DockController {
                             }
                             HitAction::Battery { widget_id } => {
                                 (widget_id.clone(), DockWidgetKind::Battery)
+                            }
+                            HitAction::SystemBattery { widget_id } => {
+                                (widget_id.clone(), DockWidgetKind::SystemBattery)
                             }
                             HitAction::Connectivity { widget_id } => {
                                 (widget_id.clone(), DockWidgetKind::Connectivity)
@@ -2212,6 +2253,10 @@ impl DockController {
             );
         }
         if let Some((kind, mon, pos, dock_rect, cx, cy)) = toggle_widget_popup_req {
+            if kind == WidgetPopupKind::SystemBattery {
+                self.last_system_battery = query_system_battery_status();
+                self.last_system_battery_poll = Instant::now();
+            }
             self.timers.close_immediately();
             self.tray_flyout.close_immediately();
             let bd = self
@@ -2262,6 +2307,10 @@ impl DockController {
         self.timers.sync_alarms_from_config(&cfg.dock.alarms);
 
         let mut any_animating = self.timers.tick(dt);
+        if self.last_system_battery_poll.elapsed() >= Duration::from_secs(5) {
+            self.last_system_battery = query_system_battery_status();
+            self.last_system_battery_poll = Instant::now();
+        }
         self.last_weather = self
             .weather
             .poll(&cfg.dock.weather_city, cfg.dock.weather_fahrenheit);
@@ -2306,6 +2355,7 @@ impl DockController {
                 lyrics: &self.last_lyrics,
                 weather: &self.last_weather,
                 battery,
+                system_battery: &self.last_system_battery,
                 connectivity,
                 audio,
                 time_sec,
@@ -2315,6 +2365,7 @@ impl DockController {
 
         let popup_mon = self.active_popup_monitor_id().map(str::to_string);
         let conn_popup_open = self.is_connectivity_popup_open();
+        let sys_batt_popup_open = self.is_system_battery_popup_open();
         let power_popup_open = self.is_power_popup_open();
         let thumb_len = media.thumbnail_bytes.as_ref().map(|b| b.len()).unwrap_or(0);
         let album_sig = format!("{}:{}:{}", media.title, media.artist, thumb_len);
@@ -2464,6 +2515,7 @@ impl DockController {
                 active_lyric,
                 &self.last_weather,
                 battery,
+                &self.last_system_battery,
                 timer_badge.as_deref(),
             );
             inst.last_length_dip = len_dip;
@@ -2679,8 +2731,15 @@ impl DockController {
                 timer_badge.hash(&mut h);
                 timer_active.hash(&mut h);
                 battery.revision.hash(&mut h);
+                self.last_system_battery.has_battery.hash(&mut h);
+                self.last_system_battery.percent.hash(&mut h);
+                self.last_system_battery.ac_online.hash(&mut h);
+                self.last_system_battery.is_charging.hash(&mut h);
+                self.last_system_battery.battery_saver.hash(&mut h);
+                self.last_system_battery.power_mode.hash(&mut h);
                 connectivity.revision.hash(&mut h);
                 conn_popup_open.hash(&mut h);
+                sys_batt_popup_open.hash(&mut h);
                 power_popup_open.hash(&mut h);
                 cfg.battery.enabled.hash(&mut h);
                 cfg.battery.hide_when_empty.hash(&mut h);
@@ -2768,6 +2827,13 @@ impl DockController {
                 "_conn_popup_open".into(),
                 if conn_open { 1.0 } else { 0.0 },
             );
+            let sys_batt_open =
+                self.widget_popup.open_kind() == Some(WidgetPopupKind::SystemBattery)
+                    && self.widget_popup.active_monitor_id() == Some(inst.monitor.id.as_str());
+            hover_weights.insert(
+                "_sys_batt_popup_open".into(),
+                if sys_batt_open { 1.0 } else { 0.0 },
+            );
             let power_open = self.widget_popup.open_kind() == Some(WidgetPopupKind::Power)
                 && self.widget_popup.active_monitor_id() == Some(inst.monitor.id.as_str());
             hover_weights.insert(
@@ -2811,6 +2877,7 @@ impl DockController {
                     active_lyric,
                     weather_snap,
                     battery,
+                    &self.last_system_battery,
                     connectivity,
                     battery_pulse,
                     &audio,
@@ -2933,6 +3000,7 @@ fn horizontal_widget_width_dip(
     lyric: Option<&str>,
     weather: &WeatherSnapshot,
     battery: &BatterySnapshot,
+    system_battery: &SystemBatteryStatus,
     alarm_lbl: Option<&str>,
     battery_max_w: f32,
 ) -> f32 {
@@ -2956,6 +3024,13 @@ fn horizontal_widget_width_dip(
         }
         DockWidgetKind::HardwareStats => 138.0,
         DockWidgetKind::Battery => resolve_battery_dock_layout(cfg, battery, battery_max_w).0,
+        DockWidgetKind::SystemBattery => {
+            if system_battery.has_battery {
+                58.0
+            } else {
+                0.0
+            }
+        }
         DockWidgetKind::Connectivity => 54.0,
         DockWidgetKind::QuickControls => 60.0,
         DockWidgetKind::Clock => {
@@ -2982,6 +3057,7 @@ fn vertical_widget_height_dip(
     w: &DockWidgetConfig,
     cfg: &MiniGlassConfig,
     battery: &BatterySnapshot,
+    system_battery: &SystemBatteryStatus,
     alarm_lbl: Option<&str>,
 ) -> f32 {
     match w.kind {
@@ -2999,6 +3075,13 @@ fn vertical_widget_height_dip(
         DockWidgetKind::HardwareStats => 32.0,
         DockWidgetKind::Battery => {
             if battery_widget_has_content(cfg, battery) {
+                34.0
+            } else {
+                0.0
+            }
+        }
+        DockWidgetKind::SystemBattery => {
+            if system_battery.has_battery {
                 34.0
             } else {
                 0.0
@@ -3024,6 +3107,7 @@ fn compute_dock_length_dip(
     lyric: Option<&str>,
     weather: &WeatherSnapshot,
     battery: &BatterySnapshot,
+    system_battery: &SystemBatteryStatus,
     alarm_lbl: Option<&str>,
 ) -> f32 {
     let is_vertical = matches!(mcfg.position, DockPosition::Left | DockPosition::Right);
@@ -3040,6 +3124,7 @@ fn compute_dock_length_dip(
                     && w.zone == zone
                     && w.kind != DockWidgetKind::AppsStrip
                     && (w.kind != DockWidgetKind::Battery || battery_widget_has_content(cfg, battery))
+                    && (w.kind != DockWidgetKind::SystemBattery || system_battery.has_battery)
             })
             .collect();
         if items.is_empty() {
@@ -3051,7 +3136,7 @@ fn compute_dock_length_dip(
                 total += if is_vertical { 10.0 } else { 14.0 };
             }
             total += if is_vertical {
-                vertical_widget_height_dip(w, cfg, battery, alarm_lbl)
+                vertical_widget_height_dip(w, cfg, battery, system_battery, alarm_lbl)
             } else {
                 horizontal_widget_width_dip(
                     w,
@@ -3061,6 +3146,7 @@ fn compute_dock_length_dip(
                     lyric,
                     weather,
                     battery,
+                    system_battery,
                     alarm_lbl,
                     260.0,
                 )
@@ -3525,6 +3611,7 @@ fn draw_widget_h(
     lyric: Option<&str>,
     weather: &WeatherSnapshot,
     battery: &BatterySnapshot,
+    system_battery: &SystemBatteryStatus,
     connectivity: &ConnectivitySnapshot,
     battery_mode: crate::widgets_render::BatteryPillMode,
     battery_pulse: f32,
@@ -3880,6 +3967,88 @@ fn draw_widget_h(
                 hits.push(DockHitZone {
                     rect: r,
                     kind: HitAction::Battery {
+                        widget_id: w.id.clone(),
+                    },
+                });
+            }
+        }
+        DockWidgetKind::SystemBattery => {
+            if system_battery.has_battery && r[2] > 1.0 {
+                let open = hover_weights
+                    .get("_sys_batt_popup_open")
+                    .copied()
+                    .unwrap_or(0.0)
+                    > 0.5;
+                let h = step_hover(
+                    hover_weights,
+                    &format!("sys_batt:{}", w.id),
+                    pt_in_rect(cursor_dip, r),
+                    dt,
+                    any_animating,
+                );
+                if open || h > 0.01 {
+                    let fill = if open {
+                        [accent[0], accent[1], accent[2], 0.20]
+                    } else {
+                        [hover_bg[0], hover_bg[1], hover_bg[2], hover_bg[3] * h]
+                    };
+                    let border = if open {
+                        [accent[0], accent[1], accent[2], 0.40]
+                    } else {
+                        [0.0; 4]
+                    };
+                    draw_glass_pill(ctx, r, 10.0, fill, border, if open { 0.75 } else { 0.0 });
+                }
+                let meter_r = [r[0] + 6.0, center_y - 6.0, 20.0, 12.0];
+                draw_battery_meter(
+                    ctx,
+                    d2d_factory,
+                    meter_r,
+                    system_battery.percent,
+                    system_battery.is_charging,
+                    false,
+                    20,
+                    10,
+                    tokens,
+                    accent,
+                    1.0,
+                );
+                if system_battery.is_charging {
+                    draw_charging_bolt_icon(
+                        ctx,
+                        d2d_factory,
+                        [meter_r[0] + 5.0, meter_r[1] + 2.0, 8.0, 8.0],
+                        [1.0, 1.0, 1.0, 0.96],
+                    );
+                }
+                let pct_col = if !system_battery.is_charging && system_battery.percent <= 20 {
+                    battery_status_color(
+                        system_battery.percent,
+                        false,
+                        false,
+                        20,
+                        10,
+                        tokens,
+                        accent,
+                        1.0,
+                    )
+                } else {
+                    text_pri
+                };
+                draw_text(
+                    ctx,
+                    dwrite,
+                    &format!("{}%", system_battery.percent),
+                    [r[0] + 28.0, center_y - 7.5, 26.0, 15.0],
+                    9.8,
+                    600,
+                    pct_col,
+                    false,
+                    true,
+                );
+                hits.push(DockHitZone {
+                    rect: r,
+                    kind: HitAction::SystemBattery {
                         widget_id: w.id.clone(),
                     },
                 });
@@ -4301,6 +4470,7 @@ fn draw_widget_v(
     media: &MediaSnapshot,
     weather: &WeatherSnapshot,
     battery: &BatterySnapshot,
+    system_battery: &SystemBatteryStatus,
     connectivity: &ConnectivitySnapshot,
     battery_pulse: f32,
     audio: &AudioStatus,
@@ -4639,6 +4809,87 @@ fn draw_widget_v(
                 hits.push(DockHitZone {
                     rect: br,
                     kind: HitAction::Battery {
+                        widget_id: w.id.clone(),
+                    },
+                });
+            }
+        }
+        DockWidgetKind::SystemBattery => {
+            if system_battery.has_battery && r[3] > 1.0 {
+                let br = [cap_x + 5.0, top, cap_w - 10.0, r[3]];
+                let open = hover_weights
+                    .get("_sys_batt_popup_open")
+                    .copied()
+                    .unwrap_or(0.0)
+                    > 0.5;
+                let h = step_hover(
+                    hover_weights,
+                    &format!("sys_batt:{}", w.id),
+                    pt_in_rect(cursor_dip, br),
+                    dt,
+                    any_animating,
+                );
+                if open || h > 0.01 {
+                    let fill = if open {
+                        [accent[0], accent[1], accent[2], 0.20]
+                    } else {
+                        [hover_bg[0], hover_bg[1], hover_bg[2], hover_bg[3] * h]
+                    };
+                    let border = if open {
+                        [accent[0], accent[1], accent[2], 0.40]
+                    } else {
+                        [0.0; 4]
+                    };
+                    draw_glass_pill(ctx, br, 10.0, fill, border, if open { 0.75 } else { 0.0 });
+                }
+                let meter_r = [center_x - 10.0, top + 5.0, 20.0, 11.0];
+                draw_battery_meter(
+                    ctx,
+                    d2d_factory,
+                    meter_r,
+                    system_battery.percent,
+                    system_battery.is_charging,
+                    false,
+                    20,
+                    10,
+                    tokens,
+                    accent,
+                    1.0,
+                );
+                if system_battery.is_charging {
+                    draw_charging_bolt_icon(
+                        ctx,
+                        d2d_factory,
+                        [meter_r[0] + 5.0, meter_r[1] + 1.5, 8.0, 8.0],
+                        [1.0, 1.0, 1.0, 0.96],
+                    );
+                }
+                let pct_col = if !system_battery.is_charging && system_battery.percent <= 20 {
+                    battery_status_color(
+                        system_battery.percent,
+                        false,
+                        false,
+                        20,
+                        10,
+                        tokens,
+                        accent,
+                        1.0,
+                    )
+                } else {
+                    text_pri
+                };
+                draw_text_centered(
+                    ctx,
+                    dwrite,
+                    &format!("{}%", system_battery.percent),
+                    [br[0], top + 18.0, br[2], 12.0],
+                    9.2,
+                    600,
+                    pct_col,
+                );
+                hits.push(DockHitZone {
+                    rect: br,
+                    kind: HitAction::SystemBattery {
                         widget_id: w.id.clone(),
                     },
                 });
@@ -5192,6 +5443,7 @@ fn draw_dock_d2d(
     lyric: Option<&str>,
     weather: &WeatherSnapshot,
     battery: &BatterySnapshot,
+    system_battery: &SystemBatteryStatus,
     connectivity: &ConnectivitySnapshot,
     battery_pulse: f32,
     audio: &AudioStatus,
@@ -5228,6 +5480,7 @@ fn draw_dock_d2d(
             && w.zone == zone
             && w.kind != DockWidgetKind::AppsStrip
             && (w.kind != DockWidgetKind::Battery || battery_widget_has_content(cfg, battery))
+            && (w.kind != DockWidgetKind::SystemBattery || system_battery.has_battery)
     };
     let left_widgets: Vec<&DockWidgetConfig> = widgets
         .iter()
@@ -5251,7 +5504,7 @@ fn draw_dock_d2d(
                     draw_hairline_h(ctx, cap_x + 12.0, cur, cap_w - 24.0, div_col);
                     cur += 5.0;
                 }
-                let h = vertical_widget_height_dip(w, cfg, battery, alarm_lbl);
+                let h = vertical_widget_height_dip(w, cfg, battery, system_battery, alarm_lbl);
                 draw_widget_v(
                     ctx,
                     dwrite,
@@ -5267,6 +5520,7 @@ fn draw_dock_d2d(
                     media,
                     weather,
                     battery,
+                    system_battery,
                     connectivity,
                     battery_pulse,
                     audio,
@@ -5295,7 +5549,7 @@ fn draw_dock_d2d(
                     draw_hairline_h(ctx, cap_x + 12.0, bottom, cap_w - 24.0, div_col);
                     bottom -= 5.0;
                 }
-                let h = vertical_widget_height_dip(w, cfg, battery, alarm_lbl);
+                let h = vertical_widget_height_dip(w, cfg, battery, system_battery, alarm_lbl);
                 bottom -= h;
                 draw_widget_v(
                     ctx,
@@ -5312,6 +5566,7 @@ fn draw_dock_d2d(
                     media,
                     weather,
                     battery,
+                    system_battery,
                     connectivity,
                     battery_pulse,
                     audio,
@@ -5333,7 +5588,7 @@ fn draw_dock_d2d(
 
         let mut center_reserve = 0.0;
         for w in &center_widgets {
-            center_reserve += vertical_widget_height_dip(w, cfg, battery, alarm_lbl) + 10.0;
+            center_reserve += vertical_widget_height_dip(w, cfg, battery, system_battery, alarm_lbl) + 10.0;
         }
         let apps_end = draw_apps_strip(
             ctx,
@@ -5361,7 +5616,7 @@ fn draw_dock_d2d(
         );
         let mut cy = apps_end + 4.0;
         for w in center_widgets {
-            let h = vertical_widget_height_dip(w, cfg, battery, alarm_lbl);
+            let h = vertical_widget_height_dip(w, cfg, battery, system_battery, alarm_lbl);
             if cy + h > bottom {
                 break;
             }
@@ -5380,6 +5635,7 @@ fn draw_dock_d2d(
                 media,
                 weather,
                 battery,
+                system_battery,
                 connectivity,
                 battery_pulse,
                 audio,
@@ -5420,6 +5676,7 @@ fn draw_dock_d2d(
                 lyric,
                 weather,
                 battery,
+                system_battery,
                 alarm_lbl,
                 batt_budget,
             );
@@ -5440,6 +5697,7 @@ fn draw_dock_d2d(
                 lyric,
                 weather,
                 battery,
+                system_battery,
                 connectivity,
                 batt_mode,
                 battery_pulse,
@@ -5480,6 +5738,7 @@ fn draw_dock_d2d(
                 lyric,
                 weather,
                 battery,
+                system_battery,
                 alarm_lbl,
                 batt_budget,
             ) + if i > 0 { 14.0 } else { 0.0 }
@@ -5507,6 +5766,7 @@ fn draw_dock_d2d(
                 lyric,
                 weather,
                 battery,
+                system_battery,
                 alarm_lbl,
                 batt_budget,
             )
@@ -5550,6 +5810,7 @@ fn draw_dock_d2d(
             lyric,
             weather,
             battery,
+            system_battery,
             connectivity,
             cur_batt_mode,
             battery_pulse,
@@ -5585,6 +5846,7 @@ fn draw_dock_d2d(
             lyric,
             weather,
             battery,
+            system_battery,
             alarm_lbl,
             batt_budget,
         ) + 14.0;
@@ -5625,6 +5887,7 @@ fn draw_dock_d2d(
             lyric,
             weather,
             battery,
+            system_battery,
             alarm_lbl,
             batt_budget,
         );
@@ -5649,6 +5912,7 @@ fn draw_dock_d2d(
             lyric,
             weather,
             battery,
+            system_battery,
             connectivity,
             batt_mode,
             battery_pulse,
@@ -6289,5 +6553,63 @@ mod tests {
         let (vis16, step16, _) = compute_apps_strip_layout(370.0, 16, false);
         assert_eq!(vis16, 12);
         assert!((step16 * vis16 as f32 - 370.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn system_battery_dock_widget_hides_without_battery_and_shows_on_laptop() {
+        let cfg = MiniGlassConfig::default();
+        let w = DockWidgetConfig {
+            id: "system_battery".into(),
+            kind: DockWidgetKind::SystemBattery,
+            zone: DockZone::Right,
+            visible: true,
+            ..Default::default()
+        };
+        let desktop_batt = SystemBatteryStatus {
+            has_battery: false,
+            ..Default::default()
+        };
+        let laptop_batt = SystemBatteryStatus {
+            has_battery: true,
+            percent: 84,
+            ..Default::default()
+        };
+        assert_eq!(
+            horizontal_widget_width_dip(
+                &w,
+                &cfg,
+                false,
+                &MediaSnapshot::default(),
+                None,
+                &WeatherSnapshot::default(),
+                &BatterySnapshot::default(),
+                &desktop_batt,
+                None,
+                200.0,
+            ),
+            0.0
+        );
+        assert_eq!(
+            vertical_widget_height_dip(&w, &cfg, &BatterySnapshot::default(), &desktop_batt, None),
+            0.0
+        );
+        assert!(
+            horizontal_widget_width_dip(
+                &w,
+                &cfg,
+                false,
+                &MediaSnapshot::default(),
+                None,
+                &WeatherSnapshot::default(),
+                &BatterySnapshot::default(),
+                &laptop_batt,
+                None,
+                200.0,
+            ) > 40.0
+        );
+        assert!(
+            vertical_widget_height_dip(&w, &cfg, &BatterySnapshot::default(), &laptop_batt, None)
+                > 25.0
+        );
     }
 }

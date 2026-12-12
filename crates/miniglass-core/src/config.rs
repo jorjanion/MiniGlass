@@ -89,6 +89,7 @@ pub enum DockWidgetKind {
     AlarmsTimers,
     HardwareStats,
     Battery,
+    SystemBattery,
     Connectivity,
     QuickControls,
     Clock,
@@ -108,6 +109,7 @@ impl DockWidgetKind {
             Self::AlarmsTimers => "Alarms, Stopwatch & Timers",
             Self::HardwareStats => "System Telemetry",
             Self::Battery => "Peripheral Batteries",
+            Self::SystemBattery => "Laptop Battery & Power Mode",
             Self::Connectivity => "Network & Bluetooth",
             Self::QuickControls => "Volume Control",
             Self::Clock => "Clock & Date",
@@ -127,6 +129,7 @@ impl DockWidgetKind {
             Self::AlarmsTimers => "alarms_timers",
             Self::HardwareStats => "hardware_stats",
             Self::Battery => "battery",
+            Self::SystemBattery => "system_battery",
             Self::Connectivity => "connectivity",
             Self::QuickControls => "quick_controls",
             Self::Clock => "clock",
@@ -152,6 +155,7 @@ impl DockWidgetKind {
             Self::AlarmsTimers,
             Self::HardwareStats,
             Self::Battery,
+            Self::SystemBattery,
             Self::Connectivity,
             Self::QuickControls,
             Self::Clock,
@@ -247,6 +251,7 @@ pub fn default_dock_widgets() -> Vec<DockWidgetConfig> {
         DockWidgetKind::AlarmsTimers,
         DockWidgetKind::HardwareStats,
         DockWidgetKind::Battery,
+        DockWidgetKind::SystemBattery,
         DockWidgetKind::Connectivity,
         DockWidgetKind::QuickControls,
         DockWidgetKind::Clock,
@@ -268,6 +273,38 @@ pub fn default_dock_widgets() -> Vec<DockWidgetConfig> {
     .collect()
 }
 
+fn ensure_dock_widget_entry(
+    widgets: &mut Vec<DockWidgetConfig>,
+    kind: DockWidgetKind,
+    visible: bool,
+    insert_before: &[DockWidgetKind],
+) {
+    if widgets.iter().any(|w| w.kind == kind) {
+        return;
+    }
+    let pos = if insert_before.is_empty() {
+        widgets.len()
+    } else {
+        widgets
+            .iter()
+            .position(|w| insert_before.contains(&w.kind))
+            .unwrap_or(widgets.len())
+    };
+    widgets.insert(
+        pos,
+        DockWidgetConfig {
+            id: kind.default_id().into(),
+            kind,
+            zone: kind.default_zone(),
+            visible,
+            label: String::new(),
+            command: String::new(),
+            args: String::new(),
+            icon_path: String::new(),
+        },
+    );
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct DockMonitorConfig {
@@ -282,6 +319,7 @@ pub struct DockMonitorConfig {
     pub show_clock: bool,
     pub show_hardware_stats: bool,
     pub show_battery: bool,
+    pub show_system_battery: bool,
     pub show_connectivity: bool,
     pub show_media_controls: bool,
     pub show_quick_controls: bool,
@@ -308,6 +346,7 @@ impl Default for DockMonitorConfig {
             show_clock: true,
             show_hardware_stats: true,
             show_battery: true,
+            show_system_battery: true,
             show_connectivity: true,
             show_media_controls: true,
             show_quick_controls: true,
@@ -330,6 +369,7 @@ impl DockMonitorConfig {
             DockWidgetKind::AlarmsTimers => self.show_alarms_badge,
             DockWidgetKind::HardwareStats => self.show_hardware_stats,
             DockWidgetKind::Battery => self.show_battery,
+            DockWidgetKind::SystemBattery => self.show_system_battery,
             DockWidgetKind::Connectivity => self.show_connectivity,
             DockWidgetKind::QuickControls => self.show_quick_controls,
             DockWidgetKind::Clock => self.show_clock,
@@ -349,6 +389,7 @@ impl DockMonitorConfig {
             DockWidgetKind::AlarmsTimers => self.show_alarms_badge = visible,
             DockWidgetKind::HardwareStats => self.show_hardware_stats = visible,
             DockWidgetKind::Battery => self.show_battery = visible,
+            DockWidgetKind::SystemBattery => self.show_system_battery = visible,
             DockWidgetKind::Connectivity => self.show_connectivity = visible,
             DockWidgetKind::QuickControls => self.show_quick_controls = visible,
             DockWidgetKind::Clock => self.show_clock = visible,
@@ -359,94 +400,45 @@ impl DockMonitorConfig {
         }
     }
 
+    fn inject_default_optional_widgets(&self, list: &mut Vec<DockWidgetConfig>) {
+        ensure_dock_widget_entry(
+            list,
+            DockWidgetKind::Battery,
+            self.show_battery,
+            &[DockWidgetKind::QuickControls, DockWidgetKind::Clock],
+        );
+        ensure_dock_widget_entry(
+            list,
+            DockWidgetKind::SystemBattery,
+            self.show_system_battery,
+            &[
+                DockWidgetKind::Connectivity,
+                DockWidgetKind::QuickControls,
+                DockWidgetKind::Clock,
+            ],
+        );
+        ensure_dock_widget_entry(
+            list,
+            DockWidgetKind::Connectivity,
+            self.show_connectivity,
+            &[DockWidgetKind::QuickControls, DockWidgetKind::Clock],
+        );
+        ensure_dock_widget_entry(
+            list,
+            DockWidgetKind::TrayOverflow,
+            self.show_tray_overflow,
+            &[DockWidgetKind::TraySettings],
+        );
+        ensure_dock_widget_entry(list, DockWidgetKind::Power, self.show_power, &[]);
+    }
+
     pub fn ensure_widgets_initialized(&mut self) {
         if self.widgets.is_empty() {
             self.widgets = default_dock_widgets();
         } else {
-            if !self.widgets.iter().any(|w| w.kind == DockWidgetKind::Battery) {
-                let pos = self
-                    .widgets
-                    .iter()
-                    .position(|w| {
-                        matches!(w.kind, DockWidgetKind::QuickControls | DockWidgetKind::Clock)
-                    })
-                    .unwrap_or(self.widgets.len());
-                self.widgets.insert(
-                    pos,
-                    DockWidgetConfig {
-                        id: DockWidgetKind::Battery.default_id().into(),
-                        kind: DockWidgetKind::Battery,
-                        zone: DockWidgetKind::Battery.default_zone(),
-                        visible: self.show_battery,
-                        label: String::new(),
-                        command: String::new(),
-                        args: String::new(),
-                        icon_path: String::new(),
-                    },
-                );
-            }
-            if !self
-                .widgets
-                .iter()
-                .any(|w| w.kind == DockWidgetKind::Connectivity)
-            {
-                let pos = self
-                    .widgets
-                    .iter()
-                    .position(|w| {
-                        matches!(w.kind, DockWidgetKind::QuickControls | DockWidgetKind::Clock)
-                    })
-                    .unwrap_or(self.widgets.len());
-                self.widgets.insert(
-                    pos,
-                    DockWidgetConfig {
-                        id: DockWidgetKind::Connectivity.default_id().into(),
-                        kind: DockWidgetKind::Connectivity,
-                        zone: DockWidgetKind::Connectivity.default_zone(),
-                        visible: self.show_connectivity,
-                        label: String::new(),
-                        command: String::new(),
-                        args: String::new(),
-                        icon_path: String::new(),
-                    },
-                );
-            }
-            if !self
-                .widgets
-                .iter()
-                .any(|w| w.kind == DockWidgetKind::TrayOverflow)
-            {
-                let pos = self
-                    .widgets
-                    .iter()
-                    .position(|w| w.kind == DockWidgetKind::TraySettings)
-                    .unwrap_or(self.widgets.len());
-                self.widgets.insert(
-                    pos,
-                    DockWidgetConfig {
-                        id: DockWidgetKind::TrayOverflow.default_id().into(),
-                        kind: DockWidgetKind::TrayOverflow,
-                        zone: DockWidgetKind::TrayOverflow.default_zone(),
-                        visible: self.show_tray_overflow,
-                        label: String::new(),
-                        command: String::new(),
-                        args: String::new(),
-                        icon_path: String::new(),
-                    },
-                );
-            }
-            if !self.widgets.iter().any(|w| w.kind == DockWidgetKind::Power) {
-                self.widgets.push(DockWidgetConfig {
-                    id: DockWidgetKind::Power.default_id().into(),
-                    kind: DockWidgetKind::Power,
-                    zone: DockWidgetKind::Power.default_zone(),
-                    visible: self.show_power,
-                    label: String::new(),
-                    command: String::new(),
-                    args: String::new(),
-                    icon_path: String::new(),
-                });
-            }
+            let mut list = std::mem::take(&mut self.widgets);
+            self.inject_default_optional_widgets(&mut list);
+            self.widgets = list;
         }
     }
 
@@ -456,82 +448,7 @@ impl DockMonitorConfig {
         } else {
             self.widgets.clone()
         };
-        if !out.iter().any(|w| w.kind == DockWidgetKind::Battery) {
-            let pos = out
-                .iter()
-                .position(|w| {
-                    matches!(w.kind, DockWidgetKind::QuickControls | DockWidgetKind::Clock)
-                })
-                .unwrap_or(out.len());
-            out.insert(
-                pos,
-                DockWidgetConfig {
-                    id: DockWidgetKind::Battery.default_id().into(),
-                    kind: DockWidgetKind::Battery,
-                    zone: DockWidgetKind::Battery.default_zone(),
-                    visible: self.show_battery,
-                    label: String::new(),
-                    command: String::new(),
-                    args: String::new(),
-                    icon_path: String::new(),
-                },
-            );
-        }
-        if !out
-            .iter()
-            .any(|w| w.kind == DockWidgetKind::Connectivity)
-        {
-            let pos = out
-                .iter()
-                .position(|w| {
-                    matches!(w.kind, DockWidgetKind::QuickControls | DockWidgetKind::Clock)
-                })
-                .unwrap_or(out.len());
-            out.insert(
-                pos,
-                DockWidgetConfig {
-                    id: DockWidgetKind::Connectivity.default_id().into(),
-                    kind: DockWidgetKind::Connectivity,
-                    zone: DockWidgetKind::Connectivity.default_zone(),
-                    visible: self.show_connectivity,
-                    label: String::new(),
-                    command: String::new(),
-                    args: String::new(),
-                    icon_path: String::new(),
-                },
-            );
-        }
-        if !out.iter().any(|w| w.kind == DockWidgetKind::TrayOverflow) {
-            let pos = out
-                .iter()
-                .position(|w| w.kind == DockWidgetKind::TraySettings)
-                .unwrap_or(out.len());
-            out.insert(
-                pos,
-                DockWidgetConfig {
-                    id: DockWidgetKind::TrayOverflow.default_id().into(),
-                    kind: DockWidgetKind::TrayOverflow,
-                    zone: DockWidgetKind::TrayOverflow.default_zone(),
-                    visible: self.show_tray_overflow,
-                    label: String::new(),
-                    command: String::new(),
-                    args: String::new(),
-                    icon_path: String::new(),
-                },
-            );
-        }
-        if !out.iter().any(|w| w.kind == DockWidgetKind::Power) {
-            out.push(DockWidgetConfig {
-                id: DockWidgetKind::Power.default_id().into(),
-                kind: DockWidgetKind::Power,
-                zone: DockWidgetKind::Power.default_zone(),
-                visible: self.show_power,
-                label: String::new(),
-                command: String::new(),
-                args: String::new(),
-                icon_path: String::new(),
-            });
-        }
+        self.inject_default_optional_widgets(&mut out);
         for w in &mut out {
             if w.kind != DockWidgetKind::CustomButton {
                 w.visible = w.visible && self.legacy_flag_visible(w.kind);
@@ -2018,6 +1935,10 @@ mod tests {
             .widgets
             .iter()
             .any(|w| w.kind == DockWidgetKind::Battery));
+        assert!(legacy_mon
+            .widgets
+            .iter()
+            .any(|w| w.kind == DockWidgetKind::SystemBattery));
         assert!(legacy_mon
             .widgets
             .iter()

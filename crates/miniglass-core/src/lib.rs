@@ -55,7 +55,11 @@ pub use monitors::{
     cursor_monitor, enable_per_monitor_dpi_v2, enumerate_monitors, MonitorInfo,
 };
 pub use pinned_apps::import_windows_pinned_taskbar_apps;
-pub use power::{current_windows_username, execute_power_action, PowerAction};
+pub use power::{
+    current_windows_username, execute_power_action, open_windows_power_settings,
+    query_power_performance_mode, query_system_battery_status, set_power_performance_mode,
+    PowerAction, PowerPerformanceMode, SystemBatteryStatus,
+};
 pub use smtc::{
     query_smtc_snapshot, seek_media_position, send_media_action, smtc_snapshot_revision,
     MediaAction, MediaSnapshot,

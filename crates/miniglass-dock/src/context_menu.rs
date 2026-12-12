@@ -71,7 +71,7 @@ fn dock_widget_icon(kind: DockWidgetKind) -> MenuIcon {
         DockWidgetKind::Launcher => MenuIcon::Launcher,
         DockWidgetKind::Power => MenuIcon::Power,
         DockWidgetKind::TraySettings => MenuIcon::Settings,
-        DockWidgetKind::Battery => MenuIcon::Sparkles,
+        DockWidgetKind::Battery | DockWidgetKind::SystemBattery => MenuIcon::Sparkles,
         DockWidgetKind::Connectivity => MenuIcon::External,
         _ => MenuIcon::Widgets,
     }

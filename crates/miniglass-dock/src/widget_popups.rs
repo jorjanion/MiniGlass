@@ -23,16 +23,17 @@ use miniglass_core::{
     seek_media_position, send_media_action, set_default_audio_output_device, set_master_volume,
     toggle_master_mute, AudioOutputDevice, AudioStatus, BatterySnapshot, ConnectivitySnapshot,
     DockConfig, DockPosition, HardwareSnapshot, LyricsState, LyricsStatus, MediaAction,
-    MediaSnapshot, MiniGlassConfig, MonitorInfo, NetworkKind, PowerAction, ThemeTokens,
-    WeatherSnapshot, WorldClockEntry,
+    MediaSnapshot, MiniGlassConfig, MonitorInfo, NetworkKind, PowerAction, PowerPerformanceMode,
+    SystemBatteryStatus, ThemeTokens, WeatherSnapshot, WorldClockEntry,
 };
 use miniglass_render::surface::make_glass_uniforms_from_theme;
 use miniglass_render::{
-    apply_surface_opacity, battery_status_color, create_bitmap_from_rgba, draw_battery_sparkline,
-    draw_bluetooth_icon, draw_ethernet_icon, draw_glass_pill, draw_hairline_h, draw_hairline_v,
-    draw_media_glyph, draw_peripheral_icon, draw_power_action_icon, draw_speaker_icon, draw_text,
-    draw_text_centered, draw_toggle_switch, draw_wifi_icon, hairline_color, surface_fill,
-    CompositionSurface, MediaGlyph, PowerGlyph, RenderDevice, SharedBackdrop, WindowPlacement,
+    apply_surface_opacity, battery_status_color, create_bitmap_from_rgba, draw_battery_meter,
+    draw_battery_sparkline, draw_bluetooth_icon, draw_charging_bolt_icon, draw_ethernet_icon,
+    draw_glass_pill, draw_hairline_h, draw_hairline_v, draw_media_glyph, draw_peripheral_icon,
+    draw_power_action_icon, draw_progress_bar, draw_speaker_icon, draw_text, draw_text_centered,
+    draw_toggle_switch, draw_wifi_icon, hairline_color, surface_fill, CompositionSurface,
+    MediaGlyph, PowerGlyph, RenderDevice, SharedBackdrop, WindowPlacement,
 };
 
 use crate::layout::DockRect;
@@ -51,6 +52,7 @@ pub enum WidgetPopupKind {
     Volume,
     Clock,
     Battery,
+    SystemBattery,
     Connectivity,
     Power,
 }
@@ -64,6 +66,7 @@ impl WidgetPopupKind {
             Self::Volume => (320.0, 324.0),
             Self::Clock => (344.0, 436.0),
             Self::Battery => (352.0, 416.0),
+            Self::SystemBattery => (328.0, 366.0),
             Self::Connectivity => (348.0, 476.0),
             Self::Power => (256.0, 326.0),
         }
@@ -77,6 +80,7 @@ impl WidgetPopupKind {
             Self::Volume => "MiniGlass Audio & Output",
             Self::Clock => "MiniGlass Clock & Calendar",
             Self::Battery => "MiniGlass Peripheral Batteries",
+            Self::SystemBattery => "MiniGlass Laptop Battery",
             Self::Connectivity => "MiniGlass Network & Bluetooth",
             Self::Power => "MiniGlass Power & Session",
         }
@@ -97,6 +101,8 @@ pub enum PopupOutcome {
     ToggleBatteryDeviceMute { device_id: String },
     ToggleBatteryDeviceHidden { device_id: String },
     UnhideAllBatteryDevices,
+    SetPowerPerformanceMode(PowerPerformanceMode),
+    OpenWindowsPowerSettings,
     RefreshConnectivity,
     ScanWifi,
     ToggleWifi(bool),
@@ -131,6 +137,8 @@ enum PopupHitKind {
     ToggleBatteryDeviceMute { device_id: String },
     ToggleBatteryDeviceHidden { device_id: String },
     UnhideAllBatteryDevices,
+    SelectPowerMode(PowerPerformanceMode),
+    OpenWindowsPowerSettings,
     RefreshConnectivity,
     SelectConnectivityTab(u8),
     CopyIp(String),
@@ -254,6 +262,7 @@ pub(crate) struct PopupRenderContext<'a> {
     pub lyrics: &'a LyricsState,
     pub weather: &'a WeatherSnapshot,
     pub battery: &'a BatterySnapshot,
+    pub system_battery: &'a SystemBatteryStatus,
     pub connectivity: &'a ConnectivitySnapshot,
     pub audio: AudioStatus,
     pub time_sec: f32,
@@ -699,6 +708,11 @@ impl DockWidgetPopup {
                 PopupOutcome::ToggleBatteryDeviceHidden { device_id }
             }
             PopupHitKind::UnhideAllBatteryDevices => PopupOutcome::UnhideAllBatteryDevices,
+            PopupHitKind::SelectPowerMode(mode) => PopupOutcome::SetPowerPerformanceMode(mode),
+            PopupHitKind::OpenWindowsPowerSettings => {
+                self.close_popup();
+                PopupOutcome::OpenWindowsPowerSettings
+            }
             PopupHitKind::RefreshConnectivity => PopupOutcome::RefreshConnectivity,
             PopupHitKind::SelectConnectivityTab(tab) => {
                 if self.connectivity_tab != tab {
@@ -884,6 +898,9 @@ impl DockWidgetPopup {
                 }
                 WidgetPopupKind::Battery => {
                     draw_battery_popup(&mut body, input);
+                }
+                WidgetPopupKind::SystemBattery => {
+                    draw_system_battery_popup(&mut body, input);
                 }
                 WidgetPopupKind::Connectivity => {
                     draw_connectivity_popup(
@@ -3927,6 +3944,241 @@ fn draw_power_popup(
         }
         cy += row_h + gap;
     }
+}
+
+fn draw_system_battery_popup(s: &mut PopupDrawState<'_>, input: &PopupRenderContext<'_>) {
+    let (px, py, pw, _ph) = draw_popup_header(s, input.tokens, "Laptop Battery", None);
+    let pri = input.tokens.text_primary;
+    let sec = input.tokens.text_secondary;
+    let soft = surface_fill(input.tokens, 0.08);
+    let line = hairline_color(input.tokens, 0.16);
+    let accent = input.accent;
+    let batt = input.system_battery;
+
+    *s.max_scroll_y = 0.0;
+    *s.scroll_y = 0.0;
+
+    // Power source pill in header right
+    let source_lbl = if batt.ac_online { "AC Power" } else { "On Battery" };
+    let source_pill = [px + pw - 86.0, py - 27.0, 86.0, 20.0];
+    let source_fill = if batt.ac_online {
+        [accent[0], accent[1], accent[2], 0.18]
+    } else {
+        soft
+    };
+    let source_border = if batt.ac_online {
+        [accent[0], accent[1], accent[2], 0.38]
+    } else {
+        line
+    };
+    draw_glass_pill(s.ctx, source_pill, 8.0, source_fill, source_border, 0.75);
+    draw_text_centered(
+        s.ctx,
+        s.dwrite,
+        source_lbl,
+        source_pill,
+        9.6,
+        600,
+        if batt.ac_online { accent } else { pri },
+    );
+
+    // Hero battery card
+    let card_y = py + 2.0;
+    let card_h = 92.0;
+    draw_glass_pill(s.ctx, [px, card_y, pw, card_h], 13.0, soft, line, 0.8);
+
+    let pct_col = battery_status_color(
+        batt.percent,
+        batt.is_charging,
+        false,
+        20,
+        10,
+        input.tokens,
+        accent,
+        1.0,
+    );
+    let meter_r = [px + 14.0, card_y + 16.0, 44.0, 22.0];
+    draw_battery_meter(
+        s.ctx,
+        s.d2d_factory,
+        meter_r,
+        batt.percent,
+        batt.is_charging,
+        false,
+        20,
+        10,
+        input.tokens,
+        accent,
+        1.0,
+    );
+    if batt.is_charging {
+        draw_charging_bolt_icon(
+            s.ctx,
+            s.d2d_factory,
+            [meter_r[0] + 15.0, meter_r[1] + 4.0, 12.0, 14.0],
+            [1.0, 1.0, 1.0, 0.96],
+        );
+    }
+
+    draw_text(
+        s.ctx,
+        s.dwrite,
+        &format!("{}%", batt.percent),
+        [px + 68.0, card_y + 11.0, 90.0, 30.0],
+        23.0,
+        700,
+        pct_col,
+        false,
+        false,
+    );
+
+    if batt.battery_saver {
+        let saver_r = [px + pw - 104.0, card_y + 14.0, 90.0, 20.0];
+        draw_glass_pill(
+            s.ctx,
+            saver_r,
+            8.0,
+            [0.24, 0.82, 0.48, 0.18],
+            [0.24, 0.82, 0.48, 0.42],
+            0.75,
+        );
+        draw_text_centered(
+            s.ctx,
+            s.dwrite,
+            "Battery Saver",
+            saver_r,
+            9.2,
+            600,
+            [0.42, 0.92, 0.62, 1.0],
+        );
+    }
+
+    let status_text = if batt.is_charging {
+        "Charging via AC adapter".to_string()
+    } else if batt.ac_online && batt.percent >= 99 {
+        "Fully charged · Plugged in".to_string()
+    } else if batt.ac_online {
+        "Plugged in · Not charging".to_string()
+    } else if let Some(secs) = batt.remaining_secs {
+        format!("{} remaining", format_estimated_time(secs))
+    } else {
+        "Discharging · Estimating time...".to_string()
+    };
+    draw_text(
+        s.ctx,
+        s.dwrite,
+        &status_text,
+        [px + 14.0, card_y + 47.0, pw - 28.0, 16.0],
+        10.6,
+        500,
+        sec,
+        false,
+        false,
+    );
+
+    draw_progress_bar(
+        s.ctx,
+        [px + 14.0, card_y + 72.0, pw - 28.0, 6.0],
+        (f32::from(batt.percent) / 100.0).clamp(0.0, 1.0),
+        surface_fill(input.tokens, 0.12),
+        pct_col,
+    );
+
+    // Performance mode section
+    let mut cur_y = card_y + card_h + 12.0;
+    draw_text(
+        s.ctx,
+        s.dwrite,
+        "POWER MODE",
+        [px + 2.0, cur_y, pw - 4.0, 14.0],
+        9.2,
+        600,
+        sec,
+        false,
+        false,
+    );
+    cur_y += 18.0;
+
+    let mode_h = 44.0;
+    let mode_gap = 7.0;
+    for mode in PowerPerformanceMode::all() {
+        let mr = [px, cur_y, pw, mode_h];
+        let active = batt.power_mode == mode;
+        let hov = s.cursor.is_some_and(|[cx, cy]| pt_in(cx, cy, mr));
+        let fill = if active {
+            [accent[0], accent[1], accent[2], if hov { 0.22 } else { 0.16 }]
+        } else {
+            surface_fill(input.tokens, if hov { 0.13 } else { 0.06 })
+        };
+        let border = if active {
+            [accent[0], accent[1], accent[2], 0.48]
+        } else if hov {
+            hairline_color(input.tokens, 0.24)
+        } else {
+            line
+        };
+        draw_glass_pill(s.ctx, mr, 10.0, fill, border, 0.8);
+
+        let dot_r = [mr[0] + 12.0, mr[1] + 16.0, 11.0, 11.0];
+        if active {
+            draw_glass_pill(s.ctx, dot_r, 5.5, accent, accent, 0.8);
+        } else {
+            draw_glass_pill(s.ctx, dot_r, 5.5, [0.0; 4], hairline_color(input.tokens, 0.34), 1.0);
+        }
+
+        draw_text(
+            s.ctx,
+            s.dwrite,
+            mode.label(),
+            [mr[0] + 32.0, mr[1] + 6.0, pw - 44.0, 16.0],
+            11.0,
+            600,
+            pri,
+            false,
+            false,
+        );
+        draw_text(
+            s.ctx,
+            s.dwrite,
+            mode.subtitle(),
+            [mr[0] + 32.0, mr[1] + 23.0, pw - 44.0, 14.0],
+            9.2,
+            400,
+            sec,
+            false,
+            false,
+        );
+        s.hits.push(PopupHit {
+            rect: mr,
+            kind: PopupHitKind::SelectPowerMode(mode),
+        });
+        cur_y += mode_h + mode_gap;
+    }
+
+    let footer_y = cur_y + 3.0;
+    let footer_btn = [px, footer_y, pw, 32.0];
+    let f_hov = s.cursor.is_some_and(|[cx, cy]| pt_in(cx, cy, footer_btn));
+    draw_glass_pill(
+        s.ctx,
+        footer_btn,
+        9.0,
+        surface_fill(input.tokens, if f_hov { 0.14 } else { 0.08 }),
+        hairline_color(input.tokens, if f_hov { 0.26 } else { 0.16 }),
+        0.75,
+    );
+    draw_text_centered(
+        s.ctx,
+        s.dwrite,
+        "Windows Power Settings",
+        footer_btn,
+        10.4,
+        600,
+        pri,
+    );
+    s.hits.push(PopupHit {
+        rect: footer_btn,
+        kind: PopupHitKind::OpenWindowsPowerSettings,
+    });
 }
 
 #[cfg(test)]
