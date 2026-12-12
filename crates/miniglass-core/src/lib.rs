@@ -18,6 +18,7 @@ pub mod taskbar;
 pub mod telemetry;
 pub mod theme;
 pub mod tray_apps;
+pub mod virtual_desktops;
 pub mod weather;
 
 pub use audio::{
@@ -101,6 +102,10 @@ pub use theme::{
 pub use tray_apps::{
     close_tray_app, enumerate_system_tray_apps, invoke_tray_app, open_native_tray_overflow,
     SystemTrayApp,
+};
+pub use virtual_desktops::{
+    create_virtual_desktop, query_virtual_desktops, switch_virtual_desktop,
+    VirtualDesktopSnapshot,
 };
 pub use weather::{
     DailyForecast, HourlyForecast, WeatherCondition, WeatherService, WeatherSnapshot,
