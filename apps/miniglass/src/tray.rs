@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use miniglass_core::i18n::{tr, Language};
 use miniglass_render::{
     show_glass_context_menu, GlassMenuTheme, MenuIcon, MenuItem, RenderDevice,
 };
@@ -83,6 +84,57 @@ pub struct TrayIcon {
     added: bool,
 }
 
+pub fn build_tray_menu_items(
+    taskbar_hidden: bool,
+    edit_mode: bool,
+    language: Language,
+) -> Vec<MenuItem> {
+    vec![
+        MenuItem::header(tray_version_label()),
+        MenuItem::separator(),
+        MenuItem::action(TrayCommand::OpenLauncher as u32, tr(language, "tray.open_launcher"))
+            .with_icon(MenuIcon::Launcher)
+            .with_shortcut("Win"),
+        MenuItem::action(TrayCommand::OpenSettings as u32, tr(language, "tray.open_settings"))
+            .with_icon(MenuIcon::Settings),
+        MenuItem::action(
+            TrayCommand::ToggleWidgetEdit as u32,
+            tr(language, "tray.toggle_widget_edit"),
+        )
+        .with_icon(MenuIcon::Widgets)
+        .checked(edit_mode),
+        MenuItem::action(TrayCommand::NextWallpaper as u32, tr(language, "tray.next_wallpaper"))
+            .with_icon(MenuIcon::Wallpaper),
+        MenuItem::action(
+            TrayCommand::PreviewScreensaver as u32,
+            tr(language, "tray.preview_screensaver"),
+        )
+        .with_icon(MenuIcon::Sparkles),
+        MenuItem::separator(),
+        MenuItem::action(
+            TrayCommand::RestoreTaskbar as u32,
+            if taskbar_hidden {
+                tr(language, "tray.restore_taskbar")
+            } else {
+                tr(language, "settings.hide_taskbar")
+            },
+        )
+        .with_icon(MenuIcon::Restore),
+        MenuItem::action(
+            TrayCommand::RestoreAllDefaults as u32,
+            tr(language, "tray.restore_defaults"),
+        )
+        .with_icon(MenuIcon::Restore)
+        .danger(true),
+        MenuItem::action(TrayCommand::CheckUpdates as u32, tr(language, "tray.check_updates"))
+            .with_icon(MenuIcon::Update),
+        MenuItem::separator(),
+        MenuItem::action(TrayCommand::Exit as u32, tr(language, "tray.exit"))
+            .with_icon(MenuIcon::Exit)
+            .danger(true),
+    ]
+}
+
 impl TrayIcon {
     pub fn new(hwnd: HWND) -> Self {
         let hicon = load_embedded_hicon();
@@ -129,55 +181,9 @@ impl TrayIcon {
         theme: &GlassMenuTheme,
         taskbar_hidden: bool,
         edit_mode: bool,
+        language: Language,
     ) -> Option<TrayCommand> {
-        let items = vec![
-            MenuItem::header(tray_version_label()),
-            MenuItem::separator(),
-            MenuItem::action(TrayCommand::OpenLauncher as u32, "Open Launchpad")
-                .with_icon(MenuIcon::Launcher)
-                .with_shortcut("Win"),
-            MenuItem::action(TrayCommand::OpenSettings as u32, "MiniGlass Settings")
-                .with_icon(MenuIcon::Settings),
-            MenuItem::action(
-                TrayCommand::ToggleWidgetEdit as u32,
-                if edit_mode {
-                    "Finish Editing Widgets"
-                } else {
-                    "Edit Desktop Widgets"
-                },
-            )
-            .with_icon(MenuIcon::Widgets)
-            .checked(edit_mode),
-            MenuItem::action(TrayCommand::NextWallpaper as u32, "Next Wallpaper")
-                .with_icon(MenuIcon::Wallpaper),
-            MenuItem::action(
-                TrayCommand::PreviewScreensaver as u32,
-                "Preview OLED Screensaver",
-            )
-            .with_icon(MenuIcon::Sparkles),
-            MenuItem::separator(),
-            MenuItem::action(
-                TrayCommand::RestoreTaskbar as u32,
-                if taskbar_hidden {
-                    "Restore Windows Taskbar"
-                } else {
-                    "Hide Windows Taskbar"
-                },
-            )
-            .with_icon(MenuIcon::Restore),
-            MenuItem::action(
-                TrayCommand::RestoreAllDefaults as u32,
-                "Restore All to Windows Defaults",
-            )
-            .with_icon(MenuIcon::Restore)
-            .danger(true),
-            MenuItem::action(TrayCommand::CheckUpdates as u32, "Check for Updates")
-                .with_icon(MenuIcon::Update),
-            MenuItem::separator(),
-            MenuItem::action(TrayCommand::Exit as u32, "Exit MiniGlass")
-                .with_icon(MenuIcon::Exit)
-                .danger(true),
-        ];
+        let items = build_tray_menu_items(taskbar_hidden, edit_mode, language);
 
         match show_glass_context_menu(device, theme, &items, None)? {
             1001 => Some(TrayCommand::OpenLauncher),
@@ -231,6 +237,40 @@ mod tests {
         assert_eq!(
             tray_version_label(),
             format!("MiniGlass v{}", env!("CARGO_PKG_VERSION"))
+        );
+    }
+
+    #[test]
+    fn tray_menu_items_localize_labels_and_taskbar_toggle() {
+        let en_hidden = build_tray_menu_items(true, false, Language::En);
+        let es_visible = build_tray_menu_items(false, true, Language::Es);
+
+        let label_for = |items: &[MenuItem], target_id: TrayCommand| -> Option<String> {
+            items.iter().find_map(|item| match item {
+                MenuItem::Action { id, label, .. } if *id == target_id as u32 => Some(label.clone()),
+                _ => None,
+            })
+        };
+
+        assert_eq!(
+            label_for(&en_hidden, TrayCommand::OpenLauncher).as_deref(),
+            Some(tr(Language::En, "tray.open_launcher"))
+        );
+        assert_eq!(
+            label_for(&en_hidden, TrayCommand::RestoreTaskbar).as_deref(),
+            Some(tr(Language::En, "tray.restore_taskbar"))
+        );
+        assert_eq!(
+            label_for(&es_visible, TrayCommand::OpenSettings).as_deref(),
+            Some(tr(Language::Es, "tray.open_settings"))
+        );
+        assert_eq!(
+            label_for(&es_visible, TrayCommand::RestoreTaskbar).as_deref(),
+            Some(tr(Language::Es, "settings.hide_taskbar"))
+        );
+        assert_ne!(
+            label_for(&en_hidden, TrayCommand::Exit),
+            label_for(&es_visible, TrayCommand::Exit)
         );
     }
 }
