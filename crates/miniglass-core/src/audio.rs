@@ -1,8 +1,10 @@
 use windows::core::{GUID, HRESULT, IUnknown, Interface, PCWSTR, PWSTR};
 use windows::Win32::Media::Audio::Endpoints::{IAudioEndpointVolume, IAudioMeterInformation};
+use windows::Win32::Foundation::S_OK;
 use windows::Win32::Media::Audio::{
-    eCommunications, eConsole, eMultimedia, eRender, ERole, IMMDeviceEnumerator, MMDeviceEnumerator,
-    DEVICE_STATE_ACTIVE,
+    eCommunications, eConsole, eMultimedia, eRender, AudioSessionStateActive,
+    AudioSessionStateExpired, ERole, IAudioSessionControl2, IAudioSessionManager2,
+    IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
 use windows::Win32::System::Com::{
@@ -265,10 +267,208 @@ pub fn set_default_audio_output_device(device_id: &str) -> bool {
     }
 }
 
+/// One audio session (usually one running app) on the default render endpoint.
+///
+/// `volume` is expressed as a percentage in `0.0..=100.0`, the same unit used by
+/// [`AudioStatus::volume_percent`] and [`set_master_volume`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudioAppSession {
+    /// Stable identifier of the session (`IAudioSessionControl2::GetSessionInstanceIdentifier`).
+    pub session_id: String,
+    /// Owning process id, `0` for the Windows system sounds session.
+    pub pid: u32,
+    /// Friendly name shown in the mixer (session display name or executable name).
+    pub name: String,
+    pub volume: f32,
+    pub muted: bool,
+    /// `true` while the session is currently rendering audio.
+    pub is_active: bool,
+}
+
+/// Returns `true` when `target` selects the session identified by `session_id` / `pid`.
+///
+/// `target` may be the exact session identifier or a decimal process id.
+fn session_matches_target(target: &str, session_id: &str, pid: u32) -> bool {
+    let target = target.trim();
+    if target.is_empty() {
+        return false;
+    }
+    if !session_id.is_empty() && session_id == target {
+        return true;
+    }
+    target.parse::<u32>().is_ok_and(|p| p != 0 && p == pid)
+}
+
+fn process_display_name(pid: u32) -> String {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    if pid == 0 {
+        return String::new();
+    }
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return String::new();
+        };
+        let mut buf = [0u16; 520];
+        let mut len = buf.len() as u32;
+        let res = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_FORMAT(0),
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        );
+        let _ = CloseHandle(handle);
+        if res.is_err() {
+            return String::new();
+        }
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        std::path::Path::new(&path)
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+}
+
+struct RawAppSession {
+    info: AudioAppSession,
+    volume: ISimpleAudioVolume,
+}
+
+fn enumerate_app_sessions() -> Vec<RawAppSession> {
+    let mut out = Vec::new();
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return out;
+        };
+        let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) else {
+            return out;
+        };
+        let Ok(manager): Result<IAudioSessionManager2, _> = device.Activate(CLSCTX_ALL, None)
+        else {
+            return out;
+        };
+        let Ok(sessions) = manager.GetSessionEnumerator() else {
+            return out;
+        };
+        let count = sessions.GetCount().unwrap_or(0);
+        for idx in 0..count {
+            let Ok(control) = sessions.GetSession(idx) else {
+                continue;
+            };
+            let Ok(control2) = control.cast::<IAudioSessionControl2>() else {
+                continue;
+            };
+            let Ok(simple) = control.cast::<ISimpleAudioVolume>() else {
+                continue;
+            };
+            let state = control.GetState().unwrap_or(AudioSessionStateExpired);
+            if state == AudioSessionStateExpired {
+                continue;
+            }
+            let pid = control2.GetProcessId().unwrap_or(0);
+            let is_system_sounds = control2.IsSystemSoundsSession() == S_OK;
+            let session_id = control2
+                .GetSessionInstanceIdentifier()
+                .ok()
+                .map(|p| pwstr_to_string_and_free(p))
+                .unwrap_or_default();
+            let mut name = control
+                .GetDisplayName()
+                .ok()
+                .map(|p| pwstr_to_string_and_free(p).trim().to_string())
+                .unwrap_or_default();
+            // Display names can be resource references such as `@%SystemRoot%\...`.
+            if name.is_empty() || name.starts_with('@') {
+                name = if is_system_sounds {
+                    "System Sounds".to_string()
+                } else {
+                    process_display_name(pid)
+                };
+            }
+            if name.is_empty() {
+                name = format!("PID {pid}");
+            }
+            let volume = simple.GetMasterVolume().unwrap_or(1.0);
+            let muted = simple.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+            out.push(RawAppSession {
+                info: AudioAppSession {
+                    session_id,
+                    pid,
+                    name,
+                    volume: (volume * 100.0).clamp(0.0, 100.0),
+                    muted,
+                    is_active: state == AudioSessionStateActive,
+                },
+                volume: simple,
+            });
+        }
+    }
+    out
+}
+
+/// Lists the per-application audio sessions on the default render endpoint.
+///
+/// Expired sessions are skipped. Returns an empty list when the audio stack is unavailable.
+pub fn list_audio_app_sessions() -> Vec<AudioAppSession> {
+    enumerate_app_sessions().into_iter().map(|s| s.info).collect()
+}
+
+fn for_each_matching_session(target: &str, f: impl Fn(&ISimpleAudioVolume) -> bool) -> bool {
+    let mut applied = false;
+    for session in enumerate_app_sessions() {
+        if session_matches_target(target, &session.info.session_id, session.info.pid)
+            && f(&session.volume)
+        {
+            applied = true;
+        }
+    }
+    applied
+}
+
+/// Sets the volume (percentage, `0.0..=100.0`) of every session matching `pid_or_id`.
+///
+/// `pid_or_id` is either the `session_id` of an [`AudioAppSession`] or its process id as text.
+/// Returns `true` when at least one session was updated.
+pub fn set_app_session_volume(pid_or_id: &str, volume_percent: f32) -> bool {
+    let scalar = (volume_percent / 100.0).clamp(0.0, 1.0);
+    for_each_matching_session(pid_or_id, |vol| unsafe {
+        vol.SetMasterVolume(scalar, std::ptr::null()).is_ok()
+    })
+}
+
+/// Mutes or unmutes every session matching `pid_or_id` (see [`set_app_session_volume`]).
+pub fn set_app_session_mute(pid_or_id: &str, muted: bool) -> bool {
+    for_each_matching_session(pid_or_id, |vol| unsafe {
+        vol.SetMute(muted, std::ptr::null()).is_ok()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn session_target_matches_id_or_pid() {
+        assert!(session_matches_target("abc", "abc", 10));
+        assert!(session_matches_target(" 42 ", "abc", 42));
+        assert!(!session_matches_target("43", "abc", 42));
+        assert!(!session_matches_target("", "", 0));
+        assert!(!session_matches_target("0", "", 0));
+    }
+
+    #[test]
+    fn list_audio_app_sessions_returns_named_sessions() {
+        for s in list_audio_app_sessions() {
+            assert!(!s.name.is_empty());
+            assert!((0.0..=100.0).contains(&s.volume));
+        }
+    }
     #[test]
     fn list_audio_output_devices_returns_valid_names() {
         let devs = list_audio_output_devices();

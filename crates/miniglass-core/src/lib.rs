@@ -20,9 +20,10 @@ pub mod tray_apps;
 pub mod weather;
 
 pub use audio::{
-    adjust_master_volume, get_master_volume, is_system_audio_playing, list_audio_output_devices,
-    set_default_audio_output_device, set_master_volume, toggle_master_mute, AudioOutputDevice,
-    AudioStatus,
+    adjust_master_volume, get_master_volume, is_system_audio_playing, list_audio_app_sessions,
+    list_audio_output_devices, set_app_session_mute, set_app_session_volume,
+    set_default_audio_output_device, set_master_volume, toggle_master_mute, AudioAppSession,
+    AudioOutputDevice, AudioStatus,
 };
 pub use automation::{
     evaluate_battery_policy, evaluate_effective_theme, query_windows_apps_use_light_theme,
