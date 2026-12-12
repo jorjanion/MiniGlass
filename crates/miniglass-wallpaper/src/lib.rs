@@ -974,7 +974,7 @@ mod tests {
         for theme in ThemeId::all() {
             let dir = packs::ensure_theme_pack_installed_at(&root, theme).expect("install pack");
             let found = WallpaperController::scan_folder(&dir.to_string_lossy());
-            assert_eq!(found.len(), 8, "expected 8 wallpapers for {:?}", theme);
+            assert_eq!(found.len(), 12, "expected 12 wallpapers for {:?}", theme);
 
             let first = image::open(&found[0]).expect("decode starter wallpaper");
             assert_eq!(first.width(), 2560);

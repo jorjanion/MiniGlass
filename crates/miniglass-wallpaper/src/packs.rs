@@ -67,6 +67,22 @@ const LIQUID_GLASS_PACK: &[BundledWallpaper] = &[
         filename: "08_teal_caustic_silk.jpg",
         bytes: include_bytes!("../../../assets/wallpapers/liquid_glass/08_teal_caustic_silk.jpg"),
     },
+    BundledWallpaper {
+        filename: "09_cyan_refraction.jpg",
+        bytes: include_bytes!("../../../assets/wallpapers/liquid_glass/09_cyan_refraction.jpg"),
+    },
+    BundledWallpaper {
+        filename: "10_deep_caustic_lens.jpg",
+        bytes: include_bytes!("../../../assets/wallpapers/liquid_glass/10_deep_caustic_lens.jpg"),
+    },
+    BundledWallpaper {
+        filename: "11_cobalt_glass_folds.jpg",
+        bytes: include_bytes!("../../../assets/wallpapers/liquid_glass/11_cobalt_glass_folds.jpg"),
+    },
+    BundledWallpaper {
+        filename: "12_indigo_prism_mist.jpg",
+        bytes: include_bytes!("../../../assets/wallpapers/liquid_glass/12_indigo_prism_mist.jpg"),
+    },
 ];
 
 const FROSTED_MATTE_PACK: &[BundledWallpaper] = &[
@@ -101,6 +117,22 @@ const FROSTED_MATTE_PACK: &[BundledWallpaper] = &[
     BundledWallpaper {
         filename: "08_dusk_concrete.jpg",
         bytes: include_bytes!("../../../assets/wallpapers/frosted_matte/08_dusk_concrete.jpg"),
+    },
+    BundledWallpaper {
+        filename: "09_charcoal_monolith.jpg",
+        bytes: include_bytes!("../../../assets/wallpapers/frosted_matte/09_charcoal_monolith.jpg"),
+    },
+    BundledWallpaper {
+        filename: "10_frosted_ridge.jpg",
+        bytes: include_bytes!("../../../assets/wallpapers/frosted_matte/10_frosted_ridge.jpg"),
+    },
+    BundledWallpaper {
+        filename: "11_slate_horizon.jpg",
+        bytes: include_bytes!("../../../assets/wallpapers/frosted_matte/11_slate_horizon.jpg"),
+    },
+    BundledWallpaper {
+        filename: "12_mist_geometry.jpg",
+        bytes: include_bytes!("../../../assets/wallpapers/frosted_matte/12_mist_geometry.jpg"),
     },
 ];
 
@@ -137,6 +169,22 @@ const OLED_PURE_PACK: &[BundledWallpaper] = &[
         filename: "08_abyss_silk.jpg",
         bytes: include_bytes!("../../../assets/wallpapers/oled_pure/08_abyss_silk.jpg"),
     },
+    BundledWallpaper {
+        filename: "09_pure_void_filament.jpg",
+        bytes: include_bytes!("../../../assets/wallpapers/oled_pure/09_pure_void_filament.jpg"),
+    },
+    BundledWallpaper {
+        filename: "10_obsidian_pulse.jpg",
+        bytes: include_bytes!("../../../assets/wallpapers/oled_pure/10_obsidian_pulse.jpg"),
+    },
+    BundledWallpaper {
+        filename: "11_dark_eclipse_ribbon.jpg",
+        bytes: include_bytes!("../../../assets/wallpapers/oled_pure/11_dark_eclipse_ribbon.jpg"),
+    },
+    BundledWallpaper {
+        filename: "12_midnight_ember_arc.jpg",
+        bytes: include_bytes!("../../../assets/wallpapers/oled_pure/12_midnight_ember_arc.jpg"),
+    },
 ];
 
 const CRYSTAL_LIGHT_PACK: &[BundledWallpaper] = &[
@@ -172,9 +220,25 @@ const CRYSTAL_LIGHT_PACK: &[BundledWallpaper] = &[
         filename: "08_frost_horizon.jpg",
         bytes: include_bytes!("../../../assets/wallpapers/crystal_light/08_frost_horizon.jpg"),
     },
+    BundledWallpaper {
+        filename: "09_ice_prism_veil.jpg",
+        bytes: include_bytes!("../../../assets/wallpapers/crystal_light/09_ice_prism_veil.jpg"),
+    },
+    BundledWallpaper {
+        filename: "10_alabaster_caustics.jpg",
+        bytes: include_bytes!("../../../assets/wallpapers/crystal_light/10_alabaster_caustics.jpg"),
+    },
+    BundledWallpaper {
+        filename: "11_pearl_refraction.jpg",
+        bytes: include_bytes!("../../../assets/wallpapers/crystal_light/11_pearl_refraction.jpg"),
+    },
+    BundledWallpaper {
+        filename: "12_frost_silk_wave.jpg",
+        bytes: include_bytes!("../../../assets/wallpapers/crystal_light/12_frost_silk_wave.jpg"),
+    },
 ];
 
-const PACK_VERSION: &str = "3";
+const PACK_VERSION: &str = "4";
 
 const ONLINE_LIQUID_GLASS: &[OnlineWallpaperSource] = &[
     OnlineWallpaperSource {
@@ -498,4 +562,68 @@ fn download_and_validate_image(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>
     // Validate actual image format header before saving to disk
     let _fmt = image::guess_format(&bytes)?;
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn all_theme_packs_have_twelve_wallpapers_and_new_entries_decode_to_2560x1440() {
+        let mut total_wallpapers = 0usize;
+        for theme in ThemeId::all() {
+            let pack = bundled_pack_for_theme(theme);
+            assert_eq!(
+                pack.len(),
+                12,
+                "expected 12 bundled wallpapers for {:?}",
+                theme
+            );
+            total_wallpapers += pack.len();
+
+            let unique_names: HashSet<&str> = pack.iter().map(|w| w.filename).collect();
+            assert_eq!(
+                unique_names.len(),
+                pack.len(),
+                "duplicate filenames in {:?} pack",
+                theme
+            );
+
+            // Decode each of the 4 newly added wallpapers (09..=12) and validate exact 2560x1440 dimensions
+            for item in &pack[8..] {
+                let img = image::load_from_memory(item.bytes).unwrap_or_else(|err| {
+                    panic!(
+                        "failed to decode bundled wallpaper {:?}/{}: {err}",
+                        theme, item.filename
+                    )
+                });
+                assert_eq!(
+                    (img.width(), img.height()),
+                    (2560, 1440),
+                    "unexpected dimensions for {:?}/{}",
+                    theme,
+                    item.filename
+                );
+
+                if theme == ThemeId::OledPure {
+                    let rgb = img.to_rgb8();
+                    let dark_pixels = rgb
+                        .pixels()
+                        .filter(|p| p[0] <= 4 && p[1] <= 4 && p[2] <= 4)
+                        .count();
+                    let total = (rgb.width() * rgb.height()) as usize;
+                    assert!(
+                        dark_pixels * 100 / total >= 70,
+                        "OLED Pure wallpaper {} must remain majority true-black",
+                        item.filename
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            total_wallpapers, 48,
+            "expected 48 total bundled wallpapers across all 4 themes"
+        );
+    }
 }
