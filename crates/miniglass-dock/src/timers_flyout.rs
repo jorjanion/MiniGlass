@@ -1964,7 +1964,7 @@ mod tests {
         timers.step_timer_field(TimerField::Hours, 1);
         timers.step_timer_field(TimerField::Minutes, -1);
         timers.step_timer_field(TimerField::Seconds, 15);
-        assert_eq!(timers.countdown_total_secs as u64, 1 * 3600 + 4 * 60 + 15);
+        assert_eq!(timers.countdown_total_secs as u64, 3600 + 4 * 60 + 15);
 
         timers.apply_timer_digit(TimerField::Minutes, '4');
         timers.apply_timer_digit(TimerField::Minutes, '2');

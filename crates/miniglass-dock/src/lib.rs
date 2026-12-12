@@ -383,6 +383,15 @@ impl DockController {
         }
     }
 
+    pub fn replace_device(&mut self, device: Arc<RenderDevice>) {
+        self.device = device;
+        self.instances.clear();
+        self.timers.close_immediately();
+        self.tray_flyout.close_immediately();
+        self.widget_popup.close_immediately();
+        self.cached_backdrops.clear();
+    }
+
     fn backdrop_for_monitor(&self, monitor_id: &str) -> Option<&SharedBackdrop> {
         self.cached_backdrops
             .iter()
@@ -2512,7 +2521,7 @@ impl DockController {
                 0.0
             };
 
-            inst.surface.render_frame(&[glass], |ctx, dip_w, dip_h| {
+            let outcome = inst.surface.render_frame_deferred_commit(&[glass], |ctx, dip_w, dip_h| {
                 draw_dock_d2d(
                     ctx,
                     &dwrite,
@@ -2552,6 +2561,9 @@ impl DockController {
                     &mut frame_animating,
                 );
             })?;
+            if outcome == miniglass_render::RenderOutcome::DeviceLost {
+                break;
+            }
             inst.was_internal_animating = frame_animating;
             any_animating |= frame_animating;
             inst.last_render_hash = render_hash;

@@ -93,6 +93,7 @@ pub enum DockWidgetKind {
     Connectivity,
     QuickControls,
     Clock,
+    Notifications,
     TrayOverflow,
     TraySettings,
     Power,
@@ -113,6 +114,7 @@ impl DockWidgetKind {
             Self::Connectivity => "Network & Bluetooth",
             Self::QuickControls => "Volume Control",
             Self::Clock => "Clock & Date",
+            Self::Notifications => "Notification Center",
             Self::TrayOverflow => "System Tray (^)",
             Self::TraySettings => "Settings Button",
             Self::Power => "Power & Session",
@@ -133,6 +135,7 @@ impl DockWidgetKind {
             Self::Connectivity => "connectivity",
             Self::QuickControls => "quick_controls",
             Self::Clock => "clock",
+            Self::Notifications => "notifications",
             Self::TrayOverflow => "tray_overflow",
             Self::TraySettings => "tray_settings",
             Self::Power => "power",
@@ -376,9 +379,10 @@ impl DockMonitorConfig {
             DockWidgetKind::TrayOverflow => self.show_tray_overflow,
             DockWidgetKind::TraySettings => self.show_tray_button,
             DockWidgetKind::Power => self.show_power,
-            DockWidgetKind::Launcher | DockWidgetKind::AppsStrip | DockWidgetKind::CustomButton => {
-                true
-            }
+            DockWidgetKind::Launcher
+            | DockWidgetKind::AppsStrip
+            | DockWidgetKind::Notifications
+            | DockWidgetKind::CustomButton => true,
         }
     }
 
@@ -396,7 +400,10 @@ impl DockMonitorConfig {
             DockWidgetKind::TrayOverflow => self.show_tray_overflow = visible,
             DockWidgetKind::TraySettings => self.show_tray_button = visible,
             DockWidgetKind::Power => self.show_power = visible,
-            DockWidgetKind::Launcher | DockWidgetKind::AppsStrip | DockWidgetKind::CustomButton => {}
+            DockWidgetKind::Launcher
+            | DockWidgetKind::AppsStrip
+            | DockWidgetKind::Notifications
+            | DockWidgetKind::CustomButton => {}
         }
     }
 

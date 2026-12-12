@@ -287,6 +287,16 @@ impl LauncherController {
         }
     }
 
+    pub fn replace_device(&mut self, device: Arc<RenderDevice>) {
+        self.finish_close();
+        self.device = device;
+        self.surface = None;
+        self.active_monitor = None;
+        self.icon_bmp_cache.clear();
+        self.icon_bmp_ctx_ptr = 0;
+        self.hits.clear();
+    }
+
     pub fn poll_apps_index(&mut self) -> bool {
         let mut updated = false;
         while let Ok(apps) = self.apps_rx.try_recv() {
@@ -1718,7 +1728,7 @@ impl LauncherController {
         let icon_bmp_cache = &mut self.icon_bmp_cache;
         hits.clear();
 
-        surf.render_frame(&panels, |ctx, dip_w, dip_h| {
+        let _ = surf.render_frame_deferred_commit(&panels, |ctx, dip_w, dip_h| {
             modal_max_scroll_y = draw_launcher_d2d(
                 ctx,
                 &dwrite,

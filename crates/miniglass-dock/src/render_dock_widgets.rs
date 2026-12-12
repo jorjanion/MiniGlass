@@ -86,12 +86,15 @@ pub(crate) fn horizontal_widget_width_dip(
         DockWidgetKind::Connectivity => 54.0,
         DockWidgetKind::QuickControls => 60.0,
         DockWidgetKind::Clock => {
-            if clock_is_wide {
+            if !cfg.dock.clock_24h && cfg.dock.clock_show_seconds {
+                92.0
+            } else if clock_is_wide {
                 70.0
             } else {
                 58.0
             }
         }
+        DockWidgetKind::Notifications => 0.0,
         DockWidgetKind::TrayOverflow => 28.0,
         DockWidgetKind::TraySettings => 32.0,
         DockWidgetKind::Power => 32.0,
@@ -142,6 +145,7 @@ pub(crate) fn vertical_widget_height_dip(
         DockWidgetKind::Connectivity => 32.0,
         DockWidgetKind::QuickControls => 34.0,
         DockWidgetKind::Clock => 31.0,
+        DockWidgetKind::Notifications => 0.0,
         DockWidgetKind::TrayOverflow => 28.0,
         DockWidgetKind::TraySettings => 32.0,
         DockWidgetKind::Power => 32.0,
@@ -342,7 +346,7 @@ fn draw_widget_h(
                 kind: HitAction::Launcher,
             });
         }
-        DockWidgetKind::AppsStrip => {}
+        DockWidgetKind::AppsStrip | DockWidgetKind::Notifications => {}
         DockWidgetKind::TrayOverflow => {
             let open = hover_weights.get("_tray_flyout_open").copied().unwrap_or(0.0) > 0.5;
             let h = step_hover(
@@ -1203,7 +1207,7 @@ fn draw_widget_v(
                 kind: HitAction::Launcher,
             });
         }
-        DockWidgetKind::AppsStrip => {}
+        DockWidgetKind::AppsStrip | DockWidgetKind::Notifications => {}
         DockWidgetKind::TrayOverflow => {
             let open = hover_weights.get("_tray_flyout_open").copied().unwrap_or(0.0) > 0.5;
             let btn = [center_x - 14.0, top, 28.0, 28.0];
@@ -1337,7 +1341,13 @@ fn draw_widget_v(
         }
         DockWidgetKind::Clock => {
             let cr = [cap_x + 4.0, top, cap_w - 8.0, 31.0];
-            let time_size = if now_str.0.len() > 5 { 10.0 } else { 12.5 };
+            let time_size = if now_str.0.len() > 8 {
+                8.6
+            } else if now_str.0.len() > 5 {
+                10.0
+            } else {
+                12.5
+            };
             draw_text_centered(
                 ctx,
                 dwrite,
@@ -2360,38 +2370,136 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
     out
 }
 
-pub(crate) fn current_clock_strings(use_24h: bool, show_seconds: bool) -> (String, String) {
-    unsafe {
-        let st = windows::Win32::System::SystemInformation::GetLocalTime();
-        let time = if use_24h {
-            if show_seconds {
-                format!("{:02}:{:02}:{:02}", st.wHour, st.wMinute, st.wSecond)
-            } else {
-                format!("{:02}:{:02}", st.wHour, st.wMinute)
-            }
+pub(crate) fn format_clock_strings(
+    st: &windows::Win32::Foundation::SYSTEMTIME,
+    use_24h: bool,
+    show_seconds: bool,
+) -> (String, String) {
+    let time = if use_24h {
+        if show_seconds {
+            format!("{:02}:{:02}:{:02}", st.wHour, st.wMinute, st.wSecond)
         } else {
-            let ampm = if st.wHour >= 12 { "PM" } else { "AM" };
-            let h12 = match st.wHour % 12 {
-                0 => 12,
-                h => h,
-            };
+            format!("{:02}:{:02}", st.wHour, st.wMinute)
+        }
+    } else {
+        let ampm = if st.wHour >= 12 { "PM" } else { "AM" };
+        let h12 = match st.wHour % 12 {
+            0 => 12,
+            h => h,
+        };
+        if show_seconds {
+            format!("{:02}:{:02}:{:02} {}", h12, st.wMinute, st.wSecond, ampm)
+        } else {
             format!("{:02}:{:02} {}", h12, st.wMinute, ampm)
+        }
+    };
+    let month_name = match st.wMonth {
+        1 => "Jan",
+        2 => "Feb",
+        3 => "Mar",
+        4 => "Apr",
+        5 => "May",
+        6 => "Jun",
+        7 => "Jul",
+        8 => "Aug",
+        9 => "Sep",
+        10 => "Oct",
+        11 => "Nov",
+        _ => "Dec",
+    };
+    let date = format!("{:02} {}", st.wDay, month_name);
+    (time, date)
+}
+
+pub(crate) fn current_clock_strings(use_24h: bool, show_seconds: bool) -> (String, String) {
+    let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    format_clock_strings(&st, use_24h, show_seconds)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::SYSTEMTIME;
+
+    #[test]
+    fn format_clock_strings_supports_12h_with_and_without_seconds() {
+        let midnight = SYSTEMTIME {
+            wMonth: 1,
+            wDay: 5,
+            wHour: 0,
+            wMinute: 9,
+            wSecond: 7,
+            ..Default::default()
         };
-        let month_name = match st.wMonth {
-            1 => "Jan",
-            2 => "Feb",
-            3 => "Mar",
-            4 => "Apr",
-            5 => "May",
-            6 => "Jun",
-            7 => "Jul",
-            8 => "Aug",
-            9 => "Sep",
-            10 => "Oct",
-            11 => "Nov",
-            _ => "Dec",
+        assert_eq!(
+            format_clock_strings(&midnight, false, true),
+            ("12:09:07 AM".to_string(), "05 Jan".to_string())
+        );
+        assert_eq!(
+            format_clock_strings(&midnight, false, false),
+            ("12:09 AM".to_string(), "05 Jan".to_string())
+        );
+
+        let afternoon = SYSTEMTIME {
+            wMonth: 12,
+            wDay: 25,
+            wHour: 15,
+            wMinute: 42,
+            wSecond: 58,
+            ..Default::default()
         };
-        let date = format!("{:02} {}", st.wDay, month_name);
-        (time, date)
+        assert_eq!(
+            format_clock_strings(&afternoon, false, true),
+            ("03:42:58 PM".to_string(), "25 Dec".to_string())
+        );
+        assert_eq!(
+            format_clock_strings(&afternoon, true, true),
+            ("15:42:58".to_string(), "25 Dec".to_string())
+        );
+        assert_eq!(
+            format_clock_strings(&afternoon, true, false),
+            ("15:42".to_string(), "25 Dec".to_string())
+        );
+    }
+
+    #[test]
+    fn horizontal_clock_width_expands_for_12h_with_seconds() {
+        let mut cfg = MiniGlassConfig::default();
+        cfg.dock.clock_24h = false;
+        cfg.dock.clock_show_seconds = true;
+        let clock = DockWidgetConfig {
+            id: "clock".into(),
+            kind: DockWidgetKind::Clock,
+            zone: DockZone::Right,
+            visible: true,
+            ..Default::default()
+        };
+        let w_12h_sec = horizontal_widget_width_dip(
+            &clock,
+            &cfg,
+            true,
+            &MediaSnapshot::default(),
+            None,
+            &WeatherSnapshot::default(),
+            &BatterySnapshot::default(),
+            &SystemBatteryStatus::default(),
+            None,
+            200.0,
+        );
+        cfg.dock.clock_show_seconds = false;
+        let w_12h_min = horizontal_widget_width_dip(
+            &clock,
+            &cfg,
+            true,
+            &MediaSnapshot::default(),
+            None,
+            &WeatherSnapshot::default(),
+            &BatterySnapshot::default(),
+            &SystemBatteryStatus::default(),
+            None,
+            200.0,
+        );
+        assert!(w_12h_sec >= 90.0);
+        assert!(w_12h_sec > w_12h_min);
     }
 }

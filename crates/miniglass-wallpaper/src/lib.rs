@@ -243,6 +243,13 @@ impl WallpaperController {
         }
     }
 
+    pub fn replace_device(&mut self, device: Arc<RenderDevice>) {
+        self.device = device;
+        self.surfaces.clear();
+        self.backdrop_invalidated = true;
+        self.live_backdrops_updated = false;
+    }
+
     pub fn take_backdrop_invalidated(&mut self) -> bool {
         std::mem::replace(&mut self.backdrop_invalidated, false)
     }
@@ -806,11 +813,14 @@ impl WallpaperController {
                 ctx.Draw(3, 0);
                 ctx.PSSetShaderResources(0, Some(&[None, None]));
                 ctx.OMSetRenderTargets(None, None);
-                let _ = mw
+                let hr = mw
                     .surface
                     .swapchain
                     .Present(0, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0));
-                let _ = self.device.dcomp_device.Commit();
+                if miniglass_render::is_device_lost_hresult(hr.0) {
+                    self.device.note_device_lost();
+                    break;
+                }
 
                 let should_update_blur = mw.transition_progress >= 1.0
                     || mw.blurred_backdrop.is_none()

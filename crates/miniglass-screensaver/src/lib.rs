@@ -79,6 +79,15 @@ impl ScreensaverController {
         }
     }
 
+    pub fn replace_device(&mut self, device: Arc<RenderDevice>) {
+        self.device = device;
+        self.surfaces.clear();
+        self.state = ScreensaverState::Inactive;
+        self.progress = 0.0;
+        self.manual_trigger = false;
+        self.last_cursor = None;
+    }
+
     pub fn is_active(&self) -> bool {
         self.state != ScreensaverState::Inactive
     }
@@ -291,7 +300,7 @@ impl ScreensaverController {
             );
             let dwrite = ss.surface.device.dwrite_factory.clone();
             let d2d_factory = ss.surface.device.d2d_factory.clone();
-            ss.surface.render_frame(&panels, |ctx, dip_w, dip_h| {
+            let outcome = ss.surface.render_frame_deferred_commit(&panels, |ctx, dip_w, dip_h| {
                 draw_screensaver_d2d(
                     ctx,
                     &dwrite,
@@ -309,6 +318,9 @@ impl ScreensaverController {
                     &date_str,
                 );
             })?;
+            if outcome == miniglass_render::RenderOutcome::DeviceLost {
+                break;
+            }
         }
 
         Ok(animating)

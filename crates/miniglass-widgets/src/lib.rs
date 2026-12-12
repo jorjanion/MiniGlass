@@ -95,6 +95,12 @@ impl WidgetsController {
         }
     }
 
+    pub fn replace_device(&mut self, device: Arc<RenderDevice>) {
+        self.device = device;
+        self.windows.clear();
+        self.cached_backdrops.clear();
+    }
+
     fn backdrop_for_rect(
         backdrops: &[(MonitorInfo, SharedBackdrop)],
         x: i32,
@@ -1393,7 +1399,7 @@ impl WidgetsController {
             let mut todo_scroll_y = win.todo_scroll_y;
             let mut todo_max_scroll_y = win.todo_max_scroll_y;
 
-            win.surface.render_frame(&[glass], |ctx, dip_w, dip_h| {
+            let outcome = win.surface.render_frame_deferred_commit(&[glass], |ctx, dip_w, dip_h| {
                 let todo_ui = TodoRenderState {
                     tab: todo_tab,
                     focus: todo_focus,
@@ -1432,6 +1438,9 @@ impl WidgetsController {
                     hits,
                 );
             })?;
+            if outcome == miniglass_render::RenderOutcome::DeviceLost {
+                break;
+            }
             win.todo_scroll_y = todo_scroll_y;
             win.todo_max_scroll_y = todo_max_scroll_y;
             win.last_render_hash = render_hash;

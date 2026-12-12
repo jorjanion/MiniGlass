@@ -179,6 +179,24 @@ impl SettingsWindow {
         }
     }
 
+    pub fn replace_device(&mut self, device: Arc<RenderDevice>) {
+        if self.dragging || self.resizing.is_some() || self.active_slider.is_some() {
+            self.dragging = false;
+            self.resizing = None;
+            self.active_slider = None;
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
+        self.finish_close();
+        self.device = device;
+        self.surface = None;
+        self.cached_backdrops.clear();
+        self.hits.clear();
+        self.dirty = true;
+        self.last_render_sig = 0;
+    }
+
     pub fn is_dirty(&self) -> bool {
         self.dirty
     }
@@ -1888,7 +1906,7 @@ impl SettingsWindow {
         hits.clear();
         let mut next_max_scroll = 0.0f32;
 
-        surf.render_frame(&[glass], |ctx, dip_w, dip_h| {
+        let _ = surf.render_frame_deferred_commit(&[glass], |ctx, dip_w, dip_h| {
             if animated_transform {
                 unsafe {
                     let mat = Matrix3x2 {

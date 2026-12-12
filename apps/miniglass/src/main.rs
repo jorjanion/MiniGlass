@@ -43,7 +43,8 @@ use miniglass_dock::{DockController, DockEvent};
 use miniglass_launcher::win_hook::WinHotkeyGuard;
 use miniglass_launcher::{LauncherAction, LauncherController};
 use miniglass_render::{
-    capture_shared_desktop_backdrop, load_native_wallpaper_backdrops, GlassMenuTheme, RenderDevice,
+    capture_shared_desktop_backdrop, is_device_lost_hresult, load_native_wallpaper_backdrops,
+    GlassMenuTheme, RenderDevice,
 };
 use miniglass_screensaver::ScreensaverController;
 use miniglass_updater::{
@@ -159,9 +160,11 @@ fn run_app() -> Result<()> {
 
     enable_per_monitor_dpi_v2();
 
-    // Guarantee native taskbar restoration on any panic
+    // Guarantee crash logging and native taskbar restoration on any panic
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        let crash_path = MiniGlassConfig::config_dir().join("miniglass-crash.log");
+        write_panic_crash_log(&crash_path, info);
         remove_all_reserved_appbars();
         restore_native_taskbar();
         prev_hook(info);
@@ -187,6 +190,7 @@ fn run_app() -> Result<()> {
 
     let log_dir = MiniGlassConfig::config_dir();
     let _ = std::fs::create_dir_all(&log_dir);
+    rotate_log_file(&log_dir);
     if let Ok(log_file) = std::fs::File::create(log_dir.join("miniglass.log")) {
         let _ = tracing_subscriber::fmt()
             .with_env_filter("info")
@@ -209,7 +213,7 @@ fn run_app() -> Result<()> {
     let (host_hwnd, host_state_box) = create_hidden_host_window(host_tx, wm_taskbar_created)?;
     let mut tray = TrayIcon::new(host_hwnd);
 
-    let device = RenderDevice::new()?;
+    let mut device = RenderDevice::new()?;
     let mut monitors = enumerate_monitors();
 
     // Bring up visible desktop surfaces (Dock, Wallpaper, Widgets, Hotkeys) first so boot feels instant.
@@ -1171,14 +1175,25 @@ fn run_app() -> Result<()> {
             if cfg.screensaver.enabled {
                 audio_playing =
                     cfg.screensaver.block_on_media_playback && is_system_audio_playing();
-                if screensaver.poll_idle_trigger(
+                match screensaver.poll_idle_trigger(
                     &cfg,
                     &monitors,
                     &media,
                     fullscreen_report.is_any_fullscreen(),
                     audio_playing,
-                )? {
-                    needs_redraw = true;
+                ) {
+                    Ok(true) => {
+                        needs_redraw = true;
+                    }
+                    Ok(false) => {}
+                    Err(err) if device.is_device_lost() || is_device_lost_error(&err) => {
+                        tracing::warn!(
+                            "GPU device lost during screensaver idle trigger ({err:#}); scheduling recovery"
+                        );
+                        device.note_device_lost();
+                        needs_redraw = true;
+                    }
+                    Err(err) => return Err(err),
                 }
             } else {
                 audio_playing = false;
@@ -1325,107 +1340,132 @@ fn run_app() -> Result<()> {
             let accent = theme_anim.accent;
             let cursor_pt = get_cursor_screen();
             let any_fullscreen = fullscreen_report.is_any_fullscreen();
-            animating |= wallpaper.update_and_render(&cfg, dt, any_fullscreen)?;
-            if wallpaper.take_live_backdrops_updated() {
-                let mbs = wallpaper.monitor_backdrops();
-                dock.apply_monitor_backdrops(&cfg, &mbs);
-                widgets.apply_monitor_backdrops(&mbs);
-                settings.apply_monitor_backdrops(&mbs);
+            let mut render_err: Option<anyhow::Error> = None;
+
+            match wallpaper.update_and_render(&cfg, dt, any_fullscreen) {
+                Ok(a) => animating |= a,
+                Err(err) => render_err = Some(err),
             }
-            if wallpaper.take_backdrop_invalidated()
-                && !apply_clean_backdrops(
-                    &cfg,
-                    &device,
-                    &monitors,
-                    &wallpaper,
-                    &mut dock,
-                    &mut widgets,
-                    &mut settings,
-                )
-            {
-                schedule_backdrop_refresh(&mut pending_backdrop_refreshes, now, false);
-            }
-            if due_backdrop_refresh
-                && !apply_clean_backdrops(
-                    &cfg,
-                    &device,
-                    &monitors,
-                    &wallpaper,
-                    &mut dock,
-                    &mut widgets,
-                    &mut settings,
-                )
-            {
-                let mut overlay_hwnds = Vec::new();
-                dock.collect_overlay_hwnds(&mut overlay_hwnds);
-                widgets.collect_overlay_hwnds(&mut overlay_hwnds);
-                if let Some(sh) = settings.hwnd() {
-                    overlay_hwnds.push(sh);
+            if render_err.is_none() && !device.is_device_lost() {
+                if wallpaper.take_live_backdrops_updated() {
+                    let mbs = wallpaper.monitor_backdrops();
+                    dock.apply_monitor_backdrops(&cfg, &mbs);
+                    widgets.apply_monitor_backdrops(&mbs);
+                    settings.apply_monitor_backdrops(&mbs);
                 }
-                if let Some(shared) = capture_shared_desktop_backdrop(&device, &overlay_hwnds, 2)
+                if wallpaper.take_backdrop_invalidated()
+                    && !apply_clean_backdrops(
+                        &cfg,
+                        &device,
+                        &monitors,
+                        &wallpaper,
+                        &mut dock,
+                        &mut widgets,
+                        &mut settings,
+                    )
                 {
-                    dock.apply_shared_backdrop(&cfg, &shared);
-                    widgets.apply_shared_backdrop(&shared);
-                    settings.apply_shared_backdrop(&shared);
-                } else {
-                    dock.refresh_all_backdrops(&cfg);
-                    widgets.refresh_all_backdrops();
-                    settings.refresh_backdrop();
+                    schedule_backdrop_refresh(&mut pending_backdrop_refreshes, now, false);
+                }
+                if due_backdrop_refresh
+                    && !apply_clean_backdrops(
+                        &cfg,
+                        &device,
+                        &monitors,
+                        &wallpaper,
+                        &mut dock,
+                        &mut widgets,
+                        &mut settings,
+                    )
+                {
+                    let mut overlay_hwnds = Vec::new();
+                    dock.collect_overlay_hwnds(&mut overlay_hwnds);
+                    widgets.collect_overlay_hwnds(&mut overlay_hwnds);
+                    if let Some(sh) = settings.hwnd() {
+                        overlay_hwnds.push(sh);
+                    }
+                    if let Some(shared) = capture_shared_desktop_backdrop(&device, &overlay_hwnds, 2)
+                    {
+                        dock.apply_shared_backdrop(&cfg, &shared);
+                        widgets.apply_shared_backdrop(&shared);
+                        settings.apply_shared_backdrop(&shared);
+                    } else {
+                        dock.refresh_all_backdrops(&cfg);
+                        widgets.refresh_all_backdrops();
+                        settings.refresh_backdrop();
+                    }
+                }
+                let conn_popup_open = dock.is_connectivity_popup_open();
+                if conn_popup_open != last_connectivity_popup_open {
+                    last_connectivity_popup_open = conn_popup_open;
+                    connectivity_svc.set_fast_polling(conn_popup_open);
+                }
+                match dock.update_and_render(
+                    &cfg,
+                    &tokens,
+                    accent,
+                    &hw,
+                    &media,
+                    &battery_snap,
+                    &connectivity_snap,
+                    dt,
+                    elapsed,
+                    cursor_pt,
+                    &fullscreen_report,
+                ) {
+                    Ok(a) => animating |= a,
+                    Err(err) => render_err = Some(err),
                 }
             }
-            let conn_popup_open = dock.is_connectivity_popup_open();
-            if conn_popup_open != last_connectivity_popup_open {
-                last_connectivity_popup_open = conn_popup_open;
-                connectivity_svc.set_fast_polling(conn_popup_open);
+            if render_err.is_none() && !device.is_device_lost() {
+                match widgets.update_and_render(
+                    &cfg,
+                    &tokens,
+                    accent,
+                    &hw,
+                    &media,
+                    &battery_snap,
+                    dt,
+                    elapsed,
+                ) {
+                    Ok(a) => animating |= a,
+                    Err(err) => render_err = Some(err),
+                }
             }
-            animating |= dock.update_and_render(
-                &cfg,
-                &tokens,
-                accent,
-                &hw,
-                &media,
-                &battery_snap,
-                &connectivity_snap,
-                dt,
-                elapsed,
-                cursor_pt,
-                &fullscreen_report,
-            )?;
-            animating |= widgets.update_and_render(
-                &cfg,
-                &tokens,
-                accent,
-                &hw,
-                &media,
-                &battery_snap,
-                dt,
-                elapsed,
-            )?;
-            animating |= launcher.update_and_render(
-                &cfg,
-                &tokens,
-                accent,
-                &hw,
-                &media,
-                dt,
-                elapsed,
-            )?;
-            animating |= screensaver.update_and_render(
-                &cfg,
-                &monitors,
-                accent,
-                &media,
-                dt,
-                elapsed,
-                any_fullscreen,
-                audio_playing,
-            )?;
-            if settings.needs_render() {
+            if render_err.is_none() && !device.is_device_lost() {
+                match launcher.update_and_render(
+                    &cfg,
+                    &tokens,
+                    accent,
+                    &hw,
+                    &media,
+                    dt,
+                    elapsed,
+                ) {
+                    Ok(a) => animating |= a,
+                    Err(err) => render_err = Some(err),
+                }
+            }
+            if render_err.is_none() && !device.is_device_lost() {
+                match screensaver.update_and_render(
+                    &cfg,
+                    &monitors,
+                    accent,
+                    &media,
+                    dt,
+                    elapsed,
+                    any_fullscreen,
+                    audio_playing,
+                ) {
+                    Ok(a) => animating |= a,
+                    Err(err) => render_err = Some(err),
+                }
+            }
+            if render_err.is_none() && !device.is_device_lost() && settings.needs_render() {
                 settings.set_wallpaper_state(
                     wallpaper.list_pack_wallpapers(),
                     wallpaper.current_wallpaper_path(),
                 );
-                animating |= settings.render(
+                match settings.render(
                     &cfg,
                     &monitors,
                     &battery_snap,
@@ -1433,9 +1473,89 @@ fn run_app() -> Result<()> {
                     accent,
                     elapsed,
                     dt,
-                )?;
+                ) {
+                    Ok(a) => animating |= a,
+                    Err(err) => render_err = Some(err),
+                }
             }
-            needs_redraw = animating || launcher.needs_redraw();
+
+            let device_lost = device.is_device_lost()
+                || render_err.as_ref().is_some_and(is_device_lost_error);
+
+            if device_lost {
+                if let Some(err) = render_err.take() {
+                    tracing::warn!(
+                        "GPU device lost during frame render ({err:#}); recreating render device and surfaces"
+                    );
+                } else {
+                    tracing::warn!(
+                        "GPU device lost detected; recreating render device and surfaces"
+                    );
+                }
+                let reopen_settings = settings.is_open();
+                miniglass_render::clear_d2d_resource_caches();
+                match RenderDevice::new() {
+                    Ok(new_device) => {
+                        device = new_device;
+                        dock.replace_device(device.clone());
+                        widgets.replace_device(device.clone());
+                        launcher.replace_device(device.clone());
+                        wallpaper.replace_device(device.clone());
+                        screensaver.replace_device(device.clone());
+                        settings.replace_device(device.clone());
+                        monitors = enumerate_monitors();
+                        if dock.sync_monitors(&cfg, &monitors).unwrap_or(false) {
+                            monitors = enumerate_monitors();
+                        }
+                        if let Err(err) = widgets.sync_widgets(&cfg, &monitors) {
+                            tracing::warn!(
+                                "widgets.sync_widgets failed after GPU device recovery: {err:#}"
+                            );
+                        }
+                        if let Err(err) = wallpaper.sync_monitors(&cfg, &monitors) {
+                            tracing::warn!(
+                                "wallpaper.sync_monitors failed after GPU device recovery: {err:#}"
+                            );
+                        }
+                        if reopen_settings {
+                            if let Err(err) = settings.open(&monitors) {
+                                tracing::warn!(
+                                    "settings.open failed after GPU device recovery: {err:#}"
+                                );
+                            }
+                        }
+                        if cfg.taskbar.hide_native {
+                            enforce_native_taskbars_hidden();
+                        }
+                        if !apply_clean_backdrops(
+                            &cfg,
+                            &device,
+                            &monitors,
+                            &wallpaper,
+                            &mut dock,
+                            &mut widgets,
+                            &mut settings,
+                        ) {
+                            schedule_backdrop_refresh(&mut pending_backdrop_refreshes, now, false);
+                        }
+                        needs_redraw = true;
+                        animating = false;
+                    }
+                    Err(err) => {
+                        tracing::error!(
+                            "Failed to recreate GPU RenderDevice after device loss: {err:#}; will retry"
+                        );
+                        std::thread::sleep(Duration::from_millis(250));
+                        needs_redraw = true;
+                        animating = false;
+                    }
+                }
+            } else if let Some(err) = render_err {
+                return Err(err);
+            } else {
+                device.commit_frame();
+                needs_redraw = animating || launcher.needs_redraw();
+            }
         }
 
         // Pace active animations to VSync with DwmFlush; sleep event-driven when idle (~0% CPU)
@@ -1642,10 +1762,72 @@ fn get_cursor_screen() -> Option<[i32; 2]> {
     None
 }
 
-fn current_clock_signature(use_24h: bool, show_seconds: bool) -> (u16, u16, u16, u16) {
+fn current_clock_signature(_use_24h: bool, show_seconds: bool) -> (u16, u16, u16, u16) {
     let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-    let sec = if use_24h && show_seconds { st.wSecond } else { 0 };
+    let sec = if show_seconds { st.wSecond } else { 0 };
     (st.wDay, st.wHour, st.wMinute, sec)
+}
+
+fn rotate_log_file(log_dir: &Path) {
+    let current = log_dir.join("miniglass.log");
+    let prev = log_dir.join("miniglass.prev.log");
+    if current.exists() {
+        let _ = std::fs::remove_file(&prev);
+        let _ = std::fs::rename(&current, &prev);
+    }
+}
+
+fn append_crash_log_entry(crash_path: &Path, payload: &str, location: &str) {
+    let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    let entry = format!(
+        "[{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}] PANIC at {location}: {payload}\n",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds
+    );
+    if let Some(parent) = crash_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(crash_path)
+    {
+        let _ = std::io::Write::write_all(&mut file, entry.as_bytes());
+        let _ = std::io::Write::flush(&mut file);
+    }
+}
+
+fn write_panic_crash_log(crash_path: &Path, info: &std::panic::PanicHookInfo<'_>) {
+    let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = info.payload().downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "<non-string panic payload>".to_string()
+    };
+    let location = info
+        .location()
+        .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()))
+        .unwrap_or_else(|| "<unknown location>".to_string());
+    append_crash_log_entry(crash_path, &payload, &location);
+}
+
+fn is_device_lost_error(err: &anyhow::Error) -> bool {
+    for cause in err.chain() {
+        if let Some(win_err) = cause.downcast_ref::<windows::core::Error>() {
+            if is_device_lost_hresult(win_err.code().0) {
+                return true;
+            }
+        }
+    }
+    let msg = format!("{err:#}").to_ascii_uppercase();
+    msg.contains("0X887A0005")
+        || msg.contains("0X887A0006")
+        || msg.contains("0X887A0007")
+        || msg.contains("0X8899000C")
+        || msg.contains("DXGI_ERROR_DEVICE_REMOVED")
+        || msg.contains("DXGI_ERROR_DEVICE_HUNG")
+        || msg.contains("DXGI_ERROR_DEVICE_RESET")
+        || msg.contains("D2DERR_RECREATE_TARGET")
 }
 
 fn sync_battery_engine(
@@ -2115,5 +2297,58 @@ mod tests {
         // Duplicate call within coalescing window keeps queue bounded cleanly.
         schedule_backdrop_refresh(&mut q, base + Duration::from_millis(10), true);
         assert_eq!(q.len(), 3);
+    }
+
+    #[test]
+    fn log_rotation_moves_current_to_prev_and_replaces_old_prev() {
+        let dir = std::env::temp_dir().join("miniglass_log_rotation_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cur = dir.join("miniglass.log");
+        let prev = dir.join("miniglass.prev.log");
+        std::fs::write(&cur, "session-1").unwrap();
+        rotate_log_file(&dir);
+        assert!(!cur.exists());
+        assert_eq!(std::fs::read_to_string(&prev).unwrap(), "session-1");
+
+        std::fs::write(&cur, "session-2").unwrap();
+        rotate_log_file(&dir);
+        assert!(!cur.exists());
+        assert_eq!(std::fs::read_to_string(&prev).unwrap(), "session-2");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn crash_log_appends_timestamped_entries() {
+        let dir = std::env::temp_dir().join("miniglass_crash_log_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let crash_path = dir.join("miniglass-crash.log");
+
+        append_crash_log_entry(&crash_path, "boom-1", "src/main.rs:42:5");
+        append_crash_log_entry(&crash_path, "boom-2", "src/dock.rs:99:1");
+        let contents = std::fs::read_to_string(&crash_path).unwrap();
+        assert!(contents.contains("PANIC at src/main.rs:42:5: boom-1"));
+        assert!(contents.contains("PANIC at src/dock.rs:99:1: boom-2"));
+        assert_eq!(contents.lines().count(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_device_lost_error_detects_win32_hresults_and_wrapped_chains() {
+        let removed: anyhow::Error =
+            windows::core::Error::from(windows::core::HRESULT(0x887A_0005u32 as i32)).into();
+        let wrapped = removed.context("present failed");
+        assert!(is_device_lost_error(&wrapped));
+
+        let recreate: anyhow::Error =
+            windows::core::Error::from(windows::core::HRESULT(0x8899_000Cu32 as i32)).into();
+        assert!(is_device_lost_error(&recreate));
+
+        let unrelated: anyhow::Error =
+            windows::core::Error::from(windows::core::HRESULT(0x8000_4005u32 as i32)).into();
+        assert!(!is_device_lost_error(&unrelated));
     }
 }
