@@ -20,6 +20,7 @@ use windows::Win32::UI::Shell::{
     SHGetPathFromIDListW, SIGDN_FILESYSPATH,
 };
 
+use miniglass_core::i18n::{tr, Language};
 use miniglass_core::{ThemeTokens, WidgetKind};
 use miniglass_render::surface::make_glass_uniforms_from_theme;
 use miniglass_render::{
@@ -177,7 +178,7 @@ pub(super) fn draw_value_pill(
     accent: [f32; 4],
     accented: bool,
 ) {
-    let min_w = (label.len() as f32 * 7.4 + 26.0).clamp(76.0, 244.0);
+    let min_w = (label.chars().count() as f32 * 7.4 + 26.0).clamp(76.0, 244.0);
     let ph = 26.0;
     let pr = [row[0] + row[2] - min_w - 14.0, row[1] + (row[3] - ph) * 0.5, min_w, ph];
     let fill = if accented {
@@ -664,6 +665,7 @@ pub(super) fn draw_search_bar(
     rect: [f32; 4],
     query: &str,
     focused: bool,
+    lang: Language,
     tokens: &ThemeTokens,
     accent: [f32; 4],
     cursor_dip: Option<[f32; 2]>,
@@ -708,7 +710,7 @@ pub(super) fn draw_search_bar(
     } else if focused {
         "|".to_string()
     } else {
-        "Search settings...".to_string()
+        format!("{}...", tr(lang, "common.search"))
     };
     let text_col = if has_text || focused {
         tokens.text_primary
@@ -760,6 +762,7 @@ pub(super) fn draw_search_dropdown(
     anchor_rect: [f32; 4],
     query: &str,
     selected_idx: usize,
+    lang: Language,
     tokens: &ThemeTokens,
     accent: [f32; 4],
     cursor_dip: Option<[f32; 2]>,
@@ -804,7 +807,7 @@ pub(super) fn draw_search_dropdown(
         draw_text(
             ctx,
             dwrite,
-            "No matching settings found",
+            tr(lang, "launcher.no_results"),
             [drop_rect[0] + 14.0, drop_rect[1] + 13.0, drop_w - 28.0, 18.0],
             12.2,
             500,
@@ -838,8 +841,8 @@ pub(super) fn draw_search_dropdown(
             );
         }
 
-        let badge_lbl = entry.tab.short_name();
-        let badge_w = (badge_lbl.len() as f32 * 6.5 + 18.0).clamp(58.0, 120.0);
+        let badge_lbl = entry.tab.localized_short_name(lang);
+        let badge_w = (badge_lbl.chars().count() as f32 * 6.5 + 18.0).clamp(58.0, 128.0);
         let badge_r = [r[0] + r[2] - badge_w - 10.0, r[1] + 11.0, badge_w, 22.0];
         draw_glass_pill(
             ctx,

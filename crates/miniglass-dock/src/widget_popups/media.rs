@@ -1,5 +1,6 @@
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 
+use miniglass_core::i18n::tr;
 use miniglass_core::LyricsStatus;
 use miniglass_render::{
     draw_glass_pill, draw_hairline_h, draw_media_glyph, draw_text, draw_text_centered,
@@ -20,7 +21,9 @@ pub(super) fn draw_media_popup(
     input: &PopupRenderContext<'_>,
     album_bmp: Option<&ID2D1Bitmap1>,
 ) {
-    let (px, py, pw, ph) = draw_popup_header(s, input.tokens, "Now Playing", None);
+    let lang = input.cfg.language;
+    let (px, py, pw, ph) =
+        draw_popup_header(s, input.tokens, tr(lang, "widgets.media_player"), None);
     let pri = input.tokens.text_primary;
     let sec = input.tokens.text_secondary;
     let soft = surface_fill(input.tokens, 0.08);
@@ -157,7 +160,7 @@ pub(super) fn draw_media_popup(
         draw_text(
             s.ctx,
             s.dwrite,
-            "Nothing Playing",
+            tr(lang, "widgets.no_media"),
             [tx, py + 22.0, tw, 20.0],
             13.2,
             600,

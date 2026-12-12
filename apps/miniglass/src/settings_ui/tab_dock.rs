@@ -1,3 +1,4 @@
+use miniglass_core::i18n::tr;
 use miniglass_core::{DockPosition, DockVisibilityMode, DockWidgetConfig, DockWidgetKind, DockZone};
 use miniglass_render::{draw_glass_pill, draw_hairline_h, draw_text, draw_text_centered, draw_toggle_switch_animated, draw_widget_icon, surface_fill};
 use super::state::{active_dock_monitor_cfg, consensus_position, consensus_visibility, pt_in, step_toggle, HitBtn, TabDrawCtx};
@@ -26,6 +27,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     let any_anim = &mut *c.any_anim;
     let hits = &mut *c.hits;
     let mut cy = c.cy;
+    let lang = cfg.language;
 
     draw_section_label(ctx, dwrite, "Display Target", cx, cy, cw, sec);
     cy += 22.0;
@@ -223,16 +225,16 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     };
 
     let pos_label = match pos_opt {
-        Some(DockPosition::Bottom) => "Bottom",
-        Some(DockPosition::Top) => "Top",
-        Some(DockPosition::Left) => "Left",
-        Some(DockPosition::Right) => "Right",
+        Some(DockPosition::Bottom) => tr(lang, "dock.position_bottom"),
+        Some(DockPosition::Top) => tr(lang, "dock.position_top"),
+        Some(DockPosition::Left) => tr(lang, "dock.position_left"),
+        Some(DockPosition::Right) => tr(lang, "dock.position_right"),
         None => "Mixed",
     };
     let vis_label = match vis_opt {
-        Some(DockVisibilityMode::ReserveWorkArea) => "Reserve Space (No Overlap)",
-        Some(DockVisibilityMode::AlwaysOnTop) => "Float Above Windows",
-        Some(DockVisibilityMode::AutoHide) => "Auto-Hide",
+        Some(DockVisibilityMode::ReserveWorkArea) => tr(lang, "dock.visibility_reserve"),
+        Some(DockVisibilityMode::AlwaysOnTop) => tr(lang, "dock.visibility_always_on_top"),
+        Some(DockVisibilityMode::AutoHide) => tr(lang, "dock.visibility_auto_hide"),
         None => "Mixed",
     };
 
@@ -248,14 +250,14 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     cy += row_h;
 
     let r2 = [cx, cy, cw, row_h];
-    draw_text(ctx, dwrite, "Dock Edge Position", [r2[0] + 16.0, r2[1] + 11.0, cw * 0.48, 20.0], 13.0, 500, pri, false, false);
+    draw_text(ctx, dwrite, tr(lang, "dock.position"), [r2[0] + 16.0, r2[1] + 11.0, cw * 0.48, 20.0], 13.0, 500, pri, false, false);
     draw_value_pill(ctx, dwrite, r2, pos_label, tokens, accent, true);
     draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
     push_clipped_hit(hits, r2, HitBtn::CycleDockPos, vp.top, vp.bottom);
     cy += row_h;
 
     let r3 = [cx, cy, cw, row_h];
-    draw_text(ctx, dwrite, "Visibility Mode", [r3[0] + 16.0, r3[1] + 11.0, cw * 0.44, 20.0], 13.0, 500, pri, false, false);
+    draw_text(ctx, dwrite, tr(lang, "dock.visibility"), [r3[0] + 16.0, r3[1] + 11.0, cw * 0.44, 20.0], 13.0, 500, pri, false, false);
     draw_value_pill(ctx, dwrite, r3, vis_label, tokens, accent, true);
     draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
     push_clipped_hit(hits, r3, HitBtn::CycleDockVisibility, vp.top, vp.bottom);
@@ -270,7 +272,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     cy += row_h;
 
     let r4 = [cx, cy, cw, row_h];
-    draw_text(ctx, dwrite, "24-Hour Clock Format", [r4[0] + 16.0, r4[1] + 11.0, cw - 92.0, 20.0], 13.0, 500, pri, false, false);
+    draw_text(ctx, dwrite, tr(lang, "dock.clock_24h"), [r4[0] + 16.0, r4[1] + 11.0, cw - 92.0, 20.0], 13.0, 500, pri, false, false);
     let clk_prog = step_toggle(toggle_anim, "dock_clock_24h", cfg.dock.clock_24h, dt, any_anim);
     draw_toggle_switch_animated(ctx, [r4[0] + cw - 58.0, r4[1] + 9.0, 42.0, 22.0], clk_prog, accent, tokens);
     draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
@@ -278,7 +280,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     cy += row_h;
 
     let r4b = [cx, cy, cw, row_h];
-    draw_text(ctx, dwrite, "Show Seconds in Dock Clock", [r4b[0] + 16.0, r4b[1] + 11.0, cw - 92.0, 20.0], 13.0, 500, pri, false, false);
+    draw_text(ctx, dwrite, tr(lang, "dock.clock_seconds"), [r4b[0] + 16.0, r4b[1] + 11.0, cw - 92.0, 20.0], 13.0, 500, pri, false, false);
     let sec_prog = step_toggle(toggle_anim, "dock_clock_seconds", cfg.dock.clock_show_seconds, dt, any_anim);
     draw_toggle_switch_animated(ctx, [r4b[0] + cw - 58.0, r4b[1] + 9.0, 42.0, 22.0], sec_prog, accent, tokens);
     draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
@@ -304,25 +306,25 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     let extra_dock_toggles = [
         (
             "dock_window_previews",
-            "Show Window Hover Previews",
+            tr(lang, "dock.window_previews"),
             cfg.dock.show_window_previews,
             HitBtn::ToggleDockWindowPreviews,
         ),
         (
             "dock_drag_drop",
-            "Enable Drag & Drop Reordering",
+            tr(lang, "dock.drag_drop"),
             cfg.dock.enable_drag_drop,
             HitBtn::ToggleDockDragDrop,
         ),
         (
             "dock_attention_badges",
-            "Show Attention & Unread Badges",
+            tr(lang, "dock.attention_badges"),
             cfg.dock.show_attention_badges,
             HitBtn::ToggleDockAttentionBadges,
         ),
         (
             "dock_progress_indicators",
-            "Show Task Progress Indicators",
+            tr(lang, "dock.progress_indicators"),
             cfg.dock.show_progress_indicators,
             HitBtn::ToggleDockProgressIndicators,
         ),
@@ -344,7 +346,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     cy += row_h + 16.0;
 
     // HaloBar Dock Widgets section
-    draw_section_label(ctx, dwrite, "HaloBar Dock Widgets & Order", cx, cy, cw * 0.6, sec);
+    draw_section_label(ctx, dwrite, tr(lang, "dock.modules"), cx, cy, cw * 0.6, sec);
     let add_btn_r = [cx + cw - 178.0, cy - 4.0, 178.0, 24.0];
     draw_compact_btn(
         ctx,
@@ -432,9 +434,9 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
             );
 
             let zone_lbl = match dw.zone {
-                DockZone::Left => "Left",
+                DockZone::Left => tr(lang, "dock.position_left"),
                 DockZone::Center => "Center",
-                DockZone::Right => "Right",
+                DockZone::Right => tr(lang, "dock.position_right"),
             };
             let mut bx = wr[0] + cw - 208.0;
             draw_compact_btn(

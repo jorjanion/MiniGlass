@@ -1,3 +1,4 @@
+use miniglass_core::i18n::tr;
 use miniglass_render::{draw_brand_mark, draw_glass_pill, draw_hairline_h, draw_text, draw_text_centered, draw_toggle_switch_animated};
 use super::state::{step_toggle, HitBtn, TabDrawCtx};
 use super::widgets_helpers::{draw_section_label, push_clipped_hit};
@@ -22,6 +23,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     let any_anim = &mut *c.any_anim;
     let hits = &mut *c.hits;
     let mut cy = c.cy;
+    let lang = cfg.language;
 
     let mode = if miniglass_updater::is_portable_mode() {
         "Portable ZIP"
@@ -71,7 +73,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     );
     cy += 104.0;
 
-    draw_section_label(ctx, dwrite, "Background Updates", cx, cy, cw, sec);
+    draw_section_label(ctx, dwrite, tr(lang, "settings.tab.updates"), cx, cy, cw, sec);
     cy += 22.0;
 
     let row_h = 46.0;
@@ -101,7 +103,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
         [accent[0], accent[1], accent[2], 0.36],
         0.8,
     );
-    draw_text_centered(ctx, dwrite, "Check for Updates Now", btn_r, 12.8, 600, pri);
+    draw_text_centered(ctx, dwrite, tr(lang, "tray.check_updates"), btn_r, 12.8, 600, pri);
     push_clipped_hit(hits, btn_r, HitBtn::CheckUpdatesNow, vp.top, vp.bottom);
 
     let status_txt = if banner.is_empty() {

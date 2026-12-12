@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use miniglass_core::i18n::{tr, Language};
 use miniglass_core::{ThemeId, WidgetInstanceConfig, WidgetKind};
 use miniglass_render::{
     show_glass_context_menu, GlassMenuTheme, MenuIcon, MenuItem, RenderDevice,
@@ -31,20 +32,33 @@ const ALL_WIDGET_KINDS: [WidgetKind; 7] = [
     WidgetKind::Battery,
 ];
 
+fn localized_widget_kind_name(kind: WidgetKind, lang: Language) -> &'static str {
+    match kind {
+        WidgetKind::MediaPlayer => tr(lang, "widgets.media_player"),
+        WidgetKind::ClockCalendar => tr(lang, "widgets.clock_calendar"),
+        WidgetKind::TodoNotes => tr(lang, "widgets.todo_notes"),
+        WidgetKind::Calculator => tr(lang, "widgets.calculator"),
+        WidgetKind::AlarmStopwatch => tr(lang, "widgets.alarm_stopwatch"),
+        WidgetKind::SystemMonitor => tr(lang, "widgets.system_monitor"),
+        WidgetKind::Battery => tr(lang, "widgets.battery"),
+    }
+}
+
 pub fn show_widget_context_menu(
     device: &Arc<RenderDevice>,
     theme: &GlassMenuTheme,
     inst: &WidgetInstanceConfig,
     edit_mode: bool,
+    lang: Language,
 ) -> Option<WidgetContextChoice> {
     let header = format!(
         "MiniGlass v{} · {}",
         env!("CARGO_PKG_VERSION"),
-        inst.kind.display_name()
+        localized_widget_kind_name(inst.kind, lang)
     );
 
     let mut theme_items = vec![
-        MenuItem::action(CMD_THEME_GLOBAL, "Use Global Theme")
+        MenuItem::action(CMD_THEME_GLOBAL, tr(lang, "common.default"))
             .with_icon(MenuIcon::Palette)
             .checked(inst.theme_override.is_none()),
         MenuItem::separator(),
@@ -60,24 +74,27 @@ pub fn show_widget_context_menu(
         .iter()
         .enumerate()
         .map(|(idx, kind)| {
-            MenuItem::action(CMD_ADD_BASE + idx as u32, kind.display_name())
-                .with_icon(MenuIcon::Widgets)
+            MenuItem::action(
+                CMD_ADD_BASE + idx as u32,
+                localized_widget_kind_name(*kind, lang),
+            )
+            .with_icon(MenuIcon::Widgets)
         })
         .collect();
 
     let items = vec![
         MenuItem::header(header),
         MenuItem::separator(),
-        MenuItem::action(CMD_CONFIGURE, "Configure / Edit...").with_icon(MenuIcon::Settings),
-        MenuItem::action(CMD_TOGGLE_EDIT, "Edit Mode")
+        MenuItem::action(CMD_CONFIGURE, tr(lang, "common.edit")).with_icon(MenuIcon::Settings),
+        MenuItem::action(CMD_TOGGLE_EDIT, tr(lang, "widgets.edit_mode"))
             .with_icon(MenuIcon::Edit)
             .checked(edit_mode),
-        MenuItem::submenu("Theme Override", theme_items).with_icon(MenuIcon::Palette),
-        MenuItem::action(CMD_REMOVE, "Remove Widget")
+        MenuItem::submenu(tr(lang, "themes.preset"), theme_items).with_icon(MenuIcon::Palette),
+        MenuItem::action(CMD_REMOVE, tr(lang, "widgets.remove_widget"))
             .with_icon(MenuIcon::Trash)
             .danger(true),
         MenuItem::separator(),
-        MenuItem::submenu("Add Widget...", add_items).with_icon(MenuIcon::Plus),
+        MenuItem::submenu(tr(lang, "widgets.add_widget"), add_items).with_icon(MenuIcon::Plus),
     ];
 
     let cmd = show_glass_context_menu(device, theme, &items, None)?;

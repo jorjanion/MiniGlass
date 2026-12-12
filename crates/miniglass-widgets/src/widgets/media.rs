@@ -10,6 +10,7 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
 
+use miniglass_core::i18n::{tr, Language};
 use miniglass_core::{MediaSnapshot, ThemeTokens};
 use miniglass_render::{
     d2d_color, draw_glass_pill, draw_media_glyph, draw_music_icon, draw_text, draw_text_centered,
@@ -30,6 +31,7 @@ pub(super) fn draw_media_player_widget(
     media: &MediaSnapshot,
     seek_preview_sec: Option<f64>,
     album_bmp: Option<&ID2D1Bitmap1>,
+    lang: Language,
     hits: &mut Vec<WidgetHit>,
 ) {
     let [ix, iy, iw, ih] = inner;
@@ -50,7 +52,7 @@ pub(super) fn draw_media_player_widget(
     let title = if media.active && !media.title.is_empty() {
         media.title.as_str()
     } else {
-        "Nothing Playing"
+        tr(lang, "widgets.no_media")
     };
     let artist = if media.active && !media.artist.is_empty() {
         media.artist.as_str()

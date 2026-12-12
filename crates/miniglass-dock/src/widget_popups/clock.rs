@@ -1,5 +1,6 @@
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
 
+use miniglass_core::i18n::{month_short_name, tr, weekday_short_name};
 use miniglass_core::WorldClockEntry;
 use miniglass_render::{
     draw_glass_pill, draw_hairline_h, draw_text, draw_text_centered, hairline_color, surface_fill,
@@ -113,24 +114,6 @@ pub(crate) fn format_world_clock_time(
     (txt, day_tag)
 }
 
-fn month_name(m: u32) -> &'static str {
-    match m {
-        1 => "January",
-        2 => "February",
-        3 => "March",
-        4 => "April",
-        5 => "May",
-        6 => "June",
-        7 => "July",
-        8 => "August",
-        9 => "September",
-        10 => "October",
-        11 => "November",
-        12 => "December",
-        _ => "",
-    }
-}
-
 fn format_utc_offset(offset_minutes: i32) -> String {
     if offset_minutes == 0 {
         return "UTC".into();
@@ -151,16 +134,24 @@ pub(super) fn draw_clock_popup(
     cal_month: u32,
     adding_world_clock: bool,
 ) {
-    let sec_lbl = if input.cfg.dock.clock_show_seconds {
-        "Dock Sec: On"
-    } else {
-        "Dock Sec: Off"
-    };
+    let lang = input.cfg.language;
+    let sec_lbl = format!(
+        "{}: {}",
+        tr(lang, "dock.clock_seconds"),
+        tr(
+            lang,
+            if input.cfg.dock.clock_show_seconds {
+                "common.on"
+            } else {
+                "common.off"
+            }
+        )
+    );
     let (px, py, pw, ph) = draw_popup_header(
         s,
         input.tokens,
-        "Time & Calendar",
-        Some((sec_lbl, PopupHitKind::ToggleClockSeconds)),
+        tr(lang, "widgets.clock_calendar"),
+        Some((sec_lbl.as_str(), PopupHitKind::ToggleClockSeconds)),
     );
     let pri = input.tokens.text_primary;
     let sec = input.tokens.text_secondary;
@@ -183,7 +174,7 @@ pub(super) fn draw_clock_popup(
     };
     let date_str = format!(
         "{} {}, {}",
-        month_name(u32::from(local.wMonth)),
+        month_short_name(lang, local.wMonth),
         local.wDay,
         local.wYear
     );
@@ -220,7 +211,7 @@ pub(super) fn draw_clock_popup(
     draw_text(
         s.ctx,
         s.dwrite,
-        &format!("{} {}", month_name(cal_month), cal_year),
+        &format!("{} {}", month_short_name(lang, cal_month as u16), cal_year),
         [px + 12.0, cal_y + 8.0, pw - 120.0, 18.0],
         12.0,
         600,
@@ -252,7 +243,8 @@ pub(super) fn draw_clock_popup(
 
     let col_w = (pw - 20.0) / 7.0;
     let grid_x = px + 10.0;
-    for (idx, wd) in ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"].iter().enumerate() {
+    for (idx, dow) in [1u16, 2, 3, 4, 5, 6, 0].iter().enumerate() {
+        let wd = weekday_short_name(lang, *dow);
         draw_text_centered(
             s.ctx,
             s.dwrite,

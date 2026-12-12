@@ -5,6 +5,7 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
 
+use miniglass_core::i18n::{tr, Language};
 use miniglass_core::{PowerAction, ThemeTokens};
 use miniglass_render::{
     d2d_color, draw_app_icon_fallback, draw_brand_mark, draw_close_icon, draw_external_icon,
@@ -215,6 +216,7 @@ pub(crate) fn draw_launchpad_modal(
     caret_on: bool,
     tokens: &ThemeTokens,
     accent: [f32; 4],
+    lang: Language,
     hover_dip: Option<[f32; 2]>,
     apps: &[IndexedApp],
     icon_rgba_cache: &mut AppIconCache,
@@ -326,7 +328,7 @@ pub(crate) fn draw_launchpad_modal(
                 ctx,
                 dwrite,
                 [mr[0] + mr[2] - 196.0, btn_y, 84.0, 30.0],
-                "Cancel",
+                tr(lang, "common.cancel"),
                 false,
                 false,
                 tokens,
@@ -339,7 +341,7 @@ pub(crate) fn draw_launchpad_modal(
                 ctx,
                 dwrite,
                 [mr[0] + mr[2] - 104.0, btn_y, 82.0, 30.0],
-                "Save",
+                tr(lang, "common.save"),
                 true,
                 false,
                 tokens,
@@ -402,6 +404,7 @@ pub(crate) fn draw_launchpad_modal(
             caret_on,
             tokens,
             accent,
+            lang,
             hover_dip,
             apps,
             icon_rgba_cache,
@@ -595,6 +598,7 @@ fn draw_modal_pick_kind(
     caret_on: bool,
     tokens: &ThemeTokens,
     accent: [f32; 4],
+    lang: Language,
     hover_dip: Option<[f32; 2]>,
     apps: &[IndexedApp],
     icon_rgba_cache: &mut AppIconCache,
@@ -602,11 +606,12 @@ fn draw_modal_pick_kind(
     hits: &mut Vec<HitRect>,
 ) -> f32 {
     let back_r = [mr[0] + 22.0, mr[1] + 18.0, 72.0, 28.0];
+    let back_lbl = format!("< {}", tr(lang, "common.back"));
     draw_modal_button(
         ctx,
         dwrite,
         back_r,
-        "< Back",
+        &back_lbl,
         false,
         false,
         tokens,

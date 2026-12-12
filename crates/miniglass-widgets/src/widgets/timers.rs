@@ -1,6 +1,7 @@
 use windows::Win32::Graphics::Direct2D::ID2D1DeviceContext;
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
 
+use miniglass_core::i18n::{tr, Language};
 use miniglass_core::ThemeTokens;
 use miniglass_render::{
     draw_glass_pill, draw_text, draw_text_centered, hairline_color, surface_fill,
@@ -17,6 +18,7 @@ pub(super) fn draw_timer_stopwatch_widget(
     accent: [f32; 4],
     timer: &TimerState,
     edit_mode: bool,
+    lang: Language,
     hits: &mut Vec<WidgetHit>,
 ) {
     let [ix, iy, iw, ih] = inner;
@@ -129,7 +131,7 @@ pub(super) fn draw_timer_stopwatch_widget(
         600,
         [0.98, 0.99, 1.0, 0.98],
     );
-    draw_text_centered(ctx, dwrite, "Reset", b2, 12.5, 500, text_pri);
+    draw_text_centered(ctx, dwrite, tr(lang, "common.reset"), b2, 12.5, 500, text_pri);
     hits.push(WidgetHit {
         rect: b1,
         action: WidgetHitAction::TimerStartPause,

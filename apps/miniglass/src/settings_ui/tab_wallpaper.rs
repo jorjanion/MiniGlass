@@ -1,4 +1,5 @@
 use miniglass_core::config::{ScreensaverStyle, WallpaperPackMode};
+use miniglass_core::i18n::tr;
 use miniglass_core::{ThemeId, WallpaperTransition};
 use miniglass_render::{draw_glass_pill, draw_hairline_h, draw_text, draw_toggle_switch_animated};
 use super::state::{format_wallpaper_label, step_toggle, HitBtn, TabDrawCtx};
@@ -25,8 +26,9 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     let any_anim = &mut *c.any_anim;
     let hits = &mut *c.hits;
     let mut cy = c.cy;
+    let lang = cfg.language;
 
-    draw_section_label(ctx, dwrite, "Wallpaper Pack Source", cx, cy, cw, sec);
+    draw_section_label(ctx, dwrite, tr(lang, "wallpaper.title"), cx, cy, cw, sec);
     cy += 22.0;
 
     let pack_modes = [
@@ -119,7 +121,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
         dwrite,
         hits,
         [w_nav[0] + cw - 278.0, w_nav[1] + 8.0, 74.0, 26.0],
-        "Previous",
+        tr(lang, "common.back"),
         HitBtn::PrevWallpaper,
         tokens,
         accent,
@@ -134,7 +136,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
         dwrite,
         hits,
         [w_nav[0] + cw - 198.0, w_nav[1] + 8.0, 66.0, 26.0],
-        "Next",
+        tr(lang, "wallpaper.next"),
         HitBtn::NextWallpaper,
         tokens,
         accent,
@@ -274,7 +276,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
         cy += 16.0;
     }
 
-    draw_section_label(ctx, dwrite, "Shader Transition Style", cx, cy, cw, sec);
+    draw_section_label(ctx, dwrite, tr(lang, "wallpaper.transition"), cx, cy, cw, sec);
     cy += 22.0;
     let all_trans = WallpaperTransition::all();
     let tw = (cw - 16.0) / 3.0;
@@ -300,7 +302,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     }
     cy += 76.0;
 
-    draw_section_label(ctx, dwrite, "Rotation Interval", cx, cy, cw, sec);
+    draw_section_label(ctx, dwrite, tr(lang, "wallpaper.interval"), cx, cy, cw, sec);
     cy += 22.0;
     let cur_secs = cfg.wallpaper.effective_rotate_interval_seconds();
     let intervals = [(30u32, "30s"), (60, "1m"), (300, "5m"), (900, "15m"), (1800, "30m"), (3600, "1h")];
@@ -349,7 +351,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     }
     cy += 42.0;
 
-    draw_section_label(ctx, dwrite, "OLED Screensaver & Burn-In Protection", cx, cy, cw, sec);
+    draw_section_label(ctx, dwrite, tr(lang, "screensaver.title"), cx, cy, cw, sec);
     cy += 22.0;
     let styles = ScreensaverStyle::all();
     let sw_btn = (cw - 16.0) / 3.0;
@@ -392,7 +394,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     cy += row_h;
 
     let s1 = [cx, cy, cw, row_h];
-    draw_text(ctx, dwrite, "OLED Pixel-Shift Orbit", [s1[0] + 16.0, s1[1] + 12.0, cw - 92.0, 20.0], 13.0, 500, pri, false, false);
+    draw_text(ctx, dwrite, tr(lang, "screensaver.oled_shift"), [s1[0] + 16.0, s1[1] + 12.0, cw - 92.0, 20.0], 13.0, 500, pri, false, false);
     let ss_prog = step_toggle(toggle_anim, "ss_pixel_shift", cfg.screensaver.oled_pixel_shift, dt, any_anim);
     draw_toggle_switch_animated(ctx, [s1[0] + cw - 58.0, s1[1] + 10.0, 42.0, 22.0], ss_prog, accent, tokens);
     draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
@@ -406,7 +408,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
         format!("{} sec", cfg.screensaver.idle_timeout_seconds)
     };
     let s2 = [cx, cy, cw, row_h];
-    draw_text(ctx, dwrite, "Idle Activation Timeout", [s2[0] + 16.0, s2[1] + 12.0, cw * 0.56, 20.0], 13.0, 500, pri, false, false);
+    draw_text(ctx, dwrite, tr(lang, "screensaver.idle_timeout"), [s2[0] + 16.0, s2[1] + 12.0, cw * 0.56, 20.0], 13.0, 500, pri, false, false);
     draw_value_pill(ctx, dwrite, s2, &timeout_lbl, tokens, accent, false);
     draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
     push_clipped_hit(hits, s2, HitBtn::CycleSaverTimeout, vp.top, vp.bottom);
@@ -428,8 +430,8 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     cy += row_h;
 
     let s4 = [cx, cy, cw, row_h];
-    draw_text(ctx, dwrite, "OLED Animated Screensaver", [s4[0] + 16.0, s4[1] + 12.0, cw * 0.56, 20.0], 13.0, 500, pri, false, false);
-    draw_value_pill(ctx, dwrite, s4, "Preview Now", tokens, accent, true);
+    draw_text(ctx, dwrite, tr(lang, "screensaver.title"), [s4[0] + 16.0, s4[1] + 12.0, cw * 0.56, 20.0], 13.0, 500, pri, false, false);
+    draw_value_pill(ctx, dwrite, s4, tr(lang, "screensaver.preview"), tokens, accent, true);
     push_clipped_hit(hits, s4, HitBtn::PreviewScreensaver, vp.top, vp.bottom);
     cy += row_h + 12.0;
 

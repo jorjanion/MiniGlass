@@ -1,3 +1,4 @@
+use miniglass_core::i18n::tr;
 use miniglass_render::{draw_glass_pill, draw_hairline_h, draw_text, draw_toggle_switch_animated, surface_fill};
 use super::state::{pt_in, step_toggle, GlassSliderKind, HitBtn, TabDrawCtx};
 use super::widgets_helpers::{draw_glass_opacity_slider_row, draw_section_label, draw_value_pill, push_clipped_hit};
@@ -22,8 +23,9 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     let any_anim = &mut *c.any_anim;
     let hits = &mut *c.hits;
     let mut cy = c.cy;
+    let lang = cfg.language;
 
-    draw_section_label(ctx, dwrite, "Activation & Scope", cx, cy, cw, sec);
+    draw_section_label(ctx, dwrite, tr(lang, "context_menu.title"), cx, cy, cw, sec);
     cy += 22.0;
     let row_h = 44.0;
     let tip_h = 34.0;
@@ -40,7 +42,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     draw_text(
         ctx,
         dwrite,
-        "Enable Liquid Glass Right-Click Menu",
+        tr(lang, "context_menu.desktop_enabled"),
         [r1[0] + 16.0, r1[1] + 13.0, cw - 92.0, 20.0],
         13.0,
         500,
@@ -70,7 +72,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     draw_text(
         ctx,
         dwrite,
-        "Active Menu Scope",
+        tr(lang, "context_menu.scope"),
         [r2[0] + 16.0, r2[1] + 13.0, cw * 0.48, 20.0],
         13.0,
         500,
@@ -104,7 +106,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     );
     cy += tip_h + 18.0;
 
-    draw_section_label(ctx, dwrite, "Glass Opacity", cx, cy, cw, sec);
+    draw_section_label(ctx, dwrite, tr(lang, "themes.glass_opacity"), cx, cy, cw, sec);
     cy += 22.0;
     let slider_h = 52.0;
     draw_glass_pill(ctx, [cx, cy, cw, slider_h], 14.0, soft_group, card_border, 0.75);
@@ -191,7 +193,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
         ),
         (
             "cm_cat_classic",
-            "Classic Windows Menu Fallback",
+            tr(lang, "context_menu.classic_menu"),
             "Show button at bottom of menu to forward click to Windows native menu",
             cfg.context_menu.show_classic_fallback,
             HitBtn::ToggleContextMenuClassicFallback,

@@ -1,6 +1,7 @@
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE;
 
+use miniglass_core::i18n::tr;
 use miniglass_core::{format_estimated_time, PowerPerformanceMode};
 use miniglass_render::{
     battery_status_color, draw_battery_meter, draw_battery_sparkline, draw_charging_bolt_icon,
@@ -11,11 +12,12 @@ use miniglass_render::{
 use super::{draw_popup_header, pt_in, PopupDrawState, PopupHit, PopupHitKind, PopupRenderContext};
 
 pub(super) fn draw_battery_popup(s: &mut PopupDrawState<'_>, input: &PopupRenderContext<'_>) {
+    let lang = input.cfg.language;
     let (px, py, pw, ph) = draw_popup_header(
         s,
         input.tokens,
-        "Peripheral Batteries",
-        Some(("Refresh", PopupHitKind::RefreshBattery)),
+        tr(lang, "widgets.battery"),
+        Some((tr(lang, "common.refresh"), PopupHitKind::RefreshBattery)),
     );
     let pri = input.tokens.text_primary;
     let sec = input.tokens.text_secondary;
@@ -238,13 +240,13 @@ pub(super) fn draw_battery_popup(s: &mut PopupDrawState<'_>, input: &PopupRender
             }
 
             let state_tag = if dev.is_charging {
-                "Charging"
+                tr(lang, "battery.charging")
             } else if dev.is_asleep {
                 "Asleep · Zzz"
             } else if dev.percentage <= crit_th {
-                "Critical"
+                tr(lang, "battery.critical")
             } else if dev.percentage <= low_th {
-                "Low"
+                tr(lang, "battery.low")
             } else {
                 "Connected"
             };
@@ -354,7 +356,8 @@ pub(super) fn draw_battery_popup(s: &mut PopupDrawState<'_>, input: &PopupRender
 }
 
 pub(super) fn draw_system_battery_popup(s: &mut PopupDrawState<'_>, input: &PopupRenderContext<'_>) {
-    let (px, py, pw, _ph) = draw_popup_header(s, input.tokens, "Laptop Battery", None);
+    let lang = input.cfg.language;
+    let (px, py, pw, _ph) = draw_popup_header(s, input.tokens, tr(lang, "settings.tab.battery"), None);
     let pri = input.tokens.text_primary;
     let sec = input.tokens.text_secondary;
     let soft = surface_fill(input.tokens, 0.08);
@@ -366,7 +369,11 @@ pub(super) fn draw_system_battery_popup(s: &mut PopupDrawState<'_>, input: &Popu
     *s.scroll_y = 0.0;
 
     // Power source pill in header right
-    let source_lbl = if batt.ac_online { "AC Power" } else { "On Battery" };
+    let source_lbl = if batt.ac_online {
+        tr(lang, "battery.plugged_in")
+    } else {
+        tr(lang, "battery.on_battery")
+    };
     let source_pill = [px + pw - 86.0, py - 27.0, 86.0, 20.0];
     let source_fill = if batt.ac_online {
         [accent[0], accent[1], accent[2], 0.18]
@@ -452,7 +459,7 @@ pub(super) fn draw_system_battery_popup(s: &mut PopupDrawState<'_>, input: &Popu
         draw_text_centered(
             s.ctx,
             s.dwrite,
-            "Battery Saver",
+            tr(lang, "battery.saver_active"),
             saver_r,
             9.2,
             600,

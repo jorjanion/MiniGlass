@@ -8,6 +8,7 @@ use std::sync::{mpsc, Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use miniglass_core::config::ContextMenuScope;
+use miniglass_core::i18n::{tr, truncate_chars, Language};
 use miniglass_core::{MiniGlassConfig, ThemeId, WidgetKind};
 use miniglass_render::{
     show_glass_context_menu, GlassMenuTheme, MenuIcon, MenuItem, RenderDevice,
@@ -1485,12 +1486,18 @@ fn center_window_on_monitor(hwnd: HWND) {
 }
 
 fn truncate_header(raw: &str, max_chars: usize) -> String {
-    let count = raw.chars().count();
-    if count <= max_chars {
-        raw.to_string()
-    } else {
-        let head: String = raw.chars().take(max_chars.saturating_sub(1)).collect();
-        format!("{head}…")
+    truncate_chars(raw, max_chars)
+}
+
+fn localized_desktop_widget_name(kind: WidgetKind, lang: Language) -> &'static str {
+    match kind {
+        WidgetKind::MediaPlayer => tr(lang, "widgets.media_player"),
+        WidgetKind::ClockCalendar => tr(lang, "widgets.clock_calendar"),
+        WidgetKind::TodoNotes => tr(lang, "widgets.todo_notes"),
+        WidgetKind::Calculator => tr(lang, "widgets.calculator"),
+        WidgetKind::AlarmStopwatch => tr(lang, "widgets.alarm_stopwatch"),
+        WidgetKind::SystemMonitor => tr(lang, "widgets.system_monitor"),
+        WidgetKind::Battery => tr(lang, "widgets.battery"),
     }
 }
 
@@ -1581,6 +1588,7 @@ fn show_file_items_menu(
     paths: &[PathBuf],
     root_hwnd: HWND,
 ) -> DesktopMenuOutcome {
+    let lang = cfg.language;
     let first = &paths[0];
     let single = paths.len() == 1;
     let is_dir = single && first.is_dir();
@@ -1595,7 +1603,8 @@ fn show_file_items_menu(
         format!("{} Items Selected", paths.len())
     };
 
-    let mut open_items = vec![MenuItem::action(CMD_ITEM_OPEN, "Open").with_icon(MenuIcon::External)];
+    let mut open_items =
+        vec![MenuItem::action(CMD_ITEM_OPEN, tr(lang, "context_menu.open")).with_icon(MenuIcon::External)];
     if single && !is_dir {
         open_items.push(MenuItem::action(CMD_ITEM_OPEN_WITH, "Open With...").with_icon(MenuIcon::More));
     }
@@ -1609,16 +1618,16 @@ fn show_file_items_menu(
     );
 
     let mut clip_items = vec![
-        MenuItem::action(CMD_ITEM_CUT, "Cut")
+        MenuItem::action(CMD_ITEM_CUT, tr(lang, "context_menu.cut"))
             .with_icon(MenuIcon::Cut)
             .with_shortcut("Ctrl+X"),
-        MenuItem::action(CMD_ITEM_COPY, "Copy")
+        MenuItem::action(CMD_ITEM_COPY, tr(lang, "context_menu.copy"))
             .with_icon(MenuIcon::Copy)
             .with_shortcut("Ctrl+C"),
     ];
     if is_dir {
         clip_items.push(
-            MenuItem::action(CMD_ITEM_PASTE, "Paste Inside Folder")
+            MenuItem::action(CMD_ITEM_PASTE, tr(lang, "context_menu.paste"))
                 .with_icon(MenuIcon::Paste)
                 .with_shortcut("Ctrl+V")
                 .enabled(has_clip),
@@ -1651,7 +1660,7 @@ fn show_file_items_menu(
     let mut manage_items = Vec::new();
     if single {
         manage_items.push(
-            MenuItem::action(CMD_ITEM_RENAME, "Rename")
+            MenuItem::action(CMD_ITEM_RENAME, tr(lang, "context_menu.rename"))
                 .with_icon(MenuIcon::Edit)
                 .with_shortcut("F2"),
         );
@@ -1660,14 +1669,14 @@ fn show_file_items_menu(
         );
     }
     manage_items.push(
-        MenuItem::action(CMD_ITEM_DELETE, "Delete (Recycle Bin)")
+        MenuItem::action(CMD_ITEM_DELETE, tr(lang, "context_menu.delete"))
             .with_icon(MenuIcon::Trash)
             .with_shortcut("Del")
             .danger(true),
     );
     manage_items.push(MenuItem::separator());
     manage_items.push(
-        MenuItem::action(CMD_ITEM_PROPERTIES, "Properties")
+        MenuItem::action(CMD_ITEM_PROPERTIES, tr(lang, "context_menu.properties"))
             .with_icon(MenuIcon::Info)
             .with_shortcut("Alt+Enter"),
     );
@@ -1676,7 +1685,7 @@ fn show_file_items_menu(
     items.push(MenuItem::header(header_title));
     items.push(MenuItem::separator());
     if cfg.context_menu.show_open_section {
-        items.push(MenuItem::submenu("Open", open_items).with_icon(MenuIcon::External));
+        items.push(MenuItem::submenu(tr(lang, "context_menu.open"), open_items).with_icon(MenuIcon::External));
     }
     if cfg.context_menu.show_clipboard_section {
         items.push(MenuItem::submenu("Clipboard", clip_items).with_icon(MenuIcon::Copy));
@@ -1690,7 +1699,7 @@ fn show_file_items_menu(
     if cfg.context_menu.show_classic_fallback {
         items.push(MenuItem::separator());
         items.push(
-            MenuItem::action(CMD_CLASSIC_WINDOWS_MENU, "Classic Windows Menu")
+            MenuItem::action(CMD_CLASSIC_WINDOWS_MENU, tr(lang, "context_menu.classic_menu"))
                 .with_icon(MenuIcon::More)
                 .with_shortcut("Shift+RClick"),
         );
@@ -1796,6 +1805,7 @@ fn show_explorer_bg_menu(
     folder: &Path,
     root_hwnd: HWND,
 ) -> DesktopMenuOutcome {
+    let lang = cfg.language;
     let folder_name = folder
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -1804,7 +1814,7 @@ fn show_explorer_bg_menu(
     let has_clip = clipboard_has_files();
 
     let new_items = vec![
-        MenuItem::action(CMD_NEW_FOLDER, "New Folder").with_icon(MenuIcon::Folder),
+        MenuItem::action(CMD_NEW_FOLDER, tr(lang, "context_menu.new_folder")).with_icon(MenuIcon::Folder),
         MenuItem::action(CMD_NEW_TEXT_DOC, "New Text Document").with_icon(MenuIcon::FileText),
     ];
 
@@ -1815,11 +1825,11 @@ fn show_explorer_bg_menu(
     )));
     items.push(MenuItem::separator());
     if cfg.context_menu.show_manage_section {
-        items.push(MenuItem::submenu("New", new_items).with_icon(MenuIcon::Plus));
+        items.push(MenuItem::submenu(tr(lang, "common.add"), new_items).with_icon(MenuIcon::Plus));
     }
     if cfg.context_menu.show_clipboard_section {
         items.push(
-            MenuItem::action(CMD_ITEM_PASTE, "Paste")
+            MenuItem::action(CMD_ITEM_PASTE, tr(lang, "context_menu.paste"))
                 .with_icon(MenuIcon::Paste)
                 .with_shortcut("Ctrl+V")
                 .enabled(has_clip),
@@ -1832,16 +1842,19 @@ fn show_explorer_bg_menu(
     }
     if cfg.context_menu.show_manage_section {
         items.push(
-            MenuItem::action(CMD_EXPLORER_REFRESH, "Refresh")
+            MenuItem::action(CMD_EXPLORER_REFRESH, tr(lang, "context_menu.refresh"))
                 .with_icon(MenuIcon::Refresh)
                 .with_shortcut("F5"),
         );
-        items.push(MenuItem::action(CMD_EXPLORER_PROPERTIES, "Folder Properties").with_icon(MenuIcon::Info));
+        items.push(
+            MenuItem::action(CMD_EXPLORER_PROPERTIES, tr(lang, "context_menu.properties"))
+                .with_icon(MenuIcon::Info),
+        );
     }
     if cfg.context_menu.show_classic_fallback {
         items.push(MenuItem::separator());
         items.push(
-            MenuItem::action(CMD_CLASSIC_WINDOWS_MENU, "Classic Windows Menu")
+            MenuItem::action(CMD_CLASSIC_WINDOWS_MENU, tr(lang, "context_menu.classic_menu"))
                 .with_icon(MenuIcon::More)
                 .with_shortcut("Shift+RClick"),
         );
@@ -1912,14 +1925,15 @@ fn build_app_window_menu_items(
     topmost: bool,
     zoomed: bool,
 ) -> Vec<MenuItem> {
+    let lang = cfg.language;
     let edit_items = vec![
-        MenuItem::action(CMD_APP_CUT, "Cut")
+        MenuItem::action(CMD_APP_CUT, tr(lang, "context_menu.cut"))
             .with_icon(MenuIcon::Cut)
             .with_shortcut("Ctrl+X"),
-        MenuItem::action(CMD_APP_COPY, "Copy")
+        MenuItem::action(CMD_APP_COPY, tr(lang, "context_menu.copy"))
             .with_icon(MenuIcon::Copy)
             .with_shortcut("Ctrl+C"),
-        MenuItem::action(CMD_APP_PASTE, "Paste")
+        MenuItem::action(CMD_APP_PASTE, tr(lang, "context_menu.paste"))
             .with_icon(MenuIcon::Paste)
             .with_shortcut("Ctrl+V"),
         MenuItem::separator(),
@@ -1932,7 +1946,7 @@ fn build_app_window_menu_items(
     ];
 
     let window_items = vec![
-        MenuItem::action(CMD_WIN_TOPMOST, "Always on Top")
+        MenuItem::action(CMD_WIN_TOPMOST, tr(lang, "dock.visibility_always_on_top"))
             .with_icon(MenuIcon::Pin)
             .checked(topmost),
         MenuItem::action(
@@ -1943,7 +1957,7 @@ fn build_app_window_menu_items(
         MenuItem::action(CMD_WIN_MINIMIZE, "Minimize Window").with_icon(MenuIcon::ArrowDown),
         MenuItem::action(CMD_WIN_CENTER, "Center on Monitor").with_icon(MenuIcon::Monitor),
         MenuItem::separator(),
-        MenuItem::action(CMD_WIN_CLOSE, "Close Window")
+        MenuItem::action(CMD_WIN_CLOSE, tr(lang, "dock.close_window"))
             .with_icon(MenuIcon::Close)
             .danger(true),
     ];
@@ -1952,7 +1966,7 @@ fn build_app_window_menu_items(
         MenuItem::action(CMD_TOOL_SCREENSHOT, "Screenshot (Snipping Tool)")
             .with_icon(MenuIcon::Sparkles)
             .with_shortcut("Win+Shift+S"),
-        MenuItem::action(CMD_TOOL_CLIPBOARD_HIST, "Clipboard History")
+        MenuItem::action(CMD_TOOL_CLIPBOARD_HIST, tr(lang, "launcher.clipboard_history"))
             .with_icon(MenuIcon::Paste)
             .with_shortcut("Win+V"),
         MenuItem::separator(),
@@ -1961,9 +1975,11 @@ fn build_app_window_menu_items(
     ];
 
     let miniglass_items = vec![
-        MenuItem::action(CMD_NEXT_WALLPAPER, "Next Wallpaper").with_icon(MenuIcon::Wallpaper),
-        MenuItem::submenu("Theme", make_theme_submenu(cfg)).with_icon(MenuIcon::Palette),
-        MenuItem::action(CMD_MINIGLASS_SETTINGS, "MiniGlass Settings...")
+        MenuItem::action(CMD_NEXT_WALLPAPER, tr(lang, "wallpaper.next"))
+            .with_icon(MenuIcon::Wallpaper),
+        MenuItem::submenu(tr(lang, "settings.tab.themes"), make_theme_submenu(cfg))
+            .with_icon(MenuIcon::Palette),
+        MenuItem::action(CMD_MINIGLASS_SETTINGS, tr(lang, "tray.open_settings"))
             .with_icon(MenuIcon::Settings),
     ];
 
@@ -1985,7 +2001,7 @@ fn build_app_window_menu_items(
     if cfg.context_menu.show_classic_fallback {
         items.push(MenuItem::separator());
         items.push(
-            MenuItem::action(CMD_CLASSIC_WINDOWS_MENU, "Native App Menu")
+            MenuItem::action(CMD_CLASSIC_WINDOWS_MENU, tr(lang, "context_menu.classic_menu"))
                 .with_icon(MenuIcon::More)
                 .with_shortcut("Shift+RClick"),
         );
@@ -2090,12 +2106,13 @@ fn show_desktop_empty_menu(
     cfg: &MiniGlassConfig,
     anchor_px: [i32; 2],
 ) -> DesktopMenuOutcome {
+    let lang = cfg.language;
     let (_, listview_opt) = find_desktop_defview_and_listview();
     let icons_visible = listview_opt.is_some_and(|lv| unsafe { IsWindowVisible(lv).as_bool() });
     let has_clip = clipboard_has_files();
 
     let new_items = vec![
-        MenuItem::action(CMD_NEW_FOLDER, "New Folder").with_icon(MenuIcon::Folder),
+        MenuItem::action(CMD_NEW_FOLDER, tr(lang, "context_menu.new_folder")).with_icon(MenuIcon::Folder),
         MenuItem::action(CMD_NEW_TEXT_DOC, "New Text Document").with_icon(MenuIcon::FileText),
     ];
 
@@ -2123,24 +2140,30 @@ fn show_desktop_empty_menu(
         .iter()
         .enumerate()
         .map(|(i, k)| {
-            MenuItem::action(CMD_ADD_WIDGET_BASE + i as u32, k.display_name())
-                .with_icon(MenuIcon::Widgets)
+            MenuItem::action(
+                CMD_ADD_WIDGET_BASE + i as u32,
+                localized_desktop_widget_name(*k, lang),
+            )
+            .with_icon(MenuIcon::Widgets)
         })
         .collect();
 
     let customize_items = vec![
-        MenuItem::action(CMD_NEXT_WALLPAPER, "Next Wallpaper").with_icon(MenuIcon::Wallpaper),
-        MenuItem::action(CMD_PREV_WALLPAPER, "Previous Wallpaper").with_icon(MenuIcon::Wallpaper),
+        MenuItem::action(CMD_NEXT_WALLPAPER, tr(lang, "wallpaper.next"))
+            .with_icon(MenuIcon::Wallpaper),
+        MenuItem::action(CMD_PREV_WALLPAPER, tr(lang, "common.back"))
+            .with_icon(MenuIcon::Wallpaper),
         MenuItem::action(CMD_EXCLUDE_WALLPAPER, "Exclude Current Wallpaper from Rotation")
             .with_icon(MenuIcon::Eye)
             .enabled(cfg.wallpaper.enabled),
         MenuItem::separator(),
-        MenuItem::action(CMD_TOGGLE_EDIT_WIDGETS, "Edit Desktop Widgets")
+        MenuItem::action(CMD_TOGGLE_EDIT_WIDGETS, tr(lang, "tray.toggle_widget_edit"))
             .with_icon(MenuIcon::Edit)
             .checked(cfg.widgets.edit_mode),
-        MenuItem::submenu("Add Widget", add_widget_items).with_icon(MenuIcon::Plus),
+        MenuItem::submenu(tr(lang, "widgets.add_widget"), add_widget_items)
+            .with_icon(MenuIcon::Plus),
         MenuItem::separator(),
-        MenuItem::action(CMD_PREVIEW_SCREENSAVER, "Preview OLED Screensaver")
+        MenuItem::action(CMD_PREVIEW_SCREENSAVER, tr(lang, "screensaver.preview"))
             .with_icon(MenuIcon::Sparkles),
     ];
 
@@ -2148,18 +2171,21 @@ fn show_desktop_empty_menu(
     items.push(MenuItem::header("Desktop · MiniGlass"));
     items.push(MenuItem::separator());
     if cfg.context_menu.show_manage_section {
-        items.push(MenuItem::submenu("New", new_items).with_icon(MenuIcon::Plus));
+        items.push(MenuItem::submenu(tr(lang, "common.add"), new_items).with_icon(MenuIcon::Plus));
     }
     if cfg.context_menu.show_clipboard_section {
         items.push(
-            MenuItem::action(CMD_ITEM_PASTE, "Paste")
+            MenuItem::action(CMD_ITEM_PASTE, tr(lang, "context_menu.paste"))
                 .with_icon(MenuIcon::Paste)
                 .with_shortcut("Ctrl+V")
                 .enabled(has_clip),
         );
     }
     if cfg.context_menu.show_manage_section {
-        items.push(MenuItem::action(CMD_REFRESH_DESKTOP, "Refresh Desktop").with_icon(MenuIcon::Refresh));
+        items.push(
+            MenuItem::action(CMD_REFRESH_DESKTOP, tr(lang, "context_menu.refresh"))
+                .with_icon(MenuIcon::Refresh),
+        );
         items.push(MenuItem::submenu("View", view_items).with_icon(MenuIcon::Eye));
         items.push(MenuItem::submenu("Sort By", sort_items).with_icon(MenuIcon::Sort));
     }
@@ -2172,17 +2198,23 @@ fn show_desktop_empty_menu(
     }
     if cfg.context_menu.show_miniglass_section {
         items.push(MenuItem::separator());
-        items.push(MenuItem::submenu("Wallpaper & Widgets", customize_items).with_icon(MenuIcon::Widgets));
-        items.push(MenuItem::submenu("Theme", make_theme_submenu(cfg)).with_icon(MenuIcon::Palette));
         items.push(
-            MenuItem::action(CMD_MINIGLASS_SETTINGS, "MiniGlass Settings...")
+            MenuItem::submenu(tr(lang, "widgets.title"), customize_items)
+                .with_icon(MenuIcon::Widgets),
+        );
+        items.push(
+            MenuItem::submenu(tr(lang, "settings.tab.themes"), make_theme_submenu(cfg))
+                .with_icon(MenuIcon::Palette),
+        );
+        items.push(
+            MenuItem::action(CMD_MINIGLASS_SETTINGS, tr(lang, "tray.open_settings"))
                 .with_icon(MenuIcon::Settings),
         );
     }
     if cfg.context_menu.show_classic_fallback {
         items.push(MenuItem::separator());
         items.push(
-            MenuItem::action(CMD_CLASSIC_WINDOWS_MENU, "Classic Windows Menu")
+            MenuItem::action(CMD_CLASSIC_WINDOWS_MENU, tr(lang, "context_menu.classic_menu"))
                 .with_icon(MenuIcon::More)
                 .with_shortcut("Shift+RClick"),
         );
@@ -2485,5 +2517,28 @@ mod tests {
         assert!(matches!(cleaned[0], MenuItem::Header(_)));
         assert!(matches!(cleaned[1], MenuItem::Separator));
         assert!(matches!(cleaned[2], MenuItem::Action { .. }));
+    }
+
+    #[test]
+    fn app_window_menu_localizes_action_labels_across_languages() {
+        let es_cfg = MiniGlassConfig {
+            language: Language::Es,
+            ..Default::default()
+        };
+        let es_items = build_app_window_menu_items(&es_cfg, "Editor", false, false);
+        assert!(es_items.iter().any(|m| matches!(
+            m,
+            MenuItem::Action { id, label, .. }
+            if *id == CMD_CLASSIC_WINDOWS_MENU && label == tr(Language::Es, "context_menu.classic_menu")
+        )));
+        let has_es_close = es_items.iter().any(|m| match m {
+            MenuItem::Submenu { items, .. } => items.iter().any(|c| matches!(
+                c,
+                MenuItem::Action { id, label, .. }
+                if *id == CMD_WIN_CLOSE && label == tr(Language::Es, "dock.close_window")
+            )),
+            _ => false,
+        });
+        assert!(has_es_close);
     }
 }

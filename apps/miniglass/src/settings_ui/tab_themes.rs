@@ -1,3 +1,4 @@
+use miniglass_core::i18n::tr;
 use miniglass_core::{glass_presets_for_theme, AccentMode, ThemeId, ThemeScheduleMode, ThemeTokens};
 use miniglass_render::{draw_checkbox_icon, draw_glass_pill, draw_hairline_h, draw_text, draw_text_centered, draw_toggle_switch_animated, hairline_color, surface_fill};
 use super::state::{pt_in, step_toggle, GlassSliderKind, HitBtn, TabDrawCtx};
@@ -24,8 +25,9 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     let any_anim = &mut *c.any_anim;
     let hits = &mut *c.hits;
     let mut cy = c.cy;
+    let lang = cfg.language;
 
-    draw_section_label(ctx, dwrite, "Visual Preset", cx, cy, cw, sec);
+    draw_section_label(ctx, dwrite, tr(lang, "themes.preset"), cx, cy, cw, sec);
     cy += 22.0;
     let all_themes = ThemeId::all();
     let row_h = 54.0;
@@ -130,7 +132,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     draw_section_label(
         ctx,
         dwrite,
-        &format!("Custom User Themes ({})", c.view.user_themes.len()),
+        &format!("{} ({})", tr(lang, "themes.custom_themes"), c.view.user_themes.len()),
         cx,
         cy,
         cw * 0.52,
@@ -141,7 +143,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
         dwrite,
         hits,
         [cx + cw - 72.0, cy - 4.0, 72.0, 24.0],
-        "Refresh",
+        tr(lang, "common.refresh"),
         HitBtn::RefreshUserThemes,
         tokens,
         accent,
@@ -159,7 +161,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
         dwrite,
         hits,
         [cx, cy, action_w, 32.0],
-        "Open Themes Folder",
+        tr(lang, "themes.open_themes_folder"),
         HitBtn::OpenThemesFolder,
         tokens,
         accent,
@@ -174,7 +176,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
         dwrite,
         hits,
         [cx + action_w + 10.0, cy, action_w, 32.0],
-        "Save Current Theme as JSON",
+        tr(lang, "themes.export_theme"),
         HitBtn::SaveCurrentThemeJson,
         tokens,
         accent,
@@ -331,7 +333,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     }
 
     cy += 14.0;
-    draw_section_label(ctx, dwrite, "Accent Color Source", cx, cy, cw, sec);
+    draw_section_label(ctx, dwrite, tr(lang, "themes.accent_mode"), cx, cy, cw, sec);
     cy += 22.0;
     let seg_w = (cw - 10.0) * 0.5;
     let m1 = [cx, cy, seg_w, 36.0];
@@ -361,8 +363,8 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
         if !adapt_on { [accent[0], accent[1], accent[2], 0.36] } else { card_border },
         0.8,
     );
-    draw_text_centered(ctx, dwrite, "Adaptive Wallpaper", m1, 12.5, 600, pri);
-    draw_text_centered(ctx, dwrite, "Manual Accent", m2, 12.5, 600, pri);
+    draw_text_centered(ctx, dwrite, tr(lang, "themes.accent_adaptive"), m1, 12.5, 600, pri);
+    draw_text_centered(ctx, dwrite, tr(lang, "themes.accent_manual"), m2, 12.5, 600, pri);
     push_clipped_hit(hits, m1, HitBtn::SetAccentMode(AccentMode::AdaptiveWallpaper), vp.top, vp.bottom);
     push_clipped_hit(hits, m2, HitBtn::SetAccentMode(AccentMode::Manual), vp.top, vp.bottom);
     cy += 48.0;
@@ -483,23 +485,23 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     }
     cy += ph + 16.0;
 
-    draw_section_label(ctx, dwrite, "Glass Opacity & Transparency", cx, cy, cw, sec);
+    draw_section_label(ctx, dwrite, tr(lang, "themes.glass_opacity"), cx, cy, cw, sec);
     cy += 22.0;
 
     let toggle_h = 48.0;
     let slider_h = 50.0;
     let slider_specs: Vec<(&str, f32, GlassSliderKind)> = if cfg.glass.sync_all {
         vec![(
-            "Master Glass Opacity (All Surfaces)",
+            tr(lang, "themes.glass_opacity"),
             cfg.glass.master,
             GlassSliderKind::Master,
         )]
     } else {
         vec![
-            ("Dock", cfg.glass.dock, GlassSliderKind::Dock),
-            ("Desktop Widgets", cfg.glass.widgets, GlassSliderKind::Widgets),
+            (tr(lang, "dock.title"), cfg.glass.dock, GlassSliderKind::Dock),
+            (tr(lang, "widgets.title"), cfg.glass.widgets, GlassSliderKind::Widgets),
             (
-                "Launcher & Spotlight",
+                tr(lang, "launcher.title"),
                 cfg.glass.launcher,
                 GlassSliderKind::Launcher,
             ),
@@ -509,11 +511,11 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
                 GlassSliderKind::Popups,
             ),
             (
-                "Right-Click Menu",
+                tr(lang, "context_menu.title"),
                 cfg.glass.context_menu,
                 GlassSliderKind::ContextMenu,
             ),
-            ("Settings Window", cfg.glass.settings, GlassSliderKind::Settings),
+            (tr(lang, "settings.title"), cfg.glass.settings, GlassSliderKind::Settings),
         ]
     };
     let card_h = toggle_h + slider_specs.len() as f32 * slider_h;
@@ -533,7 +535,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     draw_text(
         ctx,
         dwrite,
-        "Sync All Surfaces",
+        tr(lang, "themes.sync_all_surfaces"),
         [sync_r[0] + 16.0, sync_r[1] + 7.5, cw - 92.0, 18.0],
         12.8,
         600,
@@ -585,19 +587,24 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     cy += 16.0;
 
     // Theme Schedule & Automation section
-    draw_section_label(ctx, dwrite, "Theme Schedule & Automation", cx, cy, cw, sec);
+    draw_section_label(ctx, dwrite, tr(lang, "automation.theme_schedule"), cx, cy, cw, sec);
     cy += 22.0;
 
     let modes = ThemeScheduleMode::all();
     let mode_w = (cw - 16.0) / 3.0;
     for (i, mode) in modes.into_iter().enumerate() {
         let mr = [cx + i as f32 * (mode_w + 8.0), cy, mode_w, 34.0];
+        let mode_lbl = match mode {
+            ThemeScheduleMode::Manual => tr(lang, "automation.schedule_manual"),
+            ThemeScheduleMode::SyncWindows => tr(lang, "automation.schedule_sync_windows"),
+            ThemeScheduleMode::TimeOfDay => tr(lang, "automation.schedule_time_of_day"),
+        };
         draw_compact_btn(
             ctx,
             dwrite,
             hits,
             mr,
-            mode.display_name(),
+            mode_lbl,
             HitBtn::SetThemeScheduleMode(mode),
             tokens,
             accent,
@@ -624,7 +631,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     draw_text(
         ctx,
         dwrite,
-        "Day / Light Mode Theme",
+        tr(lang, "automation.day_theme"),
         [day_r[0] + 16.0, day_r[1] + 12.0, cw * 0.52, 18.0],
         12.8,
         500,
@@ -649,7 +656,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     draw_text(
         ctx,
         dwrite,
-        "Night / Dark Mode Theme",
+        tr(lang, "automation.night_theme"),
         [night_r[0] + 16.0, night_r[1] + 12.0, cw * 0.52, 18.0],
         12.8,
         500,
@@ -680,7 +687,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     draw_text(
         ctx,
         dwrite,
-        "Day Start Hour (Time of Day)",
+        tr(lang, "automation.day_start_hour"),
         [day_hr[0] + 16.0, day_hr[1] + 12.0, cw - 170.0, 18.0],
         12.8,
         500,
@@ -734,7 +741,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     draw_text(
         ctx,
         dwrite,
-        "Night Start Hour (Time of Day)",
+        tr(lang, "automation.night_start_hour"),
         [night_hr[0] + 16.0, night_hr[1] + 12.0, cw - 170.0, 18.0],
         12.8,
         500,

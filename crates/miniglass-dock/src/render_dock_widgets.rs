@@ -13,6 +13,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
 };
 
+use miniglass_core::i18n::{month_short_name, truncate_chars, Language};
 use miniglass_core::{
     AudioStatus, BatterySnapshot, ConnectivitySnapshot, DockMonitorConfig, DockPosition,
     DockWidgetConfig, DockWidgetKind, DockZone, HardwareSnapshot, MediaSnapshot, MiniGlassConfig,
@@ -1083,13 +1084,13 @@ fn draw_widget_h(
                 );
                 let txt_x = art_r[0] + art_sz + 7.0;
                 let text_w = (r[2] - 78.0 - (txt_x - r[0])).max(76.0);
-                let title = truncate_str(&media.title, if lyric.is_some() { 22 } else { 16 });
+                let title = truncate_chars(&media.title, if lyric.is_some() { 22 } else { 16 });
                 let sub = lyric
                     .filter(|l| !l.trim().is_empty())
-                    .map(|l| (truncate_str(l, 26), accent))
+                    .map(|l| (truncate_chars(l, 26), accent))
                     .or_else(|| {
                         (!media.artist.trim().is_empty())
-                            .then(|| (truncate_str(&media.artist, 22), text_sec))
+                            .then(|| (truncate_chars(&media.artist, 22), text_sec))
                     });
                 if let Some((sub_txt, sub_col)) = sub {
                     draw_text(
@@ -1272,7 +1273,7 @@ fn draw_widget_h(
                 draw_text_vcenter(
                     ctx,
                     dwrite,
-                    &truncate_str(w.label.trim(), 7),
+                    &truncate_chars(w.label.trim(), 7),
                     [r[0] + 27.0, r[1], (r[2] - 31.0).max(20.0), r[3]],
                     10.2,
                     500,
@@ -2563,18 +2564,11 @@ pub(crate) fn draw_dock_d2d(
     }
 }
 
-fn truncate_str(s: &str, max_chars: usize) -> String {
-    let mut out: String = s.chars().take(max_chars).collect();
-    if s.chars().count() > max_chars {
-        out.push('…');
-    }
-    out
-}
-
 pub(crate) fn format_clock_strings(
     st: &windows::Win32::Foundation::SYSTEMTIME,
     use_24h: bool,
     show_seconds: bool,
+    lang: Language,
 ) -> (String, String) {
     let time = if use_24h {
         if show_seconds {
@@ -2594,27 +2588,23 @@ pub(crate) fn format_clock_strings(
             format!("{:02}:{:02} {}", h12, st.wMinute, ampm)
         }
     };
-    let month_name = match st.wMonth {
-        1 => "Jan",
-        2 => "Feb",
-        3 => "Mar",
-        4 => "Apr",
-        5 => "May",
-        6 => "Jun",
-        7 => "Jul",
-        8 => "Aug",
-        9 => "Sep",
-        10 => "Oct",
-        11 => "Nov",
-        _ => "Dec",
+    let month_num = if (1..=12).contains(&st.wMonth) {
+        st.wMonth
+    } else {
+        12
     };
+    let month_name = month_short_name(lang, month_num);
     let date = format!("{:02} {}", st.wDay, month_name);
     (time, date)
 }
 
-pub(crate) fn current_clock_strings(use_24h: bool, show_seconds: bool) -> (String, String) {
+pub(crate) fn current_clock_strings(
+    use_24h: bool,
+    show_seconds: bool,
+    lang: Language,
+) -> (String, String) {
     let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-    format_clock_strings(&st, use_24h, show_seconds)
+    format_clock_strings(&st, use_24h, show_seconds, lang)
 }
 
 #[cfg(test)]
@@ -2633,11 +2623,11 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            format_clock_strings(&midnight, false, true),
+            format_clock_strings(&midnight, false, true, Language::En),
             ("12:09:07 AM".to_string(), "05 Jan".to_string())
         );
         assert_eq!(
-            format_clock_strings(&midnight, false, false),
+            format_clock_strings(&midnight, false, false, Language::En),
             ("12:09 AM".to_string(), "05 Jan".to_string())
         );
 
@@ -2650,16 +2640,50 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            format_clock_strings(&afternoon, false, true),
+            format_clock_strings(&afternoon, false, true, Language::En),
             ("03:42:58 PM".to_string(), "25 Dec".to_string())
         );
         assert_eq!(
-            format_clock_strings(&afternoon, true, true),
+            format_clock_strings(&afternoon, true, true, Language::En),
             ("15:42:58".to_string(), "25 Dec".to_string())
         );
         assert_eq!(
-            format_clock_strings(&afternoon, true, false),
+            format_clock_strings(&afternoon, true, false, Language::En),
             ("15:42".to_string(), "25 Dec".to_string())
+        );
+    }
+
+    #[test]
+    fn format_clock_strings_localizes_months_in_spanish_and_japanese() {
+        let jan = SYSTEMTIME {
+            wMonth: 1,
+            wDay: 5,
+            wHour: 9,
+            wMinute: 30,
+            ..Default::default()
+        };
+        let dec = SYSTEMTIME {
+            wMonth: 12,
+            wDay: 25,
+            wHour: 18,
+            wMinute: 45,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_clock_strings(&jan, true, false, Language::Es),
+            ("09:30".to_string(), format!("05 {}", month_short_name(Language::Es, 1)))
+        );
+        assert_eq!(
+            format_clock_strings(&dec, true, false, Language::Ja),
+            ("18:45".to_string(), format!("25 {}", month_short_name(Language::Ja, 12)))
+        );
+        assert_ne!(
+            format_clock_strings(&jan, true, false, Language::Es).1,
+            format_clock_strings(&jan, true, false, Language::En).1
+        );
+        assert_ne!(
+            format_clock_strings(&dec, true, false, Language::Ja).1,
+            format_clock_strings(&dec, true, false, Language::En).1
         );
     }
 

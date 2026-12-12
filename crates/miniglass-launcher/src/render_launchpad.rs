@@ -7,6 +7,7 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
 
 use miniglass_core::config::{LaunchpadSectionKind, LaunchpadTile};
+use miniglass_core::i18n::{tr, truncate_chars, Language};
 use miniglass_core::{HardwareSnapshot, MediaSnapshot, PowerAction, ThemeTokens};
 use miniglass_render::{
     create_bitmap_from_rgba, draw_app_icon_fallback, draw_battery_meter, draw_brand_mark,
@@ -83,6 +84,27 @@ pub(crate) fn draw_launcher_power_button(
     });
 }
 
+fn localized_power_label(lang: Language, action: PowerAction) -> &'static str {
+    match action {
+        PowerAction::Lock => tr(lang, "power.lock"),
+        PowerAction::SwitchUser => tr(lang, "power.switch_user"),
+        PowerAction::SignOut => tr(lang, "power.sign_out"),
+        PowerAction::Sleep => tr(lang, "power.sleep"),
+        PowerAction::Restart => tr(lang, "power.restart"),
+        PowerAction::ShutDown => tr(lang, "power.shutdown"),
+    }
+}
+
+fn localized_section_title<'a>(section_id: &str, title: &'a str, lang: Language) -> &'a str {
+    match section_id {
+        "widgets" if title.eq_ignore_ascii_case("Widgets") => tr(lang, "settings.tab.widgets"),
+        "pinned" if title.eq_ignore_ascii_case("Pinned") || title.eq_ignore_ascii_case("Pinned Apps") => {
+            tr(lang, "dock.pinned_apps")
+        }
+        _ => title,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_launcher_power_popover(
     ctx: &ID2D1DeviceContext,
@@ -92,6 +114,7 @@ pub(crate) fn draw_launcher_power_popover(
     tokens: &ThemeTokens,
     accent: [f32; 4],
     pending_confirm: Option<PowerAction>,
+    lang: Language,
     hover_dip: Option<[f32; 2]>,
     hits: &mut Vec<HitRect>,
 ) {
@@ -111,7 +134,7 @@ pub(crate) fn draw_launcher_power_popover(
     draw_text(
         ctx,
         dwrite,
-        "Power & Session",
+        tr(lang, "power.shutdown"),
         [px, py, pw - 90.0, 18.0],
         12.4,
         600,
@@ -160,7 +183,7 @@ pub(crate) fn draw_launcher_power_popover(
             draw_text(
                 ctx,
                 dwrite,
-                &format!("{}?", action.label()),
+                &format!("{}?", localized_power_label(lang, action)),
                 [rr[0] + 10.0, rr[1] + 9.0, pw - 126.0, 18.0],
                 11.0,
                 600,
@@ -178,7 +201,7 @@ pub(crate) fn draw_launcher_power_popover(
                 [warn[0], warn[1], warn[2], 0.56],
                 0.75,
             );
-            draw_text_centered(ctx, dwrite, "Confirm", ok_r, 9.5, 600, pri);
+            draw_text_centered(ctx, dwrite, tr(lang, "common.confirm"), ok_r, 9.5, 600, pri);
             hits.push(HitRect {
                 rect: ok_r,
                 action: ClickTarget::PowerAction(action),
@@ -194,7 +217,7 @@ pub(crate) fn draw_launcher_power_popover(
                 line,
                 0.7,
             );
-            draw_text_centered(ctx, dwrite, "Cancel", cancel_r, 9.4, 500, sec);
+            draw_text_centered(ctx, dwrite, tr(lang, "common.cancel"), cancel_r, 9.4, 500, sec);
             hits.push(HitRect {
                 rect: cancel_r,
                 action: ClickTarget::CancelPowerConfirm,
@@ -229,7 +252,7 @@ pub(crate) fn draw_launcher_power_popover(
             draw_text(
                 ctx,
                 dwrite,
-                action.label(),
+                localized_power_label(lang, action),
                 [rr[0] + 38.0, rr[1] + 5.0, pw - 46.0, 15.0],
                 11.0,
                 600,
@@ -272,6 +295,7 @@ pub(crate) fn draw_launchpad_sections(
     edit_mode: bool,
     drag_state: Option<&DragTileState>,
     active_section_drag_id: Option<&str>,
+    lang: Language,
     hover_dip: Option<[f32; 2]>,
     icon_rgba_cache: &mut AppIconCache,
     icon_bmp_cache: &mut HashMap<String, Option<ID2D1Bitmap1>>,
@@ -322,7 +346,11 @@ pub(crate) fn draw_launchpad_sections(
     draw_text_centered(
         ctx,
         dwrite,
-        if edit_mode { "Done Editing" } else { "Edit Layout" },
+        if edit_mode {
+            tr(lang, "common.close")
+        } else {
+            tr(lang, "widgets.edit_mode")
+        },
         plan.edit_btn_rect,
         11.0,
         600,
@@ -346,7 +374,7 @@ pub(crate) fn draw_launchpad_sections(
         draw_text_centered(
             ctx,
             dwrite,
-            "+ Add Section",
+            &format!("+ {}", tr(lang, "common.add")),
             add_sec_r,
             11.0,
             600,
@@ -406,7 +434,11 @@ pub(crate) fn draw_launchpad_sections(
 
         let header_hov = hover_dip.is_some_and(|[hx, hy]| point_in_rect(hx, hy, sec.header_rect));
         let chevron = if sec.collapsed { ">" } else { "v" };
-        let header_label = format!("{}  {} ({})", chevron, sec.title, sec.tiles.len());
+        let sec_title = truncate_chars(
+            localized_section_title(&sec.section_id, &sec.title, lang),
+            28,
+        );
+        let header_label = format!("{}  {} ({})", chevron, sec_title, sec.tiles.len());
         draw_text_left_vcentered(
             ctx,
             dwrite,
@@ -460,7 +492,7 @@ pub(crate) fn draw_launchpad_sections(
             draw_text_centered(
                 ctx,
                 dwrite,
-                "+ Add Tile",
+                &format!("+ {}", tr(lang, "common.add")),
                 add_r,
                 10.5,
                 600,
@@ -512,6 +544,7 @@ pub(crate) fn draw_launchpad_sections(
                             media,
                             hovered,
                             edit_mode,
+                            lang,
                             icon_rgba_cache,
                             icon_bmp_cache,
                         );
@@ -530,6 +563,7 @@ pub(crate) fn draw_launchpad_sections(
                                 media,
                                 hovered,
                                 edit_mode,
+                                lang,
                                 icon_rgba_cache,
                                 icon_bmp_cache,
                             );
@@ -547,6 +581,7 @@ pub(crate) fn draw_launchpad_sections(
                                 hovered,
                                 edit_mode,
                                 is_dragged,
+                                lang,
                                 icon_rgba_cache,
                                 icon_bmp_cache,
                             );
@@ -639,7 +674,7 @@ pub(crate) fn draw_launchpad_sections(
                 draw_text_centered(
                     ctx,
                     dwrite,
-                    "+ Add Tile",
+                    &format!("+ {}", tr(lang, "common.add")),
                     slot_r,
                     12.0,
                     600,
@@ -707,10 +742,11 @@ pub(crate) fn draw_launchpad_sections(
             [1.0, 1.0, 1.0, 0.45],
             1.2,
         );
+        let safe_drag_lbl = truncate_chars(&drag.label, 14);
         draw_text_centered(
             ctx,
             dwrite,
-            &drag.label,
+            &safe_drag_lbl,
             ghost,
             12.0,
             600,
@@ -757,6 +793,7 @@ fn draw_widget_strip_card(
     media: &MediaSnapshot,
     hovered: bool,
     edit_mode: bool,
+    lang: Language,
     icon_rgba_cache: &mut AppIconCache,
     icon_bmp_cache: &mut HashMap<String, Option<ID2D1Bitmap1>>,
 ) {
@@ -783,11 +820,11 @@ fn draw_widget_strip_card(
 
     match tile.action.as_str() {
         "widget:clock_calendar" => {
-            let (time_str, date_str) = local_time_and_date();
+            let (time_str, date_str) = local_time_and_date(lang);
             draw_text(
                 ctx,
                 dwrite,
-                "LOCAL TIME",
+                tr(lang, "widgets.clock_calendar"),
                 [cx + 18.0, cy + 13.0, card_w - 58.0, 14.0],
                 9.5,
                 600,
@@ -894,19 +931,19 @@ fn draw_widget_strip_card(
                 );
             }
             let m_title = if media.active && !media.title.is_empty() {
-                media.title.as_str()
+                truncate_chars(&media.title, 26)
             } else {
-                "Nothing Playing"
+                tr(lang, "widgets.no_media").to_string()
             };
             let m_artist = if media.active && !media.artist.is_empty() {
-                media.artist.as_str()
+                truncate_chars(&media.artist, 26)
             } else {
-                "SMTC Ready"
+                tr(lang, "widgets.media_player").to_string()
             };
             draw_text(
                 ctx,
                 dwrite,
-                m_title,
+                &m_title,
                 [meta_x, cy + 29.0, meta_w, 20.0],
                 13.5,
                 600,
@@ -917,7 +954,7 @@ fn draw_widget_strip_card(
             draw_text(
                 ctx,
                 dwrite,
-                m_artist,
+                &m_artist,
                 [meta_x, cy + 49.0, meta_w, 16.0],
                 11.5,
                 400,
@@ -937,7 +974,7 @@ fn draw_widget_strip_card(
             draw_text(
                 ctx,
                 dwrite,
-                "SYSTEM",
+                tr(lang, "widgets.system_monitor"),
                 [cx + 18.0, cy + 13.0, card_w - 86.0, 14.0],
                 9.5,
                 600,
@@ -1066,11 +1103,11 @@ fn draw_widget_strip_card(
             );
         }
         "widget:alarm_stopwatch" | "widget:timer" => {
-            let (_, date_str) = local_time_and_date();
+            let (_, date_str) = local_time_and_date(lang);
             draw_text(
                 ctx,
                 dwrite,
-                "TIMERS & ALARMS",
+                tr(lang, "widgets.alarm_stopwatch"),
                 [cx + 18.0, cy + 13.0, card_w - 60.0, 14.0],
                 9.5,
                 600,
@@ -1107,7 +1144,7 @@ fn draw_widget_strip_card(
             draw_text(
                 ctx,
                 dwrite,
-                "CALCULATOR",
+                tr(lang, "widgets.calculator"),
                 [cx + 18.0, cy + 13.0, card_w - 86.0, 14.0],
                 9.5,
                 600,
@@ -1164,7 +1201,7 @@ fn draw_widget_strip_card(
             draw_text(
                 ctx,
                 dwrite,
-                "NOTES & TO-DO",
+                tr(lang, "widgets.todo_notes"),
                 [cx + 18.0, cy + 13.0, card_w - 60.0, 14.0],
                 9.5,
                 600,
@@ -1209,7 +1246,7 @@ fn draw_widget_strip_card(
             draw_text(
                 ctx,
                 dwrite,
-                "BATTERIES",
+                tr(lang, "widgets.battery"),
                 [cx + 18.0, cy + 13.0, card_w - 86.0, 14.0],
                 9.5,
                 600,
@@ -1283,10 +1320,11 @@ fn draw_widget_strip_card(
             );
             let tx = icon_r[0] + icon_r[2] + 12.0;
             let tw = (cx + card_w - 14.0 - tx).max(50.0);
+            let safe_lbl = truncate_chars(&tile.label, 24);
             draw_text(
                 ctx,
                 dwrite,
-                &tile.label,
+                &safe_lbl,
                 [tx, cy + 26.0, tw, 22.0],
                 14.0,
                 600,
@@ -1324,6 +1362,7 @@ fn draw_launchpad_tile_card(
     hovered: bool,
     edit_mode: bool,
     is_dragged: bool,
+    lang: Language,
     icon_rgba_cache: &mut AppIconCache,
     icon_bmp_cache: &mut HashMap<String, Option<ID2D1Bitmap1>>,
 ) {
@@ -1385,10 +1424,11 @@ fn draw_launchpad_tile_card(
             tokens.text_primary[3] * 0.92,
         ]
     };
+    let safe_tile_lbl = truncate_chars(&tile.label, 18);
     draw_text_centered(
         ctx,
         dwrite,
-        &tile.label,
+        &safe_tile_lbl,
         [tx + 4.0, ty + 78.0 + lift, tile_w - 8.0, 20.0],
         12.5,
         if hovered { 600 } else { 500 },
@@ -1397,10 +1437,10 @@ fn draw_launchpad_tile_card(
 
     // Optional live subtitle for embedded widget tiles inside TileGrid
     let live_sub = tile.subtitle.clone().or_else(|| match tile.action.as_str() {
-        "widget:clock_calendar" => Some(local_time_and_date().0),
+        "widget:clock_calendar" => Some(local_time_and_date(lang).0),
         "widget:system_monitor" => Some(format!("CPU {:.0}%", hw.cpu_percent)),
         "widget:media_player" if media.active && !media.title.is_empty() => {
-            Some(media.title.clone())
+            Some(truncate_chars(&media.title, 18))
         }
         _ => None,
     });
@@ -1466,10 +1506,11 @@ fn draw_shortcut_chip(
 
     let text_x = icon_r[0] + icon_r[2] + 10.0;
     let text_w = (r[0] + r[2] - 10.0 - text_x).max(40.0);
+    let safe_chip_lbl = truncate_chars(&tile.label, 24);
     draw_text_left_vcentered(
         ctx,
         dwrite,
-        &tile.label,
+        &safe_chip_lbl,
         [text_x, r[1], text_w, r[3]],
         12.5,
         if hovered { 600 } else { 500 },

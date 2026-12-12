@@ -4,6 +4,7 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
 
+use miniglass_core::i18n::{tr, Language};
 use miniglass_core::ThemeTokens;
 use miniglass_render::{
     draw_checkbox_icon, draw_glass_pill, draw_hairline_h, draw_text, draw_text_centered,
@@ -31,6 +32,7 @@ pub(super) fn draw_todo_notes_widget(
     todos: &[miniglass_core::config::TodoItem],
     note: &str,
     ui: TodoRenderState<'_>,
+    lang: Language,
     hits: &mut Vec<WidgetHit>,
 ) {
     let [ix, iy, iw, ih] = inner;
@@ -176,7 +178,7 @@ pub(super) fn draw_todo_notes_widget(
             );
             let (comp_txt, comp_col) = if ui.draft_text.is_empty() && !comp_focused {
                 (
-                    "Add a task...".to_string(),
+                    tr(lang, "widgets.add_todo").to_string(),
                     [text_sec[0], text_sec[1], text_sec[2], text_sec[3] * 0.65],
                 )
             } else if comp_focused {
@@ -659,7 +661,7 @@ pub(super) fn draw_todo_notes_widget(
 
                         if let Some(raw_dl) = t.deadline.as_deref().filter(|d| !d.trim().is_empty())
                         {
-                            let (dl_label, urgency) = classify_deadline(raw_dl, today);
+                            let (dl_label, urgency) = classify_deadline(raw_dl, today, lang);
                             let (bg, border, fg) = if t.done {
                                 (
                                     surface_fill(tokens, 0.06),

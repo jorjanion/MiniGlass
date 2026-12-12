@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use miniglass_core::i18n::{tr, Language};
 use miniglass_core::{DockMonitorConfig, DockWidgetConfig, DockWidgetKind, DockZone};
 use miniglass_render::{
     show_glass_context_menu, GlassMenuTheme, MenuIcon, MenuItem, RenderDevice,
@@ -79,14 +80,31 @@ fn dock_widget_icon(kind: DockWidgetKind) -> MenuIcon {
     }
 }
 
-fn build_add_widget_items(mcfg: &DockMonitorConfig) -> Vec<MenuItem> {
+fn localized_widget_name(kind: DockWidgetKind, lang: Language) -> &'static str {
+    match kind {
+        DockWidgetKind::Launcher => tr(lang, "launcher.title"),
+        DockWidgetKind::MediaLyrics => tr(lang, "widgets.media_player"),
+        DockWidgetKind::AlarmsTimers => tr(lang, "widgets.alarm_stopwatch"),
+        DockWidgetKind::HardwareStats => tr(lang, "widgets.system_monitor"),
+        DockWidgetKind::Battery => tr(lang, "widgets.battery"),
+        DockWidgetKind::Clock => tr(lang, "widgets.clock_calendar"),
+        DockWidgetKind::Notifications => tr(lang, "dock.notifications"),
+        DockWidgetKind::TraySettings => tr(lang, "settings.title"),
+        _ => kind.display_name(),
+    }
+}
+
+fn build_add_widget_items(mcfg: &DockMonitorConfig, lang: Language) -> Vec<MenuItem> {
     let mut items = Vec::new();
     for (idx, kind) in DockWidgetKind::toggleable_modules().iter().enumerate() {
         let active = mcfg.legacy_flag_visible(*kind);
         items.push(
-            MenuItem::action((CMD_ADD_WIDGET_BASE as usize + idx) as u32, kind.display_name())
-                .with_icon(dock_widget_icon(*kind))
-                .checked(active),
+            MenuItem::action(
+                (CMD_ADD_WIDGET_BASE as usize + idx) as u32,
+                localized_widget_name(*kind, lang),
+            )
+            .with_icon(dock_widget_icon(*kind))
+            .checked(active),
         );
     }
     let notif_active = mcfg
@@ -95,16 +113,13 @@ fn build_add_widget_items(mcfg: &DockMonitorConfig) -> Vec<MenuItem> {
         .find(|w| w.kind == DockWidgetKind::Notifications)
         .is_some_and(|w| w.visible);
     items.push(
-        MenuItem::action(
-            CMD_ADD_NOTIFICATIONS,
-            DockWidgetKind::Notifications.display_name(),
-        )
-        .with_icon(dock_widget_icon(DockWidgetKind::Notifications))
-        .checked(notif_active),
+        MenuItem::action(CMD_ADD_NOTIFICATIONS, tr(lang, "dock.notifications"))
+            .with_icon(dock_widget_icon(DockWidgetKind::Notifications))
+            .checked(notif_active),
     );
     items.push(MenuItem::separator());
     items.push(
-        MenuItem::action(CMD_ADD_CUSTOM_BTN, "Custom Shortcut Button...")
+        MenuItem::action(CMD_ADD_CUSTOM_BTN, tr(lang, "common.custom"))
             .with_icon(MenuIcon::Plus),
     );
     items
@@ -134,22 +149,23 @@ pub fn show_general_dock_menu(
     theme: &GlassMenuTheme,
     mcfg: &DockMonitorConfig,
     widgets_edit_mode: bool,
+    lang: Language,
 ) -> Option<DockContextChoice> {
     let items = vec![
         MenuItem::header(format!("MiniGlass v{}", env!("CARGO_PKG_VERSION"))),
         MenuItem::separator(),
-        MenuItem::action(CMD_OPEN_LAUNCHER, "Open Launchpad")
+        MenuItem::action(CMD_OPEN_LAUNCHER, tr(lang, "tray.open_launcher"))
             .with_icon(MenuIcon::Launcher)
             .with_shortcut("Win"),
-        MenuItem::action(CMD_OPEN_SETTINGS, "MiniGlass Settings...")
+        MenuItem::action(CMD_OPEN_SETTINGS, tr(lang, "tray.open_settings"))
             .with_icon(MenuIcon::Settings),
-        MenuItem::submenu("Add Dock Widget", build_add_widget_items(mcfg))
+        MenuItem::submenu(tr(lang, "widgets.add_widget"), build_add_widget_items(mcfg, lang))
             .with_icon(MenuIcon::Plus),
-        MenuItem::action(CMD_TOGGLE_WIDGET_EDIT, "Edit Desktop Widgets")
+        MenuItem::action(CMD_TOGGLE_WIDGET_EDIT, tr(lang, "tray.toggle_widget_edit"))
             .with_icon(MenuIcon::Widgets)
             .checked(widgets_edit_mode),
         MenuItem::separator(),
-        MenuItem::action(CMD_OPEN_TRAY_MENU, "More Options (Tray Menu)...")
+        MenuItem::action(CMD_OPEN_TRAY_MENU, tr(lang, "context_menu.classic_menu"))
             .with_icon(MenuIcon::More),
     ];
 
@@ -161,9 +177,10 @@ pub fn show_dock_app_menu(
     device: &Arc<RenderDevice>,
     theme: &GlassMenuTheme,
     target: &AppMenuTarget,
+    lang: Language,
 ) -> Option<DockContextChoice> {
     let header = if target.name.trim().is_empty() {
-        "Application".to_string()
+        tr(lang, "dock.pinned_apps").to_string()
     } else {
         target.name.clone()
     };
@@ -172,10 +189,10 @@ pub fn show_dock_app_menu(
         if target.is_foreground && !target.is_minimized {
             "Minimize Window"
         } else {
-            "Focus Window"
+            tr(lang, "context_menu.open")
         }
     } else {
-        "Launch"
+        tr(lang, "context_menu.open")
     };
 
     let mut items = vec![
@@ -186,31 +203,31 @@ pub fn show_dock_app_menu(
 
     if target.is_pinned {
         items.push(
-            MenuItem::action(CMD_APP_PIN_UNPIN, "Unpin from Dock").with_icon(MenuIcon::Unpin),
+            MenuItem::action(CMD_APP_PIN_UNPIN, tr(lang, "dock.unpin_app"))
+                .with_icon(MenuIcon::Unpin),
         );
         let idx = target.pinned_index.unwrap_or(0);
         items.push(
-            MenuItem::action(CMD_APP_MOVE_LEFT, "Move Left")
+            MenuItem::action(CMD_APP_MOVE_LEFT, tr(lang, "dock.position_left"))
                 .with_icon(MenuIcon::ArrowLeft)
                 .enabled(idx > 0),
         );
         items.push(
-            MenuItem::action(CMD_APP_MOVE_RIGHT, "Move Right")
+            MenuItem::action(CMD_APP_MOVE_RIGHT, tr(lang, "dock.position_right"))
                 .with_icon(MenuIcon::ArrowRight)
                 .enabled(idx + 1 < target.pinned_count),
         );
-        items.push(
-            MenuItem::action(CMD_APP_EDIT, "Edit (Name / Icon / Command)...")
-                .with_icon(MenuIcon::Edit),
-        );
+        items.push(MenuItem::action(CMD_APP_EDIT, tr(lang, "common.edit")).with_icon(MenuIcon::Edit));
     } else {
-        items.push(MenuItem::action(CMD_APP_PIN_UNPIN, "Pin to Dock").with_icon(MenuIcon::Pin));
+        items.push(
+            MenuItem::action(CMD_APP_PIN_UNPIN, tr(lang, "dock.pin_app")).with_icon(MenuIcon::Pin),
+        );
     }
 
     if target.running_hwnd.is_some() {
         items.push(MenuItem::separator());
         items.push(
-            MenuItem::action(CMD_APP_CLOSE, "Close Window")
+            MenuItem::action(CMD_APP_CLOSE, tr(lang, "dock.close_window"))
                 .with_icon(MenuIcon::Close)
                 .danger(true),
         );
@@ -237,35 +254,39 @@ pub fn show_dock_widget_menu(
     theme: &GlassMenuTheme,
     widget: &DockWidgetConfig,
     mcfg: &DockMonitorConfig,
+    lang: Language,
 ) -> Option<DockContextChoice> {
     let header = if widget.label.trim().is_empty() {
-        widget.kind.display_name().to_string()
+        localized_widget_name(widget.kind, lang).to_string()
     } else {
         widget.label.clone()
     };
 
     let zone_items = vec![
-        MenuItem::action(CMD_ZONE_LEFT, DockZone::Left.display_name())
+        MenuItem::action(CMD_ZONE_LEFT, tr(lang, "dock.position_left"))
             .checked(widget.zone == DockZone::Left),
         MenuItem::action(CMD_ZONE_CENTER, DockZone::Center.display_name())
             .checked(widget.zone == DockZone::Center),
-        MenuItem::action(CMD_ZONE_RIGHT, DockZone::Right.display_name())
+        MenuItem::action(CMD_ZONE_RIGHT, tr(lang, "dock.position_right"))
             .checked(widget.zone == DockZone::Right),
     ];
 
     let hide_label = if widget.kind == DockWidgetKind::CustomButton {
-        "Remove from Dock"
+        tr(lang, "common.delete")
     } else {
-        "Hide from Dock"
+        tr(lang, "widgets.remove_widget")
     };
 
     let items = vec![
         MenuItem::header(header),
         MenuItem::separator(),
-        MenuItem::action(CMD_WIDGET_CONFIGURE, "Configure...").with_icon(MenuIcon::Settings),
-        MenuItem::action(CMD_WIDGET_MOVE_LEFT, "Move Left").with_icon(MenuIcon::ArrowLeft),
-        MenuItem::action(CMD_WIDGET_MOVE_RIGHT, "Move Right").with_icon(MenuIcon::ArrowRight),
-        MenuItem::submenu("Zone", zone_items).with_icon(MenuIcon::Layout),
+        MenuItem::action(CMD_WIDGET_CONFIGURE, tr(lang, "common.edit"))
+            .with_icon(MenuIcon::Settings),
+        MenuItem::action(CMD_WIDGET_MOVE_LEFT, tr(lang, "dock.position_left"))
+            .with_icon(MenuIcon::ArrowLeft),
+        MenuItem::action(CMD_WIDGET_MOVE_RIGHT, tr(lang, "dock.position_right"))
+            .with_icon(MenuIcon::ArrowRight),
+        MenuItem::submenu(tr(lang, "dock.position"), zone_items).with_icon(MenuIcon::Layout),
         MenuItem::action(CMD_WIDGET_HIDE, hide_label)
             .with_icon(if widget.kind == DockWidgetKind::CustomButton {
                 MenuIcon::Trash
@@ -274,8 +295,11 @@ pub fn show_dock_widget_menu(
             })
             .danger(true),
         MenuItem::separator(),
-        MenuItem::submenu("Add Dock Widget...", build_add_widget_items(mcfg))
-            .with_icon(MenuIcon::Plus),
+        MenuItem::submenu(
+            tr(lang, "widgets.add_widget"),
+            build_add_widget_items(mcfg, lang),
+        )
+        .with_icon(MenuIcon::Plus),
     ];
 
     let cmd = show_glass_context_menu(device, theme, &items, None)?;

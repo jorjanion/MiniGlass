@@ -1,12 +1,25 @@
 use windows::Win32::Graphics::Direct2D::ID2D1DeviceContext;
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
 
+use miniglass_core::i18n::{month_short_name, weekday_short_name, Language};
 use miniglass_core::ThemeTokens;
 use miniglass_render::{
     draw_glass_pill, draw_hairline_h, draw_text, draw_text_centered, hairline_color,
 };
 
-use crate::state::{days_in_month, month_short_name, weekday_mon0, weekday_name};
+use crate::state::{days_in_month, weekday_mon0};
+
+pub(crate) fn format_widget_clock_date(
+    dow: u16,
+    month: u16,
+    day: u16,
+    year: u16,
+    lang: Language,
+) -> (&'static str, String) {
+    let weekday_s = weekday_short_name(lang, dow);
+    let date_s = format!("{} {}, {}", month_short_name(lang, month), day, year);
+    (weekday_s, date_s)
+}
 
 pub(super) fn draw_clock_calendar_widget(
     ctx: &ID2D1DeviceContext,
@@ -14,6 +27,7 @@ pub(super) fn draw_clock_calendar_widget(
     inner: [f32; 4],
     tokens: &ThemeTokens,
     accent: [f32; 4],
+    lang: Language,
 ) {
     let [ix, iy, iw, ih] = inner;
     let text_pri = tokens.text_primary;
@@ -22,8 +36,8 @@ pub(super) fn draw_clock_calendar_widget(
 
     let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
     let clock_s = format!("{:02}:{:02}", st.wHour, st.wMinute);
-    let weekday_s = weekday_name(st.wDayOfWeek);
-    let date_s = format!("{} {}, {}", month_short_name(st.wMonth), st.wDay, st.wYear);
+    let (weekday_s, date_s) =
+        format_widget_clock_date(st.wDayOfWeek, st.wMonth, st.wDay, st.wYear, lang);
 
     draw_text(
         ctx,
@@ -60,18 +74,19 @@ pub(super) fn draw_clock_calendar_widget(
     );
     draw_hairline_h(ctx, ix, iy + 47.0, iw, subtle_divider);
 
-    let days = ["M", "T", "W", "T", "F", "S", "S"];
+    let dows = [1u16, 2, 3, 4, 5, 6, 0];
     let cell_w = iw / 7.0;
     let header_y = iy + 55.0;
     let weekend_col = [text_sec[0], text_sec[1], text_sec[2], text_sec[3] * 0.65];
-    for (i, d) in days.iter().enumerate() {
+    for (i, dow) in dows.iter().enumerate() {
         let col = if i >= 5 { weekend_col } else { text_sec };
+        let label = weekday_short_name(lang, *dow);
         draw_text_centered(
             ctx,
             dwrite,
-            d,
+            label,
             [ix + i as f32 * cell_w, header_y, cell_w, 18.0],
-            10.5,
+            9.6,
             600,
             col,
         );
@@ -125,5 +140,35 @@ pub(super) fn draw_clock_calendar_widget(
             if is_today { 600 } else { 400 },
             day_col,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clock_calendar_date_formats_localized_weekday_and_month() {
+        let (en_wd, en_date) = format_widget_clock_date(1, 1, 5, 2026, Language::En);
+        assert_eq!(en_wd, "Mon");
+        assert_eq!(en_date, "Jan 5, 2026");
+
+        let (es_wd, es_date) = format_widget_clock_date(1, 1, 5, 2026, Language::Es);
+        assert_eq!(es_wd, weekday_short_name(Language::Es, 1));
+        assert_eq!(
+            es_date,
+            format!("{} 5, 2026", month_short_name(Language::Es, 1))
+        );
+        assert_ne!(es_wd, en_wd);
+        assert_ne!(es_date, en_date);
+
+        let (ja_wd, ja_date) = format_widget_clock_date(0, 12, 25, 2026, Language::Ja);
+        assert_eq!(ja_wd, weekday_short_name(Language::Ja, 0));
+        assert_eq!(
+            ja_date,
+            format!("{} 25, 2026", month_short_name(Language::Ja, 12))
+        );
+        assert_ne!(ja_wd, weekday_short_name(Language::En, 0));
+        assert_ne!(ja_date, "Dec 25, 2026");
     }
 }

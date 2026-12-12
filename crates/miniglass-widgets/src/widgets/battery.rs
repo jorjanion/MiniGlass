@@ -1,6 +1,7 @@
 use windows::Win32::Graphics::Direct2D::{ID2D1DeviceContext, ID2D1Factory1};
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
 
+use miniglass_core::i18n::tr;
 use miniglass_core::{format_estimated_time, BatterySnapshot, MiniGlassConfig, ThemeTokens};
 use miniglass_render::{
     battery_status_color, draw_battery_meter, draw_battery_sparkline, draw_charging_bolt_icon,
@@ -24,6 +25,7 @@ pub(super) fn draw_battery_widget(
     hits: &mut Vec<WidgetHit>,
 ) {
     let [ix, iy, iw, ih] = inner;
+    let lang = cfg.language;
     let text_pri = tokens.text_primary;
     let text_sec = tokens.text_secondary;
     let soft = surface_fill(tokens, 0.08);
@@ -32,7 +34,7 @@ pub(super) fn draw_battery_widget(
     draw_text(
         ctx,
         dwrite,
-        "PERIPHERALS",
+        tr(lang, "widgets.battery"),
         [ix, iy + 2.0, iw - 74.0, 16.0],
         10.5,
         600,
@@ -42,7 +44,7 @@ pub(super) fn draw_battery_widget(
     );
     let ref_r = [ix + iw - 64.0, iy, 64.0, 19.0];
     draw_glass_pill(ctx, ref_r, 9.5, surface_fill(tokens, 0.08), line, 0.65);
-    draw_text_centered(ctx, dwrite, "Refresh", ref_r, 9.6, 600, text_pri);
+    draw_text_centered(ctx, dwrite, tr(lang, "common.refresh"), ref_r, 9.6, 600, text_pri);
     hits.push(WidgetHit {
         rect: ref_r,
         action: WidgetHitAction::BatteryRefresh,
@@ -126,11 +128,12 @@ pub(super) fn draw_battery_widget(
             true,
         );
         let sub = if dev.is_charging {
+            let charging = tr(lang, "battery.charging");
             match dev.estimated_minutes_left {
                 Some(m) if dev.percentage < 100 => {
-                    format!("Charging · {}", format_estimated_time(m))
+                    format!("{charging} · {}", format_estimated_time(m))
                 }
-                _ => "Charging".into(),
+                _ => charging.into(),
             }
         } else if dev.is_asleep {
             "Asleep · Zzz".into()

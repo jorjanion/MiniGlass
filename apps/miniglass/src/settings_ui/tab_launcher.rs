@@ -1,4 +1,5 @@
 use miniglass_core::config::LauncherHotkeyMode;
+use miniglass_core::i18n::tr;
 use miniglass_render::{draw_glass_pill, draw_hairline_h, draw_text, draw_text_centered, draw_toggle_switch_animated, surface_fill};
 use super::state::{pt_in, step_toggle, HitBtn, TabDrawCtx};
 use super::widgets_helpers::{draw_compact_btn, draw_section_label, draw_value_pill, push_clipped_hit};
@@ -23,8 +24,9 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     let any_anim = &mut *c.any_anim;
     let hits = &mut *c.hits;
     let mut cy = c.cy;
+    let lang = cfg.language;
 
-    draw_section_label(ctx, dwrite, "Activation & Display", cx, cy, cw, sec);
+    draw_section_label(ctx, dwrite, tr(lang, "launcher.title"), cx, cy, cw, sec);
     cy += 22.0;
 
     let row_h = 44.0;
@@ -36,7 +38,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
         LauncherHotkeyMode::Both => "Win Key + Alt + Space",
     };
     let r1 = [cx, cy, cw, row_h];
-    draw_text(ctx, dwrite, "Activation Hotkey", [r1[0] + 16.0, r1[1] + 13.0, cw * 0.46, 20.0], 13.0, 500, pri, false, false);
+    draw_text(ctx, dwrite, tr(lang, "launcher.hotkey"), [r1[0] + 16.0, r1[1] + 13.0, cw * 0.46, 20.0], 13.0, 500, pri, false, false);
     draw_value_pill(ctx, dwrite, r1, hotkey_label, tokens, accent, true);
     draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
     push_clipped_hit(hits, r1, HitBtn::CycleHotkeyMode, vp.top, vp.bottom);
@@ -51,12 +53,12 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     cy += row_h;
 
     let r3 = [cx, cy, cw, row_h];
-    draw_text(ctx, dwrite, "Default Launchpad Grid Columns", [r3[0] + 16.0, r3[1] + 13.0, cw * 0.50, 20.0], 13.0, 500, pri, false, false);
+    draw_text(ctx, dwrite, tr(lang, "launcher.columns"), [r3[0] + 16.0, r3[1] + 13.0, cw * 0.50, 20.0], 13.0, 500, pri, false, false);
     draw_value_pill(
         ctx,
         dwrite,
         r3,
-        &format!("{} Columns", cfg.launcher.columns),
+        &format!("{} {}", cfg.launcher.columns, tr(lang, "launcher.columns")),
         tokens,
         accent,
         true,
@@ -64,49 +66,49 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     push_clipped_hit(hits, r3, HitBtn::CycleLaunchpadColumns, vp.top, vp.bottom);
     cy += row_h + 16.0;
 
-    draw_section_label(ctx, dwrite, "Spotlight Search & Converters", cx, cy, cw, sec);
+    draw_section_label(ctx, dwrite, tr(lang, "common.search"), cx, cy, cw, sec);
     cy += 22.0;
 
     let search_toggles = [
         (
             "launch_frecency",
-            "Smart Frecency Ranking",
+            tr(lang, "launcher.frecency"),
             cfg.launcher.enable_frecency,
             HitBtn::ToggleLauncherFrecency,
         ),
         (
             "launch_open_windows",
-            "Search Open Windows",
+            tr(lang, "launcher.open_windows"),
             cfg.launcher.enable_open_windows_search,
             HitBtn::ToggleLauncherOpenWindows,
         ),
         (
             "launch_file_search",
-            "Search Local Files",
+            tr(lang, "launcher.file_search"),
             cfg.launcher.enable_file_search,
             HitBtn::ToggleLauncherFileSearch,
         ),
         (
             "launch_clipboard",
-            "Clipboard History",
+            tr(lang, "launcher.clipboard_history"),
             cfg.launcher.enable_clipboard_history,
             HitBtn::ToggleLauncherClipboardHistory,
         ),
         (
             "launch_clipboard_persist",
-            "Persist Clipboard Across Restarts",
+            tr(lang, "launcher.clipboard_persist"),
             cfg.launcher.persist_clipboard_history,
             HitBtn::ToggleLauncherPersistClipboard,
         ),
         (
             "launch_unit_conv",
-            "Inline Unit Converter",
+            tr(lang, "launcher.unit_converter"),
             cfg.launcher.enable_unit_converter,
             HitBtn::ToggleLauncherUnitConverter,
         ),
         (
             "launch_currency_conv",
-            "Inline Currency Converter",
+            tr(lang, "launcher.currency_converter"),
             cfg.launcher.enable_currency_converter,
             HitBtn::ToggleLauncherCurrencyConverter,
         ),

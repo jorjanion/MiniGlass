@@ -25,6 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsIconic, IsWindow, SetForegroundWindow, ShowWindow, ASFW_ANY, SW_RESTORE,
 };
 
+use miniglass_core::i18n::{month_short_name, weekday_short_name, Language};
 use miniglass_render::d2d_color;
 use miniglass_render::d2d_helpers::create_text_format;
 
@@ -201,37 +202,25 @@ pub fn focus_window_hwnd(hwnd_raw: isize) -> bool {
     true
 }
 
-pub(crate) fn local_time_and_date() -> (String, String) {
+pub(crate) fn format_local_time_and_date(
+    hour: u16,
+    minute: u16,
+    dow: u16,
+    month: u16,
+    day: u16,
+    lang: Language,
+) -> (String, String) {
+    let time = format!("{hour:02}:{minute:02}");
+    let weekday = weekday_short_name(lang, dow);
+    let month_name = month_short_name(lang, month);
+    let date = format!("{weekday}, {month_name} {day}");
+    (time, date)
+}
+
+pub(crate) fn local_time_and_date(lang: Language) -> (String, String) {
     unsafe {
         let st = windows::Win32::System::SystemInformation::GetLocalTime();
-        let time = format!("{:02}:{:02}", st.wHour, st.wMinute);
-        let weekday = match st.wDayOfWeek {
-            0 => "Sunday",
-            1 => "Monday",
-            2 => "Tuesday",
-            3 => "Wednesday",
-            4 => "Thursday",
-            5 => "Friday",
-            6 => "Saturday",
-            _ => "",
-        };
-        let month = match st.wMonth {
-            1 => "Jan",
-            2 => "Feb",
-            3 => "Mar",
-            4 => "Apr",
-            5 => "May",
-            6 => "Jun",
-            7 => "Jul",
-            8 => "Aug",
-            9 => "Sep",
-            10 => "Oct",
-            11 => "Nov",
-            12 => "Dec",
-            _ => "",
-        };
-        let date = format!("{weekday}, {month} {}", st.wDay);
-        (time, date)
+        format_local_time_and_date(st.wHour, st.wMinute, st.wDayOfWeek, st.wMonth, st.wDay, lang)
     }
 }
 

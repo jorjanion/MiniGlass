@@ -1,3 +1,4 @@
+use miniglass_core::i18n::tr;
 use miniglass_render::{battery_status_color, draw_battery_meter, draw_glass_pill, draw_hairline_h, draw_peripheral_icon, draw_text, draw_text_centered, draw_toggle_switch_animated, surface_fill};
 use super::state::{step_toggle, HitBtn, TabDrawCtx};
 use super::widgets_helpers::{draw_compact_btn, draw_section_label, draw_value_pill, push_clipped_hit};
@@ -25,12 +26,13 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     let any_anim = &mut *c.any_anim;
     let hits = &mut *c.hits;
     let mut cy = c.cy;
+    let lang = cfg.language;
 
-    draw_section_label(ctx, dwrite, "Engine & Dock Display", cx, cy, cw, sec);
+    draw_section_label(ctx, dwrite, tr(lang, "widgets.battery"), cx, cy, cw, sec);
     cy += 22.0;
     let row_h = 42.0;
     let engine_rows: [(&str, &str, bool, HitBtn); 4] = [
-        ("batt_enabled", "Enable Peripheral Batteries Engine", cfg.battery.enabled, HitBtn::ToggleBatteryModule),
+        ("batt_enabled", tr(lang, "widgets.battery"), cfg.battery.enabled, HitBtn::ToggleBatteryModule),
         ("batt_hide_empty", "Hide Dock Pill When No Devices Connected", cfg.battery.hide_when_empty, HitBtn::ToggleBatteryHideWhenEmpty),
         ("batt_pct", "Show Percentage Text in Dock", cfg.battery.show_percentage_text, HitBtn::ToggleBatteryShowPct),
         ("batt_compact", "Auto-Compact Dock Pills When Crowded", cfg.battery.auto_compact_when_crowded, HitBtn::ToggleBatteryAutoCompact),
@@ -57,11 +59,11 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     let scan_r = [cx + 12.0, cy + 8.0, btn_w, 30.0];
     let diag_r = [cx + 24.0 + btn_w, cy + 8.0, btn_w, 30.0];
     draw_glass_pill(ctx, scan_r, 8.0, [accent[0], accent[1], accent[2], if tokens.dark { 0.22 } else { 0.16 }], [accent[0], accent[1], accent[2], 0.36], 0.75);
-    draw_text_centered(ctx, dwrite, "Scan Devices Now", scan_r, 11.8, 600, pri);
+    draw_text_centered(ctx, dwrite, tr(lang, "common.refresh"), scan_r, 11.8, 600, pri);
     push_clipped_hit(hits, scan_r, HitBtn::RefreshBatteryNow, vp.top, vp.bottom);
 
     draw_glass_pill(ctx, diag_r, 8.0, surface_fill(tokens, 0.08), card_border, 0.75);
-    draw_text_centered(ctx, dwrite, "Export Diagnostics", diag_r, 11.8, 600, pri);
+    draw_text_centered(ctx, dwrite, tr(lang, "common.export"), diag_r, 11.8, 600, pri);
     push_clipped_hit(hits, diag_r, HitBtn::ExportBatteryDiagnostics, vp.top, vp.bottom);
     cy += 58.0;
 
@@ -72,7 +74,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
 
     // Low battery threshold stepper
     let low_r = [cx, cy, cw, row_h];
-    draw_text(ctx, dwrite, "Low Battery Alert Threshold", [low_r[0] + 16.0, low_r[1] + 12.0, cw - 170.0, 20.0], 12.8, 500, pri, false, false);
+    draw_text(ctx, dwrite, tr(lang, "battery.low"), [low_r[0] + 16.0, low_r[1] + 12.0, cw - 170.0, 20.0], 12.8, 500, pri, false, false);
     draw_compact_btn(ctx, dwrite, hits, [cx + cw - 134.0, cy + 9.0, 28.0, 24.0], "-", HitBtn::AdjustBatteryLowThreshold(-5), tokens, accent, false, false, cursor_dip, vp.top, vp.bottom);
     draw_text_centered(ctx, dwrite, &format!("{}%", cfg.battery.low_battery_threshold), [cx + cw - 102.0, cy + 9.0, 52.0, 24.0], 12.2, 600, pri);
     draw_compact_btn(ctx, dwrite, hits, [cx + cw - 46.0, cy + 9.0, 28.0, 24.0], "+", HitBtn::AdjustBatteryLowThreshold(5), tokens, accent, false, false, cursor_dip, vp.top, vp.bottom);
@@ -81,7 +83,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
 
     // Critical battery threshold stepper
     let crit_r = [cx, cy, cw, row_h];
-    draw_text(ctx, dwrite, "Critical Battery Alert Threshold", [crit_r[0] + 16.0, crit_r[1] + 12.0, cw - 170.0, 20.0], 12.8, 500, pri, false, false);
+    draw_text(ctx, dwrite, tr(lang, "battery.critical"), [crit_r[0] + 16.0, crit_r[1] + 12.0, cw - 170.0, 20.0], 12.8, 500, pri, false, false);
     draw_compact_btn(ctx, dwrite, hits, [cx + cw - 134.0, cy + 9.0, 28.0, 24.0], "-", HitBtn::AdjustBatteryCriticalThreshold(-2), tokens, accent, false, false, cursor_dip, vp.top, vp.bottom);
     draw_text_centered(ctx, dwrite, &format!("{}%", cfg.battery.critical_battery_threshold), [cx + cw - 102.0, cy + 9.0, 52.0, 24.0], 12.2, 600, pri);
     draw_compact_btn(ctx, dwrite, hits, [cx + cw - 46.0, cy + 9.0, 28.0, 24.0], "+", HitBtn::AdjustBatteryCriticalThreshold(2), tokens, accent, false, false, cursor_dip, vp.top, vp.bottom);

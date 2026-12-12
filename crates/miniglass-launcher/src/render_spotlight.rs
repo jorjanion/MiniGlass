@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory1};
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
 
+use miniglass_core::i18n::{tr, truncate_chars, Language};
 use miniglass_core::ThemeTokens;
 use miniglass_render::{
     draw_app_icon_fallback, draw_brand_mark, draw_close_icon, draw_external_icon, draw_folder_icon,
@@ -30,6 +31,7 @@ pub(crate) fn draw_spotlight_search_bar(
     search_focused: bool,
     caret_on: bool,
     result_count: usize,
+    lang: Language,
     hover_dip: Option<[f32; 2]>,
     hits: &mut Vec<HitRect>,
 ) {
@@ -106,7 +108,7 @@ pub(crate) fn draw_spotlight_search_bar(
         draw_text_left_vcentered(
             ctx,
             dwrite,
-            "Search apps, math, web, or commands",
+            tr(lang, "launcher.search_placeholder"),
             [text_x + 5.0, bar_y, (text_w - 5.0).max(80.0), bar_h],
             16.0,
             400,
@@ -216,6 +218,7 @@ pub(crate) fn draw_spotlight_results(
     accent: [f32; 4],
     results: &[SearchResult],
     selected_idx: usize,
+    lang: Language,
     hover_dip: Option<[f32; 2]>,
     icon_rgba_cache: &mut AppIconCache,
     icon_bmp_cache: &mut HashMap<String, Option<ID2D1Bitmap1>>,
@@ -294,10 +297,16 @@ pub(crate) fn draw_spotlight_results(
         let (enter_text, enter_w) = match res.kind {
             SearchResultKind::Calculator { .. }
             | SearchResultKind::UnitConversion { .. }
-            | SearchResultKind::ClipboardEntry { .. } => ("Enter · Copy", 82.0),
-            SearchResultKind::OpenWindow { .. } => ("Enter · Focus", 88.0),
-            SearchResultKind::FileEntry { .. } => ("Enter · Open", 82.0),
-            _ => ("Enter", 50.0),
+            | SearchResultKind::ClipboardEntry { .. } => {
+                (format!("Enter · {}", tr(lang, "context_menu.copy")), 92.0)
+            }
+            SearchResultKind::OpenWindow { .. } => {
+                (format!("Enter · {}", tr(lang, "context_menu.open")), 92.0)
+            }
+            SearchResultKind::FileEntry { .. } => {
+                (format!("Enter · {}", tr(lang, "context_menu.open")), 92.0)
+            }
+            _ => ("Enter".to_string(), 50.0),
         };
         let right_pad = 12.0;
         let badge_w = 46.0;
@@ -321,7 +330,7 @@ pub(crate) fn draw_spotlight_results(
             draw_text_centered(
                 ctx,
                 dwrite,
-                enter_text,
+                &enter_text,
                 enter_r,
                 10.5,
                 600,
@@ -364,10 +373,12 @@ pub(crate) fn draw_spotlight_results(
 
         let text_x = icon_r[0] + icon_r[2] + 13.0;
         let text_w = (badge_r[0] - text_x - 14.0).max(80.0);
+        let safe_title = truncate_chars(&res.title, 48);
+        let safe_subtitle = truncate_chars(&res.subtitle, 68);
         draw_text(
             ctx,
             dwrite,
-            &res.title,
+            &safe_title,
             [text_x, row_r[1] + 8.5, text_w, 20.0],
             14.0,
             600,
@@ -378,7 +389,7 @@ pub(crate) fn draw_spotlight_results(
         draw_text(
             ctx,
             dwrite,
-            &res.subtitle,
+            &safe_subtitle,
             [text_x, row_r[1] + 28.5, text_w, 16.0],
             11.5,
             400,

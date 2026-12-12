@@ -1,3 +1,4 @@
+use miniglass_core::i18n::{month_short_name, Language};
 use miniglass_core::{ThemeId, WidgetKind};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -239,37 +240,6 @@ pub(crate) fn format_calc_num(v: f64) -> String {
     }
 }
 
-pub(crate) fn weekday_name(dow: u16) -> &'static str {
-    match dow {
-        0 => "Sunday",
-        1 => "Monday",
-        2 => "Tuesday",
-        3 => "Wednesday",
-        4 => "Thursday",
-        5 => "Friday",
-        6 => "Saturday",
-        _ => "",
-    }
-}
-
-pub(crate) fn month_short_name(m: u16) -> &'static str {
-    match m {
-        1 => "Jan",
-        2 => "Feb",
-        3 => "Mar",
-        4 => "Apr",
-        5 => "May",
-        6 => "Jun",
-        7 => "Jul",
-        8 => "Aug",
-        9 => "Sep",
-        10 => "Oct",
-        11 => "Nov",
-        12 => "Dec",
-        _ => "",
-    }
-}
-
 pub(crate) fn days_in_month(year: i32, month: u32) -> u32 {
     match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
@@ -386,12 +356,16 @@ fn parse_iso_ymd(raw: &str) -> Option<(i32, u32, u32, &str)> {
     Some((y, m, d, rest))
 }
 
-pub(crate) fn classify_deadline(raw: &str, today: (i32, u32, u32)) -> (String, DeadlineUrgency) {
+pub(crate) fn classify_deadline(
+    raw: &str,
+    today: (i32, u32, u32),
+    lang: Language,
+) -> (String, DeadlineUrgency) {
     let trimmed = raw.trim();
     if let Some((y, m, d, suffix)) = parse_iso_ymd(trimmed) {
         let diff = days_from_civil(y, m, d) - days_from_civil(today.0, today.1, today.2);
         let time_suffix = suffix.trim();
-        let mname = month_short_name(m as u16);
+        let mname = month_short_name(lang, m as u16);
         if diff < -1 {
             return (format!("Overdue · {mname} {d}"), DeadlineUrgency::Overdue);
         }

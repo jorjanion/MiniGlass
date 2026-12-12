@@ -33,6 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use miniglass_core::config::{ContextMenuConfig, LauncherHotkeyMode, WallpaperPackMode};
+use miniglass_core::i18n::{tr, Language};
 use miniglass_core::{
     autostart::{is_autostart_enabled, set_autostart},
     cursor_monitor, delete_profile, ensure_default_profiles, export_config_to,
@@ -122,17 +123,31 @@ impl SettingsTab {
         }
     }
 
-    pub fn short_name(self) -> &'static str {
+    pub fn localized_title(self, lang: Language) -> &'static str {
         match self {
-            Self::Modules => "Modules",
-            Self::Themes => "Themes",
-            Self::Dock => "Dock",
-            Self::Launcher => "Launcher",
-            Self::Widgets => "Widgets",
-            Self::ContextMenu => "Context Menu",
-            Self::Battery => "Battery",
-            Self::WallpaperOled => "Wallpaper",
-            Self::Updates => "Updates",
+            Self::Modules => tr(lang, "settings.tab.modules"),
+            Self::Themes => tr(lang, "themes.title"),
+            Self::Dock => tr(lang, "dock.title"),
+            Self::Launcher => tr(lang, "launcher.title"),
+            Self::Widgets => tr(lang, "widgets.title"),
+            Self::ContextMenu => tr(lang, "context_menu.title"),
+            Self::Battery => tr(lang, "widgets.battery"),
+            Self::WallpaperOled => tr(lang, "wallpaper.title"),
+            Self::Updates => tr(lang, "settings.tab.updates"),
+        }
+    }
+
+    pub fn localized_short_name(self, lang: Language) -> &'static str {
+        match self {
+            Self::Modules => tr(lang, "settings.tab.modules"),
+            Self::Themes => tr(lang, "settings.tab.themes"),
+            Self::Dock => tr(lang, "settings.tab.dock"),
+            Self::Launcher => tr(lang, "settings.tab.launcher"),
+            Self::Widgets => tr(lang, "settings.tab.widgets"),
+            Self::ContextMenu => tr(lang, "settings.tab.context_menu"),
+            Self::Battery => tr(lang, "settings.tab.battery"),
+            Self::WallpaperOled => tr(lang, "settings.tab.wallpaper"),
+            Self::Updates => tr(lang, "settings.tab.updates"),
         }
     }
 }
@@ -2690,28 +2705,29 @@ fn draw_settings_d2d(
     draw_hairline_v(ctx, pad + sidebar_w, pad + 2.0, dip_h - pad * 2.0 - 4.0, rail_divider);
 
     // Brand mark + title in sidebar header
+    let lang = cfg.language;
     draw_brand_mark(ctx, [pad + 18.0, pad + 18.0, 24.0, 24.0], accent, tokens.specular);
     draw_text(
         ctx,
         dwrite,
-        "MiniGlass",
-        [pad + 50.0, pad + 15.0, 144.0, 22.0],
-        16.5,
+        tr(lang, "settings.title"),
+        [pad + 50.0, pad + 15.0, 148.0, 22.0],
+        13.8,
         600,
         pri,
         false,
-        false,
+        true,
     );
     draw_text(
         ctx,
         dwrite,
-        "Control Center",
-        [pad + 50.0, pad + 35.0, 144.0, 16.0],
-        10.5,
+        tr(lang, "settings.subtitle"),
+        [pad + 50.0, pad + 35.0, 148.0, 16.0],
+        10.2,
         500,
         sec,
         false,
-        false,
+        true,
     );
 
     // Close button in top-right
@@ -2732,19 +2748,10 @@ fn draw_settings_d2d(
     });
 
     // Left Sidebar Tabs with monochrome vector icons
-    let tabs = [
-        (SettingsTab::Modules, "Modules & Safety"),
-        (SettingsTab::Themes, "Themes & Glass"),
-        (SettingsTab::Dock, "Dock & Monitors"),
-        (SettingsTab::Launcher, "Launcher & Win Key"),
-        (SettingsTab::Widgets, "Widgets & Snap"),
-        (SettingsTab::ContextMenu, "Right-Click Menu"),
-        (SettingsTab::Battery, "Peripherals & Battery"),
-        (SettingsTab::WallpaperOled, "Wallpaper & OLED"),
-        (SettingsTab::Updates, "Updates & About"),
-    ];
+    let tabs = SettingsTab::all();
     let mut ty = pad + 68.0;
-    for (t, label) in tabs {
+    for t in tabs {
+        let label = t.localized_short_name(lang);
         let r = [pad + 12.0, ty, sidebar_w - 24.0, 38.0];
         let active = t == tab;
         let hovered = !active && pt_in(cursor_dip, r);
@@ -2833,6 +2840,7 @@ fn draw_settings_d2d(
         search_rect,
         view.search_query,
         view.search_focused,
+        lang,
         tokens,
         accent,
         cursor_dip,
@@ -2840,46 +2848,20 @@ fn draw_settings_d2d(
 
     let header_y = pad + 54.0;
 
-    let (tab_title, tab_sub) = match tab {
-        SettingsTab::Modules => (
-            "Modules & Safety",
-            "Desktop surfaces, language, profiles, and battery automation",
-        ),
-        SettingsTab::Themes => (
-            "Themes & Glass",
-            "Built-in presets, custom JSON themes, glass opacity, and schedule",
-        ),
-        SettingsTab::Dock => (
-            "Dock & Monitors",
-            "Per-monitor placement, previews, HaloBar widgets, and pinned apps",
-        ),
-        SettingsTab::Launcher => (
-            "Launcher & Win Key",
-            "Launchpad layout, Spotlight search providers, and converters",
-        ),
-        SettingsTab::Widgets => (
-            "Widgets & Snap",
-            "Floating glass desktop widgets with magnetic grid alignment",
-        ),
-        SettingsTab::ContextMenu => (
-            "Right-Click Menu",
-            "Customize Liquid Glass context menu scope, categories, and opacity",
-        ),
-        SettingsTab::Battery => (
-            "Peripherals & Battery",
-            "Wireless mice, headsets, keyboards, and gamepads battery monitor",
-        ),
-        SettingsTab::WallpaperOled => (
-            "Wallpaper & OLED",
-            "Theme wallpaper packs, shader transitions, and OLED screensaver",
-        ),
-        SettingsTab::Updates => (
-            "Updates & About",
-            "Version details, open-source license, and background update policy",
-        ),
+    let tab_title = tab.localized_title(lang);
+    let tab_sub = match tab {
+        SettingsTab::Modules => tr(lang, "settings.language_desc"),
+        SettingsTab::Themes => tr(lang, "automation.subtitle"),
+        SettingsTab::Dock => tr(lang, "settings.hide_taskbar_desc"),
+        SettingsTab::Launcher => tr(lang, "launcher.search_placeholder"),
+        SettingsTab::Widgets => tr(lang, "widgets.title"),
+        SettingsTab::ContextMenu => tr(lang, "context_menu.desktop_enabled"),
+        SettingsTab::Battery => tr(lang, "widgets.battery"),
+        SettingsTab::WallpaperOled => tr(lang, "wallpaper.title"),
+        SettingsTab::Updates => tr(lang, "settings.subtitle"),
     };
     draw_text(ctx, dwrite, tab_title, [cx, header_y, cw - 104.0, 24.0], 18.0, 600, pri, false, false);
-    draw_text(ctx, dwrite, tab_sub, [cx, header_y + 23.0, cw - 104.0, 17.0], 11.4, 400, sec, false, false);
+    draw_text(ctx, dwrite, tab_sub, [cx, header_y + 23.0, cw - 104.0, 17.0], 11.4, 400, sec, false, true);
 
     // Compact Reset Tab button in tab header
     let reset_r = [cx + cw - 92.0, header_y + 7.0, 92.0, 26.0];
@@ -2888,7 +2870,7 @@ fn draw_settings_d2d(
         dwrite,
         hits,
         reset_r,
-        "Reset Tab",
+        tr(lang, "common.reset"),
         HitBtn::ResetCurrentTab,
         tokens,
         accent,
@@ -2998,6 +2980,7 @@ fn draw_settings_d2d(
         search_rect,
         view.search_query,
         view.search_selected,
+        lang,
         tokens,
         accent,
         cursor_dip,

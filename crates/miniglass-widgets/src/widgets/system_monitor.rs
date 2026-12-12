@@ -1,6 +1,7 @@
 use windows::Win32::Graphics::Direct2D::ID2D1DeviceContext;
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
 
+use miniglass_core::i18n::{tr, Language};
 use miniglass_core::{HardwareSnapshot, ThemeTokens};
 use miniglass_render::{
     draw_glass_pill, draw_hairline_h, draw_text, draw_text_centered, hairline_color, surface_fill,
@@ -15,6 +16,7 @@ pub(super) fn draw_system_monitor_widget(
     tokens: &ThemeTokens,
     accent: [f32; 4],
     hw: &HardwareSnapshot,
+    lang: Language,
 ) {
     let [ix, iy, iw, ih] = inner;
     let text_pri = tokens.text_primary;
@@ -24,7 +26,7 @@ pub(super) fn draw_system_monitor_widget(
     draw_text(
         ctx,
         dwrite,
-        "System Telemetry",
+        tr(lang, "widgets.system_monitor"),
         [ix, iy, iw * 0.58, 20.0],
         14.0,
         600,

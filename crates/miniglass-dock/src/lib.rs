@@ -35,6 +35,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_MOUSEWHEEL, WM_RBUTTONUP,
 };
 
+use miniglass_core::i18n::Language;
 use miniglass_core::{
     adjust_master_volume, appbar_edge_for_position, current_work_area_for_monitor,
     get_master_volume, query_system_battery_status, remove_all_reserved_appbars,
@@ -381,6 +382,7 @@ pub struct DockController {
     last_system_battery: SystemBatteryStatus,
     last_system_battery_poll: Instant,
     cached_dock_cfg: DockConfig,
+    language: Language,
     last_menu_theme: GlassMenuTheme,
     widgets_edit_mode: bool,
     outside_mouse_was_down: bool,
@@ -423,6 +425,7 @@ impl DockController {
             last_system_battery: query_system_battery_status(),
             last_system_battery_poll: Instant::now(),
             cached_dock_cfg: DockConfig::default(),
+            language: Language::Auto,
             last_menu_theme: GlassMenuTheme {
                 tokens: ThemeTokens::from_preset(ThemeId::LiquidGlass),
                 accent: [0.42, 0.72, 1.0, 1.0],
@@ -728,6 +731,7 @@ impl DockController {
 
     pub fn sync_monitors(&mut self, cfg: &MiniGlassConfig, monitors: &[MonitorInfo]) -> Result<bool> {
         self.cached_dock_cfg = cfg.dock.clone();
+        self.language = cfg.language;
         self.last_menu_theme = GlassMenuTheme {
             tokens: ThemeTokens::from_preset(cfg.theme),
             accent: self.last_menu_theme.accent,
@@ -1957,9 +1961,12 @@ impl DockController {
                             is_foreground,
                             is_minimized,
                         };
-                        if let Some(choice) =
-                            show_dock_app_menu(&self.device, &self.last_menu_theme, &target)
-                        {
+                        if let Some(choice) = show_dock_app_menu(
+                            &self.device,
+                            &self.last_menu_theme,
+                            &target,
+                            self.language,
+                        ) {
                             match choice {
                                 DockContextChoice::LaunchOrFocusApp => {
                                     if exec == "miniglass://settings" {
@@ -2050,9 +2057,12 @@ impl DockController {
                             is_foreground: win_meta.is_some_and(|w| w.is_foreground),
                             is_minimized: win_meta.is_some_and(|w| w.is_minimized),
                         };
-                        if let Some(choice) =
-                            show_dock_app_menu(&self.device, &self.last_menu_theme, &target)
-                        {
+                        if let Some(choice) = show_dock_app_menu(
+                            &self.device,
+                            &self.last_menu_theme,
+                            &target,
+                            self.language,
+                        ) {
                             match choice {
                                 DockContextChoice::LaunchOrFocusApp => {
                                     activate_or_toggle_window(rh);
@@ -2157,9 +2167,13 @@ impl DockController {
                                 args: String::new(),
                                 icon_path: String::new(),
                             });
-                        if let Some(choice) =
-                            show_dock_widget_menu(&self.device, &self.last_menu_theme, &wcfg, mcfg)
-                        {
+                        if let Some(choice) = show_dock_widget_menu(
+                            &self.device,
+                            &self.last_menu_theme,
+                            &wcfg,
+                            mcfg,
+                            self.language,
+                        ) {
                             push_context_choice_event(choice, &mon_id, Some((wid, wkind)), &mut out);
                         }
                     }
@@ -2169,6 +2183,7 @@ impl DockController {
                             &self.last_menu_theme,
                             mcfg,
                             self.widgets_edit_mode,
+                            self.language,
                         ) {
                             push_context_choice_event(choice, &mon_id, None, &mut out);
                         }
@@ -2269,6 +2284,7 @@ impl DockController {
         }
 
         self.cached_dock_cfg = cfg.dock.clone();
+        self.language = cfg.language;
         self.last_menu_theme = GlassMenuTheme {
             tokens: tokens.clone(),
             accent,
@@ -2319,7 +2335,8 @@ impl DockController {
         };
 
         let audio = self.audio;
-        let now_str = current_clock_strings(cfg.dock.clock_24h, cfg.dock.clock_show_seconds);
+        let now_str =
+            current_clock_strings(cfg.dock.clock_24h, cfg.dock.clock_show_seconds, cfg.language);
         let (timer_badge, timer_active) =
             self.timers.pill_badge(self.active_alarm_label.as_deref());
 

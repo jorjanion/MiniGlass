@@ -1,3 +1,4 @@
+use miniglass_core::i18n::tr;
 use miniglass_render::{
     draw_glass_pill, draw_hairline_h, draw_text, draw_text_centered, hairline_color, surface_fill,
 };
@@ -5,7 +6,9 @@ use miniglass_render::{
 use super::{draw_popup_header, PopupDrawState, PopupRenderContext};
 
 pub(super) fn draw_system_popup(s: &mut PopupDrawState<'_>, input: &PopupRenderContext<'_>) {
-    let (px, py, pw, ph) = draw_popup_header(s, input.tokens, "System Telemetry", None);
+    let lang = input.cfg.language;
+    let (px, py, pw, ph) =
+        draw_popup_header(s, input.tokens, tr(lang, "widgets.system_monitor"), None);
     let hw = input.hw;
     let pri = input.tokens.text_primary;
     let sec = input.tokens.text_secondary;

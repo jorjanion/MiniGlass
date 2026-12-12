@@ -676,6 +676,7 @@ impl WidgetsController {
                 &menu_theme,
                 &inst_snapshot,
                 cfg.widgets.edit_mode,
+                cfg.language,
             ) {
                 match choice {
                     WidgetContextChoice::Configure => {
@@ -1587,32 +1588,48 @@ mod tests {
 
     #[test]
     fn todo_deadline_helpers_classify_dates_and_custom_text() {
+        use miniglass_core::i18n::Language;
+
         let today = (2026, 12, 8);
         assert_eq!(add_days_ymd(2026, 12, 30, 3), (2027, 1, 2));
         assert_eq!(add_days_ymd(2024, 2, 28, 1), (2024, 2, 29));
         assert_eq!(
-            classify_deadline("2026-12-06", today),
+            classify_deadline("2026-12-06", today, Language::En),
             ("Overdue · Dec 6".into(), DeadlineUrgency::Overdue)
         );
         assert_eq!(
-            classify_deadline("2026-12-07", today),
+            classify_deadline("2026-12-07", today, Language::En),
             ("Yesterday".into(), DeadlineUrgency::Overdue)
         );
         assert_eq!(
-            classify_deadline("2026-12-08 18:00", today),
+            classify_deadline("2026-12-08 18:00", today, Language::En),
             ("Today 18:00".into(), DeadlineUrgency::Today)
         );
         assert_eq!(
-            classify_deadline("2026-12-09", today),
+            classify_deadline("2026-12-09", today, Language::En),
             ("Tomorrow".into(), DeadlineUrgency::Soon)
         );
         assert_eq!(
-            classify_deadline("2026-12-14", today),
+            classify_deadline("2026-12-14", today, Language::En),
             ("Dec 14".into(), DeadlineUrgency::Normal)
         );
         assert_eq!(
-            classify_deadline("Fri 17:00", today),
+            classify_deadline("Fri 17:00", today, Language::En),
             ("Fri 17:00".into(), DeadlineUrgency::Normal)
+        );
+        assert_eq!(
+            classify_deadline("2027-01-14", today, Language::Es),
+            (
+                format!("{} 14", miniglass_core::i18n::month_short_name(Language::Es, 1)),
+                DeadlineUrgency::Normal
+            )
+        );
+        assert_eq!(
+            classify_deadline("2026-12-14", today, Language::Ja),
+            (
+                format!("{} 14", miniglass_core::i18n::month_short_name(Language::Ja, 12)),
+                DeadlineUrgency::Normal
+            )
         );
 
         let items = vec![

@@ -59,6 +59,7 @@ pub(crate) fn draw_widget_d2d(
         (dip_h - (pad + inset) * 2.0).max(60.0),
     ];
 
+    let lang = cfg.language;
     match kind {
         WidgetKind::MediaPlayer => {
             draw_media_player_widget(
@@ -71,11 +72,12 @@ pub(crate) fn draw_widget_d2d(
                 media,
                 seek_preview_sec,
                 album_bmp,
+                lang,
                 hits,
             );
         }
         WidgetKind::ClockCalendar => {
-            draw_clock_calendar_widget(ctx, dwrite, inner, tokens, accent);
+            draw_clock_calendar_widget(ctx, dwrite, inner, tokens, accent, lang);
         }
         WidgetKind::TodoNotes => {
             draw_todo_notes_widget(
@@ -88,6 +90,7 @@ pub(crate) fn draw_widget_d2d(
                 todos,
                 note,
                 todo_ui,
+                lang,
                 hits,
             );
         }
@@ -95,10 +98,12 @@ pub(crate) fn draw_widget_d2d(
             draw_calculator_widget(ctx, dwrite, inner, tokens, accent, calc, hits);
         }
         WidgetKind::AlarmStopwatch => {
-            draw_timer_stopwatch_widget(ctx, dwrite, inner, tokens, accent, timer, edit_mode, hits);
+            draw_timer_stopwatch_widget(
+                ctx, dwrite, inner, tokens, accent, timer, edit_mode, lang, hits,
+            );
         }
         WidgetKind::SystemMonitor => {
-            draw_system_monitor_widget(ctx, dwrite, inner, tokens, accent, hw);
+            draw_system_monitor_widget(ctx, dwrite, inner, tokens, accent, hw, lang);
         }
         WidgetKind::Battery => {
             draw_battery_widget(

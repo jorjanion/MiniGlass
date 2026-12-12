@@ -1,3 +1,4 @@
+use miniglass_core::i18n::tr;
 use miniglass_core::{resolve_language, Language};
 use miniglass_render::{draw_glass_pill, draw_hairline_h, draw_text, draw_text_centered, draw_toggle_switch_animated, surface_fill};
 use super::state::{
@@ -28,21 +29,22 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     let any_anim = &mut *c.any_anim;
     let hits = &mut *c.hits;
     let mut cy = c.cy;
+    let lang = cfg.language;
 
-    draw_section_label(ctx, dwrite, "Active Desktop Surfaces", cx, cy, cw, sec);
+    draw_section_label(ctx, dwrite, tr(lang, "settings.tab.modules"), cx, cy, cw, sec);
     cy += 22.0;
 
     let items = [
-        ("mod_taskbar", "Hide Native Windows Taskbar", cfg.taskbar.hide_native, HitBtn::ToggleTaskbarHide),
-        ("mod_dock", "Floating Multi-Monitor Dock", cfg.dock.enabled, HitBtn::ToggleDock),
-        ("mod_launcher", "Fullscreen Launcher & Win-Key Hook", cfg.launcher.enabled, HitBtn::ToggleLauncher),
-        ("mod_widgets", "Desktop Glass Widgets", cfg.widgets.enabled, HitBtn::ToggleWidgets),
-        ("mod_wallpaper", "Wallpaper Shader Manager", cfg.wallpaper.enabled, HitBtn::ToggleWallpaper),
-        ("mod_saver", "OLED Animated Screensaver", cfg.screensaver.enabled, HitBtn::ToggleScreensaver),
-        ("mod_battery", "Peripheral Batteries Engine", cfg.battery.enabled, HitBtn::ToggleBatteryModule),
+        ("mod_taskbar", tr(lang, "settings.hide_taskbar"), cfg.taskbar.hide_native, HitBtn::ToggleTaskbarHide),
+        ("mod_dock", tr(lang, "dock.title"), cfg.dock.enabled, HitBtn::ToggleDock),
+        ("mod_launcher", tr(lang, "launcher.title"), cfg.launcher.enabled, HitBtn::ToggleLauncher),
+        ("mod_widgets", tr(lang, "widgets.title"), cfg.widgets.enabled, HitBtn::ToggleWidgets),
+        ("mod_wallpaper", tr(lang, "wallpaper.title"), cfg.wallpaper.enabled, HitBtn::ToggleWallpaper),
+        ("mod_saver", tr(lang, "screensaver.title"), cfg.screensaver.enabled, HitBtn::ToggleScreensaver),
+        ("mod_battery", tr(lang, "widgets.battery"), cfg.battery.enabled, HitBtn::ToggleBatteryModule),
         (
             "mod_context_menu",
-            "Liquid Glass Right-Click Menu",
+            tr(lang, "context_menu.desktop_enabled"),
             cfg.context_menu.desktop_enabled,
             HitBtn::ToggleDesktopContextMenu,
         ),
@@ -91,7 +93,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     } else {
         cfg.language.display_name().to_string()
     };
-    draw_section_label(ctx, dwrite, "Language / Idioma", cx, cy, cw * 0.6, sec);
+    draw_section_label(ctx, dwrite, tr(lang, "settings.language"), cx, cy, cw * 0.6, sec);
     draw_text(
         ctx,
         dwrite,
@@ -142,7 +144,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     draw_section_label(
         ctx,
         dwrite,
-        &format!("Profiles & Backup ({})", c.view.profiles.len()),
+        &format!("{} ({})", tr(lang, "profiles.title"), c.view.profiles.len()),
         cx,
         cy,
         cw,
@@ -230,7 +232,11 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
                 dwrite,
                 hits,
                 [load_x, pr[1] + 7.0, 62.0, 24.0],
-                if is_active { "Active" } else { "Load" },
+                if is_active {
+                    tr(lang, "profiles.active")
+                } else {
+                    tr(lang, "profiles.load")
+                },
                 HitBtn::LoadProfile(slug.clone()),
                 tokens,
                 accent,
@@ -246,7 +252,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
                     dwrite,
                     hits,
                     [pr[0] + cw - 70.0, pr[1] + 7.0, 56.0, 24.0],
-                    "Delete",
+                    tr(lang, "common.delete"),
                     HitBtn::DeleteProfile(slug.clone()),
                     tokens,
                     accent,
@@ -313,7 +319,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
         dwrite,
         hits,
         [cx + cw - 150.0, cy + 8.0, 136.0, 28.0],
-        "Save as Profile",
+        tr(lang, "profiles.save_as"),
         HitBtn::SaveCurrentProfile,
         tokens,
         accent,
@@ -332,7 +338,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
         dwrite,
         hits,
         [cx, cy, io_w, 34.0],
-        "Export Config (.toml)",
+        tr(lang, "profiles.export"),
         HitBtn::ExportConfigToml,
         tokens,
         accent,
@@ -347,7 +353,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
         dwrite,
         hits,
         [cx + io_w + 10.0, cy, io_w, 34.0],
-        "Import Config (.toml)",
+        tr(lang, "profiles.import"),
         HitBtn::ImportConfigToml,
         tokens,
         accent,
@@ -360,7 +366,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     cy += 48.0;
 
     // Battery Saver Automation section
-    draw_section_label(ctx, dwrite, "Battery Saver Automation", cx, cy, cw, sec);
+    draw_section_label(ctx, dwrite, tr(lang, "automation.battery_saver"), cx, cy, cw, sec);
     cy += 22.0;
     let auto_row_h = 42.0;
     draw_glass_pill(
@@ -375,19 +381,19 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     let batt_toggles = [
         (
             "auto_batt_saver",
-            "Enable Battery Saver Automation (On Battery / Saver)",
+            tr(lang, "automation.battery_saver"),
             cfg.automation.battery_saver_enabled,
             HitBtn::ToggleAutoBatterySaver,
         ),
         (
             "auto_batt_blur",
-            "Reduce Glass Blur Strength on Battery",
+            tr(lang, "automation.battery_reduce_blur"),
             cfg.automation.battery_reduce_blur,
             HitBtn::ToggleAutoBatteryReduceBlur,
         ),
         (
             "auto_batt_wp",
-            "Pause Wallpaper Rotation on Battery",
+            tr(lang, "automation.battery_pause_wallpaper"),
             cfg.automation.battery_pause_wallpaper_rotation,
             HitBtn::ToggleAutoBatteryPauseWallpaper,
         ),
@@ -432,7 +438,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     draw_text(
         ctx,
         dwrite,
-        "Battery Theme Override",
+        tr(lang, "automation.battery_target_theme"),
         [btheme_r[0] + 16.0, btheme_r[1] + 12.0, cw * 0.50, 20.0],
         12.8,
         500,
@@ -465,7 +471,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     draw_text(
         ctx,
         dwrite,
-        "Start MiniGlass with Windows",
+        tr(lang, "settings.autostart"),
         [auto_r[0] + 16.0, auto_r[1] + 13.0, cw - 92.0, 20.0],
         13.0,
         500,
@@ -511,9 +517,9 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
         card_border,
         0.8,
     );
-    draw_text_centered(ctx, dwrite, "Restore Taskbar", b1, 12.5, 600, pri);
-    draw_text_centered(ctx, dwrite, "Restore All Defaults", b2, 12.5, 600, pri);
-    draw_text_centered(ctx, dwrite, "Quit", b3, 12.5, 600, pri);
+    draw_text_centered(ctx, dwrite, tr(lang, "tray.restore_taskbar"), b1, 12.5, 600, pri);
+    draw_text_centered(ctx, dwrite, tr(lang, "settings.restore_defaults"), b2, 12.5, 600, pri);
+    draw_text_centered(ctx, dwrite, tr(lang, "tray.exit"), b3, 12.5, 600, pri);
     push_clipped_hit(hits, b1, HitBtn::RestoreTaskbarNow, vp.top, vp.bottom);
     push_clipped_hit(hits, b2, HitBtn::RestoreAllDefaults, vp.top, vp.bottom);
     push_clipped_hit(hits, b3, HitBtn::QuitApp, vp.top, vp.bottom);

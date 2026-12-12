@@ -1,3 +1,4 @@
+use miniglass_core::i18n::{tr, Language};
 use miniglass_core::{current_windows_username, PowerAction};
 use miniglass_render::{
     draw_glass_pill, draw_hairline_h, draw_power_action_icon, draw_text, draw_text_centered,
@@ -17,12 +18,24 @@ fn power_glyph_for(action: PowerAction) -> PowerGlyph {
     }
 }
 
+fn power_label(lang: Language, action: PowerAction) -> &'static str {
+    match action {
+        PowerAction::Lock => tr(lang, "power.lock"),
+        PowerAction::SwitchUser => tr(lang, "power.switch_user"),
+        PowerAction::SignOut => tr(lang, "power.sign_out"),
+        PowerAction::Sleep => tr(lang, "power.sleep"),
+        PowerAction::Restart => tr(lang, "power.restart"),
+        PowerAction::ShutDown => tr(lang, "power.shutdown"),
+    }
+}
+
 pub(super) fn draw_power_popup(
     s: &mut PopupDrawState<'_>,
     input: &PopupRenderContext<'_>,
     pending_confirm: Option<PowerAction>,
 ) {
-    let (px, py, pw, _ph) = draw_popup_header(s, input.tokens, "Power & Session", None);
+    let lang = input.cfg.language;
+    let (px, py, pw, _ph) = draw_popup_header(s, input.tokens, tr(lang, "power.shutdown"), None);
     let pri = input.tokens.text_primary;
     let sec = input.tokens.text_secondary;
     let line = hairline_color(input.tokens, 0.16);
@@ -75,7 +88,7 @@ pub(super) fn draw_power_popup(
             draw_text(
                 s.ctx,
                 s.dwrite,
-                &format!("{}?", action.label()),
+                &format!("{}?", power_label(lang, action)),
                 [rr[0] + 10.0, rr[1] + 9.0, pw - 130.0, 20.0],
                 11.0,
                 600,
@@ -93,7 +106,7 @@ pub(super) fn draw_power_popup(
                 [warn[0], warn[1], warn[2], 0.55],
                 0.75,
             );
-            draw_text_centered(s.ctx, s.dwrite, "Confirm", ok_r, 9.6, 600, pri);
+            draw_text_centered(s.ctx, s.dwrite, tr(lang, "common.confirm"), ok_r, 9.6, 600, pri);
             s.hits.push(PopupHit {
                 rect: ok_r,
                 kind: PopupHitKind::PowerAction(action),
@@ -109,7 +122,7 @@ pub(super) fn draw_power_popup(
                 line,
                 0.7,
             );
-            draw_text_centered(s.ctx, s.dwrite, "Cancel", cancel_r, 9.5, 500, sec);
+            draw_text_centered(s.ctx, s.dwrite, tr(lang, "common.cancel"), cancel_r, 9.5, 500, sec);
             s.hits.push(PopupHit {
                 rect: cancel_r,
                 kind: PopupHitKind::CancelPowerConfirm,
@@ -144,7 +157,7 @@ pub(super) fn draw_power_popup(
             draw_text(
                 s.ctx,
                 s.dwrite,
-                action.label(),
+                power_label(lang, action),
                 [rr[0] + 38.0, rr[1] + 5.0, pw - 48.0, 15.0],
                 11.0,
                 600,
