@@ -5,6 +5,7 @@ pub mod autostart;
 pub mod battery;
 pub mod config;
 pub mod connectivity;
+pub mod focus_mode;
 pub mod fullscreen;
 pub mod i18n;
 pub mod icon_extract;
@@ -51,6 +52,7 @@ pub use connectivity::{
     open_windows_network_settings, BluetoothDeviceInfo, BluetoothState, ConnectivityService,
     ConnectivitySnapshot, EthernetInfo, NetworkKind, WifiNetworkInfo, WifiState,
 };
+pub use focus_mode::{FocusDurations, FocusModeState, FocusPhase};
 pub use fullscreen::{
     is_any_monitor_fullscreen, is_fullscreen_or_busy, query_fullscreen_report, FullscreenReport,
     FullscreenState,
