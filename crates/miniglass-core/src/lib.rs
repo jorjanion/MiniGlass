@@ -1,4 +1,5 @@
 pub mod audio;
+pub mod audio_spectrum;
 pub mod automation;
 pub mod autostart;
 pub mod battery;
@@ -24,6 +25,9 @@ pub use audio::{
     list_audio_output_devices, set_app_session_mute, set_app_session_volume,
     set_default_audio_output_device, set_master_volume, toggle_master_mute, AudioAppSession,
     AudioOutputDevice, AudioStatus,
+};
+pub use audio_spectrum::{
+    compute_bands, smooth_bands, AudioSpectrumService, SpectrumBands, SPECTRUM_BANDS,
 };
 pub use automation::{
     evaluate_battery_policy, evaluate_effective_theme, query_windows_apps_use_light_theme,
