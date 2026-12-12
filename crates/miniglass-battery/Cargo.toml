@@ -5,11 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+batterydock-core.workspace = true
 miniglass-core = { path = "../miniglass-core" }
-hidapi.workspace = true
 crossbeam-channel.workspace = true
-serde.workspace = true
-toml.workspace = true
 tracing.workspace = true
 windows.workspace = true
-windows-core.workspace = true
