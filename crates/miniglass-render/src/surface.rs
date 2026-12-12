@@ -127,6 +127,7 @@ pub struct CompositionSurface {
     backdrop_uv_rect: [f32; 4],
     live_backdrop: Option<CachedScreenBackdrop>,
     live_win_pos: [i32; 2],
+    duplicated_backdrop: Option<CachedScreenBackdrop>,
     _callbacks: Box<SurfaceCallbacks>,
 }
 
@@ -236,6 +237,7 @@ impl CompositionSurface {
                 backdrop_uv_rect: [0.0, 0.0, 1.0, 1.0],
                 live_backdrop: None,
                 live_win_pos: [placement.x, placement.y],
+                duplicated_backdrop: None,
                 _callbacks: callbacks,
             })
         }
@@ -688,6 +690,68 @@ impl CompositionSurface {
         ];
     }
 
+    /// Binds a live frame from a `DesktopDuplicator` as this surface's backdrop.
+    ///
+    /// The shader resource view is sampled directly every frame, so the glass follows the
+    /// real desktop without any CPU readback. A drag backdrop started with
+    /// `begin_live_drag_backdrop` still takes priority while it is active.
+    pub fn bind_duplicated_backdrop(&mut self, backdrop: &SharedBackdrop) {
+        self.duplicated_backdrop = Some(CachedScreenBackdrop {
+            srv: backdrop.srv.clone(),
+            origin_x: backdrop.origin_x,
+            origin_y: backdrop.origin_y,
+            width: backdrop.width,
+            height: backdrop.height,
+        });
+    }
+
+    /// Binds the duplicator frame of the monitor behind this window.
+    /// Returns `false` and keeps the current static backdrop when duplication has no frame.
+    pub fn bind_desktop_duplicator(&mut self, dup: &crate::desktop_dup::DesktopDuplicator) -> bool {
+        let mut rect = RECT::default();
+        let ok = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::GetWindowRect(self.hwnd, &mut rect).is_ok()
+        };
+        if !ok {
+            return false;
+        }
+        match dup.backdrop_for_rect(
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+        ) {
+            Some(backdrop) => {
+                self.bind_duplicated_backdrop(&backdrop);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Stops using duplication and returns to the static captured backdrop.
+    pub fn unbind_duplicated_backdrop(&mut self) {
+        self.duplicated_backdrop = None;
+    }
+
+    pub fn has_duplicated_backdrop(&self) -> bool {
+        self.duplicated_backdrop.is_some()
+    }
+
+    fn compute_duplicated_uv_rect(&self) -> Option<[f32; 4]> {
+        let db = self.duplicated_backdrop.as_ref()?;
+        let mut rect = RECT::default();
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::GetWindowRect(self.hwnd, &mut rect).ok()?;
+        }
+        Some(duplicated_uv_rect(
+            [rect.left, rect.top],
+            [self.width, self.height],
+            [db.origin_x, db.origin_y],
+            [db.width, db.height],
+        ))
+    }
+
     fn compute_live_uv_rect(&self) -> Option<[f32; 4]> {
         let lb = self.live_backdrop.as_ref()?;
         Some([
@@ -710,11 +774,14 @@ impl CompositionSurface {
         let (Some(rtv), Some(target_bmp)) = (&self.rtv, &self.target_bitmap) else {
             return Ok(RenderOutcome::Presented);
         };
-        let live_uv = self.compute_live_uv_rect();
+        let live_uv = self
+            .compute_live_uv_rect()
+            .or_else(|| self.compute_duplicated_uv_rect());
         let active_backdrop = self
             .live_backdrop
             .as_ref()
             .map(|lb| &lb.srv)
+            .or(self.duplicated_backdrop.as_ref().map(|db| &db.srv))
             .or(self.backdrop_srv.as_ref());
         let _guard = self.device.lock.lock();
         unsafe {
@@ -942,6 +1009,23 @@ pub fn capture_shared_desktop_backdrop(
             height: vh,
         })
     }
+}
+
+/// UV sub-rectangle of a window inside a monitor-sized backdrop texture.
+fn duplicated_uv_rect(
+    win_pos: [i32; 2],
+    win_size: [u32; 2],
+    origin: [i32; 2],
+    backdrop_size: [i32; 2],
+) -> [f32; 4] {
+    let bw = backdrop_size[0].max(1) as f32;
+    let bh = backdrop_size[1].max(1) as f32;
+    [
+        (win_pos[0] - origin[0]) as f32 / bw,
+        (win_pos[1] - origin[1]) as f32 / bh,
+        win_size[0] as f32 / bw,
+        win_size[1] as f32 / bh,
+    ]
 }
 
 pub fn crop_aspect_fill_rect(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> (u32, u32, u32, u32) {
@@ -1271,6 +1355,57 @@ mod tests {
         surf.render_frame(&[uni], |_ctx, _w, _h| {}).expect("render live drag frame");
         surf.clear_live_drag_backdrop();
         assert!(surf.compute_live_uv_rect().is_none());
+    }
+
+    #[test]
+    fn duplicated_uv_rect_maps_window_into_monitor_texture() {
+        // Window at (-1000, 100) on a secondary monitor whose origin is (-1920, 0).
+        let uv = duplicated_uv_rect([-1000, 100], [400, 200], [-1920, 0], [1920, 1080]);
+        assert!((uv[0] - 920.0 / 1920.0).abs() < 1e-6);
+        assert!((uv[1] - 100.0 / 1080.0).abs() < 1e-6);
+        assert!((uv[2] - 400.0 / 1920.0).abs() < 1e-6);
+        assert!((uv[3] - 200.0 / 1080.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn duplicated_backdrop_binds_renders_and_unbinds() {
+        let dev = RenderDevice::new().expect("render device");
+        let mut surf = CompositionSurface::new(
+            dev.clone(),
+            "MiniGlassTestSurfaceDup",
+            "TestDup",
+            WindowPlacement {
+                x: 60,
+                y: 60,
+                width: 200,
+                height: 100,
+                topmost: false,
+                click_through: false,
+                no_activate: true,
+            },
+            1.0,
+            None,
+        )
+        .expect("create surface");
+        let pixels = vec![90u8; 64 * 64 * 4];
+        let srv = unsafe { RenderDevice::create_srv_from_bgra(&dev.d3d_device, 64, 64, &pixels) }
+            .expect("create srv");
+        let backdrop = SharedBackdrop {
+            srv,
+            origin_x: 0,
+            origin_y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        assert!(!surf.has_duplicated_backdrop());
+        surf.bind_duplicated_backdrop(&backdrop);
+        assert!(surf.has_duplicated_backdrop());
+        let uv = surf.compute_duplicated_uv_rect().expect("uv");
+        assert!((uv[0] - 60.0 / 1920.0).abs() < 1e-4);
+        surf.render_frame(&[GlassUniforms::default()], |_c, _w, _h| {})
+            .expect("render with duplicated backdrop");
+        surf.unbind_duplicated_backdrop();
+        assert!(surf.compute_duplicated_uv_rect().is_none());
     }
 
     #[test]

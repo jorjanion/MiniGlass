@@ -2,6 +2,7 @@ pub mod animation;
 pub mod battery_icons;
 pub mod context_menu;
 pub mod d2d_helpers;
+pub mod desktop_dup;
 pub mod device;
 pub mod shaders;
 pub mod surface;
@@ -24,6 +25,10 @@ pub use d2d_helpers::{
     draw_speaker_icon, draw_telemetry_icon, draw_terminal_vector_icon, draw_text,
     draw_text_centered, draw_timer_icon, draw_widget_icon, draw_wifi_icon, draw_win11_logo,
     MediaGlyph, PowerGlyph,
+};
+pub use desktop_dup::{
+    classify_dup_error, rebuild_backoff, DesktopDuplicator, DupErrorKind, DuplicationConfig,
+    DuplicationStatus, FrameGate,
 };
 pub use device::{BlurScratch, RenderDevice};
 pub use shaders::{CompiledGlassShaders, GlassUniforms, KawaseUniforms, TransitionUniforms};
