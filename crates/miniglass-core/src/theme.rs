@@ -1,5 +1,7 @@
-use crate::config::{GlassOpacityConfig, ThemeId};
+use crate::config::{GlassOpacityConfig, MiniGlassConfig, ThemeId};
 use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Rgba {
@@ -296,6 +298,146 @@ impl ThemeTokens {
     }
 }
 
+pub fn user_themes_dir() -> PathBuf {
+    MiniGlassConfig::config_dir().join("themes")
+}
+
+fn theme_file_slug(id: &str) -> String {
+    crate::profiles::profile_slug(id)
+}
+
+pub fn list_user_themes_in(dir: &Path) -> Vec<ThemeTokens> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut themes = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+        {
+            match fs::read_to_string(&path) {
+                Ok(raw) => match serde_json::from_str::<ThemeTokens>(&raw) {
+                    Ok(mut tok) => {
+                        if tok.id.trim().is_empty() {
+                            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                                tok.id = stem.to_string();
+                            }
+                        }
+                        themes.push(tok);
+                    }
+                    Err(err) => {
+                        tracing::warn!("Skipping malformed user theme {}: {err}", path.display());
+                    }
+                },
+                Err(err) => {
+                    tracing::warn!("Failed reading user theme {}: {err}", path.display());
+                }
+            }
+        }
+    }
+    themes.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.id.to_ascii_lowercase().cmp(&b.id.to_ascii_lowercase()))
+    });
+    themes
+}
+
+pub fn list_user_themes() -> Vec<ThemeTokens> {
+    list_user_themes_in(&user_themes_dir())
+}
+
+pub fn load_user_theme_in(dir: &Path, id: &str) -> Option<ThemeTokens> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let slug = theme_file_slug(trimmed);
+    let direct = dir.join(format!("{slug}.json"));
+    if direct.is_file() {
+        if let Ok(raw) = fs::read_to_string(&direct) {
+            if let Ok(tok) = serde_json::from_str::<ThemeTokens>(&raw) {
+                return Some(tok);
+            }
+        }
+    }
+    list_user_themes_in(dir)
+        .into_iter()
+        .find(|t| t.id.eq_ignore_ascii_case(trimmed) || theme_file_slug(&t.id) == slug)
+}
+
+pub fn load_user_theme(id: &str) -> Option<ThemeTokens> {
+    load_user_theme_in(&user_themes_dir(), id)
+}
+
+pub fn save_user_theme_json_in(dir: &Path, tokens: &ThemeTokens) -> anyhow::Result<PathBuf> {
+    fs::create_dir_all(dir)?;
+    let slug = if tokens.id.trim().is_empty() {
+        theme_file_slug(&tokens.name)
+    } else {
+        theme_file_slug(&tokens.id)
+    };
+    let path = dir.join(format!("{slug}.json"));
+    let json = serde_json::to_string_pretty(tokens)?;
+    let tmp = path.with_extension("json.tmp");
+    {
+        use std::io::Write;
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(json.as_bytes())?;
+        f.sync_all()?;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+        let src: Vec<u16> = tmp.as_os_str().encode_wide().chain(Some(0)).collect();
+        let dst: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        if let Err(err) = unsafe {
+            MoveFileExW(
+                PCWSTR(src.as_ptr()),
+                PCWSTR(dst.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        } {
+            let _ = fs::remove_file(&tmp);
+            return Err(anyhow::anyhow!(
+                "atomic theme save to {} failed: {err}",
+                path.display()
+            ));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(&tmp, &path)?;
+    }
+    Ok(path)
+}
+
+pub fn save_user_theme_json(tokens: &ThemeTokens) -> anyhow::Result<PathBuf> {
+    save_user_theme_json_in(&user_themes_dir(), tokens)
+}
+
+pub fn resolve_theme_tokens_in(dir: &Path, cfg: &MiniGlassConfig) -> ThemeTokens {
+    if let Some(ref custom_id) = cfg.active_custom_theme {
+        if let Some(tokens) = load_user_theme_in(dir, custom_id) {
+            return tokens;
+        }
+    }
+    ThemeTokens::from_preset(cfg.theme)
+}
+
+pub fn resolve_theme_tokens(cfg: &MiniGlassConfig) -> ThemeTokens {
+    resolve_theme_tokens_in(&user_themes_dir(), cfg)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct AdaptivePalette {
     pub accent: Rgba,
@@ -465,5 +607,49 @@ mod tests {
             let rec = recommended_glass_preset(theme);
             assert!(rec.matches(&rec.to_glass_config()));
         }
+    }
+
+    #[test]
+    fn user_themes_save_list_load_and_resolve_with_fallback() {
+        let dir = std::env::temp_dir().join(format!(
+            "miniglass_user_themes_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let mut custom = ThemeTokens::from_preset(ThemeId::LiquidGlass);
+        custom.id = "aurora_violet".into();
+        custom.name = "Aurora Violet".into();
+        custom.default_accent = [0.72, 0.36, 0.98, 0.95];
+
+        let saved_path = save_user_theme_json_in(&dir, &custom).expect("save user theme");
+        assert!(saved_path.exists());
+        assert_eq!(saved_path.file_name().and_then(|s| s.to_str()), Some("aurora_violet.json"));
+
+        // Malformed JSON alongside valid theme must be ignored safely
+        fs::write(dir.join("broken.json"), "{ invalid json").expect("write broken json");
+
+        let listed = list_user_themes_in(&dir);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0], custom);
+
+        let loaded = load_user_theme_in(&dir, "aurora_violet").expect("load user theme");
+        assert_eq!(loaded, custom);
+
+        let mut cfg = MiniGlassConfig {
+            theme: ThemeId::OledPure,
+            active_custom_theme: Some("aurora_violet".into()),
+            ..Default::default()
+        };
+        assert_eq!(resolve_theme_tokens_in(&dir, &cfg), custom);
+
+        // Missing custom theme falls back cleanly to built-in preset
+        cfg.active_custom_theme = Some("does_not_exist".into());
+        assert_eq!(
+            resolve_theme_tokens_in(&dir, &cfg),
+            ThemeTokens::from_preset(ThemeId::OledPure)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

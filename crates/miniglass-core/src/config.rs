@@ -555,6 +555,10 @@ pub struct DockConfig {
     pub show_lyrics_in_dock: bool,
     pub weather_city: String,
     pub weather_fahrenheit: bool,
+    pub show_window_previews: bool,
+    pub enable_drag_drop: bool,
+    pub show_attention_badges: bool,
+    pub show_progress_indicators: bool,
     pub custom_buttons: Vec<CustomDockButton>,
     pub alarms: Vec<DockAlarmItem>,
     pub pinned_apps: Vec<PinnedApp>,
@@ -574,6 +578,10 @@ impl Default for DockConfig {
             show_lyrics_in_dock: true,
             weather_city: String::new(),
             weather_fahrenheit: false,
+            show_window_previews: true,
+            enable_drag_drop: true,
+            show_attention_badges: true,
+            show_progress_indicators: true,
             custom_buttons: Vec::new(),
             alarms: Vec::new(),
             pinned_apps: vec![
@@ -763,6 +771,14 @@ pub struct LauncherConfig {
     pub columns: usize,
     pub rows: usize,
     pub web_search_template: String,
+    pub enable_frecency: bool,
+    pub enable_open_windows_search: bool,
+    pub enable_file_search: bool,
+    pub enable_clipboard_history: bool,
+    pub persist_clipboard_history: bool,
+    pub clipboard_max_items: usize,
+    pub enable_unit_converter: bool,
+    pub enable_currency_converter: bool,
     pub tiles: Vec<LaunchpadTile>,
     #[serde(default = "Vec::new")]
     pub sections: Vec<LaunchpadSection>,
@@ -968,6 +984,14 @@ impl Default for LauncherConfig {
             columns: 6,
             rows: 3,
             web_search_template: "https://duckduckgo.com/?q={query}".into(),
+            enable_frecency: true,
+            enable_open_windows_search: true,
+            enable_file_search: true,
+            enable_clipboard_history: true,
+            persist_clipboard_history: false,
+            clipboard_max_items: 30,
+            enable_unit_converter: true,
+            enable_currency_converter: true,
             tiles: default_tiles,
             sections: default_sections,
         }
@@ -1714,11 +1738,68 @@ impl Default for ContextMenuConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeScheduleMode {
+    #[default]
+    Manual,
+    SyncWindows,
+    TimeOfDay,
+}
+
+impl ThemeScheduleMode {
+    pub fn all() -> [Self; 3] {
+        [Self::Manual, Self::SyncWindows, Self::TimeOfDay]
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Manual => "Manual",
+            Self::SyncWindows => "Sync with Windows",
+            Self::TimeOfDay => "Time of Day",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AutomationConfig {
+    pub battery_saver_enabled: bool,
+    pub battery_reduce_blur: bool,
+    pub battery_pause_wallpaper_rotation: bool,
+    pub battery_target_theme: Option<ThemeId>,
+    pub theme_schedule_mode: ThemeScheduleMode,
+    pub day_theme: ThemeId,
+    pub night_theme: ThemeId,
+    pub day_start_hour: u8,
+    pub night_start_hour: u8,
+}
+
+impl Default for AutomationConfig {
+    fn default() -> Self {
+        Self {
+            battery_saver_enabled: false,
+            battery_reduce_blur: true,
+            battery_pause_wallpaper_rotation: true,
+            battery_target_theme: None,
+            theme_schedule_mode: ThemeScheduleMode::Manual,
+            day_theme: ThemeId::CrystalLight,
+            night_theme: ThemeId::LiquidGlass,
+            day_start_hour: 7,
+            night_start_hour: 19,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct MiniGlassConfig {
     pub schema_version: u32,
+    pub language: crate::i18n::Language,
     pub theme: ThemeId,
+    pub active_custom_theme: Option<String>,
+    pub active_profile: Option<String>,
+    pub automation: AutomationConfig,
     pub accent_mode: AccentMode,
     pub manual_accent_hex: String,
     pub glass_opacity: f32,
@@ -1740,8 +1821,12 @@ pub struct MiniGlassConfig {
 impl Default for MiniGlassConfig {
     fn default() -> Self {
         Self {
-            schema_version: 3,
+            schema_version: 4,
+            language: crate::i18n::Language::Auto,
             theme: ThemeId::LiquidGlass,
+            active_custom_theme: None,
+            active_profile: None,
+            automation: AutomationConfig::default(),
             accent_mode: AccentMode::AdaptiveWallpaper,
             manual_accent_hex: "#6BB8FF".into(),
             glass_opacity: 1.0,
@@ -1778,7 +1863,28 @@ impl MiniGlassConfig {
     pub fn load_or_default(path: &Path) -> Self {
         match fs::read_to_string(path) {
             Ok(raw) => {
-                let mut cfg: Self = toml::from_str(&raw).unwrap_or_default();
+                let mut cfg: Self = match toml::from_str(&raw) {
+                    Ok(parsed) => parsed,
+                    Err(err) => {
+                        let mut bak_os = path.as_os_str().to_os_string();
+                        bak_os.push(".bak");
+                        let bak_path = PathBuf::from(bak_os);
+                        tracing::error!(
+                            "Failed to parse config at {}: {err}; backing up corrupted file to {}",
+                            path.display(),
+                            bak_path.display()
+                        );
+                        if let Err(copy_err) = fs::copy(path, &bak_path) {
+                            if let Err(write_err) = fs::write(&bak_path, &raw) {
+                                tracing::error!(
+                                    "Failed to write corrupted config backup to {}: copy={copy_err}, write={write_err}",
+                                    bak_path.display()
+                                );
+                            }
+                        }
+                        return Self::default();
+                    }
+                };
                 let mut dirty = false;
                 if cfg.schema_version < 2 {
                     if matches!(cfg.dock.default_monitor.visibility, DockVisibilityMode::AlwaysOnTop) {
@@ -1803,6 +1909,10 @@ impl MiniGlassConfig {
                     }
                     dirty = true;
                 }
+                if cfg.schema_version < 4 {
+                    cfg.schema_version = 4;
+                    dirty = true;
+                }
                 if dirty {
                     let _ = cfg.save(path);
                 }
@@ -1822,15 +1932,46 @@ impl MiniGlassConfig {
 
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
         }
         let serialized = toml::to_string_pretty(self)?;
         let tmp = path.with_extension("toml.tmp");
-        fs::write(&tmp, serialized)?;
-        if path.exists() {
-            let _ = fs::remove_file(path);
+        {
+            use std::io::Write;
+            let mut file = fs::File::create(&tmp)?;
+            file.write_all(serialized.as_bytes())?;
+            file.sync_all()?;
         }
-        fs::rename(tmp, path)?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            use windows::core::PCWSTR;
+            use windows::Win32::Storage::FileSystem::{
+                MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+            };
+            let src: Vec<u16> = tmp.as_os_str().encode_wide().chain(Some(0)).collect();
+            let dst: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            if let Err(err) = unsafe {
+                MoveFileExW(
+                    PCWSTR(src.as_ptr()),
+                    PCWSTR(dst.as_ptr()),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            } {
+                let _ = fs::remove_file(&tmp);
+                return Err(anyhow::anyhow!(
+                    "atomic MoveFileExW from {} to {} failed: {err}",
+                    tmp.display(),
+                    path.display()
+                ));
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            fs::rename(&tmp, path)?;
+        }
         Ok(())
     }
 
@@ -2010,5 +2151,122 @@ mod tests {
                 .expect("legacy config without [glass] parses");
         assert_eq!(parsed.glass, GlassOpacityConfig::default());
         assert!(parsed.context_menu.desktop_enabled);
+    }
+
+    #[test]
+    fn corrupt_toml_is_backed_up_to_bak_and_returns_default() {
+        let dir = std::env::temp_dir().join(format!(
+            "miniglass_corrupt_cfg_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("config.toml");
+        let corrupt = "schema_version = [not valid toml\naccent = \"oops";
+        fs::write(&path, corrupt).expect("write corrupt config");
+
+        let loaded = MiniGlassConfig::load_or_default(&path);
+        assert_eq!(loaded, MiniGlassConfig::default());
+
+        let bak_path = dir.join("config.toml.bak");
+        assert!(bak_path.exists(), "expected backup at {}", bak_path.display());
+        let bak_contents = fs::read_to_string(&bak_path).expect("read backup");
+        assert_eq!(bak_contents, corrupt);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn atomic_save_overwrites_existing_file_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "miniglass_atomic_save_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("config.toml");
+
+        let mut cfg1 = MiniGlassConfig {
+            theme: ThemeId::FrostedMatte,
+            language: crate::i18n::Language::Es,
+            active_custom_theme: Some("midnight_glass".into()),
+            active_profile: Some("gaming".into()),
+            ..Default::default()
+        };
+        cfg1.automation.theme_schedule_mode = ThemeScheduleMode::TimeOfDay;
+        cfg1.dock.show_window_previews = false;
+        cfg1.launcher.persist_clipboard_history = true;
+        cfg1.launcher.clipboard_max_items = 50;
+        cfg1.save(&path).expect("first atomic save");
+        assert!(!path.with_extension("toml.tmp").exists());
+
+        let mut cfg2 = cfg1.clone();
+        cfg2.theme = ThemeId::CrystalLight;
+        cfg2.manual_accent_hex = "#112233".into();
+        cfg2.save(&path).expect("second atomic save overwriting existing");
+        assert!(!path.with_extension("toml.tmp").exists());
+
+        let loaded = MiniGlassConfig::load_or_default(&path);
+        assert_eq!(loaded, cfg2);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn schema_v3_migrates_to_v4_preserving_existing_data() {
+        let dir = std::env::temp_dir().join(format!(
+            "miniglass_migrate_v3_v4_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("config.toml");
+
+        let v3_toml = r##"
+schema_version = 3
+theme = "oled_pure"
+manual_accent_hex = "#AA44FF"
+
+[dock]
+icon_size = 40.0
+clock_24h = false
+
+[launcher]
+columns = 8
+rows = 4
+"##;
+        fs::write(&path, v3_toml).expect("write v3 config");
+
+        let migrated = MiniGlassConfig::load_or_default(&path);
+        assert_eq!(migrated.schema_version, 4);
+        assert_eq!(migrated.theme, ThemeId::OledPure);
+        assert_eq!(migrated.manual_accent_hex, "#AA44FF");
+        assert!((migrated.dock.icon_size - 40.0).abs() < 1e-6);
+        assert!(!migrated.dock.clock_24h);
+        assert_eq!(migrated.launcher.columns, 8);
+        assert_eq!(migrated.launcher.rows, 4);
+
+        // New v4 defaults populated cleanly
+        assert_eq!(migrated.language, crate::i18n::Language::Auto);
+        assert_eq!(migrated.active_custom_theme, None);
+        assert_eq!(migrated.active_profile, None);
+        assert_eq!(migrated.automation, AutomationConfig::default());
+        assert!(migrated.dock.show_window_previews);
+        assert!(migrated.dock.enable_drag_drop);
+        assert!(migrated.dock.show_attention_badges);
+        assert!(migrated.dock.show_progress_indicators);
+        assert!(migrated.launcher.enable_frecency);
+        assert!(migrated.launcher.enable_open_windows_search);
+        assert!(migrated.launcher.enable_file_search);
+        assert!(migrated.launcher.enable_clipboard_history);
+        assert!(!migrated.launcher.persist_clipboard_history);
+        assert_eq!(migrated.launcher.clipboard_max_items, 30);
+        assert!(migrated.launcher.enable_unit_converter);
+        assert!(migrated.launcher.enable_currency_converter);
+
+        // Persisted on disk with schema_version = 4
+        let raw_after = fs::read_to_string(&path).expect("read migrated file");
+        assert!(raw_after.contains("schema_version = 4"));
+
+        let _ = fs::remove_dir_all(dir);
     }
 }

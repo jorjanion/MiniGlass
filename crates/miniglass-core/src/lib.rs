@@ -1,14 +1,17 @@
 pub mod audio;
+pub mod automation;
 pub mod autostart;
 pub mod battery;
 pub mod config;
 pub mod connectivity;
 pub mod fullscreen;
+pub mod i18n;
 pub mod icon_extract;
 pub mod lyrics;
 pub mod monitors;
 pub mod pinned_apps;
 pub mod power;
+pub mod profiles;
 pub mod smtc;
 pub mod taskbar;
 pub mod telemetry;
@@ -21,15 +24,20 @@ pub use audio::{
     set_default_audio_output_device, set_master_volume, toggle_master_mute, AudioOutputDevice,
     AudioStatus,
 };
+pub use automation::{
+    evaluate_battery_policy, evaluate_effective_theme, query_windows_apps_use_light_theme,
+    resolve_effective_theme_with_battery, BatteryAutomationEffect,
+};
 pub use battery::{
     format_estimated_time, BatteryPoint, BatterySnapshot, BatterySource, DeviceBattery, DeviceType,
 };
 pub use config::{
-    default_dock_widgets, AccentMode, BatteryConfig, BatteryDeviceConfig, CustomDockButton,
-    DockAlarmItem, DockConfig, DockMonitorConfig, DockPosition, DockVisibilityMode,
-    DockWidgetConfig, DockWidgetKind, DockZone, GlassOpacityConfig, LauncherConfig,
-    MiniGlassConfig, PinnedApp, ScreensaverConfig, ThemeId, UpdaterConfig, WallpaperConfig,
-    WallpaperTransition, WidgetInstanceConfig, WidgetKind, WidgetsConfig, WorldClockEntry,
+    default_dock_widgets, AccentMode, AutomationConfig, BatteryConfig, BatteryDeviceConfig,
+    CustomDockButton, DockAlarmItem, DockConfig, DockMonitorConfig, DockPosition,
+    DockVisibilityMode, DockWidgetConfig, DockWidgetKind, DockZone, GlassOpacityConfig,
+    LauncherConfig, MiniGlassConfig, PinnedApp, ScreensaverConfig, ThemeId, ThemeScheduleMode,
+    UpdaterConfig, WallpaperConfig, WallpaperTransition, WidgetInstanceConfig, WidgetKind,
+    WidgetsConfig, WorldClockEntry,
 };
 pub use connectivity::{
     open_windows_available_networks, open_windows_bluetooth_settings,
@@ -39,6 +47,10 @@ pub use connectivity::{
 pub use fullscreen::{
     is_any_monitor_fullscreen, is_fullscreen_or_busy, query_fullscreen_report, FullscreenReport,
     FullscreenState,
+};
+pub use i18n::{
+    language_from_primary_lang_id, month_short_name, resolve_language, tr, truncate_chars,
+    weekday_short_name, Language,
 };
 pub use icon_extract::{
     expand_env_vars, extract_aumid_from_exec_path, extract_clean_hicon, extract_clean_icon_bgra,
@@ -60,6 +72,10 @@ pub use power::{
     query_power_performance_mode, query_system_battery_status, set_power_performance_mode,
     PowerAction, PowerPerformanceMode, SystemBatteryStatus,
 };
+pub use profiles::{
+    delete_profile, ensure_default_profiles, export_config_to, import_config_from, list_profiles,
+    load_profile, profile_slug, profiles_dir, save_profile,
+};
 pub use smtc::{
     query_smtc_snapshot, seek_media_position, send_media_action, smtc_snapshot_revision,
     MediaAction, MediaSnapshot,
@@ -73,8 +89,9 @@ pub use taskbar::{
 };
 pub use telemetry::{DiskVolumeInfo, HardwareSnapshot, TelemetryCollector};
 pub use theme::{
-    extract_adaptive_palette, glass_presets_for_theme, recommended_glass_preset, AdaptivePalette,
-    Rgba, ThemeGlassPreset, ThemeTokens,
+    extract_adaptive_palette, glass_presets_for_theme, list_user_themes, load_user_theme,
+    recommended_glass_preset, resolve_theme_tokens, save_user_theme_json, user_themes_dir,
+    AdaptivePalette, Rgba, ThemeGlassPreset, ThemeTokens,
 };
 pub use tray_apps::{
     close_tray_app, enumerate_system_tray_apps, invoke_tray_app, open_native_tray_overflow,
