@@ -4392,9 +4392,9 @@ fn draw_launchpad_modal(
 ) -> f32 {
     unsafe {
         let scrim_col = if tokens.dark {
-            [0.0, 0.0, 0.0, 0.44]
+            [0.0, 0.0, 0.0, 0.60]
         } else {
-            [0.05, 0.08, 0.14, 0.26]
+            [0.04, 0.06, 0.12, 0.38]
         };
         if let Ok(brush) = ctx.CreateSolidColorBrush(&d2d_color(scrim_col), None) {
             ctx.FillRectangle(
@@ -4410,12 +4410,19 @@ fn draw_launchpad_modal(
     }
 
     let mr = modal_rect_dip(dip_w, dip_h, modal);
+    let modal_bg = if tokens.oled_pure {
+        [0.03, 0.03, 0.04, 0.97]
+    } else if tokens.dark {
+        [0.08, 0.10, 0.15, 0.95]
+    } else {
+        [0.96, 0.97, 0.99, 0.96]
+    };
     draw_glass_pill(
         ctx,
         mr,
         22.0,
-        surface_fill(tokens, if tokens.dark { 0.28 } else { 0.80 }),
-        hairline_color(tokens, 0.28),
+        modal_bg,
+        hairline_color(tokens, 0.24),
         1.15,
     );
     hits.push(HitRect {
