@@ -19,6 +19,7 @@ pub mod smtc;
 pub mod taskbar;
 pub mod telemetry;
 pub mod theme;
+pub mod tiling;
 pub mod tray_apps;
 pub mod virtual_desktops;
 pub mod weather;
@@ -105,6 +106,10 @@ pub use theme::{
     extract_adaptive_palette, glass_presets_for_theme, list_user_themes, load_user_theme,
     recommended_glass_preset, resolve_theme_tokens, save_user_theme_json, user_themes_dir,
     AdaptivePalette, Rgba, ThemeGlassPreset, ThemeTokens,
+};
+pub use tiling::{
+    compensate_frame_bounds, compute_tiling_zones, snap_window_to_rect, zone_at_point,
+    TilingLayout, TilingZone,
 };
 pub use tray_apps::{
     close_tray_app, enumerate_system_tray_apps, invoke_tray_app, open_native_tray_overflow,
