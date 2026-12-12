@@ -108,6 +108,7 @@ pub fn anonymize_config(cfg: &MiniGlassConfig) -> MiniGlassConfig {
     }
     out.external_telemetry_url = None;
     out.wallpaper.folder_path.clear();
+    out.wallpaper.video_path = None;
     out
 }
 

@@ -43,11 +43,11 @@ pub use battery::{
 };
 pub use config::{
     default_dock_widgets, AccentMode, AutomationConfig, BatteryConfig, BatteryDeviceConfig,
-    CustomDockButton, DockAlarmItem, DockConfig, DockMonitorConfig, DockPosition,
-    DockVisibilityMode, DockWidgetConfig, DockWidgetKind, DockZone, GlassOpacityConfig,
-    LauncherConfig, MiniGlassConfig, PinnedApp, ScreensaverConfig, ThemeId, ThemeScheduleMode,
-    UpdaterConfig, WallpaperConfig, WallpaperTransition, WidgetInstanceConfig, WidgetKind,
-    WidgetsConfig, WorldClockEntry,
+    CustomDockButton, DockAlarmItem, DockConfig, DockMonitorConfig, DockPosition, DockStackConfig,
+    DockVisibilityMode, DockWidgetConfig, DockWidgetKind, DockZone, FocusConfig,
+    GlassOpacityConfig, LauncherConfig, LiveShaderKind, MiniGlassConfig, PinnedApp,
+    ScreensaverConfig, ThemeId, ThemeScheduleMode, TilingConfig, UpdaterConfig, WallpaperConfig,
+    WallpaperTransition, WidgetInstanceConfig, WidgetKind, WidgetsConfig, WorldClockEntry,
 };
 pub use connectivity::{
     open_windows_available_networks, open_windows_bluetooth_settings,

@@ -550,6 +550,26 @@ pub struct WorldClockEntry {
     pub utc_offset_minutes: i32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DockStackConfig {
+    pub id: String,
+    pub name: String,
+    pub folder_path: String,
+    pub max_items: usize,
+}
+
+impl Default for DockStackConfig {
+    fn default() -> Self {
+        Self {
+            id: "stack-downloads".into(),
+            name: "Downloads".into(),
+            folder_path: String::new(),
+            max_items: 12,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct DockConfig {
@@ -568,6 +588,7 @@ pub struct DockConfig {
     pub show_progress_indicators: bool,
     pub custom_buttons: Vec<CustomDockButton>,
     pub alarms: Vec<DockAlarmItem>,
+    pub stacks: Vec<DockStackConfig>,
     pub pinned_apps: Vec<PinnedApp>,
     pub per_monitor: BTreeMap<String, DockMonitorConfig>,
     pub default_monitor: DockMonitorConfig,
@@ -591,6 +612,7 @@ impl Default for DockConfig {
             show_progress_indicators: true,
             custom_buttons: Vec::new(),
             alarms: Vec::new(),
+            stacks: Vec::new(),
             pinned_apps: vec![
                 PinnedApp {
                     id: "explorer".into(),
@@ -1274,6 +1296,36 @@ pub enum WallpaperPackMode {
     CustomFolder,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveShaderKind {
+    #[default]
+    None,
+    LiquidCaustics,
+    AuroraDrift,
+    WeatherSky,
+}
+
+impl LiveShaderKind {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::LiquidCaustics => "Liquid Caustics",
+            Self::AuroraDrift => "Aurora Drift",
+            Self::WeatherSky => "Weather Sky",
+        }
+    }
+
+    pub fn all() -> [Self; 4] {
+        [
+            Self::None,
+            Self::LiquidCaustics,
+            Self::AuroraDrift,
+            Self::WeatherSky,
+        ]
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct WallpaperConfig {
@@ -1290,6 +1342,8 @@ pub struct WallpaperConfig {
     pub online_sync_enabled: bool,
     #[serde(default)]
     pub excluded_wallpapers: Vec<String>,
+    pub live_shader: LiveShaderKind,
+    pub video_path: Option<String>,
 }
 
 impl Default for WallpaperConfig {
@@ -1307,6 +1361,8 @@ impl Default for WallpaperConfig {
             shuffle: true,
             online_sync_enabled: false,
             excluded_wallpapers: Vec::new(),
+            live_shader: LiveShaderKind::None,
+            video_path: None,
         }
     }
 }
@@ -1798,10 +1854,68 @@ impl Default for AutomationConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct TilingConfig {
+    pub enabled: bool,
+    pub default_layout: crate::tiling::TilingLayout,
+    pub gap_px: i32,
+    pub hold_shift_to_tile: bool,
+}
+
+impl Default for TilingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            default_layout: crate::tiling::TilingLayout::Halves,
+            gap_px: 8,
+            hold_shift_to_tile: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct FocusConfig {
+    pub work_minutes: u32,
+    pub short_break_minutes: u32,
+    pub long_break_minutes: u32,
+    pub sessions_before_long_break: u32,
+    pub dim_secondary_widgets: bool,
+}
+
+impl Default for FocusConfig {
+    fn default() -> Self {
+        Self {
+            work_minutes: 25,
+            short_break_minutes: 5,
+            long_break_minutes: 15,
+            sessions_before_long_break: 4,
+            dim_secondary_widgets: true,
+        }
+    }
+}
+
+impl FocusConfig {
+    pub fn to_durations(&self) -> crate::focus_mode::FocusDurations {
+        crate::focus_mode::FocusDurations {
+            work_min: self.work_minutes,
+            short_break_min: self.short_break_minutes,
+            long_break_min: self.long_break_minutes,
+            sessions_before_long_break: self.sessions_before_long_break,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct MiniGlassConfig {
     pub schema_version: u32,
+    pub onboarding_completed: bool,
+    pub live_refraction_enabled: bool,
+    pub enable_audio_visualizer: bool,
+    pub tiling: TilingConfig,
+    pub focus: FocusConfig,
     pub language: crate::i18n::Language,
     pub theme: ThemeId,
     pub active_custom_theme: Option<String>,
@@ -1828,7 +1942,12 @@ pub struct MiniGlassConfig {
 impl Default for MiniGlassConfig {
     fn default() -> Self {
         Self {
-            schema_version: 4,
+            schema_version: 5,
+            onboarding_completed: false,
+            live_refraction_enabled: false,
+            enable_audio_visualizer: true,
+            tiling: TilingConfig::default(),
+            focus: FocusConfig::default(),
             language: crate::i18n::Language::Auto,
             theme: ThemeId::LiquidGlass,
             active_custom_theme: None,
@@ -1918,6 +2037,11 @@ impl MiniGlassConfig {
                 }
                 if cfg.schema_version < 4 {
                     cfg.schema_version = 4;
+                    dirty = true;
+                }
+                if cfg.schema_version < 5 {
+                    cfg.schema_version = 5;
+                    cfg.onboarding_completed = true;
                     dirty = true;
                 }
                 if dirty {
@@ -2244,7 +2368,10 @@ rows = 4
         fs::write(&path, v3_toml).expect("write v3 config");
 
         let migrated = MiniGlassConfig::load_or_default(&path);
-        assert_eq!(migrated.schema_version, 4);
+        assert_eq!(migrated.schema_version, 5);
+        assert!(migrated.onboarding_completed);
+        assert!(!migrated.live_refraction_enabled);
+        assert!(migrated.enable_audio_visualizer);
         assert_eq!(migrated.theme, ThemeId::OledPure);
         assert_eq!(migrated.manual_accent_hex, "#AA44FF");
         assert!((migrated.dock.icon_size - 40.0).abs() < 1e-6);
@@ -2270,9 +2397,39 @@ rows = 4
         assert!(migrated.launcher.enable_unit_converter);
         assert!(migrated.launcher.enable_currency_converter);
 
-        // Persisted on disk with schema_version = 4
+        // Persisted on disk with schema_version = 5
         let raw_after = fs::read_to_string(&path).expect("read migrated file");
-        assert!(raw_after.contains("schema_version = 4"));
+        assert!(raw_after.contains("schema_version = 5"));
+        assert!(raw_after.contains("onboarding_completed = true"));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn schema_v4_migrates_to_v5_and_fresh_default_starts_onboarding() {
+        let fresh = MiniGlassConfig::default();
+        assert_eq!(fresh.schema_version, 5);
+        assert!(!fresh.onboarding_completed);
+        assert!(!fresh.live_refraction_enabled);
+        assert!(fresh.enable_audio_visualizer);
+        assert_eq!(fresh.wallpaper.live_shader, LiveShaderKind::None);
+        assert_eq!(fresh.wallpaper.video_path, None);
+        assert!(fresh.dock.stacks.is_empty());
+
+        let dir = std::env::temp_dir().join(format!(
+            "miniglass_migrate_v4_v5_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("config.toml");
+        fs::write(&path, "schema_version = 4\n").expect("write v4 config");
+
+        let migrated = MiniGlassConfig::load_or_default(&path);
+        assert_eq!(migrated.schema_version, 5);
+        assert!(migrated.onboarding_completed);
+        assert_eq!(migrated.tiling, TilingConfig::default());
+        assert_eq!(migrated.focus, FocusConfig::default());
 
         let _ = fs::remove_dir_all(dir);
     }
