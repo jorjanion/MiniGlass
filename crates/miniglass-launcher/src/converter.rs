@@ -189,7 +189,7 @@ impl FxRatesService {
 fn fetch_fx_rates_remote() -> Option<FxRates> {
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(5))
-        .user_agent("MiniGlass/0.1.0")
+        .user_agent(concat!("MiniGlass/", env!("CARGO_PKG_VERSION")))
         .build();
     let resp = agent.get(FX_API_URL).call().ok()?;
     let body = resp.into_string().ok()?;

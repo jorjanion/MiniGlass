@@ -484,7 +484,7 @@ fn parse_open_meteo_current(
 fn fetch_weather(city: &str, fahrenheit: bool) -> Option<WeatherSnapshot> {
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(4))
-        .user_agent("MiniGlass/0.1.0")
+        .user_agent(concat!("MiniGlass/", env!("CARGO_PKG_VERSION")))
         .build();
 
     let (lat, lon, loc_name) = resolve_coords(&agent, city)?;

@@ -359,7 +359,11 @@ fn url_encode_component(input: &str) -> String {
 fn fetch_from_lrclib(title: &str, artist: &str, album: &str, duration_sec: f64) -> CachedLyrics {
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(4))
-        .user_agent("MiniGlass/0.1.0 (https://github.com/jorjanion/MiniGlass)")
+        .user_agent(concat!(
+            "MiniGlass/",
+            env!("CARGO_PKG_VERSION"),
+            " (https://github.com/jorjanion/MiniGlass)"
+        ))
         .build();
 
     let mut url = format!(

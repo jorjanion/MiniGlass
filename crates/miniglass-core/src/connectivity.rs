@@ -255,7 +255,7 @@ pub fn parse_public_ip_response(body: &str) -> Option<String> {
 fn fetch_public_ipv4() -> Option<String> {
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(4))
-        .user_agent("MiniGlass/0.1.0")
+        .user_agent(concat!("MiniGlass/", env!("CARGO_PKG_VERSION")))
         .build();
     for url in [
         "https://api.ipify.org",
