@@ -1,6 +1,6 @@
 use miniglass_core::config::LauncherHotkeyMode;
 use miniglass_render::{draw_glass_pill, draw_hairline_h, draw_text, draw_text_centered, draw_toggle_switch_animated, surface_fill};
-use super::state::{step_toggle, HitBtn, TabDrawCtx};
+use super::state::{pt_in, step_toggle, HitBtn, TabDrawCtx};
 use super::widgets_helpers::{draw_compact_btn, draw_section_label, draw_value_pill, push_clipped_hit};
 
 pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
@@ -63,6 +63,101 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     );
     push_clipped_hit(hits, r3, HitBtn::CycleLaunchpadColumns, vp.top, vp.bottom);
     cy += row_h + 16.0;
+
+    draw_section_label(ctx, dwrite, "Spotlight Search & Converters", cx, cy, cw, sec);
+    cy += 22.0;
+
+    let search_toggles = [
+        (
+            "launch_frecency",
+            "Smart Frecency Ranking",
+            cfg.launcher.enable_frecency,
+            HitBtn::ToggleLauncherFrecency,
+        ),
+        (
+            "launch_open_windows",
+            "Search Open Windows",
+            cfg.launcher.enable_open_windows_search,
+            HitBtn::ToggleLauncherOpenWindows,
+        ),
+        (
+            "launch_file_search",
+            "Search Local Files",
+            cfg.launcher.enable_file_search,
+            HitBtn::ToggleLauncherFileSearch,
+        ),
+        (
+            "launch_clipboard",
+            "Clipboard History",
+            cfg.launcher.enable_clipboard_history,
+            HitBtn::ToggleLauncherClipboardHistory,
+        ),
+        (
+            "launch_clipboard_persist",
+            "Persist Clipboard Across Restarts",
+            cfg.launcher.persist_clipboard_history,
+            HitBtn::ToggleLauncherPersistClipboard,
+        ),
+        (
+            "launch_unit_conv",
+            "Inline Unit Converter",
+            cfg.launcher.enable_unit_converter,
+            HitBtn::ToggleLauncherUnitConverter,
+        ),
+        (
+            "launch_currency_conv",
+            "Inline Currency Converter",
+            cfg.launcher.enable_currency_converter,
+            HitBtn::ToggleLauncherCurrencyConverter,
+        ),
+    ];
+    let s_row_h = 42.0;
+    draw_glass_pill(
+        ctx,
+        [cx, cy, cw, search_toggles.len() as f32 * s_row_h],
+        14.0,
+        soft_group,
+        card_border,
+        0.75,
+    );
+    for (idx, (tkey, lbl, on, act)) in search_toggles.iter().enumerate() {
+        let r = [cx, cy, cw, s_row_h];
+        if pt_in(cursor_dip, r) {
+            draw_glass_pill(
+                ctx,
+                [r[0] + 4.0, r[1] + 3.0, r[2] - 8.0, r[3] - 6.0],
+                10.0,
+                surface_fill(tokens, 0.045),
+                [0.0; 4],
+                0.0,
+            );
+        }
+        draw_text(
+            ctx,
+            dwrite,
+            lbl,
+            [r[0] + 16.0, r[1] + 12.0, cw - 92.0, 20.0],
+            12.8,
+            500,
+            pri,
+            false,
+            false,
+        );
+        let prog = step_toggle(toggle_anim, tkey, *on, dt, any_anim);
+        draw_toggle_switch_animated(
+            ctx,
+            [r[0] + cw - 58.0, r[1] + 10.0, 42.0, 22.0],
+            prog,
+            accent,
+            tokens,
+        );
+        if idx + 1 < search_toggles.len() {
+            draw_hairline_h(ctx, cx + 16.0, cy + s_row_h, cw - 32.0, row_divider);
+        }
+        push_clipped_hit(hits, r, act.clone(), vp.top, vp.bottom);
+        cy += s_row_h;
+    }
+    cy += 16.0;
 
     draw_section_label(ctx, dwrite, "Launchpad Layout & Tiles", cx, cy, cw, sec);
     cy += 22.0;

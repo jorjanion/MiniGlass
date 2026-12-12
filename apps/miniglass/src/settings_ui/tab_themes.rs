@@ -1,7 +1,7 @@
-use miniglass_core::{glass_presets_for_theme, AccentMode, ThemeId, ThemeTokens};
+use miniglass_core::{glass_presets_for_theme, AccentMode, ThemeId, ThemeScheduleMode, ThemeTokens};
 use miniglass_render::{draw_checkbox_icon, draw_glass_pill, draw_hairline_h, draw_text, draw_text_centered, draw_toggle_switch_animated, hairline_color, surface_fill};
 use super::state::{pt_in, step_toggle, GlassSliderKind, HitBtn, TabDrawCtx};
-use super::widgets_helpers::{draw_glass_opacity_slider_row, draw_section_label, push_clipped_hit};
+use super::widgets_helpers::{draw_compact_btn, draw_glass_opacity_slider_row, draw_section_label, draw_value_pill, push_clipped_hit};
 
 pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     let ctx = c.ctx;
@@ -40,7 +40,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
 
     for (idx, id) in all_themes.iter().enumerate() {
         let r = [cx, cy, cw, row_h];
-        let active = cfg.theme == *id;
+        let active = cfg.active_custom_theme.is_none() && cfg.theme == *id;
         if active {
             draw_glass_pill(
                 ctx,
@@ -125,7 +125,212 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
         cy += row_h;
     }
 
+    // Custom User Themes section
     cy += 18.0;
+    draw_section_label(
+        ctx,
+        dwrite,
+        &format!("Custom User Themes ({})", c.view.user_themes.len()),
+        cx,
+        cy,
+        cw * 0.52,
+        sec,
+    );
+    draw_compact_btn(
+        ctx,
+        dwrite,
+        hits,
+        [cx + cw - 72.0, cy - 4.0, 72.0, 24.0],
+        "Refresh",
+        HitBtn::RefreshUserThemes,
+        tokens,
+        accent,
+        false,
+        false,
+        cursor_dip,
+        vp.top,
+        vp.bottom,
+    );
+    cy += 24.0;
+
+    let action_w = (cw - 10.0) * 0.5;
+    draw_compact_btn(
+        ctx,
+        dwrite,
+        hits,
+        [cx, cy, action_w, 32.0],
+        "Open Themes Folder",
+        HitBtn::OpenThemesFolder,
+        tokens,
+        accent,
+        false,
+        false,
+        cursor_dip,
+        vp.top,
+        vp.bottom,
+    );
+    draw_compact_btn(
+        ctx,
+        dwrite,
+        hits,
+        [cx + action_w + 10.0, cy, action_w, 32.0],
+        "Save Current Theme as JSON",
+        HitBtn::SaveCurrentThemeJson,
+        tokens,
+        accent,
+        true,
+        false,
+        cursor_dip,
+        vp.top,
+        vp.bottom,
+    );
+    cy += 40.0;
+
+    if c.view.user_themes.is_empty() {
+        let empty_r = [cx, cy, cw, 44.0];
+        draw_glass_pill(ctx, empty_r, 12.0, soft_group, card_border, 0.75);
+        draw_text(
+            ctx,
+            dwrite,
+            "No custom JSON themes found yet. Save the current theme or drop .json files into the themes folder.",
+            [empty_r[0] + 14.0, empty_r[1] + 13.0, cw - 28.0, 18.0],
+            11.4,
+            400,
+            sec,
+            false,
+            true,
+        );
+        cy += 52.0;
+    } else {
+        let ut_row_h = 48.0;
+        draw_glass_pill(
+            ctx,
+            [cx, cy, cw, c.view.user_themes.len() as f32 * ut_row_h],
+            14.0,
+            soft_group,
+            card_border,
+            0.75,
+        );
+        let total_ut = c.view.user_themes.len();
+        for (ui, ut) in c.view.user_themes.iter().enumerate() {
+            let ur = [cx, cy, cw, ut_row_h];
+            let is_active = cfg
+                .active_custom_theme
+                .as_deref()
+                .is_some_and(|id| id.eq_ignore_ascii_case(&ut.id));
+            if is_active {
+                draw_glass_pill(
+                    ctx,
+                    [ur[0] + 4.0, ur[1] + 4.0, ur[2] - 8.0, ur[3] - 8.0],
+                    10.0,
+                    [
+                        accent[0],
+                        accent[1],
+                        accent[2],
+                        if tokens.dark { 0.16 } else { 0.12 },
+                    ],
+                    [accent[0], accent[1], accent[2], 0.28],
+                    0.75,
+                );
+            } else if pt_in(cursor_dip, ur) {
+                draw_glass_pill(
+                    ctx,
+                    [ur[0] + 4.0, ur[1] + 4.0, ur[2] - 8.0, ur[3] - 8.0],
+                    10.0,
+                    surface_fill(tokens, 0.045),
+                    [0.0; 4],
+                    0.0,
+                );
+            }
+            let sw_box = [ur[0] + 14.0, ur[1] + 9.0, 38.0, 30.0];
+            let sw_fill = if ut.oled_pure {
+                [0.01, 0.01, 0.01, 0.98]
+            } else if ut.dark {
+                [ut.tint[0], ut.tint[1], ut.tint[2], 0.92]
+            } else {
+                [
+                    ut.tint[0].max(0.84),
+                    ut.tint[1].max(0.86),
+                    ut.tint[2].max(0.90),
+                    0.95,
+                ]
+            };
+            draw_glass_pill(
+                ctx,
+                sw_box,
+                8.0,
+                sw_fill,
+                if ut.dark {
+                    [1.0, 1.0, 1.0, 0.22]
+                } else {
+                    [0.10, 0.14, 0.22, 0.24]
+                },
+                0.9,
+            );
+            draw_glass_pill(
+                ctx,
+                [sw_box[0] + 13.0, sw_box[1] + 9.0, 12.0, 12.0],
+                6.0,
+                ut.default_accent,
+                [0.0; 4],
+                0.0,
+            );
+            let title = if ut.name.trim().is_empty() {
+                ut.id.as_str()
+            } else {
+                ut.name.as_str()
+            };
+            let meta = format!(
+                "id: {} · {}",
+                ut.id,
+                if ut.dark { "Dark JSON" } else { "Light JSON" }
+            );
+            draw_text(
+                ctx,
+                dwrite,
+                title,
+                [ur[0] + 64.0, ur[1] + 7.5, cw - 110.0, 18.0],
+                12.8,
+                600,
+                pri,
+                false,
+                true,
+            );
+            draw_text(
+                ctx,
+                dwrite,
+                &meta,
+                [ur[0] + 64.0, ur[1] + 25.5, cw - 110.0, 15.0],
+                10.6,
+                400,
+                sec,
+                false,
+                true,
+            );
+            draw_checkbox_icon(
+                ctx,
+                d2d_factory,
+                [ur[0] + cw - 34.0, ur[1] + 15.0, 18.0, 18.0],
+                is_active,
+                accent,
+                hairline_color(tokens, 0.25),
+            );
+            if ui + 1 < total_ut {
+                draw_hairline_h(ctx, cx + 16.0, cy + ut_row_h, cw - 32.0, row_divider);
+            }
+            push_clipped_hit(
+                hits,
+                ur,
+                HitBtn::SelectCustomTheme(ut.id.clone()),
+                vp.top,
+                vp.bottom,
+            );
+            cy += ut_row_h;
+        }
+        cy += 6.0;
+    }
+
+    cy += 14.0;
     draw_section_label(ctx, dwrite, "Accent Color Source", cx, cy, cw, sec);
     cy += 22.0;
     let seg_w = (cw - 10.0) * 0.5;
@@ -377,7 +582,206 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
         );
         cy += slider_h;
     }
-    cy += 12.0;
+    cy += 16.0;
+
+    // Theme Schedule & Automation section
+    draw_section_label(ctx, dwrite, "Theme Schedule & Automation", cx, cy, cw, sec);
+    cy += 22.0;
+
+    let modes = ThemeScheduleMode::all();
+    let mode_w = (cw - 16.0) / 3.0;
+    for (i, mode) in modes.into_iter().enumerate() {
+        let mr = [cx + i as f32 * (mode_w + 8.0), cy, mode_w, 34.0];
+        draw_compact_btn(
+            ctx,
+            dwrite,
+            hits,
+            mr,
+            mode.display_name(),
+            HitBtn::SetThemeScheduleMode(mode),
+            tokens,
+            accent,
+            cfg.automation.theme_schedule_mode == mode,
+            false,
+            cursor_dip,
+            vp.top,
+            vp.bottom,
+        );
+    }
+    cy += 42.0;
+
+    let sched_row_h = 42.0;
+    draw_glass_pill(
+        ctx,
+        [cx, cy, cw, sched_row_h * 4.0],
+        14.0,
+        soft_group,
+        card_border,
+        0.75,
+    );
+
+    let day_r = [cx, cy, cw, sched_row_h];
+    draw_text(
+        ctx,
+        dwrite,
+        "Day / Light Mode Theme",
+        [day_r[0] + 16.0, day_r[1] + 12.0, cw * 0.52, 18.0],
+        12.8,
+        500,
+        pri,
+        false,
+        false,
+    );
+    draw_value_pill(
+        ctx,
+        dwrite,
+        day_r,
+        cfg.automation.day_theme.display_name(),
+        tokens,
+        accent,
+        cfg.automation.theme_schedule_mode != ThemeScheduleMode::Manual,
+    );
+    draw_hairline_h(ctx, cx + 16.0, cy + sched_row_h, cw - 32.0, row_divider);
+    push_clipped_hit(hits, day_r, HitBtn::CycleScheduleDayTheme, vp.top, vp.bottom);
+    cy += sched_row_h;
+
+    let night_r = [cx, cy, cw, sched_row_h];
+    draw_text(
+        ctx,
+        dwrite,
+        "Night / Dark Mode Theme",
+        [night_r[0] + 16.0, night_r[1] + 12.0, cw * 0.52, 18.0],
+        12.8,
+        500,
+        pri,
+        false,
+        false,
+    );
+    draw_value_pill(
+        ctx,
+        dwrite,
+        night_r,
+        cfg.automation.night_theme.display_name(),
+        tokens,
+        accent,
+        cfg.automation.theme_schedule_mode != ThemeScheduleMode::Manual,
+    );
+    draw_hairline_h(ctx, cx + 16.0, cy + sched_row_h, cw - 32.0, row_divider);
+    push_clipped_hit(
+        hits,
+        night_r,
+        HitBtn::CycleScheduleNightTheme,
+        vp.top,
+        vp.bottom,
+    );
+    cy += sched_row_h;
+
+    let day_hr = [cx, cy, cw, sched_row_h];
+    draw_text(
+        ctx,
+        dwrite,
+        "Day Start Hour (Time of Day)",
+        [day_hr[0] + 16.0, day_hr[1] + 12.0, cw - 170.0, 18.0],
+        12.8,
+        500,
+        pri,
+        false,
+        false,
+    );
+    draw_compact_btn(
+        ctx,
+        dwrite,
+        hits,
+        [cx + cw - 134.0, cy + 9.0, 28.0, 24.0],
+        "-",
+        HitBtn::AdjustScheduleDayHour(-1),
+        tokens,
+        accent,
+        false,
+        false,
+        cursor_dip,
+        vp.top,
+        vp.bottom,
+    );
+    draw_text_centered(
+        ctx,
+        dwrite,
+        &format!("{:02}:00", cfg.automation.day_start_hour % 24),
+        [cx + cw - 102.0, cy + 9.0, 52.0, 24.0],
+        12.2,
+        600,
+        pri,
+    );
+    draw_compact_btn(
+        ctx,
+        dwrite,
+        hits,
+        [cx + cw - 46.0, cy + 9.0, 28.0, 24.0],
+        "+",
+        HitBtn::AdjustScheduleDayHour(1),
+        tokens,
+        accent,
+        false,
+        false,
+        cursor_dip,
+        vp.top,
+        vp.bottom,
+    );
+    draw_hairline_h(ctx, cx + 16.0, cy + sched_row_h, cw - 32.0, row_divider);
+    cy += sched_row_h;
+
+    let night_hr = [cx, cy, cw, sched_row_h];
+    draw_text(
+        ctx,
+        dwrite,
+        "Night Start Hour (Time of Day)",
+        [night_hr[0] + 16.0, night_hr[1] + 12.0, cw - 170.0, 18.0],
+        12.8,
+        500,
+        pri,
+        false,
+        false,
+    );
+    draw_compact_btn(
+        ctx,
+        dwrite,
+        hits,
+        [cx + cw - 134.0, cy + 9.0, 28.0, 24.0],
+        "-",
+        HitBtn::AdjustScheduleNightHour(-1),
+        tokens,
+        accent,
+        false,
+        false,
+        cursor_dip,
+        vp.top,
+        vp.bottom,
+    );
+    draw_text_centered(
+        ctx,
+        dwrite,
+        &format!("{:02}:00", cfg.automation.night_start_hour % 24),
+        [cx + cw - 102.0, cy + 9.0, 52.0, 24.0],
+        12.2,
+        600,
+        pri,
+    );
+    draw_compact_btn(
+        ctx,
+        dwrite,
+        hits,
+        [cx + cw - 46.0, cy + 9.0, 28.0, 24.0],
+        "+",
+        HitBtn::AdjustScheduleNightHour(1),
+        tokens,
+        accent,
+        false,
+        false,
+        cursor_dip,
+        vp.top,
+        vp.bottom,
+    );
+    cy += sched_row_h + 14.0;
 
     c.cy = cy;
 }

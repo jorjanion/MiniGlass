@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use windows::core::w;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -8,17 +9,28 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_LINE_JOIN_ROUND, D2D1_STROKE_STYLE_PROPERTIES1,
 };
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
-use windows::Win32::UI::Shell::{BROWSEINFOW, SHBrowseForFolderW, SHGetPathFromIDListW};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
+    COINIT_APARTMENTTHREADED,
+};
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+use windows::Win32::UI::Shell::{
+    FileOpenDialog, FileSaveDialog, IFileOpenDialog, IFileSaveDialog, IShellItem, BROWSEINFOW,
+    FOS_FILEMUSTEXIST, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, SHBrowseForFolderW,
+    SHGetPathFromIDListW, SIGDN_FILESYSPATH,
+};
 
 use miniglass_core::{ThemeTokens, WidgetKind};
 use miniglass_render::surface::make_glass_uniforms_from_theme;
 use miniglass_render::{
-    apply_surface_opacity, d2d_color, draw_glass_pill, draw_music_icon, draw_search_icon,
-    draw_telemetry_icon, draw_text, draw_text_centered, draw_timer_icon, draw_widget_icon,
-    hairline_color, surface_fill, GlassUniforms, UiTokens,
+    apply_surface_opacity, d2d_color, draw_glass_pill, draw_hairline_h, draw_music_icon,
+    draw_search_icon, draw_telemetry_icon, draw_text, draw_text_centered, draw_timer_icon,
+    draw_widget_icon, hairline_color, surface_fill, GlassUniforms, UiTokens,
 };
 
-use super::state::{pt_in, GlassSliderKind, HitBtn, HitZone};
+use super::state::{
+    filter_search_entries, pt_in, GlassSliderKind, HitBtn, HitZone,
+};
 use super::SettingsTab;
 
 pub(super) fn make_settings_glass_uniform(
@@ -570,12 +582,317 @@ pub(super) fn browse_for_folder(owner: HWND) -> Option<String> {
         }
         let mut buf = [0u16; 260];
         let ok = SHGetPathFromIDListW(pidl, &mut buf).as_bool();
-        windows::Win32::System::Com::CoTaskMemFree(Some(pidl as *const _));
+        CoTaskMemFree(Some(pidl as *const _));
         if ok {
             let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
             Some(String::from_utf16_lossy(&buf[..len]))
         } else {
             None
         }
+    }
+}
+
+pub(super) fn pick_export_toml_path(owner: HWND) -> Option<PathBuf> {
+    unsafe {
+        let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let res = (|| -> Option<PathBuf> {
+            let dialog: IFileSaveDialog =
+                CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            let filter = [COMDLG_FILTERSPEC {
+                pszName: w!("MiniGlass Config (*.toml)"),
+                pszSpec: w!("*.toml"),
+            }];
+            let _ = dialog.SetFileTypes(&filter);
+            let _ = dialog.SetFileTypeIndex(1);
+            let _ = dialog.SetDefaultExtension(w!("toml"));
+            let _ = dialog.SetFileName(w!("miniglass-config.toml"));
+            let _ = dialog.SetTitle(w!("Export MiniGlass Configuration"));
+            if let Ok(opts) = dialog.GetOptions() {
+                let _ = dialog.SetOptions(opts | FOS_OVERWRITEPROMPT | FOS_PATHMUSTEXIST);
+            }
+            dialog.Show(owner).ok()?;
+            let item: IShellItem = dialog.GetResult().ok()?;
+            let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let path = pwstr.to_string().ok().map(PathBuf::from);
+            CoTaskMemFree(Some(pwstr.0 as *const _));
+            path
+        })();
+        if com_ok {
+            CoUninitialize();
+        }
+        res
+    }
+}
+
+pub(super) fn pick_import_toml_path(owner: HWND) -> Option<PathBuf> {
+    unsafe {
+        let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let res = (|| -> Option<PathBuf> {
+            let dialog: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            let filter = [COMDLG_FILTERSPEC {
+                pszName: w!("MiniGlass Config (*.toml)"),
+                pszSpec: w!("*.toml"),
+            }];
+            let _ = dialog.SetFileTypes(&filter);
+            let _ = dialog.SetFileTypeIndex(1);
+            let _ = dialog.SetDefaultExtension(w!("toml"));
+            let _ = dialog.SetTitle(w!("Import MiniGlass Configuration"));
+            if let Ok(opts) = dialog.GetOptions() {
+                let _ = dialog.SetOptions(opts | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST);
+            }
+            dialog.Show(owner).ok()?;
+            let item: IShellItem = dialog.GetResult().ok()?;
+            let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let path = pwstr.to_string().ok().map(PathBuf::from);
+            CoTaskMemFree(Some(pwstr.0 as *const _));
+            path
+        })();
+        if com_ok {
+            CoUninitialize();
+        }
+        res
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_search_bar(
+    ctx: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    d2d_factory: &ID2D1Factory1,
+    hits: &mut Vec<HitZone>,
+    rect: [f32; 4],
+    query: &str,
+    focused: bool,
+    tokens: &ThemeTokens,
+    accent: [f32; 4],
+    cursor_dip: Option<[f32; 2]>,
+) {
+    let hovered = pt_in(cursor_dip, rect);
+    let fill = if focused {
+        surface_fill(tokens, if tokens.dark { 0.14 } else { 0.12 })
+    } else if hovered {
+        surface_fill(tokens, 0.10)
+    } else {
+        surface_fill(tokens, 0.07)
+    };
+    let border = if focused {
+        [accent[0], accent[1], accent[2], 0.65]
+    } else {
+        hairline_color(tokens, if hovered { 0.24 } else { 0.14 })
+    };
+    draw_glass_pill(ctx, rect, 10.0, fill, border, if focused { 1.15 } else { 0.75 });
+
+    let icon_col = if focused { accent } else { tokens.text_secondary };
+    draw_search_icon(
+        ctx,
+        d2d_factory,
+        [rect[0] + 9.0, rect[1] + 6.0, 18.0, 18.0],
+        icon_col,
+    );
+
+    let has_text = !query.is_empty();
+    let clear_reserve = if has_text { 32.0 } else { 62.0 };
+    let text_rect = [
+        rect[0] + 32.0,
+        rect[1] + 6.5,
+        (rect[2] - 38.0 - clear_reserve).max(40.0),
+        18.0,
+    ];
+    let display = if has_text {
+        if focused {
+            format!("{query}|")
+        } else {
+            query.to_string()
+        }
+    } else if focused {
+        "|".to_string()
+    } else {
+        "Search settings...".to_string()
+    };
+    let text_col = if has_text || focused {
+        tokens.text_primary
+    } else {
+        tokens.text_secondary
+    };
+    draw_text(ctx, dwrite, &display, text_rect, 12.2, 500, text_col, false, true);
+
+    hits.push(HitZone {
+        rect,
+        btn: HitBtn::FocusSearch,
+    });
+
+    if has_text {
+        let clr_r = [rect[0] + rect[2] - 26.0, rect[1] + 5.0, 20.0, 20.0];
+        let clr_hov = pt_in(cursor_dip, clr_r);
+        draw_glass_pill(
+            ctx,
+            clr_r,
+            6.0,
+            surface_fill(tokens, if clr_hov { 0.18 } else { 0.08 }),
+            [0.0; 4],
+            0.0,
+        );
+        draw_text_centered(ctx, dwrite, "x", clr_r, 11.0, 600, tokens.text_primary);
+        hits.push(HitZone {
+            rect: clr_r,
+            btn: HitBtn::ClearSearch,
+        });
+    } else {
+        let hint_r = [rect[0] + rect[2] - 58.0, rect[1] + 5.0, 50.0, 20.0];
+        draw_glass_pill(
+            ctx,
+            hint_r,
+            6.0,
+            surface_fill(tokens, 0.07),
+            hairline_color(tokens, 0.12),
+            0.6,
+        );
+        draw_text_centered(ctx, dwrite, "Ctrl+F", hint_r, 9.8, 600, tokens.text_secondary);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_search_dropdown(
+    ctx: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    hits: &mut Vec<HitZone>,
+    anchor_rect: [f32; 4],
+    query: &str,
+    selected_idx: usize,
+    tokens: &ThemeTokens,
+    accent: [f32; 4],
+    cursor_dip: Option<[f32; 2]>,
+) {
+    if query.trim().is_empty() {
+        return;
+    }
+    let results = filter_search_entries(query);
+    let max_visible = results.len().min(7);
+    let row_h = 44.0;
+    let drop_y = anchor_rect[1] + anchor_rect[3] + 6.0;
+    let drop_w = anchor_rect[2];
+    let drop_h = if max_visible == 0 {
+        44.0
+    } else {
+        max_visible as f32 * row_h + 8.0
+    };
+    let drop_rect = [anchor_rect[0], drop_y, drop_w, drop_h];
+
+    let panel_fill = if tokens.oled_pure {
+        [0.03, 0.03, 0.04, 0.97]
+    } else if tokens.dark {
+        [
+            (tokens.tint[0] * 0.65).clamp(0.05, 0.18),
+            (tokens.tint[1] * 0.65).clamp(0.06, 0.20),
+            (tokens.tint[2] * 0.65).clamp(0.08, 0.24),
+            0.96,
+        ]
+    } else {
+        [0.95, 0.97, 1.0, 0.96]
+    };
+    draw_glass_pill(
+        ctx,
+        drop_rect,
+        12.0,
+        panel_fill,
+        [accent[0], accent[1], accent[2], 0.34],
+        1.0,
+    );
+
+    if max_visible == 0 {
+        draw_text(
+            ctx,
+            dwrite,
+            "No matching settings found",
+            [drop_rect[0] + 14.0, drop_rect[1] + 13.0, drop_w - 28.0, 18.0],
+            12.2,
+            500,
+            tokens.text_secondary,
+            false,
+            true,
+        );
+        return;
+    }
+
+    let sel_clamped = selected_idx.min(max_visible - 1);
+    let divider = hairline_color(tokens, 0.09);
+    for (idx, entry) in results.iter().take(max_visible).enumerate() {
+        let ry = drop_y + 4.0 + idx as f32 * row_h;
+        let r = [anchor_rect[0] + 4.0, ry, drop_w - 8.0, row_h];
+        let hovered = pt_in(cursor_dip, r);
+        let active = idx == sel_clamped || hovered;
+        if active {
+            draw_glass_pill(
+                ctx,
+                [r[0] + 2.0, r[1] + 2.0, r[2] - 4.0, r[3] - 4.0],
+                8.0,
+                [
+                    accent[0],
+                    accent[1],
+                    accent[2],
+                    if tokens.dark { 0.22 } else { 0.16 },
+                ],
+                [accent[0], accent[1], accent[2], 0.34],
+                0.75,
+            );
+        }
+
+        let badge_lbl = entry.tab.short_name();
+        let badge_w = (badge_lbl.len() as f32 * 6.5 + 18.0).clamp(58.0, 120.0);
+        let badge_r = [r[0] + r[2] - badge_w - 10.0, r[1] + 11.0, badge_w, 22.0];
+        draw_glass_pill(
+            ctx,
+            badge_r,
+            6.0,
+            surface_fill(tokens, 0.10),
+            hairline_color(tokens, 0.14),
+            0.65,
+        );
+        draw_text_centered(
+            ctx,
+            dwrite,
+            badge_lbl,
+            badge_r,
+            10.2,
+            600,
+            if active { tokens.text_primary } else { tokens.text_secondary },
+        );
+
+        let text_w = (r[2] - badge_w - 30.0).max(80.0);
+        draw_text(
+            ctx,
+            dwrite,
+            entry.title,
+            [r[0] + 12.0, r[1] + 6.0, text_w, 17.0],
+            12.4,
+            600,
+            tokens.text_primary,
+            false,
+            true,
+        );
+        draw_text(
+            ctx,
+            dwrite,
+            entry.subtitle,
+            [r[0] + 12.0, r[1] + 23.0, text_w, 15.0],
+            10.4,
+            400,
+            tokens.text_secondary,
+            false,
+            true,
+        );
+
+        if idx + 1 < max_visible {
+            draw_hairline_h(ctx, r[0] + 10.0, ry + row_h, r[2] - 20.0, divider);
+        }
+
+        hits.push(HitZone {
+            rect: r,
+            btn: HitBtn::SelectSearchResult {
+                tab: entry.tab,
+                title: entry.title,
+            },
+        });
     }
 }

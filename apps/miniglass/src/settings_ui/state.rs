@@ -9,12 +9,283 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use miniglass_core::config::{ScreensaverStyle, WallpaperPackMode};
 use miniglass_core::{
     AccentMode, BatterySnapshot, CustomDockButton, DockMonitorConfig, DockPosition,
-    DockVisibilityMode, DockWidgetConfig, DockWidgetKind, MiniGlassConfig, MonitorInfo, ThemeId,
-    ThemeTokens, WallpaperTransition, WidgetKind,
+    DockVisibilityMode, DockWidgetConfig, DockWidgetKind, Language, MiniGlassConfig, MonitorInfo,
+    ThemeId, ThemeScheduleMode, ThemeTokens, WallpaperTransition, WidgetKind,
 };
 use miniglass_render::UiTokens;
 
 use super::SettingsTab;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettingsSearchEntry {
+    pub tab: SettingsTab,
+    pub title: &'static str,
+    pub subtitle: &'static str,
+    pub keywords: &'static str,
+}
+
+pub const SETTINGS_SEARCH_CATALOG: &[SettingsSearchEntry] = &[
+    // Modules & Safety
+    SettingsSearchEntry {
+        tab: SettingsTab::Modules,
+        title: "Hide Native Windows Taskbar",
+        subtitle: "Replace the Windows taskbar with the MiniGlass Dock",
+        keywords: "taskbar native hide modules safety",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Modules,
+        title: "Active Desktop Surfaces",
+        subtitle: "Enable or disable Dock, Launcher, Widgets, Wallpaper, Screensaver, Battery, Context Menu",
+        keywords: "modules enable disable dock launcher widgets wallpaper screensaver battery context menu",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Modules,
+        title: "Language / Idioma",
+        subtitle: "Choose interface language (Auto + 10 native languages)",
+        keywords: "language idioma i18n locale english espanol francais portugues deutsch italiano chinese japanese korean russian",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Modules,
+        title: "Profiles & Backup",
+        subtitle: "Switch between Escritorio, Gaming, Portatil, or custom profiles",
+        keywords: "profiles presets escritorio gaming portatil backup save load delete",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Modules,
+        title: "Export / Import Config (.toml)",
+        subtitle: "Export your MiniGlass configuration or import a saved TOML backup",
+        keywords: "export import backup toml config restore file",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Modules,
+        title: "Battery Saver Automation",
+        subtitle: "Reduce glass blur, pause wallpaper rotation, or override theme on battery",
+        keywords: "battery saver automation laptop power blur wallpaper theme override",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Modules,
+        title: "Start MiniGlass with Windows",
+        subtitle: "Launch automatically at sign-in and safety recovery actions",
+        keywords: "autostart startup windows login restore taskbar defaults quit",
+    },
+    // Themes & Glass
+    SettingsSearchEntry {
+        tab: SettingsTab::Themes,
+        title: "Visual Theme Preset",
+        subtitle: "Liquid Glass, Frosted Matte, OLED Pure, Crystal Light",
+        keywords: "theme preset liquid glass frosted matte oled pure crystal light dark",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Themes,
+        title: "Custom User Themes (JSON)",
+        subtitle: "Load custom JSON themes, open themes folder, or save current theme",
+        keywords: "custom user themes json folder save export appearance",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Themes,
+        title: "Accent Color Source",
+        subtitle: "Adaptive Wallpaper palette or manual accent swatches",
+        keywords: "accent color adaptive wallpaper manual hex swatch",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Themes,
+        title: "Glass Opacity & Presets",
+        subtitle: "Master opacity sync and per-surface glass transparency sliders",
+        keywords: "glass opacity transparency slider sync all surfaces presets blur",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Themes,
+        title: "Theme Schedule & Automation",
+        subtitle: "Manual, Sync with Windows, or Time of Day day/night switching",
+        keywords: "theme schedule automation sync windows time of day night hour sunrise sunset",
+    },
+    // Dock & Monitors
+    SettingsSearchEntry {
+        tab: SettingsTab::Dock,
+        title: "Dock Position & Visibility",
+        subtitle: "Multi-monitor target, edge position, Reserve Space, Auto-Hide",
+        keywords: "dock monitor position bottom top left right visibility autohide work area",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Dock,
+        title: "Dock Clock, Lyrics & Weather",
+        subtitle: "24-hour clock, seconds, live lyrics, Celsius/Fahrenheit",
+        keywords: "clock 24h seconds lyrics weather temperature celsius fahrenheit",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Dock,
+        title: "Window Previews & Drag-and-Drop",
+        subtitle: "Hover previews, drag reordering, attention badges, progress indicators",
+        keywords: "window previews thumbnails drag drop reorder attention badges progress indicators taskbar",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Dock,
+        title: "HaloBar Dock Widgets & Notifications",
+        subtitle: "Configure zone, order, Notification Center, and custom dock shortcuts",
+        keywords: "halobar widgets order zone notifications notification center custom shortcut pinned apps",
+    },
+    // Launcher & Win Key
+    SettingsSearchEntry {
+        tab: SettingsTab::Launcher,
+        title: "Launcher Hotkey & Grid",
+        subtitle: "Win Key solo, Alt+Space, cursor monitor, Launchpad columns",
+        keywords: "launcher hotkey win key alt space monitor columns launchpad edit",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Launcher,
+        title: "Smart Frecency & Open Windows Search",
+        subtitle: "Rank frequent results first and search open application windows",
+        keywords: "frecency ranking open windows search switch spotlight",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Launcher,
+        title: "Local File Search",
+        subtitle: "Search documents, folders, and local files from Spotlight",
+        keywords: "file search local documents folders spotlight",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Launcher,
+        title: "Clipboard History",
+        subtitle: "Search recent copied items and optionally persist across restarts",
+        keywords: "clipboard history persist restarts copy paste",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Launcher,
+        title: "Unit & Currency Converters",
+        subtitle: "Convert measurements and currencies inline inside Spotlight",
+        keywords: "unit converter currency converter calculator math exchange",
+    },
+    // Widgets & Snap
+    SettingsSearchEntry {
+        tab: SettingsTab::Widgets,
+        title: "Desktop Widgets & Grid Snap",
+        subtitle: "Edit mode, snap to grid, grid size, add/remove desktop widgets",
+        keywords: "widgets edit mode snap grid media clock calendar todo calculator stopwatch monitor battery",
+    },
+    // Context Menu
+    SettingsSearchEntry {
+        tab: SettingsTab::ContextMenu,
+        title: "Right-Click Glass Context Menu",
+        subtitle: "Menu scope, opacity, visible categories, and classic fallback",
+        keywords: "context menu right click scope opacity clipboard archive zip window tools classic fallback",
+    },
+    // Battery
+    SettingsSearchEntry {
+        tab: SettingsTab::Battery,
+        title: "Peripheral Batteries & Alerts",
+        subtitle: "Wireless mouse/headset/keyboard battery poll, thresholds, and nicknames",
+        keywords: "battery peripherals wireless mouse headset keyboard gamepad threshold alerts diagnostics nickname",
+    },
+    // Wallpaper & OLED
+    SettingsSearchEntry {
+        tab: SettingsTab::WallpaperOled,
+        title: "Wallpaper Packs & Transitions",
+        subtitle: "Theme packs, custom folder, rotation interval, shader transitions, veto",
+        keywords: "wallpaper pack folder transition ripple interval rotation online sync veto",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::WallpaperOled,
+        title: "OLED Screensaver",
+        subtitle: "Aurora/Orbit/Halo styles, pixel shift, idle timeout, peak luminance",
+        keywords: "screensaver oled pixel shift burn in timeout luminance brightness preview",
+    },
+    // Updates & About
+    SettingsSearchEntry {
+        tab: SettingsTab::Updates,
+        title: "Updates & About MiniGlass",
+        subtitle: "Silent auto-update, fullscreen defer, check GitHub releases, version info",
+        keywords: "updates auto update check releases version about license gpl",
+    },
+];
+
+pub fn filter_search_entries(query: &str) -> Vec<&'static SettingsSearchEntry> {
+    let trimmed = query.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let mut scored: Vec<(u8, usize, &'static SettingsSearchEntry)> = Vec::new();
+
+    for (idx, entry) in SETTINGS_SEARCH_CATALOG.iter().enumerate() {
+        let title_low = entry.title.to_ascii_lowercase();
+        let sub_low = entry.subtitle.to_ascii_lowercase();
+        let kw_low = entry.keywords.to_ascii_lowercase();
+        let tab_low = entry.tab.display_name().to_ascii_lowercase();
+
+        let all_match = tokens.iter().all(|tok| {
+            title_low.contains(tok)
+                || sub_low.contains(tok)
+                || kw_low.contains(tok)
+                || tab_low.contains(tok)
+        });
+        if !all_match {
+            continue;
+        }
+        let rank = if title_low.starts_with(&trimmed) {
+            0
+        } else if title_low.contains(&trimmed) {
+            1
+        } else if kw_low.contains(&trimmed) {
+            2
+        } else {
+            3
+        };
+        scored.push((rank, idx, entry));
+    }
+
+    scored.sort_by_key(|&(rank, idx, _)| (rank, idx));
+    scored.into_iter().map(|(_, _, e)| e).collect()
+}
+
+pub(super) fn next_theme_id(cur: ThemeId) -> ThemeId {
+    match cur {
+        ThemeId::LiquidGlass => ThemeId::FrostedMatte,
+        ThemeId::FrostedMatte => ThemeId::OledPure,
+        ThemeId::OledPure => ThemeId::CrystalLight,
+        ThemeId::CrystalLight => ThemeId::LiquidGlass,
+    }
+}
+
+pub(super) fn next_optional_theme_id(cur: Option<ThemeId>) -> Option<ThemeId> {
+    match cur {
+        None => Some(ThemeId::LiquidGlass),
+        Some(ThemeId::LiquidGlass) => Some(ThemeId::FrostedMatte),
+        Some(ThemeId::FrostedMatte) => Some(ThemeId::OledPure),
+        Some(ThemeId::OledPure) => Some(ThemeId::CrystalLight),
+        Some(ThemeId::CrystalLight) => None,
+    }
+}
+
+pub(super) fn wrap_hour(hour: u8, delta: i8) -> u8 {
+    ((hour as i16 + delta as i16).rem_euclid(24)) as u8
+}
+
+pub(super) fn is_builtin_profile(slug: &str) -> bool {
+    matches!(
+        slug.to_ascii_lowercase().as_str(),
+        "escritorio" | "gaming" | "portatil"
+    )
+}
+
+pub(super) fn format_profile_display_name(slug: &str) -> String {
+    match slug.to_ascii_lowercase().as_str() {
+        "escritorio" => "Escritorio".into(),
+        "gaming" => "Gaming".into(),
+        "portatil" => "Portatil".into(),
+        _ => slug
+            .split(['-', '_'])
+            .filter(|p| !p.is_empty())
+            .map(|p| {
+                let mut ch = p.chars();
+                match ch.next() {
+                    Some(first) => format!("{}{}", first.to_ascii_uppercase(), ch.as_str()),
+                    None => String::new(),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum GlassSliderKind {
@@ -31,6 +302,24 @@ pub(super) enum GlassSliderKind {
 pub(super) enum HitBtn {
     Close,
     Tab(SettingsTab),
+    FocusSearch,
+    ClearSearch,
+    SelectSearchResult {
+        tab: SettingsTab,
+        title: &'static str,
+    },
+    ResetCurrentTab,
+    SetLanguage(Language),
+    LoadProfile(String),
+    DeleteProfile(String),
+    StartEditProfileName,
+    SaveCurrentProfile,
+    ExportConfigToml,
+    ImportConfigToml,
+    ToggleAutoBatterySaver,
+    ToggleAutoBatteryReduceBlur,
+    ToggleAutoBatteryPauseWallpaper,
+    CycleAutoBatteryTheme,
     ToggleTaskbarHide,
     ToggleDock,
     ToggleLauncher,
@@ -54,6 +343,15 @@ pub(super) enum HitBtn {
     RestoreAllDefaults,
     QuitApp,
     SetTheme(ThemeId),
+    SelectCustomTheme(String),
+    OpenThemesFolder,
+    SaveCurrentThemeJson,
+    RefreshUserThemes,
+    SetThemeScheduleMode(ThemeScheduleMode),
+    CycleScheduleDayTheme,
+    CycleScheduleNightTheme,
+    AdjustScheduleDayHour(i8),
+    AdjustScheduleNightHour(i8),
     ApplyThemeGlassPreset(usize),
     SetAccentMode(AccentMode),
     SetManualAccent(String),
@@ -73,6 +371,10 @@ pub(super) enum HitBtn {
     ToggleDockClockSeconds,
     ToggleDockLyrics,
     ToggleWeatherFahrenheit,
+    ToggleDockWindowPreviews,
+    ToggleDockDragDrop,
+    ToggleDockAttentionBadges,
+    ToggleDockProgressIndicators,
     ImportPinnedApps,
     MovePinnedApp { index: usize, delta: isize },
     RemovePinnedApp { index: usize },
@@ -84,6 +386,13 @@ pub(super) enum HitBtn {
     CycleHotkeyMode,
     ToggleCursorMonitor,
     CycleLaunchpadColumns,
+    ToggleLauncherFrecency,
+    ToggleLauncherOpenWindows,
+    ToggleLauncherFileSearch,
+    ToggleLauncherClipboardHistory,
+    ToggleLauncherPersistClipboard,
+    ToggleLauncherUnitConverter,
+    ToggleLauncherCurrencyConverter,
     OpenLaunchpadEdit,
     ToggleWidgetEdit,
     ToggleWidgetSnap,
@@ -296,6 +605,13 @@ pub(super) struct SettingsViewState<'a> {
     pub(super) editing_battery_name_buf: &'a str,
     pub(super) wallpaper_paths: &'a [PathBuf],
     pub(super) current_wallpaper_path: Option<&'a Path>,
+    pub(super) search_query: &'a str,
+    pub(super) search_focused: bool,
+    pub(super) search_selected: usize,
+    pub(super) user_themes: &'a [ThemeTokens],
+    pub(super) profiles: &'a [String],
+    pub(super) editing_profile_name: bool,
+    pub(super) editing_profile_name_buf: &'a str,
 }
 
 #[derive(Clone, Copy)]

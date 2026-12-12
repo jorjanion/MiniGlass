@@ -237,7 +237,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     };
 
     let row_h = 40.0;
-    draw_glass_pill(ctx, [cx, cy, cw, row_h * 9.0], 14.0, soft_group, card_border, 0.75);
+    draw_glass_pill(ctx, [cx, cy, cw, row_h * 13.0], 14.0, soft_group, card_border, 0.75);
 
     let r1 = [cx, cy, cw, row_h];
     draw_text(ctx, dwrite, &enable_lbl, [r1[0] + 16.0, r1[1] + 11.0, cw - 92.0, 20.0], 13.0, 500, pri, false, false);
@@ -301,6 +301,42 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     push_clipped_hit(hits, r6, HitBtn::ToggleWeatherFahrenheit, vp.top, vp.bottom);
     cy += row_h;
 
+    let extra_dock_toggles = [
+        (
+            "dock_window_previews",
+            "Show Window Hover Previews",
+            cfg.dock.show_window_previews,
+            HitBtn::ToggleDockWindowPreviews,
+        ),
+        (
+            "dock_drag_drop",
+            "Enable Drag & Drop Reordering",
+            cfg.dock.enable_drag_drop,
+            HitBtn::ToggleDockDragDrop,
+        ),
+        (
+            "dock_attention_badges",
+            "Show Attention & Unread Badges",
+            cfg.dock.show_attention_badges,
+            HitBtn::ToggleDockAttentionBadges,
+        ),
+        (
+            "dock_progress_indicators",
+            "Show Task Progress Indicators",
+            cfg.dock.show_progress_indicators,
+            HitBtn::ToggleDockProgressIndicators,
+        ),
+    ];
+    for (tkey, lbl, on, act) in extra_dock_toggles {
+        let r = [cx, cy, cw, row_h];
+        draw_text(ctx, dwrite, lbl, [r[0] + 16.0, r[1] + 11.0, cw - 92.0, 20.0], 13.0, 500, pri, false, false);
+        let prog = step_toggle(toggle_anim, tkey, on, dt, any_anim);
+        draw_toggle_switch_animated(ctx, [r[0] + cw - 58.0, r[1] + 9.0, 42.0, 22.0], prog, accent, tokens);
+        draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
+        push_clipped_hit(hits, r, act, vp.top, vp.bottom);
+        cy += row_h;
+    }
+
     let r7 = [cx, cy, cw, row_h];
     draw_text(ctx, dwrite, "Windows Taskbar Apps", [r7[0] + 16.0, r7[1] + 11.0, cw * 0.50, 20.0], 13.0, 500, pri, false, false);
     draw_value_pill(ctx, dwrite, r7, "Import Pinned", tokens, accent, true);
@@ -328,11 +364,33 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     cy += 24.0;
 
     let active_mcfg = active_dock_monitor_cfg(cfg, monitors, sel_mon);
-    let dock_widgets: Vec<DockWidgetConfig> = active_mcfg
+    let mut dock_widgets: Vec<DockWidgetConfig> = active_mcfg
         .effective_widgets(&cfg.dock.custom_buttons)
         .into_iter()
         .filter(|w| !matches!(w.kind, DockWidgetKind::Launcher | DockWidgetKind::AppsStrip))
         .collect();
+    if !dock_widgets
+        .iter()
+        .any(|w| w.kind == DockWidgetKind::Notifications)
+    {
+        let insert_idx = dock_widgets
+            .iter()
+            .position(|w| w.kind == DockWidgetKind::TrayOverflow)
+            .unwrap_or(dock_widgets.len());
+        dock_widgets.insert(
+            insert_idx,
+            DockWidgetConfig {
+                id: DockWidgetKind::Notifications.default_id().into(),
+                kind: DockWidgetKind::Notifications,
+                zone: DockWidgetKind::Notifications.default_zone(),
+                visible: false,
+                label: String::new(),
+                command: String::new(),
+                args: String::new(),
+                icon_path: String::new(),
+            },
+        );
+    }
     let w_row_h = 38.0;
     if !dock_widgets.is_empty() {
         draw_glass_pill(

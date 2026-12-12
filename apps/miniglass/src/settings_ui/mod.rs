@@ -24,19 +24,24 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
 };
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_SHIFT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, LoadCursorW, SetCursor, SetForegroundWindow, WM_CAPTURECHANGED, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_SETCURSOR,
 };
 
-use miniglass_core::config::{LauncherHotkeyMode, WallpaperPackMode};
+use miniglass_core::config::{ContextMenuConfig, LauncherHotkeyMode, WallpaperPackMode};
 use miniglass_core::{
     autostart::{is_autostart_enabled, set_autostart},
-    cursor_monitor, glass_presets_for_theme, import_windows_pinned_taskbar_apps,
-    recommended_glass_preset, AccentMode, BatterySnapshot, CustomDockButton, DockMonitorConfig,
-    DockWidgetKind, DockZone, GlassOpacityConfig, MiniGlassConfig, MonitorInfo, ThemeTokens,
-    WidgetInstanceConfig,
+    cursor_monitor, delete_profile, ensure_default_profiles, export_config_to,
+    glass_presets_for_theme, import_config_from, import_windows_pinned_taskbar_apps, list_profiles,
+    list_user_themes, load_profile, profile_slug, recommended_glass_preset, resolve_theme_tokens,
+    save_profile, save_user_theme_json, user_themes_dir, AccentMode, BatteryConfig,
+    BatterySnapshot, CustomDockButton, DockConfig, DockMonitorConfig, DockWidgetKind, DockZone,
+    GlassOpacityConfig, LauncherConfig, MiniGlassConfig, MonitorInfo, ScreensaverConfig,
+    ThemeTokens, UpdaterConfig, WallpaperConfig, WidgetInstanceConfig, WidgetsConfig,
 };
 use miniglass_render::{
     d2d_color, draw_brand_mark, draw_close_icon, draw_glass_pill, draw_hairline_h,
@@ -45,16 +50,22 @@ use miniglass_render::{
 };
 use miniglass_widgets::{centered_widget_origin_dip, next_unique_widget_id};
 
+#[allow(unused_imports)]
+pub use state::{filter_search_entries, SettingsSearchEntry};
+
 use state::{
     active_dock_monitor_cfg, clamp_settings_size_dip, compute_resized_rect, consensus_position,
-    consensus_visibility, cursor_resource_for_code, format_wallpaper_label, hit_test_resize_edge,
-    mutate_dock_monitor_cfg, next_dock_position, next_dock_visibility, pt_in,
-    sync_custom_buttons_into_monitor, GlassSliderKind, HitBtn, HitZone, ResizeEdge, ScrollViewport,
-    SettingsViewState, TabDrawCtx, DEFAULT_WIN_H_DIP, DEFAULT_WIN_W_DIP, MIN_WIN_H_DIP,
-    MIN_WIN_W_DIP, RESIZE_CORNER_DIP,
+    consensus_visibility, cursor_resource_for_code, format_profile_display_name,
+    format_wallpaper_label, hit_test_resize_edge, is_builtin_profile, mutate_dock_monitor_cfg,
+    next_dock_position, next_dock_visibility, next_optional_theme_id, next_theme_id, pt_in,
+    sync_custom_buttons_into_monitor, wrap_hour, GlassSliderKind, HitBtn, HitZone, ResizeEdge,
+    ScrollViewport, SettingsViewState, TabDrawCtx, DEFAULT_WIN_H_DIP, DEFAULT_WIN_W_DIP,
+    MIN_WIN_H_DIP, MIN_WIN_W_DIP, RESIZE_CORNER_DIP,
 };
 use widgets_helpers::{
-    browse_for_folder, draw_tab_icon, make_settings_glass_uniform, sidebar_version_label,
+    browse_for_folder, draw_compact_btn, draw_search_bar, draw_search_dropdown, draw_tab_icon,
+    make_settings_glass_uniform, pick_export_toml_path, pick_import_toml_path,
+    sidebar_version_label,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +79,62 @@ pub enum SettingsTab {
     Battery,
     WallpaperOled,
     Updates,
+}
+
+impl SettingsTab {
+    pub fn all() -> [Self; 9] {
+        [
+            Self::Modules,
+            Self::Themes,
+            Self::Dock,
+            Self::Launcher,
+            Self::Widgets,
+            Self::ContextMenu,
+            Self::Battery,
+            Self::WallpaperOled,
+            Self::Updates,
+        ]
+    }
+
+    pub fn next(self) -> Self {
+        let all = Self::all();
+        let idx = all.iter().position(|&t| t == self).unwrap_or(0);
+        all[(idx + 1) % all.len()]
+    }
+
+    pub fn prev(self) -> Self {
+        let all = Self::all();
+        let idx = all.iter().position(|&t| t == self).unwrap_or(0);
+        all[(idx + all.len() - 1) % all.len()]
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Modules => "Modules & Safety",
+            Self::Themes => "Themes & Glass",
+            Self::Dock => "Dock & Monitors",
+            Self::Launcher => "Launcher & Win Key",
+            Self::Widgets => "Widgets & Snap",
+            Self::ContextMenu => "Right-Click Menu",
+            Self::Battery => "Peripherals & Battery",
+            Self::WallpaperOled => "Wallpaper & OLED",
+            Self::Updates => "Updates & About",
+        }
+    }
+
+    pub fn short_name(self) -> &'static str {
+        match self {
+            Self::Modules => "Modules",
+            Self::Themes => "Themes",
+            Self::Dock => "Dock",
+            Self::Launcher => "Launcher",
+            Self::Widgets => "Widgets",
+            Self::ContextMenu => "Context Menu",
+            Self::Battery => "Battery",
+            Self::WallpaperOled => "Wallpaper",
+            Self::Updates => "Updates",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -124,6 +191,13 @@ pub struct SettingsWindow {
     editing_battery_name_buf: String,
     wallpaper_paths: Vec<PathBuf>,
     current_wallpaper_path: Option<PathBuf>,
+    search_query: String,
+    search_focused: bool,
+    search_selected: usize,
+    user_themes: Vec<ThemeTokens>,
+    profiles: Vec<String>,
+    editing_profile_name: bool,
+    editing_profile_name_buf: String,
     dirty: bool,
     was_animating: bool,
     last_hovered_hit: Option<usize>,
@@ -170,6 +244,13 @@ impl SettingsWindow {
             editing_battery_name_buf: String::new(),
             wallpaper_paths: Vec::new(),
             current_wallpaper_path: None,
+            search_query: String::new(),
+            search_focused: false,
+            search_selected: 0,
+            user_themes: Vec::new(),
+            profiles: Vec::new(),
+            editing_profile_name: false,
+            editing_profile_name_buf: String::new(),
             dirty: true,
             was_animating: false,
             last_hovered_hit: None,
@@ -223,6 +304,17 @@ impl SettingsWindow {
         self.highlighted_desktop_widget_id.hash(&mut hasher);
         self.editing_battery_device_id.hash(&mut hasher);
         self.editing_battery_name_buf.hash(&mut hasher);
+        self.search_query.hash(&mut hasher);
+        self.search_focused.hash(&mut hasher);
+        self.search_selected.hash(&mut hasher);
+        self.user_themes.len().hash(&mut hasher);
+        for ut in &self.user_themes {
+            ut.id.hash(&mut hasher);
+            ut.name.hash(&mut hasher);
+        }
+        self.profiles.hash(&mut hasher);
+        self.editing_profile_name.hash(&mut hasher);
+        self.editing_profile_name_buf.hash(&mut hasher);
         self.wallpaper_paths.len().hash(&mut hasher);
         self.current_wallpaper_path.hash(&mut hasher);
         if let Some(surf) = &self.surface {
@@ -247,7 +339,19 @@ impl SettingsWindow {
             d.is_asleep.hash(&mut hasher);
         }
         // Hash active config sections quickly without heap allocation
+        std::mem::discriminant(&cfg.language).hash(&mut hasher);
         std::mem::discriminant(&cfg.theme).hash(&mut hasher);
+        cfg.active_custom_theme.hash(&mut hasher);
+        cfg.active_profile.hash(&mut hasher);
+        cfg.automation.battery_saver_enabled.hash(&mut hasher);
+        cfg.automation.battery_reduce_blur.hash(&mut hasher);
+        cfg.automation.battery_pause_wallpaper_rotation.hash(&mut hasher);
+        cfg.automation.battery_target_theme.map(|t| std::mem::discriminant(&t)).hash(&mut hasher);
+        std::mem::discriminant(&cfg.automation.theme_schedule_mode).hash(&mut hasher);
+        std::mem::discriminant(&cfg.automation.day_theme).hash(&mut hasher);
+        std::mem::discriminant(&cfg.automation.night_theme).hash(&mut hasher);
+        cfg.automation.day_start_hour.hash(&mut hasher);
+        cfg.automation.night_start_hour.hash(&mut hasher);
         std::mem::discriminant(&cfg.accent_mode).hash(&mut hasher);
         cfg.manual_accent_hex.hash(&mut hasher);
         cfg.glass.sync_all.hash(&mut hasher);
@@ -264,6 +368,10 @@ impl SettingsWindow {
         cfg.dock.clock_show_seconds.hash(&mut hasher);
         cfg.dock.show_lyrics_in_dock.hash(&mut hasher);
         cfg.dock.weather_fahrenheit.hash(&mut hasher);
+        cfg.dock.show_window_previews.hash(&mut hasher);
+        cfg.dock.enable_drag_drop.hash(&mut hasher);
+        cfg.dock.show_attention_badges.hash(&mut hasher);
+        cfg.dock.show_progress_indicators.hash(&mut hasher);
         cfg.dock.pinned_apps.len().hash(&mut hasher);
         let hash_mon = |h: &mut DefaultHasher, m: &DockMonitorConfig| {
             m.enabled.hash(h);
@@ -288,6 +396,13 @@ impl SettingsWindow {
         std::mem::discriminant(&cfg.launcher.hotkey_mode).hash(&mut hasher);
         cfg.launcher.open_on_cursor_monitor.hash(&mut hasher);
         cfg.launcher.columns.hash(&mut hasher);
+        cfg.launcher.enable_frecency.hash(&mut hasher);
+        cfg.launcher.enable_open_windows_search.hash(&mut hasher);
+        cfg.launcher.enable_file_search.hash(&mut hasher);
+        cfg.launcher.enable_clipboard_history.hash(&mut hasher);
+        cfg.launcher.persist_clipboard_history.hash(&mut hasher);
+        cfg.launcher.enable_unit_converter.hash(&mut hasher);
+        cfg.launcher.enable_currency_converter.hash(&mut hasher);
         cfg.widgets.enabled.hash(&mut hasher);
         cfg.widgets.edit_mode.hash(&mut hasher);
         cfg.widgets.snap_enabled.hash(&mut hasher);
@@ -581,6 +696,7 @@ impl SettingsWindow {
         }
         self.dirty = true;
         self.last_hovered_hit = None;
+        self.refresh_profiles_and_themes();
         self.autostart_enabled = self.autostart_shared.load(Ordering::Relaxed);
         if !self.autostart_query_started.swap(true, Ordering::AcqRel) {
             let shared = self.autostart_shared.clone();
@@ -589,6 +705,54 @@ impl SettingsWindow {
             });
         }
         Ok(())
+    }
+
+    fn refresh_profiles_and_themes(&mut self) {
+        let _ = ensure_default_profiles();
+        self.profiles = list_profiles();
+        self.user_themes = list_user_themes();
+    }
+
+    fn switch_tab(&mut self, tab: SettingsTab) {
+        if self.tab != tab {
+            self.tab = tab;
+            self.active_slider = None;
+            self.editing_battery_device_id = None;
+            self.editing_battery_name_buf.clear();
+            self.editing_profile_name = false;
+            self.editing_profile_name_buf.clear();
+            self.scroll_y = 0.0;
+            self.target_scroll_y = 0.0;
+            self.max_scroll_y = 0.0;
+            self.dirty = true;
+            self.last_hovered_hit = None;
+        }
+        if tab == SettingsTab::Themes {
+            self.user_themes = list_user_themes();
+        } else if tab == SettingsTab::Modules {
+            let _ = ensure_default_profiles();
+            self.profiles = list_profiles();
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn current_tab(&self) -> SettingsTab {
+        self.tab
+    }
+
+    #[allow(dead_code)]
+    pub fn search_query(&self) -> &str {
+        &self.search_query
+    }
+
+    #[allow(dead_code)]
+    pub fn is_search_focused(&self) -> bool {
+        self.search_focused
+    }
+
+    #[allow(dead_code)]
+    pub fn search_selected(&self) -> usize {
+        self.search_selected
     }
 
     pub fn toggle(&mut self, monitors: &[MonitorInfo]) -> Result<()> {
@@ -601,17 +765,7 @@ impl SettingsWindow {
     }
 
     pub fn open_tab(&mut self, tab: SettingsTab, monitors: &[MonitorInfo]) -> Result<()> {
-        if self.tab != tab {
-            self.tab = tab;
-            self.active_slider = None;
-            self.editing_battery_device_id = None;
-            self.editing_battery_name_buf.clear();
-            self.scroll_y = 0.0;
-            self.target_scroll_y = 0.0;
-            self.max_scroll_y = 0.0;
-            self.dirty = true;
-            self.last_hovered_hit = None;
-        }
+        self.switch_tab(tab);
         self.open(monitors)
     }
 
@@ -660,6 +814,11 @@ impl SettingsWindow {
         }
         self.editing_battery_device_id = None;
         self.editing_battery_name_buf.clear();
+        self.editing_profile_name = false;
+        self.editing_profile_name_buf.clear();
+        self.search_focused = false;
+        self.search_query.clear();
+        self.search_selected = 0;
         if self.dragging || self.resizing.is_some() || self.active_slider.is_some() {
             self.dragging = false;
             self.resizing = None;
@@ -694,44 +853,210 @@ impl SettingsWindow {
     }
 
     pub fn handle_char(&mut self, ch: char, cfg: &mut MiniGlassConfig) -> SettingsEvent {
-        if !self.is_open || self.is_closing || self.editing_battery_device_id.is_none() {
+        if !self.is_open || self.is_closing {
             return SettingsEvent::None;
         }
-        if ch == '\x08' {
-            self.editing_battery_name_buf.pop();
-            self.dirty = true;
+        if self.editing_battery_device_id.is_some() {
+            if ch == '\x08' {
+                self.editing_battery_name_buf.pop();
+                self.dirty = true;
+                return SettingsEvent::None;
+            }
+            if ch == '\r' || ch == '\n' {
+                self.dirty = true;
+                return self.commit_battery_name_edit(cfg);
+            }
+            if !ch.is_control() && self.editing_battery_name_buf.chars().count() < 36 {
+                self.editing_battery_name_buf.push(ch);
+                self.dirty = true;
+            }
             return SettingsEvent::None;
         }
-        if ch == '\r' || ch == '\n' {
-            self.dirty = true;
-            return self.commit_battery_name_edit(cfg);
+        if self.editing_profile_name {
+            if !ch.is_control() && self.editing_profile_name_buf.chars().count() < 32 {
+                self.editing_profile_name_buf.push(ch);
+                self.dirty = true;
+            }
+            return SettingsEvent::None;
         }
-        if !ch.is_control() && self.editing_battery_name_buf.chars().count() < 36 {
-            self.editing_battery_name_buf.push(ch);
-            self.dirty = true;
+        if self.search_focused {
+            if !ch.is_control() && self.search_query.chars().count() < 48 {
+                self.search_query.push(ch);
+                self.search_selected = 0;
+                self.dirty = true;
+            }
+            return SettingsEvent::None;
         }
         SettingsEvent::None
     }
 
     pub fn handle_key(&mut self, vk: u16, cfg: &mut MiniGlassConfig) -> SettingsEvent {
+        let (shift, ctrl) = unsafe {
+            (
+                GetKeyState(VK_SHIFT.0 as i32) < 0,
+                GetKeyState(VK_CONTROL.0 as i32) < 0,
+            )
+        };
+        self.handle_key_with_modifiers(vk as u32, shift, ctrl, cfg)
+    }
+
+    pub fn handle_key_with_modifiers(
+        &mut self,
+        vk: u32,
+        shift: bool,
+        ctrl: bool,
+        cfg: &mut MiniGlassConfig,
+    ) -> SettingsEvent {
         if !self.is_open || self.is_closing {
             return SettingsEvent::None;
         }
         if self.editing_battery_device_id.is_some() {
             match vk {
-                0x0D => return self.commit_battery_name_edit(cfg), // VK_RETURN
+                0x0D => {
+                    self.dirty = true;
+                    return self.commit_battery_name_edit(cfg);
+                }
                 0x1B => {
-                    // VK_ESCAPE
                     self.editing_battery_device_id = None;
                     self.editing_battery_name_buf.clear();
+                    self.dirty = true;
                     return SettingsEvent::None;
+                }
+                _ => return SettingsEvent::None,
+            }
+        }
+        if self.editing_profile_name {
+            match vk {
+                0x08 => {
+                    self.editing_profile_name_buf.pop();
+                    self.dirty = true;
+                }
+                0x0D => {
+                    self.dirty = true;
+                    return self.commit_save_profile(cfg);
+                }
+                0x1B => {
+                    self.editing_profile_name = false;
+                    self.editing_profile_name_buf.clear();
+                    self.dirty = true;
                 }
                 _ => {}
             }
-        } else if vk == 0x1B {
-            self.close();
+            return SettingsEvent::None;
+        }
+
+        // Ctrl+F focuses the global settings search bar
+        if ctrl && vk == 0x46 {
+            self.search_focused = true;
+            self.search_selected = 0;
+            self.dirty = true;
+            return SettingsEvent::None;
+        }
+
+        match vk {
+            0x1B => {
+                // VK_ESCAPE: clears search text if non-empty, else closes Settings
+                if !self.search_query.is_empty() {
+                    self.search_query.clear();
+                    self.search_selected = 0;
+                    self.search_focused = false;
+                    self.dirty = true;
+                } else {
+                    self.search_focused = false;
+                    self.close();
+                }
+            }
+            0x08 if self.search_focused => {
+                // VK_BACK: deletes last char in search input when focused
+                self.search_query.pop();
+                self.search_selected = 0;
+                self.dirty = true;
+            }
+            0x09 => {
+                // VK_TAB: cycles tabs forward (or backward with Shift)
+                let next_tab = if shift {
+                    self.tab.prev()
+                } else {
+                    self.tab.next()
+                };
+                self.switch_tab(next_tab);
+            }
+            0x26 | 0x28 => {
+                // VK_UP / VK_DOWN: navigate search results when searching, else cycle tabs
+                let results = filter_search_entries(&self.search_query);
+                if !self.search_query.trim().is_empty() {
+                    let visible = results.len().min(7);
+                    if visible > 0 {
+                        if vk == 0x28 {
+                            self.search_selected = (self.search_selected + 1) % visible;
+                        } else {
+                            self.search_selected = (self.search_selected + visible - 1) % visible;
+                        }
+                        self.dirty = true;
+                    }
+                } else {
+                    let next_tab = if vk == 0x26 {
+                        self.tab.prev()
+                    } else {
+                        self.tab.next()
+                    };
+                    self.switch_tab(next_tab);
+                }
+            }
+            0x0D => {
+                // VK_RETURN: jump directly to selected search result tab and clear search focus
+                let results = filter_search_entries(&self.search_query);
+                if !results.is_empty() {
+                    let visible = results.len().min(7);
+                    let idx = self.search_selected.min(visible - 1);
+                    let entry = results[idx];
+                    self.switch_tab(entry.tab);
+                    self.search_focused = false;
+                    self.search_query.clear();
+                    self.search_selected = 0;
+                    self.status_banner = format!(
+                        "Opened: {} ({})",
+                        entry.title,
+                        entry.tab.display_name()
+                    );
+                    self.dirty = true;
+                }
+            }
+            _ => {}
         }
         SettingsEvent::None
+    }
+
+    fn commit_save_profile(&mut self, cfg: &mut MiniGlassConfig) -> SettingsEvent {
+        let raw_name = self.editing_profile_name_buf.trim().to_string();
+        let name = if raw_name.is_empty() {
+            let mut n = 1usize;
+            loop {
+                let candidate = format!("Custom {n}");
+                let slug = profile_slug(&candidate);
+                if !self.profiles.iter().any(|p| p == &slug) {
+                    break candidate;
+                }
+                n += 1;
+            }
+        } else {
+            raw_name
+        };
+        let slug = profile_slug(&name);
+        self.editing_profile_name = false;
+        self.editing_profile_name_buf.clear();
+        cfg.active_profile = Some(slug.clone());
+        match save_profile(&name, cfg) {
+            Ok(()) => {
+                self.profiles = list_profiles();
+                self.status_banner = format!("Saved profile '{}'", format_profile_display_name(&slug));
+                SettingsEvent::ConfigChanged
+            }
+            Err(err) => {
+                self.status_banner = format!("Failed to save profile: {err}");
+                SettingsEvent::None
+            }
+        }
     }
 
     fn commit_battery_name_edit(&mut self, cfg: &mut MiniGlassConfig) -> SettingsEvent {
@@ -933,6 +1258,20 @@ impl SettingsWindow {
                     && dip_y >= h.rect[1]
                     && dip_y <= h.rect[1] + h.rect[3]
                 {
+                    if !matches!(
+                        h.btn,
+                        HitBtn::FocusSearch
+                            | HitBtn::ClearSearch
+                            | HitBtn::SelectSearchResult { .. }
+                    ) {
+                        self.search_focused = false;
+                    }
+                    if !matches!(
+                        h.btn,
+                        HitBtn::StartEditProfileName | HitBtn::SaveCurrentProfile
+                    ) {
+                        self.editing_profile_name = false;
+                    }
                     if let HitBtn::GlassSlider {
                         kind,
                         track_x,
@@ -951,6 +1290,8 @@ impl SettingsWindow {
                     return self.apply_btn(h.btn.clone(), cfg, monitors);
                 }
             }
+            self.search_focused = false;
+            self.editing_profile_name = false;
             if dip_y <= 54.0 {
                 let mut pt = POINT::default();
                 let use_gdi_drag = self.cached_backdrops.is_empty();
@@ -1047,18 +1388,203 @@ impl SettingsWindow {
                 SettingsEvent::None
             }
             HitBtn::Tab(t) => {
-                if self.tab != t {
-                    self.tab = t;
-                    self.active_slider = None;
-                    self.editing_battery_device_id = None;
-                    self.editing_battery_name_buf.clear();
-                    self.scroll_y = 0.0;
-                    self.target_scroll_y = 0.0;
-                    self.max_scroll_y = 0.0;
+                self.switch_tab(t);
+                SettingsEvent::None
+            }
+            HitBtn::FocusSearch => {
+                self.search_focused = true;
+                self.editing_battery_device_id = None;
+                self.editing_profile_name = false;
+                self.dirty = true;
+                SettingsEvent::None
+            }
+            HitBtn::ClearSearch => {
+                self.search_query.clear();
+                self.search_selected = 0;
+                self.search_focused = true;
+                self.dirty = true;
+                SettingsEvent::None
+            }
+            HitBtn::SelectSearchResult { tab, title } => {
+                self.switch_tab(tab);
+                self.search_focused = false;
+                self.search_query.clear();
+                self.search_selected = 0;
+                self.status_banner = format!("Opened: {title} ({})", tab.display_name());
+                self.dirty = true;
+                SettingsEvent::None
+            }
+            HitBtn::ResetCurrentTab => {
+                match self.tab {
+                    SettingsTab::Modules => {
+                        let def = MiniGlassConfig::default();
+                        cfg.language = def.language;
+                        cfg.taskbar = def.taskbar;
+                        cfg.dock.enabled = def.dock.enabled;
+                        cfg.launcher.enabled = def.launcher.enabled;
+                        cfg.widgets.enabled = def.widgets.enabled;
+                        cfg.wallpaper.enabled = def.wallpaper.enabled;
+                        cfg.screensaver.enabled = def.screensaver.enabled;
+                        cfg.battery.enabled = def.battery.enabled;
+                        cfg.context_menu.desktop_enabled = def.context_menu.desktop_enabled;
+                        cfg.automation.battery_saver_enabled = def.automation.battery_saver_enabled;
+                        cfg.automation.battery_reduce_blur = def.automation.battery_reduce_blur;
+                        cfg.automation.battery_pause_wallpaper_rotation =
+                            def.automation.battery_pause_wallpaper_rotation;
+                        cfg.automation.battery_target_theme = def.automation.battery_target_theme;
+                        cfg.active_profile = None;
+                    }
+                    SettingsTab::Themes => {
+                        let def = MiniGlassConfig::default();
+                        cfg.theme = def.theme;
+                        cfg.active_custom_theme = None;
+                        cfg.accent_mode = def.accent_mode;
+                        cfg.manual_accent_hex = def.manual_accent_hex;
+                        cfg.glass = def.glass;
+                        cfg.blur_strength = def.blur_strength;
+                        cfg.automation.theme_schedule_mode = def.automation.theme_schedule_mode;
+                        cfg.automation.day_theme = def.automation.day_theme;
+                        cfg.automation.night_theme = def.automation.night_theme;
+                        cfg.automation.day_start_hour = def.automation.day_start_hour;
+                        cfg.automation.night_start_hour = def.automation.night_start_hour;
+                    }
+                    SettingsTab::Dock => {
+                        cfg.dock = DockConfig::default();
+                        self.highlighted_pinned_idx = None;
+                        self.highlighted_dock_widget_id = None;
+                    }
+                    SettingsTab::Launcher => {
+                        cfg.launcher = LauncherConfig::default();
+                    }
+                    SettingsTab::Widgets => {
+                        cfg.widgets = WidgetsConfig::default();
+                        self.highlighted_desktop_widget_id = None;
+                    }
+                    SettingsTab::ContextMenu => {
+                        cfg.context_menu = ContextMenuConfig::default();
+                    }
+                    SettingsTab::Battery => {
+                        cfg.battery = BatteryConfig::default();
+                        self.editing_battery_device_id = None;
+                        self.editing_battery_name_buf.clear();
+                    }
+                    SettingsTab::WallpaperOled => {
+                        cfg.wallpaper = WallpaperConfig::default();
+                        cfg.screensaver = ScreensaverConfig::default();
+                    }
+                    SettingsTab::Updates => {
+                        cfg.updater = UpdaterConfig::default();
+                    }
+                }
+                self.status_banner = format!("Reset {} to defaults", self.tab.display_name());
+                self.dirty = true;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::SetLanguage(lang) => {
+                cfg.language = lang;
+                self.status_banner = format!("Language set to {}", lang.display_name());
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::LoadProfile(slug) => match load_profile(&slug) {
+                Ok(mut loaded) => {
+                    loaded.active_profile = Some(slug.clone());
+                    *cfg = loaded;
+                    self.status_banner =
+                        format!("Loaded profile '{}'", format_profile_display_name(&slug));
                     self.dirty = true;
-                    self.last_hovered_hit = None;
+                    SettingsEvent::ConfigChanged
+                }
+                Err(err) => {
+                    self.status_banner = format!("Failed to load profile: {err}");
+                    SettingsEvent::None
+                }
+            },
+            HitBtn::DeleteProfile(slug) => {
+                if is_builtin_profile(&slug) {
+                    return SettingsEvent::None;
+                }
+                match delete_profile(&slug) {
+                    Ok(()) => {
+                        let cleared = cfg.active_profile.as_deref() == Some(slug.as_str());
+                        if cleared {
+                            cfg.active_profile = None;
+                        }
+                        self.profiles = list_profiles();
+                        self.status_banner =
+                            format!("Deleted profile '{}'", format_profile_display_name(&slug));
+                        self.dirty = true;
+                        if cleared {
+                            SettingsEvent::ConfigChanged
+                        } else {
+                            SettingsEvent::None
+                        }
+                    }
+                    Err(err) => {
+                        self.status_banner = format!("Failed to delete profile: {err}");
+                        SettingsEvent::None
+                    }
+                }
+            }
+            HitBtn::StartEditProfileName => {
+                self.editing_profile_name = true;
+                self.editing_battery_device_id = None;
+                self.search_focused = false;
+                self.dirty = true;
+                SettingsEvent::None
+            }
+            HitBtn::SaveCurrentProfile => self.commit_save_profile(cfg),
+            HitBtn::ExportConfigToml => {
+                let hwnd = self.surface.as_ref().map(|s| s.hwnd).unwrap_or_default();
+                if let Some(path) = pick_export_toml_path(hwnd) {
+                    match export_config_to(&path, cfg) {
+                        Ok(()) => {
+                            self.status_banner = format!("Exported config to {}", path.display());
+                        }
+                        Err(err) => {
+                            self.status_banner = format!("Config export failed: {err}");
+                        }
+                    }
+                }
+                self.dirty = true;
+                SettingsEvent::None
+            }
+            HitBtn::ImportConfigToml => {
+                let hwnd = self.surface.as_ref().map(|s| s.hwnd).unwrap_or_default();
+                if let Some(path) = pick_import_toml_path(hwnd) {
+                    match import_config_from(&path) {
+                        Ok(imported) => {
+                            *cfg = imported;
+                            self.refresh_profiles_and_themes();
+                            self.status_banner =
+                                format!("Imported config from {}", path.display());
+                            self.dirty = true;
+                            return SettingsEvent::ConfigChanged;
+                        }
+                        Err(err) => {
+                            self.status_banner = format!("Invalid config file: {err}");
+                            self.dirty = true;
+                        }
+                    }
                 }
                 SettingsEvent::None
+            }
+            HitBtn::ToggleAutoBatterySaver => {
+                cfg.automation.battery_saver_enabled = !cfg.automation.battery_saver_enabled;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::ToggleAutoBatteryReduceBlur => {
+                cfg.automation.battery_reduce_blur = !cfg.automation.battery_reduce_blur;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::ToggleAutoBatteryPauseWallpaper => {
+                cfg.automation.battery_pause_wallpaper_rotation =
+                    !cfg.automation.battery_pause_wallpaper_rotation;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::CycleAutoBatteryTheme => {
+                cfg.automation.battery_target_theme =
+                    next_optional_theme_id(cfg.automation.battery_target_theme);
+                SettingsEvent::ConfigChanged
             }
             HitBtn::ToggleTaskbarHide => {
                 cfg.taskbar.hide_native = !cfg.taskbar.hide_native;
@@ -1158,9 +1684,75 @@ impl SettingsWindow {
                         .iter()
                         .any(|p| p.matches(&cfg.glass));
                 cfg.theme = t;
+                cfg.active_custom_theme = None;
                 if was_using_preset {
                     cfg.glass = recommended_glass_preset(t).to_glass_config();
                 }
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::SelectCustomTheme(id) => {
+                cfg.active_custom_theme = Some(id.clone());
+                self.status_banner = format!("Activated custom theme '{id}'");
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::OpenThemesFolder => {
+                let dir = user_themes_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                match std::process::Command::new("explorer.exe").arg(&dir).spawn() {
+                    Ok(_) => {
+                        self.status_banner = format!("Opened {}", dir.display());
+                    }
+                    Err(err) => {
+                        self.status_banner = format!("Could not open themes folder: {err}");
+                    }
+                }
+                SettingsEvent::None
+            }
+            HitBtn::SaveCurrentThemeJson => {
+                let mut tokens = resolve_theme_tokens(cfg);
+                if cfg.active_custom_theme.is_none() {
+                    let base_slug = profile_slug(&tokens.id);
+                    tokens.id = format!("{base_slug}_custom");
+                    tokens.name = format!("{} Custom", tokens.name);
+                }
+                match save_user_theme_json(&tokens) {
+                    Ok(path) => {
+                        self.user_themes = list_user_themes();
+                        self.status_banner = format!("Saved theme JSON: {}", path.display());
+                    }
+                    Err(err) => {
+                        self.status_banner = format!("Failed to save theme JSON: {err}");
+                    }
+                }
+                self.dirty = true;
+                SettingsEvent::None
+            }
+            HitBtn::RefreshUserThemes => {
+                self.user_themes = list_user_themes();
+                self.status_banner = format!("Found {} custom theme(s)", self.user_themes.len());
+                self.dirty = true;
+                SettingsEvent::None
+            }
+            HitBtn::SetThemeScheduleMode(mode) => {
+                cfg.automation.theme_schedule_mode = mode;
+                self.status_banner = format!("Theme schedule: {}", mode.display_name());
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::CycleScheduleDayTheme => {
+                cfg.automation.day_theme = next_theme_id(cfg.automation.day_theme);
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::CycleScheduleNightTheme => {
+                cfg.automation.night_theme = next_theme_id(cfg.automation.night_theme);
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::AdjustScheduleDayHour(delta) => {
+                cfg.automation.day_start_hour = wrap_hour(cfg.automation.day_start_hour, delta);
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::AdjustScheduleNightHour(delta) => {
+                cfg.automation.night_start_hour =
+                    wrap_hour(cfg.automation.night_start_hour, delta);
                 SettingsEvent::ConfigChanged
             }
             HitBtn::ApplyThemeGlassPreset(idx) => {
@@ -1308,6 +1900,22 @@ impl SettingsWindow {
                 cfg.dock.weather_fahrenheit = !cfg.dock.weather_fahrenheit;
                 SettingsEvent::ConfigChanged
             }
+            HitBtn::ToggleDockWindowPreviews => {
+                cfg.dock.show_window_previews = !cfg.dock.show_window_previews;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::ToggleDockDragDrop => {
+                cfg.dock.enable_drag_drop = !cfg.dock.enable_drag_drop;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::ToggleDockAttentionBadges => {
+                cfg.dock.show_attention_badges = !cfg.dock.show_attention_badges;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::ToggleDockProgressIndicators => {
+                cfg.dock.show_progress_indicators = !cfg.dock.show_progress_indicators;
+                SettingsEvent::ConfigChanged
+            }
             HitBtn::ImportPinnedApps => {
                 let imported = import_windows_pinned_taskbar_apps();
                 if imported.is_empty() {
@@ -1347,7 +1955,13 @@ impl SettingsWindow {
                     !eff.iter()
                         .find(|w| w.id == widget_id)
                         .map(|w| w.visible)
-                        .unwrap_or_else(|| mcfg.legacy_flag_visible(kind))
+                        .unwrap_or_else(|| {
+                            if kind == DockWidgetKind::Notifications {
+                                false
+                            } else {
+                                mcfg.legacy_flag_visible(kind)
+                            }
+                        })
                 };
                 if kind == DockWidgetKind::CustomButton {
                     if let Some(btn) = cfg.dock.custom_buttons.iter_mut().find(|b| b.id == widget_id)
@@ -1470,6 +2084,34 @@ impl SettingsWindow {
                     7 => 8,
                     _ => 4,
                 };
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::ToggleLauncherFrecency => {
+                cfg.launcher.enable_frecency = !cfg.launcher.enable_frecency;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::ToggleLauncherOpenWindows => {
+                cfg.launcher.enable_open_windows_search = !cfg.launcher.enable_open_windows_search;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::ToggleLauncherFileSearch => {
+                cfg.launcher.enable_file_search = !cfg.launcher.enable_file_search;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::ToggleLauncherClipboardHistory => {
+                cfg.launcher.enable_clipboard_history = !cfg.launcher.enable_clipboard_history;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::ToggleLauncherPersistClipboard => {
+                cfg.launcher.persist_clipboard_history = !cfg.launcher.persist_clipboard_history;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::ToggleLauncherUnitConverter => {
+                cfg.launcher.enable_unit_converter = !cfg.launcher.enable_unit_converter;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::ToggleLauncherCurrencyConverter => {
+                cfg.launcher.enable_currency_converter = !cfg.launcher.enable_currency_converter;
                 SettingsEvent::ConfigChanged
             }
             HitBtn::OpenLaunchpadEdit => SettingsEvent::OpenLaunchpadEdit,
@@ -1886,6 +2528,10 @@ impl SettingsWindow {
         let edit_batt_buf = self.editing_battery_name_buf.clone();
         let wp_paths = self.wallpaper_paths.clone();
         let cur_wp = self.current_wallpaper_path.clone();
+        let search_q = self.search_query.clone();
+        let user_themes = self.user_themes.clone();
+        let profiles = self.profiles.clone();
+        let edit_prof_buf = self.editing_profile_name_buf.clone();
         let view = SettingsViewState {
             tab: self.tab,
             sel_mon: self.selected_monitor,
@@ -1900,6 +2546,13 @@ impl SettingsWindow {
             editing_battery_name_buf: &edit_batt_buf,
             wallpaper_paths: &wp_paths,
             current_wallpaper_path: cur_wp.as_deref(),
+            search_query: &search_q,
+            search_focused: self.search_focused,
+            search_selected: self.search_selected,
+            user_themes: &user_themes,
+            profiles: &profiles,
+            editing_profile_name: self.editing_profile_name,
+            editing_profile_name_buf: &edit_prof_buf,
         };
         let toggle_anim = &mut self.toggle_anim;
         let hits = &mut self.hits;
@@ -2169,24 +2822,40 @@ fn draw_settings_d2d(
     // Content Area
     let cx = pad + sidebar_w + 24.0;
     let cw = dip_w - cx - pad - 22.0;
-    let header_y = pad + 18.0;
+
+    // Top global search bar (left of Close button)
+    let search_rect = [cx, pad + 15.0, (cw - 42.0).max(160.0), 30.0];
+    draw_search_bar(
+        ctx,
+        dwrite,
+        d2d_factory,
+        hits,
+        search_rect,
+        view.search_query,
+        view.search_focused,
+        tokens,
+        accent,
+        cursor_dip,
+    );
+
+    let header_y = pad + 54.0;
 
     let (tab_title, tab_sub) = match tab {
         SettingsTab::Modules => (
             "Modules & Safety",
-            "Toggle desktop surfaces independently with instant rollback",
+            "Desktop surfaces, language, profiles, and battery automation",
         ),
         SettingsTab::Themes => (
             "Themes & Glass",
-            "Choose a surface preset and adaptive or manual accent color",
+            "Built-in presets, custom JSON themes, glass opacity, and schedule",
         ),
         SettingsTab::Dock => (
             "Dock & Monitors",
-            "Per-monitor edge placement, HaloBar widgets, and pinned apps",
+            "Per-monitor placement, previews, HaloBar widgets, and pinned apps",
         ),
         SettingsTab::Launcher => (
             "Launcher & Win Key",
-            "Launchpad sections, tiles, and Spotlight search shortcuts",
+            "Launchpad layout, Spotlight search providers, and converters",
         ),
         SettingsTab::Widgets => (
             "Widgets & Snap",
@@ -2209,11 +2878,29 @@ fn draw_settings_d2d(
             "Version details, open-source license, and background update policy",
         ),
     };
-    draw_text(ctx, dwrite, tab_title, [cx, header_y, cw - 44.0, 24.0], 18.5, 600, pri, false, false);
-    draw_text(ctx, dwrite, tab_sub, [cx, header_y + 25.0, cw - 44.0, 18.0], 11.8, 400, sec, false, false);
+    draw_text(ctx, dwrite, tab_title, [cx, header_y, cw - 104.0, 24.0], 18.0, 600, pri, false, false);
+    draw_text(ctx, dwrite, tab_sub, [cx, header_y + 23.0, cw - 104.0, 17.0], 11.4, 400, sec, false, false);
+
+    // Compact Reset Tab button in tab header
+    let reset_r = [cx + cw - 92.0, header_y + 7.0, 92.0, 26.0];
+    draw_compact_btn(
+        ctx,
+        dwrite,
+        hits,
+        reset_r,
+        "Reset Tab",
+        HitBtn::ResetCurrentTab,
+        tokens,
+        accent,
+        false,
+        false,
+        cursor_dip,
+        0.0,
+        dip_h,
+    );
 
     let vp = ScrollViewport {
-        top: header_y + 52.0,
+        top: header_y + 48.0,
         bottom: dip_h - pad - if !banner.is_empty() && tab != SettingsTab::Updates { 34.0 } else { 14.0 },
     };
     let cy = vp.top - scroll_y;
@@ -2302,6 +2989,19 @@ fn draw_settings_d2d(
     if !banner.is_empty() && tab != SettingsTab::Updates {
         draw_text(ctx, dwrite, banner, [cx, dip_h - pad - 28.0, cw, 20.0], 12.0, 500, accent, false, false);
     }
+
+    // Floating live search dropdown (drawn last so it overlays content and captures clicks first)
+    draw_search_dropdown(
+        ctx,
+        dwrite,
+        hits,
+        search_rect,
+        view.search_query,
+        view.search_selected,
+        tokens,
+        accent,
+        cursor_dip,
+    );
 
     // Subtle diagonal resize grip in bottom-right corner
     let grip_hot = cursor_dip.is_some_and(|[gx, gy]| {
@@ -2698,7 +3398,7 @@ mod tests {
         );
         assert_eq!(shrunk, [200 + 920 - 760, 150, 760, 520]);
 
-        // Modules tab fits inside default 920x700 window without scrolling
+        // Modules tab renders cleanly with Language, Profiles & Backup, and Battery Saver Automation
         let dev = RenderDevice::new().expect("render device");
         let mut win = SettingsWindow::new(dev);
         let monitors = vec![MonitorInfo {
@@ -2725,7 +3425,7 @@ mod tests {
         let _ = win
             .render(&cfg, &monitors, &BatterySnapshot::default(), &tokens, tokens.default_accent, 0.0, 0.016)
             .expect("render modules");
-        assert!(win.max_scroll_y <= 1.0, "Modules tab should fit without scrolling, got max_scroll_y={}", win.max_scroll_y);
+        assert!(win.max_scroll_y > 0.0, "Modules tab should scroll cleanly with language, profiles, and automation");
         win.close();
     }
 
@@ -2772,6 +3472,300 @@ mod tests {
         ));
         assert!(!cfg.context_menu.show_window_section);
 
+        win.close();
+    }
+
+    #[test]
+    fn settings_search_filters_across_all_tabs_and_new_controls() {
+        assert!(filter_search_entries("").is_empty());
+        assert!(filter_search_entries("   ").is_empty());
+        assert!(filter_search_entries("zzzz_nonexistent_setting_xyz").is_empty());
+
+        let queries = [
+            ("language", SettingsTab::Modules),
+            ("profiles", SettingsTab::Modules),
+            ("toml", SettingsTab::Modules),
+            ("battery saver", SettingsTab::Modules),
+            ("custom user themes", SettingsTab::Themes),
+            ("theme schedule", SettingsTab::Themes),
+            ("window previews", SettingsTab::Dock),
+            ("notifications", SettingsTab::Dock),
+            ("frecency", SettingsTab::Launcher),
+            ("clipboard", SettingsTab::Launcher),
+            ("currency", SettingsTab::Launcher),
+            ("snap", SettingsTab::Widgets),
+            ("right-click", SettingsTab::ContextMenu),
+            ("peripherals", SettingsTab::Battery),
+            ("screensaver", SettingsTab::WallpaperOled),
+            ("updates", SettingsTab::Updates),
+        ];
+        for (q, expected_tab) in queries {
+            let matches = filter_search_entries(q);
+            assert!(
+                matches.iter().any(|e| e.tab == expected_tab),
+                "query '{q}' should match tab {expected_tab:?}, got {matches:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn settings_keyboard_navigation_ctrl_f_arrows_enter_tab_and_esc() {
+        let dev = RenderDevice::new().expect("render device");
+        let mut win = SettingsWindow::new(dev);
+        let monitors = vec![MonitorInfo {
+            id: "DISPLAY1".into(),
+            is_primary: true,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            work_x: 0,
+            work_y: 0,
+            work_width: 1920,
+            work_height: 1040,
+            dpi_x: 96,
+            dpi_y: 96,
+            scale_factor: 1.0,
+            refresh_hz: 60,
+            is_portrait: false,
+            hmonitor_raw: 0,
+        }];
+        let mut cfg = MiniGlassConfig::default();
+
+        win.open(&monitors).expect("open settings");
+        assert_eq!(win.current_tab(), SettingsTab::Modules);
+
+        // Tab and Shift+Tab cycle tabs
+        win.handle_key_with_modifiers(0x09, false, false, &mut cfg);
+        assert_eq!(win.current_tab(), SettingsTab::Themes);
+        win.handle_key_with_modifiers(0x09, false, false, &mut cfg);
+        assert_eq!(win.current_tab(), SettingsTab::Dock);
+        win.handle_key_with_modifiers(0x09, true, false, &mut cfg);
+        assert_eq!(win.current_tab(), SettingsTab::Themes);
+
+        // Up/Down cycle tabs when search query is empty
+        win.handle_key_with_modifiers(0x28, false, false, &mut cfg);
+        assert_eq!(win.current_tab(), SettingsTab::Dock);
+        win.handle_key_with_modifiers(0x26, false, false, &mut cfg);
+        assert_eq!(win.current_tab(), SettingsTab::Themes);
+
+        // Ctrl+F focuses search bar
+        win.handle_key_with_modifiers(0x46, false, true, &mut cfg);
+        assert!(win.is_search_focused());
+
+        // Typing into search bar + Backspace deletes last char
+        for ch in "clipboarx".chars() {
+            win.handle_char(ch, &mut cfg);
+        }
+        assert_eq!(win.search_query(), "clipboarx");
+        win.handle_key_with_modifiers(0x08, false, false, &mut cfg);
+        assert_eq!(win.search_query(), "clipboar");
+        win.handle_char('d', &mut cfg);
+        assert_eq!(win.search_query(), "clipboard");
+
+        // Enter jumps directly to the matched tab and clears search focus
+        win.handle_key_with_modifiers(0x0D, false, false, &mut cfg);
+        assert_eq!(win.current_tab(), SettingsTab::Launcher);
+        assert!(!win.is_search_focused());
+        assert!(win.search_query().is_empty());
+
+        // Multi-result search: Up/Down moves selection through filtered results
+        win.handle_key_with_modifiers(0x46, false, true, &mut cfg);
+        for ch in "theme".chars() {
+            win.handle_char(ch, &mut cfg);
+        }
+        let multi = filter_search_entries(win.search_query());
+        assert!(multi.len() >= 2, "expected multiple results for 'theme'");
+        assert_eq!(win.search_selected(), 0);
+        win.handle_key_with_modifiers(0x28, false, false, &mut cfg);
+        assert_eq!(win.search_selected(), 1);
+        win.handle_key_with_modifiers(0x26, false, false, &mut cfg);
+        assert_eq!(win.search_selected(), 0);
+
+        // First Esc clears non-empty search text without closing Settings
+        win.handle_key_with_modifiers(0x1B, false, false, &mut cfg);
+        assert!(win.is_open());
+        assert!(win.search_query().is_empty());
+        assert!(!win.is_search_focused());
+
+        // Second Esc closes Settings
+        win.handle_key_with_modifiers(0x1B, false, false, &mut cfg);
+        assert!(!win.is_open());
+    }
+
+    #[test]
+    fn settings_per_tab_reset_and_new_controls_update_config() {
+        use miniglass_core::{Language, ThemeScheduleMode};
+
+        let dev = RenderDevice::new().expect("render device");
+        let mut win = SettingsWindow::new(dev);
+        let monitors = vec![MonitorInfo {
+            id: "DISPLAY1".into(),
+            is_primary: true,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            work_x: 0,
+            work_y: 0,
+            work_width: 1920,
+            work_height: 1040,
+            dpi_x: 96,
+            dpi_y: 96,
+            scale_factor: 1.0,
+            refresh_hz: 60,
+            is_portrait: false,
+            hmonitor_raw: 0,
+        }];
+        let mut cfg = MiniGlassConfig::default();
+        let tokens = ThemeTokens::from_preset(cfg.theme);
+
+        // Language & Battery Saver Automation
+        assert!(matches!(
+            win.apply_btn(HitBtn::SetLanguage(Language::Ja), &mut cfg, &monitors),
+            SettingsEvent::ConfigChanged
+        ));
+        assert_eq!(cfg.language, Language::Ja);
+        assert!(matches!(
+            win.apply_btn(HitBtn::ToggleAutoBatterySaver, &mut cfg, &monitors),
+            SettingsEvent::ConfigChanged
+        ));
+        assert!(cfg.automation.battery_saver_enabled);
+        assert!(matches!(
+            win.apply_btn(HitBtn::CycleAutoBatteryTheme, &mut cfg, &monitors),
+            SettingsEvent::ConfigChanged
+        ));
+        assert_eq!(cfg.automation.battery_target_theme, Some(ThemeId::LiquidGlass));
+
+        // Custom user theme selection and built-in fallback clearing active_custom_theme
+        assert!(matches!(
+            win.apply_btn(HitBtn::SelectCustomTheme("aurora_violet".into()), &mut cfg, &monitors),
+            SettingsEvent::ConfigChanged
+        ));
+        assert_eq!(cfg.active_custom_theme.as_deref(), Some("aurora_violet"));
+        assert!(matches!(
+            win.apply_btn(HitBtn::SetTheme(ThemeId::OledPure), &mut cfg, &monitors),
+            SettingsEvent::ConfigChanged
+        ));
+        assert_eq!(cfg.active_custom_theme, None);
+        assert_eq!(cfg.theme, ThemeId::OledPure);
+
+        // Theme schedule automation
+        assert!(matches!(
+            win.apply_btn(HitBtn::SetThemeScheduleMode(ThemeScheduleMode::TimeOfDay), &mut cfg, &monitors),
+            SettingsEvent::ConfigChanged
+        ));
+        assert_eq!(cfg.automation.theme_schedule_mode, ThemeScheduleMode::TimeOfDay);
+        let prev_day = cfg.automation.day_start_hour;
+        assert!(matches!(
+            win.apply_btn(HitBtn::AdjustScheduleDayHour(1), &mut cfg, &monitors),
+            SettingsEvent::ConfigChanged
+        ));
+        assert_eq!(cfg.automation.day_start_hour, (prev_day + 1) % 24);
+
+        // New Dock toggles & Notifications widget
+        assert!(matches!(
+            win.apply_btn(HitBtn::ToggleDockWindowPreviews, &mut cfg, &monitors),
+            SettingsEvent::ConfigChanged
+        ));
+        assert!(!cfg.dock.show_window_previews);
+        assert!(matches!(
+            win.apply_btn(HitBtn::ToggleDockDragDrop, &mut cfg, &monitors),
+            SettingsEvent::ConfigChanged
+        ));
+        assert!(!cfg.dock.enable_drag_drop);
+        assert!(matches!(
+            win.apply_btn(HitBtn::ToggleDockAttentionBadges, &mut cfg, &monitors),
+            SettingsEvent::ConfigChanged
+        ));
+        assert!(!cfg.dock.show_attention_badges);
+        assert!(matches!(
+            win.apply_btn(HitBtn::ToggleDockProgressIndicators, &mut cfg, &monitors),
+            SettingsEvent::ConfigChanged
+        ));
+        assert!(!cfg.dock.show_progress_indicators);
+        assert!(matches!(
+            win.apply_btn(
+                HitBtn::ToggleDockWidget {
+                    widget_id: DockWidgetKind::Notifications.default_id().into(),
+                    kind: DockWidgetKind::Notifications,
+                },
+                &mut cfg,
+                &monitors
+            ),
+            SettingsEvent::ConfigChanged
+        ));
+        assert!(cfg
+            .dock
+            .default_monitor
+            .widgets
+            .iter()
+            .any(|w| w.kind == DockWidgetKind::Notifications && w.visible));
+
+        // New Launcher toggles
+        assert!(matches!(
+            win.apply_btn(HitBtn::ToggleLauncherFrecency, &mut cfg, &monitors),
+            SettingsEvent::ConfigChanged
+        ));
+        assert!(!cfg.launcher.enable_frecency);
+        assert!(matches!(
+            win.apply_btn(HitBtn::ToggleLauncherPersistClipboard, &mut cfg, &monitors),
+            SettingsEvent::ConfigChanged
+        ));
+        assert!(cfg.launcher.persist_clipboard_history);
+        assert!(matches!(
+            win.apply_btn(HitBtn::ToggleLauncherCurrencyConverter, &mut cfg, &monitors),
+            SettingsEvent::ConfigChanged
+        ));
+        assert!(!cfg.launcher.enable_currency_converter);
+
+        // Per-tab reset on Dock resets ONLY cfg.dock while preserving Launcher & Language
+        win.open_tab(SettingsTab::Dock, &monitors).expect("open dock");
+        assert!(matches!(
+            win.apply_btn(HitBtn::ResetCurrentTab, &mut cfg, &monitors),
+            SettingsEvent::ConfigChanged
+        ));
+        assert!(cfg.dock.show_window_previews);
+        assert!(cfg.dock.enable_drag_drop);
+        assert!(!cfg.launcher.enable_frecency, "Dock reset must not reset Launcher");
+        assert_eq!(cfg.language, Language::Ja, "Dock reset must not reset Language");
+
+        // Render all updated tabs with search dropdown open to verify layout & drawing
+        for tab in [
+            SettingsTab::Modules,
+            SettingsTab::Themes,
+            SettingsTab::Dock,
+            SettingsTab::Launcher,
+        ] {
+            win.open_tab(tab, &monitors).expect("open tab");
+            let _ = win
+                .render(
+                    &cfg,
+                    &monitors,
+                    &BatterySnapshot::default(),
+                    &tokens,
+                    tokens.default_accent,
+                    0.0,
+                    0.016,
+                )
+                .expect("render tab");
+            assert!(!win.hits.is_empty());
+        }
+        win.handle_key_with_modifiers(0x46, false, true, &mut cfg);
+        for ch in "theme".chars() {
+            win.handle_char(ch, &mut cfg);
+        }
+        let _ = win
+            .render(
+                &cfg,
+                &monitors,
+                &BatterySnapshot::default(),
+                &tokens,
+                tokens.default_accent,
+                0.0,
+                0.016,
+            )
+            .expect("render with search dropdown");
         win.close();
     }
 }

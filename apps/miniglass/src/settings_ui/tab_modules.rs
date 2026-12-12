@@ -1,6 +1,11 @@
+use miniglass_core::{resolve_language, Language};
 use miniglass_render::{draw_glass_pill, draw_hairline_h, draw_text, draw_text_centered, draw_toggle_switch_animated, surface_fill};
-use super::state::{pt_in, step_toggle, HitBtn, TabDrawCtx};
-use super::widgets_helpers::{draw_section_label, push_clipped_hit};
+use super::state::{
+    format_profile_display_name, is_builtin_profile, pt_in, step_toggle, HitBtn, TabDrawCtx,
+};
+use super::widgets_helpers::{
+    draw_compact_btn, draw_section_label, draw_value_pill, push_clipped_hit,
+};
 
 pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     let ctx = c.ctx;
@@ -78,6 +83,379 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
         push_clipped_hit(hits, r, act.clone(), vp.top, vp.bottom);
         cy += row_h;
     }
+
+    // Language selector (Auto + 10 native languages)
+    cy += 16.0;
+    let lang_status = if cfg.language == Language::Auto {
+        format!("Auto ({})", resolve_language(Language::Auto).display_name())
+    } else {
+        cfg.language.display_name().to_string()
+    };
+    draw_section_label(ctx, dwrite, "Language / Idioma", cx, cy, cw * 0.6, sec);
+    draw_text(
+        ctx,
+        dwrite,
+        &lang_status,
+        [cx + cw * 0.5, cy, cw * 0.5 - 4.0, 18.0],
+        11.2,
+        600,
+        accent,
+        true,
+        false,
+    );
+    cy += 22.0;
+
+    let all_langs = Language::all();
+    let lang_cols = 4usize;
+    let lang_gap = 8.0;
+    let lang_w = (cw - lang_gap * (lang_cols as f32 - 1.0)) / lang_cols as f32;
+    let lang_h = 30.0;
+    for (i, lang) in all_langs.into_iter().enumerate() {
+        let col = i % lang_cols;
+        let row = i / lang_cols;
+        let lr = [
+            cx + col as f32 * (lang_w + lang_gap),
+            cy + row as f32 * (lang_h + 6.0),
+            lang_w,
+            lang_h,
+        ];
+        draw_compact_btn(
+            ctx,
+            dwrite,
+            hits,
+            lr,
+            lang.display_name(),
+            HitBtn::SetLanguage(lang),
+            tokens,
+            accent,
+            cfg.language == lang,
+            false,
+            cursor_dip,
+            vp.top,
+            vp.bottom,
+        );
+    }
+    let lang_rows = all_langs.len().div_ceil(lang_cols);
+    cy += lang_rows as f32 * (lang_h + 6.0) + 12.0;
+
+    // Profiles & Backup section
+    draw_section_label(
+        ctx,
+        dwrite,
+        &format!("Profiles & Backup ({})", c.view.profiles.len()),
+        cx,
+        cy,
+        cw,
+        sec,
+    );
+    cy += 22.0;
+
+    let prof_row_h = 38.0;
+    let save_row_h = 44.0;
+    let list_h = if c.view.profiles.is_empty() {
+        38.0
+    } else {
+        c.view.profiles.len() as f32 * prof_row_h
+    };
+    draw_glass_pill(
+        ctx,
+        [cx, cy, cw, list_h + save_row_h],
+        14.0,
+        soft_group,
+        card_border,
+        0.75,
+    );
+
+    if c.view.profiles.is_empty() {
+        draw_text(
+            ctx,
+            dwrite,
+            "No profiles found yet. Save your current setup below.",
+            [cx + 16.0, cy + 10.0, cw - 32.0, 18.0],
+            12.0,
+            400,
+            sec,
+            false,
+            true,
+        );
+        draw_hairline_h(ctx, cx + 16.0, cy + 38.0, cw - 32.0, row_divider);
+        cy += 38.0;
+    } else {
+        for slug in c.view.profiles {
+            let pr = [cx, cy, cw, prof_row_h];
+            let is_active = cfg
+                .active_profile
+                .as_deref()
+                .is_some_and(|a| a.eq_ignore_ascii_case(slug));
+            let builtin = is_builtin_profile(slug);
+            if is_active {
+                draw_glass_pill(
+                    ctx,
+                    [pr[0] + 4.0, pr[1] + 3.0, pr[2] - 8.0, pr[3] - 6.0],
+                    9.0,
+                    [
+                        accent[0],
+                        accent[1],
+                        accent[2],
+                        if tokens.dark { 0.16 } else { 0.12 },
+                    ],
+                    [accent[0], accent[1], accent[2], 0.28],
+                    0.75,
+                );
+            }
+            let disp = format_profile_display_name(slug);
+            let title = if builtin {
+                format!("{disp} (Preset)")
+            } else {
+                disp
+            };
+            draw_text(
+                ctx,
+                dwrite,
+                &title,
+                [pr[0] + 16.0, pr[1] + 10.0, cw - 168.0, 18.0],
+                12.4,
+                if is_active { 600 } else { 500 },
+                pri,
+                false,
+                true,
+            );
+            let load_x = if builtin {
+                pr[0] + cw - 76.0
+            } else {
+                pr[0] + cw - 138.0
+            };
+            draw_compact_btn(
+                ctx,
+                dwrite,
+                hits,
+                [load_x, pr[1] + 7.0, 62.0, 24.0],
+                if is_active { "Active" } else { "Load" },
+                HitBtn::LoadProfile(slug.clone()),
+                tokens,
+                accent,
+                is_active,
+                false,
+                cursor_dip,
+                vp.top,
+                vp.bottom,
+            );
+            if !builtin {
+                draw_compact_btn(
+                    ctx,
+                    dwrite,
+                    hits,
+                    [pr[0] + cw - 70.0, pr[1] + 7.0, 56.0, 24.0],
+                    "Delete",
+                    HitBtn::DeleteProfile(slug.clone()),
+                    tokens,
+                    accent,
+                    false,
+                    false,
+                    cursor_dip,
+                    vp.top,
+                    vp.bottom,
+                );
+            }
+            draw_hairline_h(ctx, cx + 16.0, cy + prof_row_h, cw - 32.0, row_divider);
+            cy += prof_row_h;
+        }
+    }
+
+    // Inline Save Current as Profile row
+    let name_box = [cx + 14.0, cy + 8.0, (cw - 176.0).max(120.0), 28.0];
+    let editing_prof = c.view.editing_profile_name;
+    let name_border = if editing_prof {
+        [accent[0], accent[1], accent[2], 0.72]
+    } else {
+        card_border
+    };
+    draw_glass_pill(
+        ctx,
+        name_box,
+        8.0,
+        surface_fill(tokens, if editing_prof { 0.14 } else { 0.06 }),
+        name_border,
+        if editing_prof { 1.15 } else { 0.7 },
+    );
+    let prof_placeholder = if editing_prof {
+        format!("{}|", c.view.editing_profile_name_buf)
+    } else if !c.view.editing_profile_name_buf.is_empty() {
+        c.view.editing_profile_name_buf.to_string()
+    } else {
+        "New profile name...".to_string()
+    };
+    let prof_txt_col = if editing_prof || !c.view.editing_profile_name_buf.is_empty() {
+        pri
+    } else {
+        sec
+    };
+    draw_text(
+        ctx,
+        dwrite,
+        &prof_placeholder,
+        [name_box[0] + 10.0, name_box[1] + 6.0, name_box[2] - 20.0, 16.0],
+        11.6,
+        500,
+        prof_txt_col,
+        false,
+        true,
+    );
+    push_clipped_hit(
+        hits,
+        name_box,
+        HitBtn::StartEditProfileName,
+        vp.top,
+        vp.bottom,
+    );
+    draw_compact_btn(
+        ctx,
+        dwrite,
+        hits,
+        [cx + cw - 150.0, cy + 8.0, 136.0, 28.0],
+        "Save as Profile",
+        HitBtn::SaveCurrentProfile,
+        tokens,
+        accent,
+        true,
+        false,
+        cursor_dip,
+        vp.top,
+        vp.bottom,
+    );
+    cy += save_row_h + 10.0;
+
+    // Export / Import Config (.toml) buttons
+    let io_w = (cw - 10.0) * 0.5;
+    draw_compact_btn(
+        ctx,
+        dwrite,
+        hits,
+        [cx, cy, io_w, 34.0],
+        "Export Config (.toml)",
+        HitBtn::ExportConfigToml,
+        tokens,
+        accent,
+        false,
+        false,
+        cursor_dip,
+        vp.top,
+        vp.bottom,
+    );
+    draw_compact_btn(
+        ctx,
+        dwrite,
+        hits,
+        [cx + io_w + 10.0, cy, io_w, 34.0],
+        "Import Config (.toml)",
+        HitBtn::ImportConfigToml,
+        tokens,
+        accent,
+        true,
+        false,
+        cursor_dip,
+        vp.top,
+        vp.bottom,
+    );
+    cy += 48.0;
+
+    // Battery Saver Automation section
+    draw_section_label(ctx, dwrite, "Battery Saver Automation", cx, cy, cw, sec);
+    cy += 22.0;
+    let auto_row_h = 42.0;
+    draw_glass_pill(
+        ctx,
+        [cx, cy, cw, auto_row_h * 4.0],
+        14.0,
+        soft_group,
+        card_border,
+        0.75,
+    );
+
+    let batt_toggles = [
+        (
+            "auto_batt_saver",
+            "Enable Battery Saver Automation (On Battery / Saver)",
+            cfg.automation.battery_saver_enabled,
+            HitBtn::ToggleAutoBatterySaver,
+        ),
+        (
+            "auto_batt_blur",
+            "Reduce Glass Blur Strength on Battery",
+            cfg.automation.battery_reduce_blur,
+            HitBtn::ToggleAutoBatteryReduceBlur,
+        ),
+        (
+            "auto_batt_wp",
+            "Pause Wallpaper Rotation on Battery",
+            cfg.automation.battery_pause_wallpaper_rotation,
+            HitBtn::ToggleAutoBatteryPauseWallpaper,
+        ),
+    ];
+    for (tkey, lbl, on, act) in batt_toggles {
+        let r = [cx, cy, cw, auto_row_h];
+        if pt_in(cursor_dip, r) {
+            draw_glass_pill(
+                ctx,
+                [r[0] + 4.0, r[1] + 3.0, r[2] - 8.0, r[3] - 6.0],
+                10.0,
+                surface_fill(tokens, 0.045),
+                [0.0; 4],
+                0.0,
+            );
+        }
+        draw_text(
+            ctx,
+            dwrite,
+            lbl,
+            [r[0] + 16.0, r[1] + 12.0, cw - 92.0, 20.0],
+            12.8,
+            500,
+            pri,
+            false,
+            false,
+        );
+        let prog = step_toggle(toggle_anim, tkey, on, dt, any_anim);
+        draw_toggle_switch_animated(
+            ctx,
+            [r[0] + cw - 58.0, r[1] + 10.0, 42.0, 22.0],
+            prog,
+            accent,
+            tokens,
+        );
+        draw_hairline_h(ctx, cx + 16.0, cy + auto_row_h, cw - 32.0, row_divider);
+        push_clipped_hit(hits, r, act, vp.top, vp.bottom);
+        cy += auto_row_h;
+    }
+
+    let btheme_r = [cx, cy, cw, auto_row_h];
+    draw_text(
+        ctx,
+        dwrite,
+        "Battery Theme Override",
+        [btheme_r[0] + 16.0, btheme_r[1] + 12.0, cw * 0.50, 20.0],
+        12.8,
+        500,
+        pri,
+        false,
+        false,
+    );
+    let btheme_lbl = cfg
+        .automation
+        .battery_target_theme
+        .map(|t| t.display_name())
+        .unwrap_or("None (Keep Current)");
+    draw_value_pill(
+        ctx,
+        dwrite,
+        btheme_r,
+        btheme_lbl,
+        tokens,
+        accent,
+        cfg.automation.battery_target_theme.is_some(),
+    );
+    push_clipped_hit(hits, btheme_r, HitBtn::CycleAutoBatteryTheme, vp.top, vp.bottom);
+    cy += auto_row_h;
 
     cy += 16.0;
     draw_section_label(ctx, dwrite, "Startup & Safety Recovery", cx, cy, cw, sec);
