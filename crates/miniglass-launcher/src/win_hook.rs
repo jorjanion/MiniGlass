@@ -1,15 +1,17 @@
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self, Sender};
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
     KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_LWIN, VK_MENU, VK_RWIN, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT,
-    LLKHF_INJECTED, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, GetMessageW, PeekMessageW, PostThreadMessageW, SetWindowsHookExW,
+    UnhookWindowsHookEx, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, PM_NOREMOVE, WH_KEYBOARD_LL,
+    WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 use miniglass_core::config::LauncherHotkeyMode;
@@ -97,21 +99,80 @@ static HOOK_MODE: Lazy<Mutex<LauncherHotkeyMode>> =
     Lazy::new(|| Mutex::new(LauncherHotkeyMode::WinKeySolo));
 static HOOK_ENABLED: AtomicBool = AtomicBool::new(false);
 static TRIGGER_TX: Lazy<Mutex<Option<Sender<()>>>> = Lazy::new(|| Mutex::new(None));
-static HOOK_HANDLE: Lazy<Mutex<isize>> = Lazy::new(|| Mutex::new(0));
 
-pub struct WinHotkeyGuard;
+/// Notifies the Win-key state machine that a physical mouse button was pressed,
+/// cancelling any pending solo Win-key tap (e.g., Win+Click combos).
+pub fn notify_mouse_click() {
+    if HOOK_ENABLED.load(Ordering::Relaxed) {
+        HOOK_STATE.lock().on_mouse_click();
+    }
+}
+
+pub struct WinHotkeyGuard {
+    tid: u32,
+    hook_thread: Option<std::thread::JoinHandle<()>>,
+}
 
 impl WinHotkeyGuard {
     pub fn install(mode: LauncherHotkeyMode, tx: Sender<()>) -> anyhow::Result<Self> {
         *HOOK_MODE.lock() = mode;
         *TRIGGER_TX.lock() = Some(tx);
+        *HOOK_STATE.lock() = WinKeyStateMachine::default();
         HOOK_ENABLED.store(true, Ordering::SeqCst);
 
-        unsafe {
-            let h = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0)?;
-            *HOOK_HANDLE.lock() = h.0 as isize;
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<anyhow::Result<u32>>(1);
+        let hook_thread = match std::thread::Builder::new()
+            .name("miniglass-kbd-hook".into())
+            .spawn(move || unsafe {
+                let mut msg = MSG::default();
+                let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+
+                let hook = match SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0)
+                {
+                    Ok(h) => h,
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(err.into()));
+                        return;
+                    }
+                };
+
+                let tid = GetCurrentThreadId();
+                if ready_tx.send(Ok(tid)).is_err() {
+                    let _ = UnhookWindowsHookEx(hook);
+                    return;
+                }
+
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {}
+                let _ = UnhookWindowsHookEx(hook);
+            }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                HOOK_ENABLED.store(false, Ordering::SeqCst);
+                *TRIGGER_TX.lock() = None;
+                return Err(err.into());
+            }
+        };
+
+        match ready_rx.recv() {
+            Ok(Ok(tid)) => Ok(Self {
+                tid,
+                hook_thread: Some(hook_thread),
+            }),
+            Ok(Err(err)) => {
+                HOOK_ENABLED.store(false, Ordering::SeqCst);
+                *TRIGGER_TX.lock() = None;
+                let _ = hook_thread.join();
+                Err(err)
+            }
+            Err(err) => {
+                HOOK_ENABLED.store(false, Ordering::SeqCst);
+                *TRIGGER_TX.lock() = None;
+                let _ = hook_thread.join();
+                Err(anyhow::anyhow!(
+                    "keyboard hook thread exited before signaling readiness: {err}"
+                ))
+            }
         }
-        Ok(Self)
     }
 
     pub fn set_enabled(&self, enabled: bool, mode: LauncherHotkeyMode) {
@@ -126,12 +187,18 @@ impl WinHotkeyGuard {
 impl Drop for WinHotkeyGuard {
     fn drop(&mut self) {
         HOOK_ENABLED.store(false, Ordering::SeqCst);
-        let raw = std::mem::take(&mut *HOOK_HANDLE.lock());
-        if raw != 0 {
+        *HOOK_STATE.lock() = WinKeyStateMachine::default();
+        if self.tid != 0 {
             unsafe {
-                let _ = UnhookWindowsHookEx(HHOOK(raw as *mut _));
+                let _ = PostThreadMessageW(self.tid, WM_QUIT, WPARAM(0), LPARAM(0));
             }
         }
+        if let Some(handle) = self.hook_thread.take() {
+            if std::thread::current().id() != handle.thread().id() {
+                let _ = handle.join();
+            }
+        }
+        *TRIGGER_TX.lock() = None;
     }
 }
 
@@ -252,5 +319,38 @@ mod tests {
             sm.on_key_event(VK_RWIN.0, false, false, mode),
             HookAction::PassThrough
         );
+    }
+
+    #[test]
+    fn notify_mouse_click_suppresses_pending_solo_win_tap() {
+        let mode = LauncherHotkeyMode::WinKeySolo;
+
+        *HOOK_STATE.lock() = WinKeyStateMachine::default();
+        HOOK_ENABLED.store(true, Ordering::SeqCst);
+
+        assert_eq!(
+            HOOK_STATE.lock().on_key_event(VK_LWIN.0, true, false, mode),
+            HookAction::PassThrough
+        );
+        notify_mouse_click();
+        assert_eq!(
+            HOOK_STATE.lock().on_key_event(VK_LWIN.0, false, false, mode),
+            HookAction::PassThrough
+        );
+
+        // When disabled, notify_mouse_click is a no-op and does not mutate state.
+        *HOOK_STATE.lock() = WinKeyStateMachine::default();
+        HOOK_ENABLED.store(false, Ordering::SeqCst);
+        assert_eq!(
+            HOOK_STATE.lock().on_key_event(VK_LWIN.0, true, false, mode),
+            HookAction::PassThrough
+        );
+        notify_mouse_click();
+        assert_eq!(
+            HOOK_STATE.lock().on_key_event(VK_LWIN.0, false, false, mode),
+            HookAction::TriggerLauncherAndMaskWinMenu(VK_LWIN.0)
+        );
+
+        *HOOK_STATE.lock() = WinKeyStateMachine::default();
     }
 }

@@ -33,7 +33,8 @@ use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcessId, SetEvent, WaitForMultipleObjects, INFINITE,
+    CreateEventW, GetCurrentProcessId, GetCurrentThreadId, SetEvent, WaitForMultipleObjects,
+    INFINITE,
 };
 use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation, TreeScope_Children};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -50,13 +51,14 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, EnumWindows, FindWindowExW, FindWindowW, GetAncestor, GetClassNameW,
-    GetParent, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
-    IsWindowVisible, IsZoomed, PostMessageW, SetCursorPos, SetForegroundWindow, SetWindowPos,
-    SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WindowFromPoint, GA_ROOT, GWL_EXSTYLE,
-    HHOOK,
-    HWND_NOTOPMOST, HWND_TOPMOST, MSLLHOOKSTRUCT, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    GetMessageW, GetParent, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
+    GetWindowThreadProcessId, IsWindowVisible, IsZoomed, PeekMessageW, PostMessageW,
+    PostThreadMessageW, SetCursorPos, SetForegroundWindow, SetWindowPos, SetWindowsHookExW,
+    ShowWindow, UnhookWindowsHookEx, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, HWND_NOTOPMOST,
+    HWND_TOPMOST, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, WH_MOUSE_LL, WM_CLOSE, WM_COMMAND,
-    WM_LBUTTONUP, WM_NULL, WM_RBUTTONDOWN, WM_RBUTTONUP, WS_EX_TOPMOST,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_NULL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WS_EX_TOPMOST,
 };
 use windows_core::VARIANT;
 
@@ -114,7 +116,6 @@ static CAPTURED_DOWN: AtomicBool = AtomicBool::new(false);
 static CAPTURED_AT_MS: AtomicU64 = AtomicU64::new(0);
 static CAPTURED_TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
 static CAPTURED_ROOT_HWND: AtomicIsize = AtomicIsize::new(0);
-static HOOK_HANDLE: AtomicIsize = AtomicIsize::new(0);
 static HOST_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
 static CACHE_WAKE_HANDLE: AtomicIsize = AtomicIsize::new(0);
 static TRIGGER_TX: LazyLock<Mutex<Option<mpsc::Sender<ContextMenuTrigger>>>> =
@@ -139,6 +140,8 @@ fn scope_from_u8(val: u8) -> ContextMenuScope {
 }
 
 pub struct DesktopContextHookGuard {
+    hook_tid: u32,
+    hook_thread: Option<std::thread::JoinHandle<()>>,
     worker_stop: std::sync::Arc<AtomicBool>,
     worker_thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -151,6 +154,8 @@ impl DesktopContextHookGuard {
         tx: mpsc::Sender<ContextMenuTrigger>,
     ) -> anyhow::Result<Self> {
         let _ = *BOOT_INSTANT;
+        let wake_event = unsafe { CreateEventW(None, false, false, None)? };
+
         CURRENT_PID.store(unsafe { GetCurrentProcessId() }, Ordering::Release);
         if let Ok(mut guard) = TRIGGER_TX.lock() {
             *guard = Some(tx);
@@ -160,7 +165,71 @@ impl DesktopContextHookGuard {
         HOOK_ENABLED.store(enabled, Ordering::Release);
         CAPTURED_DOWN.store(false, Ordering::Release);
 
-        let wake_event = unsafe { CreateEventW(None, false, false, None)? };
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<anyhow::Result<u32>>(1);
+        let hook_thread = match std::thread::Builder::new()
+            .name("miniglass-mouse-hook".into())
+            .spawn(move || unsafe {
+                let mut msg = MSG::default();
+                let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+
+                let hook = match SetWindowsHookExW(WH_MOUSE_LL, Some(ll_mouse_proc), None, 0) {
+                    Ok(h) => h,
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(err.into()));
+                        return;
+                    }
+                };
+
+                let tid = GetCurrentThreadId();
+                if ready_tx.send(Ok(tid)).is_err() {
+                    let _ = UnhookWindowsHookEx(hook);
+                    return;
+                }
+
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {}
+                let _ = UnhookWindowsHookEx(hook);
+            }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                HOOK_ENABLED.store(false, Ordering::SeqCst);
+                unsafe {
+                    let _ = CloseHandle(wake_event);
+                }
+                if let Ok(mut guard) = TRIGGER_TX.try_lock() {
+                    *guard = None;
+                }
+                return Err(err.into());
+            }
+        };
+
+        let hook_tid = match ready_rx.recv() {
+            Ok(Ok(tid)) => tid,
+            Ok(Err(err)) => {
+                HOOK_ENABLED.store(false, Ordering::SeqCst);
+                let _ = hook_thread.join();
+                unsafe {
+                    let _ = CloseHandle(wake_event);
+                }
+                if let Ok(mut guard) = TRIGGER_TX.try_lock() {
+                    *guard = None;
+                }
+                return Err(err);
+            }
+            Err(err) => {
+                HOOK_ENABLED.store(false, Ordering::SeqCst);
+                let _ = hook_thread.join();
+                unsafe {
+                    let _ = CloseHandle(wake_event);
+                }
+                if let Ok(mut guard) = TRIGGER_TX.try_lock() {
+                    *guard = None;
+                }
+                return Err(anyhow::anyhow!(
+                    "mouse hook thread exited before signaling readiness: {err}"
+                ));
+            }
+        };
+
         CACHE_WAKE_HANDLE.store(wake_event.0 as isize, Ordering::Release);
 
         let worker_stop = std::sync::Arc::new(AtomicBool::new(false));
@@ -171,11 +240,6 @@ impl DesktopContextHookGuard {
             .spawn(move || desktop_icon_cache_worker(stop_flag, wake_raw))
             .ok();
 
-        unsafe {
-            let h = SetWindowsHookExW(WH_MOUSE_LL, Some(ll_mouse_proc), None, 0)?;
-            HOOK_HANDLE.store(h.0 as isize, Ordering::Release);
-        }
-
         if let Some(wake) = current_wake_event() {
             unsafe {
                 let _ = SetEvent(wake);
@@ -183,6 +247,8 @@ impl DesktopContextHookGuard {
         }
 
         Ok(Self {
+            hook_tid,
+            hook_thread: Some(hook_thread),
             worker_stop,
             worker_thread,
         })
@@ -210,10 +276,14 @@ impl Drop for DesktopContextHookGuard {
     fn drop(&mut self) {
         HOOK_ENABLED.store(false, Ordering::SeqCst);
         CAPTURED_DOWN.store(false, Ordering::SeqCst);
-        let raw_hook = HOOK_HANDLE.swap(0, Ordering::AcqRel);
-        if raw_hook != 0 {
+        if self.hook_tid != 0 {
             unsafe {
-                let _ = UnhookWindowsHookEx(HHOOK(raw_hook as *mut _));
+                let _ = PostThreadMessageW(self.hook_tid, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+        }
+        if let Some(handle) = self.hook_thread.take() {
+            if std::thread::current().id() != handle.thread().id() {
+                let _ = handle.join();
             }
         }
         self.worker_stop.store(true, Ordering::Release);
@@ -377,59 +447,65 @@ unsafe extern "system" fn ll_mouse_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if code >= 0 && HOOK_ENABLED.load(Ordering::Relaxed) {
+    if code >= 0 {
         let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
         if (ms.flags & LLMHF_INJECTED) == 0 {
             let msg = wparam.0 as u32;
-            match msg {
-                WM_LBUTTONUP => {
-                    let hwnd = WindowFromPoint(ms.pt);
-                    let (is_desktop, is_listview) = is_desktop_window(hwnd);
-                    if is_desktop && is_listview {
-                        if let Some(wake) = current_wake_event() {
-                            let _ = SetEvent(wake);
-                        }
-                    }
-                }
-                WM_RBUTTONDOWN => {
-                    if !modifier_blocks_interception() {
-                        if let Some((target_hwnd, root_hwnd)) = should_capture_point(ms.pt) {
-                            CAPTURED_DOWN.store(true, Ordering::Release);
-                            CAPTURED_AT_MS.store(now_ms(), Ordering::Release);
-                            CAPTURED_TARGET_HWND.store(target_hwnd.0 as isize, Ordering::Release);
-                            CAPTURED_ROOT_HWND.store(root_hwnd.0 as isize, Ordering::Release);
-                            return LRESULT(1);
-                        }
-                    }
-                    CAPTURED_DOWN.store(false, Ordering::Release);
-                }
-                WM_RBUTTONUP if CAPTURED_DOWN.swap(false, Ordering::AcqRel) => {
-                    let age_ms = now_ms().saturating_sub(CAPTURED_AT_MS.load(Ordering::Acquire));
-                    if age_ms <= 3000 {
-                        let target_hwnd = CAPTURED_TARGET_HWND.load(Ordering::Acquire);
-                        let root_hwnd = CAPTURED_ROOT_HWND.load(Ordering::Acquire);
-                        if let Ok(guard) = TRIGGER_TX.try_lock() {
-                            if let Some(tx) = guard.as_ref() {
-                                let _ = tx.send(ContextMenuTrigger {
-                                    anchor_px: [ms.pt.x, ms.pt.y],
-                                    target_hwnd,
-                                    root_hwnd,
-                                });
+            if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
+                miniglass_launcher::win_hook::notify_mouse_click();
+            }
+            if HOOK_ENABLED.load(Ordering::Relaxed) {
+                match msg {
+                    WM_LBUTTONUP => {
+                        let hwnd = WindowFromPoint(ms.pt);
+                        let (is_desktop, is_listview) = is_desktop_window(hwnd);
+                        if is_desktop && is_listview {
+                            if let Some(wake) = current_wake_event() {
+                                let _ = SetEvent(wake);
                             }
                         }
-                        let host = HOST_HWND_RAW.load(Ordering::Acquire);
-                        if host != 0 {
-                            let _ = PostMessageW(
-                                HWND(host as *mut _),
-                                WM_NULL,
-                                WPARAM(0),
-                                LPARAM(0),
-                            );
-                        }
                     }
-                    return LRESULT(1);
+                    WM_RBUTTONDOWN => {
+                        if !modifier_blocks_interception() {
+                            if let Some((target_hwnd, root_hwnd)) = should_capture_point(ms.pt) {
+                                CAPTURED_DOWN.store(true, Ordering::Release);
+                                CAPTURED_AT_MS.store(now_ms(), Ordering::Release);
+                                CAPTURED_TARGET_HWND
+                                    .store(target_hwnd.0 as isize, Ordering::Release);
+                                CAPTURED_ROOT_HWND.store(root_hwnd.0 as isize, Ordering::Release);
+                                return LRESULT(1);
+                            }
+                        }
+                        CAPTURED_DOWN.store(false, Ordering::Release);
+                    }
+                    WM_RBUTTONUP if CAPTURED_DOWN.swap(false, Ordering::AcqRel) => {
+                        let age_ms = now_ms().saturating_sub(CAPTURED_AT_MS.load(Ordering::Acquire));
+                        if age_ms <= 3000 {
+                            let target_hwnd = CAPTURED_TARGET_HWND.load(Ordering::Acquire);
+                            let root_hwnd = CAPTURED_ROOT_HWND.load(Ordering::Acquire);
+                            if let Ok(guard) = TRIGGER_TX.try_lock() {
+                                if let Some(tx) = guard.as_ref() {
+                                    let _ = tx.send(ContextMenuTrigger {
+                                        anchor_px: [ms.pt.x, ms.pt.y],
+                                        target_hwnd,
+                                        root_hwnd,
+                                    });
+                                }
+                            }
+                            let host = HOST_HWND_RAW.load(Ordering::Acquire);
+                            if host != 0 {
+                                let _ = PostMessageW(
+                                    HWND(host as *mut _),
+                                    WM_NULL,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                        }
+                        return LRESULT(1);
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
     }
