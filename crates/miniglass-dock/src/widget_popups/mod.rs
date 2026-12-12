@@ -25,11 +25,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use miniglass_core::{
-    get_master_volume, list_audio_output_devices, seek_media_position, send_media_action,
-    set_default_audio_output_device, set_master_volume, toggle_master_mute, AudioOutputDevice,
-    AudioStatus, BatterySnapshot, ConnectivitySnapshot, DockConfig, DockPosition, HardwareSnapshot,
-    LyricsState, MediaAction, MediaSnapshot, MiniGlassConfig, MonitorInfo, PowerAction,
-    PowerPerformanceMode, SystemBatteryStatus, ThemeTokens, WeatherSnapshot, WorldClockEntry,
+    get_master_volume, list_audio_app_sessions, list_audio_output_devices, seek_media_position,
+    send_media_action, set_app_session_mute, set_app_session_volume,
+    set_default_audio_output_device, set_master_volume, toggle_master_mute, AudioAppSession,
+    AudioOutputDevice, AudioStatus, BatterySnapshot, ConnectivitySnapshot, DockConfig, DockPosition,
+    HardwareSnapshot, LyricsState, MediaAction, MediaSnapshot, MiniGlassConfig, MonitorInfo,
+    PowerAction, PowerPerformanceMode, SystemBatteryStatus, ThemeTokens, WeatherSnapshot,
+    WorldClockEntry,
 };
 use miniglass_render::surface::make_glass_uniforms_from_theme;
 use miniglass_render::{
@@ -44,7 +46,7 @@ use crate::widgets_render::{
     push_opacity_layer, FlyoutTransition,
 };
 
-use audio::draw_volume_popup;
+use audio::{draw_volume_popup, session_target_id, sort_app_sessions};
 use battery::{draw_battery_popup, draw_system_battery_popup};
 use clock::{available_world_presets, draw_clock_popup};
 #[allow(unused_imports)]
@@ -79,7 +81,7 @@ impl WidgetPopupKind {
             Self::Media => (344.0, 368.0),
             Self::Weather => (344.0, 386.0),
             Self::System => (344.0, 392.0),
-            Self::Volume => (320.0, 324.0),
+            Self::Volume => (336.0, 448.0),
             Self::Clock => (344.0, 436.0),
             Self::Battery => (352.0, 416.0),
             Self::SystemBattery => (328.0, 366.0),
@@ -139,6 +141,8 @@ pub(super) enum PopupHitKind {
     RefreshWeather,
     ToggleMute,
     VolumeSlider,
+    AppVolumeSlider(usize),
+    ToggleAppMute(usize),
     SelectAudioDevice(usize),
     ToggleClockSeconds,
     CalendarPrevMonth,
@@ -186,12 +190,18 @@ pub struct DockWidgetPopup {
     pub(super) max_scroll_y: f32,
     dragging_volume: bool,
     pub(super) volume_slider_rect: [f32; 4],
+    dragging_app_volume: Option<usize>,
+    pub(super) app_slider_rects: Vec<(usize, [f32; 4])>,
+    pub(super) app_mixer_rect: [f32; 4],
+    pub(super) app_mixer_scroll_y: f32,
+    pub(super) app_mixer_max_scroll_y: f32,
     dragging_media_seek: bool,
     pub(super) media_seek_bar_rect: [f32; 4],
     pub(super) media_duration_sec: f64,
     pub(super) media_seek_preview: Option<f64>,
     last_live_seek_sec: f64,
     audio_devices: Vec<AudioOutputDevice>,
+    audio_app_sessions: Vec<AudioAppSession>,
     album_art_bmp: Option<ID2D1Bitmap1>,
     last_album_sig: String,
     cal_year: i32,
@@ -222,12 +232,18 @@ impl Default for DockWidgetPopup {
             max_scroll_y: 0.0,
             dragging_volume: false,
             volume_slider_rect: [0.0; 4],
+            dragging_app_volume: None,
+            app_slider_rects: Vec::new(),
+            app_mixer_rect: [0.0; 4],
+            app_mixer_scroll_y: 0.0,
+            app_mixer_max_scroll_y: 0.0,
             dragging_media_seek: false,
             media_seek_bar_rect: [0.0; 4],
             media_duration_sec: 0.0,
             media_seek_preview: None,
             last_live_seek_sec: 0.0,
             audio_devices: Vec::new(),
+            audio_app_sessions: Vec::new(),
             album_art_bmp: None,
             last_album_sig: String::new(),
             cal_year: i32::from(st.wYear),
@@ -339,6 +355,7 @@ impl DockWidgetPopup {
             self.hits.clear();
             self.cursor_local = None;
             self.dragging_volume = false;
+            self.dragging_app_volume = None;
             self.dragging_media_seek = false;
             self.media_seek_preview = None;
         } else {
@@ -364,6 +381,11 @@ impl DockWidgetPopup {
         self.scroll_y = 0.0;
         self.max_scroll_y = 0.0;
         self.dragging_volume = false;
+        self.dragging_app_volume = None;
+        self.app_slider_rects.clear();
+        self.app_mixer_rect = [0.0; 4];
+        self.app_mixer_scroll_y = 0.0;
+        self.app_mixer_max_scroll_y = 0.0;
         self.dragging_media_seek = false;
         self.media_seek_bar_rect = [0.0; 4];
         self.media_duration_sec = 0.0;
@@ -474,6 +496,9 @@ impl DockWidgetPopup {
 
         if kind == WidgetPopupKind::Volume {
             self.audio_devices = list_audio_output_devices();
+            self.audio_app_sessions = list_audio_app_sessions();
+            sort_app_sessions(&mut self.audio_app_sessions);
+            self.app_mixer_scroll_y = 0.0;
         } else if kind == WidgetPopupKind::Clock {
             let st = unsafe { GetLocalTime() };
             self.cal_year = i32::from(st.wYear);
@@ -512,12 +537,18 @@ impl DockWidgetPopup {
         self.cursor_local = Some([dip_x, dip_y]);
 
         if msg == WM_MOUSEWHEEL {
-            if kind == WidgetPopupKind::Volume && self.volume_slider_rect[2] > 1.0 && dip_y < 145.0
+            if kind == WidgetPopupKind::Volume && self.volume_slider_rect[2] > 1.0 && dip_y < 126.0
             {
                 let cur = get_master_volume();
                 let step = (wheel_delta as f32 / 120.0) * 4.0;
                 let st = set_master_volume(cur.volume_percent + step);
                 return PopupOutcome::VolumeChanged(st);
+            }
+            if kind == WidgetPopupKind::Volume && pt_in(dip_x, dip_y, self.app_mixer_rect) {
+                let step = -(wheel_delta as f32 / 120.0) * 42.0;
+                self.app_mixer_scroll_y =
+                    (self.app_mixer_scroll_y + step).clamp(0.0, self.app_mixer_max_scroll_y);
+                return PopupOutcome::None;
             }
             let step = -(wheel_delta as f32 / 120.0) * 42.0;
             self.scroll_y = (self.scroll_y + step).clamp(0.0, self.max_scroll_y);
@@ -544,6 +575,23 @@ impl DockWidgetPopup {
                     let _ = seek_media_position(target);
                 }
                 self.media_seek_preview = None;
+                return PopupOutcome::None;
+            }
+        }
+
+        if let Some(app_idx) = self.dragging_app_volume {
+            if msg == WM_MOUSEMOVE {
+                self.apply_app_volume_slider_x(app_idx, dip_x);
+                return PopupOutcome::None;
+            }
+            if msg == WM_LBUTTONUP || msg == WM_CAPTURECHANGED {
+                self.dragging_app_volume = None;
+                if msg == WM_LBUTTONUP {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                    self.apply_app_volume_slider_x(app_idx, dip_x);
+                }
                 return PopupOutcome::None;
             }
         }
@@ -588,6 +636,23 @@ impl DockWidgetPopup {
                 let st = self.apply_volume_slider_x(dip_x);
                 return PopupOutcome::VolumeChanged(st);
             }
+            if kind == WidgetPopupKind::Volume {
+                if let Some((idx, _)) = self
+                    .app_slider_rects
+                    .iter()
+                    .find(|(_, r)| pt_in(dip_x, dip_y, *r))
+                    .copied()
+                {
+                    self.dragging_app_volume = Some(idx);
+                    if let Some(surf) = &self.surface {
+                        unsafe {
+                            SetCapture(surf.hwnd);
+                        }
+                    }
+                    self.apply_app_volume_slider_x(idx, dip_x);
+                    return PopupOutcome::None;
+                }
+            }
             return PopupOutcome::None;
         }
 
@@ -624,10 +689,27 @@ impl DockWidgetPopup {
             PopupHitKind::VolumeSlider => {
                 PopupOutcome::VolumeChanged(self.apply_volume_slider_x(dip_x))
             }
+            PopupHitKind::AppVolumeSlider(idx) => {
+                self.apply_app_volume_slider_x(idx, dip_x);
+                PopupOutcome::None
+            }
+            PopupHitKind::ToggleAppMute(idx) => {
+                if let Some(sess) = self.audio_app_sessions.get_mut(idx) {
+                    let next_muted = !sess.muted;
+                    let target = session_target_id(sess);
+                    if set_app_session_mute(&target, next_muted) {
+                        sess.muted = next_muted;
+                    }
+                }
+                PopupOutcome::None
+            }
             PopupHitKind::SelectAudioDevice(idx) => {
                 if let Some(dev) = self.audio_devices.get(idx).cloned() {
                     if set_default_audio_output_device(&dev.id) {
                         self.audio_devices = list_audio_output_devices();
+                        self.audio_app_sessions = list_audio_app_sessions();
+                        sort_app_sessions(&mut self.audio_app_sessions);
+                        self.app_mixer_scroll_y = 0.0;
                         return PopupOutcome::VolumeChanged(get_master_volume());
                     }
                 }
@@ -771,6 +853,29 @@ impl DockWidgetPopup {
         set_master_volume(pct)
     }
 
+    fn apply_app_volume_slider_x(&mut self, idx: usize, dip_x: f32) {
+        let Some((_, r)) = self
+            .app_slider_rects
+            .iter()
+            .find(|(i, _)| *i == idx)
+            .copied()
+        else {
+            return;
+        };
+        let Some(sess) = self.audio_app_sessions.get_mut(idx) else {
+            return;
+        };
+        let pct = if r[2] > 1.0 {
+            ((dip_x - r[0]) / r[2]).clamp(0.0, 1.0) * 100.0
+        } else {
+            sess.volume
+        };
+        let target = session_target_id(sess);
+        if set_app_session_volume(&target, pct) {
+            sess.volume = pct;
+        }
+    }
+
     pub(crate) fn render_popup(&mut self, input: &PopupRenderContext<'_>) -> Result<bool> {
         let Some(kind) = self.open_kind else {
             return Ok(false);
@@ -841,6 +946,7 @@ impl DockWidgetPopup {
         let cursor = self.cursor_local;
         let album_bmp = self.album_art_bmp.as_ref();
         let audio_devices = &self.audio_devices;
+        let audio_app_sessions = &self.audio_app_sessions;
         let cal_year = self.cal_year;
         let cal_month = self.cal_month;
         let adding_world_clock = self.adding_world_clock;
@@ -860,6 +966,10 @@ impl DockWidgetPopup {
         let mut scroll_y = self.scroll_y;
         let mut max_scroll_y = self.max_scroll_y;
         let mut volume_slider_rect = self.volume_slider_rect;
+        let mut app_slider_rects = std::mem::take(&mut self.app_slider_rects);
+        let mut app_mixer_rect = self.app_mixer_rect;
+        let mut app_mixer_scroll_y = self.app_mixer_scroll_y;
+        let mut app_mixer_max_scroll_y = self.app_mixer_max_scroll_y;
         let mut media_seek_bar_rect = self.media_seek_bar_rect;
         let mut media_duration_sec = self.media_duration_sec;
         let media_seek_preview = self.media_seek_preview;
@@ -877,6 +987,10 @@ impl DockWidgetPopup {
                 scroll_y: &mut scroll_y,
                 max_scroll_y: &mut max_scroll_y,
                 volume_slider_rect: &mut volume_slider_rect,
+                app_slider_rects: &mut app_slider_rects,
+                app_mixer_rect: &mut app_mixer_rect,
+                app_mixer_scroll_y: &mut app_mixer_scroll_y,
+                app_mixer_max_scroll_y: &mut app_mixer_max_scroll_y,
                 media_seek_bar_rect: &mut media_seek_bar_rect,
                 media_duration_sec: &mut media_duration_sec,
                 media_seek_preview,
@@ -885,7 +999,9 @@ impl DockWidgetPopup {
                 WidgetPopupKind::Media => draw_media_popup(&mut body, input, album_bmp),
                 WidgetPopupKind::Weather => draw_weather_popup(&mut body, input),
                 WidgetPopupKind::System => draw_system_popup(&mut body, input),
-                WidgetPopupKind::Volume => draw_volume_popup(&mut body, input, audio_devices),
+                WidgetPopupKind::Volume => {
+                    draw_volume_popup(&mut body, input, audio_devices, audio_app_sessions);
+                }
                 WidgetPopupKind::Clock => {
                     draw_clock_popup(&mut body, input, cal_year, cal_month, adding_world_clock);
                 }
@@ -913,6 +1029,10 @@ impl DockWidgetPopup {
         self.scroll_y = scroll_y;
         self.max_scroll_y = max_scroll_y;
         self.volume_slider_rect = volume_slider_rect;
+        self.app_slider_rects = app_slider_rects;
+        self.app_mixer_rect = app_mixer_rect;
+        self.app_mixer_scroll_y = app_mixer_scroll_y;
+        self.app_mixer_max_scroll_y = app_mixer_max_scroll_y;
         self.media_seek_bar_rect = media_seek_bar_rect;
         self.media_duration_sec = media_duration_sec;
         Ok(animating || copied_ip_active.is_some())
@@ -949,6 +1069,10 @@ pub(super) struct PopupDrawState<'a> {
     pub(super) scroll_y: &'a mut f32,
     pub(super) max_scroll_y: &'a mut f32,
     pub(super) volume_slider_rect: &'a mut [f32; 4],
+    pub(super) app_slider_rects: &'a mut Vec<(usize, [f32; 4])>,
+    pub(super) app_mixer_rect: &'a mut [f32; 4],
+    pub(super) app_mixer_scroll_y: &'a mut f32,
+    pub(super) app_mixer_max_scroll_y: &'a mut f32,
     pub(super) media_seek_bar_rect: &'a mut [f32; 4],
     pub(super) media_duration_sec: &'a mut f64,
     pub(super) media_seek_preview: Option<f64>,
