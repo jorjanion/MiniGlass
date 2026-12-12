@@ -602,6 +602,10 @@ pub enum ContextMenuOutcome {
     OpenLauncherSettings,
 }
 
+pub fn is_widget_tile(tile: &LaunchpadTile) -> bool {
+    tile.tile_kind == "widget" || tile.action.starts_with("widget:")
+}
+
 pub fn parse_accent_hex(hex: &str) -> Option<[f32; 4]> {
     let s = hex.trim().trim_start_matches('#');
     if s.len() != 6 && s.len() != 8 {
@@ -712,14 +716,23 @@ pub fn compute_launchpad_plan(
                         0.0
                     };
                     let row_gap = 14.0;
-                    let count = sec.tiles.len();
+                    let mut cur_col = 0usize;
+                    let mut cur_row = 0usize;
                     for (idx, tile) in sec.tiles.iter().enumerate() {
-                        let r = idx / cols;
-                        let c = idx % cols;
+                        let span = if is_widget_tile(tile) {
+                            2.min(cols)
+                        } else {
+                            1
+                        };
+                        if cur_col + span > cols {
+                            cur_col = 0;
+                            cur_row += 1;
+                        }
+                        let w = tile_w * span as f32 + tile_gap * (span.saturating_sub(1) as f32);
                         let rect = [
-                            grid_x + c as f32 * (tile_w + tile_gap),
-                            cur_y + r as f32 * (tile_h + row_gap),
-                            tile_w,
+                            grid_x + cur_col as f32 * (tile_w + tile_gap),
+                            cur_y + cur_row as f32 * (tile_h + row_gap),
+                            w,
                             tile_h,
                         ];
                         sec_tiles.push(TileLayoutItem {
@@ -730,19 +743,26 @@ pub fn compute_launchpad_plan(
                             index_in_section: idx,
                             section_kind: sec.kind,
                         });
+                        cur_col += span;
+                        if cur_col >= cols {
+                            cur_col = 0;
+                            cur_row += 1;
+                        }
                     }
-                    let total_items = count + usize::from(edit_mode);
                     if edit_mode {
-                        let r = count / cols;
-                        let c = count % cols;
+                        if cur_col >= cols {
+                            cur_col = 0;
+                            cur_row += 1;
+                        }
                         add_slot_rect = Some([
-                            grid_x + c as f32 * (tile_w + tile_gap),
-                            cur_y + r as f32 * (tile_h + row_gap),
+                            grid_x + cur_col as f32 * (tile_w + tile_gap),
+                            cur_y + cur_row as f32 * (tile_h + row_gap),
                             tile_w,
                             tile_h,
                         ]);
+                        cur_col += 1;
                     }
-                    let rows = total_items.max(1).div_ceil(cols);
+                    let rows = (cur_row + usize::from(cur_col > 0)).max(1);
                     cur_y += rows as f32 * tile_h + rows.saturating_sub(1) as f32 * row_gap;
                 }
                 LaunchpadSectionKind::ShortcutsBar => {
@@ -1545,5 +1565,59 @@ tile_kind = "app"
         let quick = quick_shortcut_presets();
         assert!(quick.iter().any(|(_, act, kind)| act.starts_with("https://") && kind == "url"));
         assert!(quick.iter().any(|(lbl, _, kind)| lbl == "Downloads" && kind == "shortcut"));
+    }
+
+    #[test]
+    fn tile_grid_packs_widget_tiles_with_two_column_span_without_overlap() {
+        let sec = LaunchpadSection {
+            id: "sec-1".into(),
+            title: "Mixed".into(),
+            kind: LaunchpadSectionKind::TileGrid,
+            columns: 3,
+            collapsed: false,
+            order: 0,
+            tiles: vec![
+                LaunchpadTile {
+                    id: "t1".into(),
+                    label: "System Monitor".into(),
+                    action: "widget:system_monitor".into(),
+                    tile_kind: "widget".into(),
+                    ..Default::default()
+                },
+                LaunchpadTile {
+                    id: "t2".into(),
+                    label: "Calculator".into(),
+                    action: "widget:calculator".into(),
+                    tile_kind: "widget".into(),
+                    ..Default::default()
+                },
+                LaunchpadTile {
+                    id: "t3".into(),
+                    label: "Brave".into(),
+                    action: "brave.exe".into(),
+                    tile_kind: "app".into(),
+                    ..Default::default()
+                },
+            ],
+        };
+        let plan = compute_launchpad_plan(
+            1440.0,
+            900.0,
+            [360.0, 120.0, 720.0, 52.0],
+            6,
+            &[sec],
+            false,
+            0.0,
+        );
+        let tiles = &plan.sections[0].tiles;
+        assert_eq!(tiles.len(), 3);
+        // t1 spans cols 0..2 on row 0
+        assert!(tiles[0].rect[2] > tiles[2].rect[2] * 1.5);
+        // t2 (span 2) wouldn't fit in col 2 of 3-col grid, so it wraps to row 1
+        assert!(tiles[1].rect[1] > tiles[0].rect[1] + tiles[0].rect[3]);
+        assert!((tiles[1].rect[0] - tiles[0].rect[0]).abs() < 0.01);
+        // t3 (span 1) fits in col 2 on row 1 next to t2
+        assert!((tiles[2].rect[1] - tiles[1].rect[1]).abs() < 0.01);
+        assert!(tiles[2].rect[0] >= tiles[1].rect[0] + tiles[1].rect[2]);
     }
 }

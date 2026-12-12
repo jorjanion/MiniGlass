@@ -53,23 +53,23 @@ use miniglass_render::d2d_helpers::create_text_format;
 use miniglass_render::surface::make_glass_uniforms_from_theme;
 use miniglass_render::{
     apply_surface_opacity, create_bitmap_from_rgba, d2d_color, draw_app_icon_fallback,
-    draw_brand_mark, draw_close_icon, draw_external_icon, draw_folder_icon, draw_gear_icon,
-    draw_glass_pill, draw_hairline_h, draw_music_icon, draw_power_action_icon, draw_power_icon,
-    draw_progress_bar, draw_search_icon, draw_telemetry_icon, draw_terminal_vector_icon,
-    draw_text, draw_text_centered, draw_timer_icon, draw_widget_icon, hairline_color,
-    surface_fill, CompositionSurface, GlassMenuTheme, GlassUniforms, PowerGlyph, RenderDevice,
-    SpringValue, WindowPlacement,
+    draw_battery_meter, draw_brand_mark, draw_checkbox_icon, draw_close_icon,
+    draw_external_icon, draw_folder_icon, draw_gear_icon, draw_glass_pill, draw_hairline_h,
+    draw_music_icon, draw_power_action_icon, draw_power_icon, draw_progress_bar, draw_search_icon,
+    draw_telemetry_icon, draw_terminal_vector_icon, draw_text, draw_text_centered,
+    draw_timer_icon, draw_widget_icon, hairline_color, surface_fill, CompositionSurface,
+    GlassMenuTheme, GlassUniforms, PowerGlyph, RenderDevice, SpringValue, WindowPlacement,
 };
 
 use crate::apps_index::{index_installed_apps, AppIconCache, IndexedApp};
 use crate::launchpad::{
     add_section, compute_drop_target, compute_launchpad_plan, delete_section, duplicate_tile,
-    infer_label_from_target, infer_shortcut_kind, move_section, move_tile_in_section,
-    move_tile_to_section, parse_accent_hex, quick_shortcut_presets, remove_tile, rename_section,
-    set_section_kind_and_cols, show_section_context_menu, show_tile_context_menu,
-    toggle_section_collapsed, upsert_tile, AddTileStep, ContextMenuOutcome, DragTileState,
-    LaunchpadLayoutPlan, LaunchpadModal, ModalMode, TileWizardKind, ACCENT_SWATCHES,
-    SYSTEM_ACTION_PRESETS, WIDGET_PRESETS,
+    infer_label_from_target, infer_shortcut_kind, is_widget_tile, move_section,
+    move_tile_in_section, move_tile_to_section, parse_accent_hex, quick_shortcut_presets,
+    remove_tile, rename_section, set_section_kind_and_cols, show_section_context_menu,
+    show_tile_context_menu, toggle_section_collapsed, upsert_tile, AddTileStep,
+    ContextMenuOutcome, DragTileState, LaunchpadLayoutPlan, LaunchpadModal, ModalMode,
+    TileWizardKind, ACCENT_SWATCHES, SYSTEM_ACTION_PRESETS, WIDGET_PRESETS,
 };
 use crate::search::{build_spotlight_results, SearchResult, SearchResultKind};
 
@@ -1781,8 +1781,11 @@ fn make_launcher_glass_panels(
                 continue;
             }
             match sec.kind {
-                LaunchpadSectionKind::WidgetsStrip => {
+                LaunchpadSectionKind::WidgetsStrip | LaunchpadSectionKind::TileGrid => {
                     for item in &sec.tiles {
+                        if sec.kind == LaunchpadSectionKind::TileGrid && !is_widget_tile(&item.tile) {
+                            continue;
+                        }
                         let card_dip = transform_rect_around(
                             item.rect,
                             origin_cx,
@@ -1843,7 +1846,6 @@ fn make_launcher_glass_panels(
                         panels.push(chip_glass);
                     }
                 }
-                LaunchpadSectionKind::TileGrid => {}
             }
         }
     }
@@ -2974,22 +2976,40 @@ fn draw_launchpad_sections(
                         );
                     }
                     LaunchpadSectionKind::TileGrid => {
-                        draw_launchpad_tile_card(
-                            ctx,
-                            dwrite,
-                            d2d_factory,
-                            item.rect,
-                            &item.tile,
-                            tokens,
-                            tile_accent,
-                            hw,
-                            media,
-                            hovered,
-                            edit_mode,
-                            is_dragged,
-                            icon_rgba_cache,
-                            icon_bmp_cache,
-                        );
+                        if is_widget_tile(&item.tile) {
+                            draw_widget_strip_card(
+                                ctx,
+                                dwrite,
+                                d2d_factory,
+                                item.rect,
+                                &item.tile,
+                                tokens,
+                                tile_accent,
+                                hw,
+                                media,
+                                hovered,
+                                edit_mode,
+                                icon_rgba_cache,
+                                icon_bmp_cache,
+                            );
+                        } else {
+                            draw_launchpad_tile_card(
+                                ctx,
+                                dwrite,
+                                d2d_factory,
+                                item.rect,
+                                &item.tile,
+                                tokens,
+                                tile_accent,
+                                hw,
+                                media,
+                                hovered,
+                                edit_mode,
+                                is_dragged,
+                                icon_rgba_cache,
+                                icon_bmp_cache,
+                            );
+                        }
                     }
                     LaunchpadSectionKind::ShortcutsBar => {
                         draw_shortcut_chip(
@@ -3504,6 +3524,168 @@ fn draw_widget_strip_card(
                 ctx,
                 dwrite,
                 sub,
+                [cx + 18.0, cy + 68.0, card_w - 36.0, 18.0],
+                11.5,
+                500,
+                text_sec,
+                false,
+                false,
+            );
+        }
+        "widget:calculator" => {
+            draw_text(
+                ctx,
+                dwrite,
+                "CALCULATOR",
+                [cx + 18.0, cy + 13.0, card_w - 86.0, 14.0],
+                9.5,
+                600,
+                [text_sec[0], text_sec[1], text_sec[2], text_sec[3] * 0.82],
+                false,
+                false,
+            );
+            let pad_x = cx + card_w - 64.0;
+            let pad_y = cy + 16.0;
+            for row in 0..3 {
+                for col in 0..3 {
+                    let kr = [pad_x + col as f32 * 16.0, pad_y + row as f32 * 16.0, 12.0, 12.0];
+                    let is_op = col == 2 || (row == 2 && col == 1);
+                    let kfill = if is_op {
+                        [accent[0], accent[1], accent[2], 0.36]
+                    } else {
+                        surface_fill(tokens, 0.14)
+                    };
+                    draw_glass_pill(ctx, kr, 4.0, kfill, hairline_color(tokens, 0.16), 0.7);
+                }
+            }
+            let disp_w = (card_w - 92.0).max(76.0);
+            let disp_r = [cx + 16.0, cy + 32.0, disp_w, 34.0];
+            draw_glass_pill(
+                ctx,
+                disp_r,
+                10.0,
+                surface_fill(tokens, 0.08),
+                hairline_color(tokens, 0.16),
+                0.8,
+            );
+            draw_text_right_vcentered(
+                ctx,
+                dwrite,
+                "0",
+                [disp_r[0] + 8.0, disp_r[1], disp_r[2] - 18.0, disp_r[3]],
+                20.0,
+                600,
+                text_pri,
+            );
+            draw_text(
+                ctx,
+                dwrite,
+                "Click to open · Math in Search",
+                [cx + 18.0, cy + 72.0, card_w - 36.0, 16.0],
+                11.0,
+                500,
+                text_sec,
+                false,
+                false,
+            );
+        }
+        "widget:todo_notes" => {
+            draw_text(
+                ctx,
+                dwrite,
+                "NOTES & TO-DO",
+                [cx + 18.0, cy + 13.0, card_w - 60.0, 14.0],
+                9.5,
+                600,
+                [text_sec[0], text_sec[1], text_sec[2], text_sec[3] * 0.82],
+                false,
+                false,
+            );
+            draw_checkbox_icon(
+                ctx,
+                d2d_factory,
+                [cx + card_w - 34.0, cy + 11.0, 18.0, 18.0],
+                true,
+                accent,
+                hairline_color(tokens, 0.35),
+            );
+            let rows = [
+                (true, "Tasks & Deadlines"),
+                (false, "Scratchpad & Quick Notes"),
+            ];
+            for (idx, (checked, text)) in rows.iter().enumerate() {
+                let ry = cy + 35.0 + idx as f32 * 25.0;
+                draw_checkbox_icon(
+                    ctx,
+                    d2d_factory,
+                    [cx + 18.0, ry + 1.0, 14.0, 14.0],
+                    *checked,
+                    accent,
+                    hairline_color(tokens, 0.35),
+                );
+                draw_text_left_vcentered(
+                    ctx,
+                    dwrite,
+                    text,
+                    [cx + 38.0, ry, card_w - 54.0, 16.0],
+                    11.5,
+                    if *checked { 600 } else { 500 },
+                    if *checked { text_pri } else { text_sec },
+                );
+            }
+        }
+        "widget:battery" => {
+            draw_text(
+                ctx,
+                dwrite,
+                "BATTERIES",
+                [cx + 18.0, cy + 13.0, card_w - 86.0, 14.0],
+                9.5,
+                600,
+                [text_sec[0], text_sec[1], text_sec[2], text_sec[3] * 0.82],
+                false,
+                false,
+            );
+            let badge_r = [cx + card_w - 58.0, cy + 11.0, 42.0, 18.0];
+            draw_glass_pill(
+                ctx,
+                badge_r,
+                9.0,
+                [accent[0], accent[1], accent[2], 0.16],
+                [accent[0], accent[1], accent[2], 0.32],
+                0.75,
+            );
+            draw_text_centered(ctx, dwrite, "LIVE", badge_r, 9.5, 600, accent);
+
+            let meter_r = [cx + 18.0, cy + 38.0, 38.0, 19.0];
+            draw_battery_meter(
+                ctx,
+                d2d_factory,
+                meter_r,
+                100,
+                false,
+                false,
+                20,
+                10,
+                tokens,
+                accent,
+                1.0,
+            );
+            draw_text(
+                ctx,
+                dwrite,
+                "Peripherals",
+                [cx + 66.0, cy + 33.0, card_w - 82.0, 28.0],
+                19.0,
+                600,
+                text_pri,
+                false,
+                false,
+            );
+            draw_text(
+                ctx,
+                dwrite,
+                "Click to view battery levels",
                 [cx + 18.0, cy + 68.0, card_w - 36.0, 18.0],
                 11.5,
                 500,
