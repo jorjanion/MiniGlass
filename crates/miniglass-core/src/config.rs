@@ -98,6 +98,9 @@ pub enum DockWidgetKind {
     TraySettings,
     Power,
     CustomButton,
+    FolderStack,
+    VirtualDesktops,
+    FocusMode,
 }
 
 impl DockWidgetKind {
@@ -119,6 +122,9 @@ impl DockWidgetKind {
             Self::TraySettings => "Settings Button",
             Self::Power => "Power & Session",
             Self::CustomButton => "Custom Shortcut",
+            Self::FolderStack => "Folder Stack",
+            Self::VirtualDesktops => "Virtual Desktops",
+            Self::FocusMode => "Focus Mode",
         }
     }
 
@@ -140,6 +146,9 @@ impl DockWidgetKind {
             Self::TraySettings => "tray_settings",
             Self::Power => "power",
             Self::CustomButton => "custom_button",
+            Self::FolderStack => "folder_stack",
+            Self::VirtualDesktops => "virtual_desktops",
+            Self::FocusMode => "focus_mode",
         }
     }
 
@@ -382,7 +391,10 @@ impl DockMonitorConfig {
             DockWidgetKind::Launcher
             | DockWidgetKind::AppsStrip
             | DockWidgetKind::Notifications
-            | DockWidgetKind::CustomButton => true,
+            | DockWidgetKind::CustomButton
+            | DockWidgetKind::FolderStack
+            | DockWidgetKind::VirtualDesktops
+            | DockWidgetKind::FocusMode => true,
         }
     }
 
@@ -403,7 +415,10 @@ impl DockMonitorConfig {
             DockWidgetKind::Launcher
             | DockWidgetKind::AppsStrip
             | DockWidgetKind::Notifications
-            | DockWidgetKind::CustomButton => {}
+            | DockWidgetKind::CustomButton
+            | DockWidgetKind::FolderStack
+            | DockWidgetKind::VirtualDesktops
+            | DockWidgetKind::FocusMode => {}
         }
     }
 

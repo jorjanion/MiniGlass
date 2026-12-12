@@ -110,6 +110,9 @@ pub(crate) fn horizontal_widget_width_dip(
                 78.0
             }
         }
+        DockWidgetKind::FolderStack
+        | DockWidgetKind::VirtualDesktops
+        | DockWidgetKind::FocusMode => 32.0,
     }
 }
 
@@ -155,6 +158,9 @@ pub(crate) fn vertical_widget_height_dip(
         DockWidgetKind::TraySettings => 32.0,
         DockWidgetKind::Power => 32.0,
         DockWidgetKind::CustomButton => 32.0,
+        DockWidgetKind::FolderStack
+        | DockWidgetKind::VirtualDesktops
+        | DockWidgetKind::FocusMode => 32.0,
     }
 }
 
@@ -457,7 +463,10 @@ fn draw_widget_h(
                 kind: HitAction::Launcher,
             });
         }
-        DockWidgetKind::AppsStrip => {}
+        DockWidgetKind::AppsStrip
+        | DockWidgetKind::FolderStack
+        | DockWidgetKind::VirtualDesktops
+        | DockWidgetKind::FocusMode => {}
         DockWidgetKind::Notifications => {
             let h = step_hover(
                 hover_weights,
@@ -1355,7 +1364,10 @@ fn draw_widget_v(
                 kind: HitAction::Launcher,
             });
         }
-        DockWidgetKind::AppsStrip => {}
+        DockWidgetKind::AppsStrip
+        | DockWidgetKind::FolderStack
+        | DockWidgetKind::VirtualDesktops
+        | DockWidgetKind::FocusMode => {}
         DockWidgetKind::Notifications => {
             let btn = [center_x - 16.0, top, 32.0, 32.0];
             let h = step_hover(
