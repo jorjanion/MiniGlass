@@ -7,6 +7,7 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use crate::semver::SemVer;
 use crate::verify::{parse_sha256_sums, verify_file_hash};
@@ -48,10 +49,18 @@ pub fn is_portable_mode() -> bool {
     false
 }
 
+fn updater_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .timeout_read(Duration::from_secs(60))
+        .build()
+}
+
 pub fn check_latest_release(repo: &str, current_version: &str) -> Result<Option<ReleaseUpdateInfo>> {
     let current = SemVer::parse(current_version).context("invalid current version")?;
     let url = format!("https://api.github.com/repos/{repo}/releases/latest");
-    let resp = ureq::get(&url)
+    let resp = updater_agent()
+        .get(&url)
         .set("User-Agent", "MiniGlass-Updater/1.0")
         .set("Accept", "application/vnd.github+json")
         .call()?;
@@ -95,10 +104,18 @@ pub fn download_and_verify(info: &ReleaseUpdateInfo) -> Result<PathBuf> {
     fs::create_dir_all(&stage_dir)?;
     let target_file = stage_dir.join(&info.asset_name);
 
-    download_to_file(&info.download_url, &target_file)?;
+    let Some(sums_url) = info.checksums_url.as_deref() else {
+        let _ = fs::remove_file(&target_file);
+        anyhow::bail!("release missing mandatory SHA256SUMS.txt");
+    };
 
-    if let Some(sums_url) = &info.checksums_url {
-        let sums_path = stage_dir.join("SHA256SUMS.txt");
+    if let Err(err) = download_to_file(&info.download_url, &target_file) {
+        let _ = fs::remove_file(&target_file);
+        return Err(err);
+    }
+
+    let sums_path = stage_dir.join("SHA256SUMS.txt");
+    let verify_result = (|| -> Result<()> {
         download_to_file(sums_url, &sums_path)?;
         let sums_raw = fs::read_to_string(&sums_path)?;
         let sums = parse_sha256_sums(&sums_raw);
@@ -106,16 +123,23 @@ pub fn download_and_verify(info: &ReleaseUpdateInfo) -> Result<PathBuf> {
             .get(&info.asset_name)
             .context("asset missing from SHA256SUMS.txt")?;
         if !verify_file_hash(&target_file, expected)? {
-            let _ = fs::remove_file(&target_file);
             anyhow::bail!("SHA-256 verification failed for {}", info.asset_name);
         }
+        Ok(())
+    })();
+
+    if let Err(err) = verify_result {
+        let _ = fs::remove_file(&target_file);
+        let _ = fs::remove_file(&sums_path);
+        return Err(err);
     }
 
     Ok(target_file)
 }
 
 fn download_to_file(url: &str, dest: &Path) -> Result<()> {
-    let resp = ureq::get(url)
+    let resp = updater_agent()
+        .get(url)
         .set("User-Agent", "MiniGlass-Updater/1.0")
         .call()?;
     let mut reader = resp.into_reader();
@@ -129,6 +153,27 @@ fn build_apply_update_script(pid: u32, downloaded_pkg: &Path, current_exe: &Path
     let ps_esc = |p: &Path| p.to_string_lossy().replace('\'', "''");
     let pkg = ps_esc(downloaded_pkg);
     let exe = ps_esc(current_exe);
+    let stage_dir = downloaded_pkg.parent().unwrap_or_else(|| Path::new("."));
+    let sums = ps_esc(&stage_dir.join("SHA256SUMS.txt"));
+    let remove_stage_dir = if stage_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("MiniGlassUpdate"))
+    {
+        let stage = ps_esc(stage_dir);
+        format!(
+            "if ((Get-ChildItem -Path '{stage}' -Force -ErrorAction SilentlyContinue | Measure-Object).Count -eq 0) {{ Remove-Item -Path '{stage}' -Force -ErrorAction SilentlyContinue }}\n"
+        )
+    } else {
+        String::new()
+    };
+
+    let cleanup = format!(
+        "Remove-Item -Path '{pkg}' -Force -ErrorAction SilentlyContinue\n\
+         Remove-Item -Path '{sums}' -Force -ErrorAction SilentlyContinue\n\
+         if ($PSCommandPath) {{ Remove-Item -Path $PSCommandPath -Force -ErrorAction SilentlyContinue }}\n\
+         {remove_stage_dir}"
+    );
 
     if downloaded_pkg
         .extension()
@@ -138,14 +183,25 @@ fn build_apply_update_script(pid: u32, downloaded_pkg: &Path, current_exe: &Path
         format!(
             "Wait-Process -Id {pid} -ErrorAction SilentlyContinue\n\
              Start-Process msiexec.exe -ArgumentList '/i','\"{pkg}\"','/qn','/norestart' -Wait\n\
-             Start-Process -FilePath '{exe}'\n",
+             Start-Process -FilePath '{exe}'\n\
+             {cleanup}",
         )
     } else {
         let install_dir = ps_esc(current_exe.parent().unwrap_or_else(|| Path::new(".")));
         format!(
             "Wait-Process -Id {pid} -ErrorAction SilentlyContinue\n\
-             Expand-Archive -Path '{pkg}' -DestinationPath '{install_dir}' -Force\n\
-             Start-Process -FilePath '{exe}'\n",
+             for ($attempt = 1; $attempt -le 5; $attempt++) {{\n\
+                 try {{\n\
+                     Expand-Archive -Path '{pkg}' -DestinationPath '{install_dir}' -Force -ErrorAction Stop\n\
+                     break\n\
+                 }} catch {{\n\
+                     if ($attempt -lt 5) {{\n\
+                         Start-Sleep -Milliseconds 400\n\
+                     }}\n\
+                 }}\n\
+             }}\n\
+             Start-Process -FilePath '{exe}'\n\
+             {cleanup}",
         )
     }
 }
@@ -200,7 +256,60 @@ mod tests {
         let msi = Path::new(r"C:\Temp\MiniGlass-v0.2.0-x64.msi");
         let exe = Path::new(r"C:\Users\O'Connor\AppData\Local\MiniGlass\miniglass.exe");
         let script = build_apply_update_script(1234, msi, exe);
-        assert!(script.contains("Start-Process -FilePath 'C:\\Users\\O''Connor\\AppData\\Local\\MiniGlass\\miniglass.exe'"));
+        assert!(script.contains(
+            "Start-Process -FilePath 'C:\\Users\\O''Connor\\AppData\\Local\\MiniGlass\\miniglass.exe'"
+        ));
         assert!(!script.contains("-FilePath '\""));
+        assert!(script.contains(
+            "Remove-Item -Path 'C:\\Temp\\MiniGlass-v0.2.0-x64.msi' -Force -ErrorAction SilentlyContinue"
+        ));
+        assert!(script.contains("Remove-Item -Path $PSCommandPath -Force -ErrorAction SilentlyContinue"));
+    }
+
+    #[test]
+    fn portable_update_script_has_retry_loop_and_cleanup() {
+        let zip = Path::new(r"C:\Temp\MiniGlassUpdate\MiniGlass-v0.2.0-x64-portable.zip");
+        let exe = Path::new(r"C:\Portable\MiniGlass\miniglass.exe");
+        let script = build_apply_update_script(4321, zip, exe);
+        assert!(script.contains("for ($attempt = 1; $attempt -le 5; $attempt++)"));
+        assert!(script.contains(
+            "Expand-Archive -Path 'C:\\Temp\\MiniGlassUpdate\\MiniGlass-v0.2.0-x64-portable.zip' -DestinationPath 'C:\\Portable\\MiniGlass' -Force -ErrorAction Stop"
+        ));
+        assert!(script.contains("Start-Sleep -Milliseconds 400"));
+        assert!(script.contains("Start-Process -FilePath 'C:\\Portable\\MiniGlass\\miniglass.exe'"));
+        assert!(script.contains(
+            "Remove-Item -Path 'C:\\Temp\\MiniGlassUpdate\\MiniGlass-v0.2.0-x64-portable.zip' -Force -ErrorAction SilentlyContinue"
+        ));
+        assert!(script.contains(
+            "Remove-Item -Path 'C:\\Temp\\MiniGlassUpdate\\SHA256SUMS.txt' -Force -ErrorAction SilentlyContinue"
+        ));
+        assert!(script.contains(
+            "Remove-Item -Path 'C:\\Temp\\MiniGlassUpdate' -Force -ErrorAction SilentlyContinue"
+        ));
+    }
+
+    #[test]
+    fn download_and_verify_fails_closed_without_checksums() {
+        let stage_dir = std::env::temp_dir().join("MiniGlassUpdate");
+        fs::create_dir_all(&stage_dir).unwrap();
+        let asset_name = format!("MiniGlass-missing-sums-test-{}.msi", std::process::id());
+        let partial_file = stage_dir.join(&asset_name);
+        fs::write(&partial_file, b"partial-bytes").unwrap();
+        assert!(partial_file.exists());
+
+        let info = ReleaseUpdateInfo {
+            version: "v9.9.9".to_string(),
+            asset_name,
+            download_url: "https://example.invalid/miniglass.msi".to_string(),
+            checksums_url: None,
+        };
+
+        let err = download_and_verify(&info).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("release missing mandatory SHA256SUMS.txt"),
+            "unexpected error: {err}"
+        );
+        assert!(!partial_file.exists());
     }
 }

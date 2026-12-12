@@ -80,21 +80,6 @@
         </Component>
 
         <Directory Id="AssetsDir" Name="assets">
-          <Directory Id="ShadersDir" Name="shaders">
-            <Component Id="ShadersComponent" Guid="B8B6C9B1-5217-4A21-A531-0D1A5D2F1C01">
-              <File Source="$(var.AssetsDir)\shaders\liquid_glass.hlsl" KeyPath="yes" />
-              <File Source="$(var.AssetsDir)\shaders\dual_kawase.hlsl" />
-              <File Source="$(var.AssetsDir)\shaders\wallpaper_transitions.hlsl" />
-            </Component>
-          </Directory>
-          <Directory Id="ThemesDir" Name="themes">
-            <Component Id="ThemesComponent" Guid="C2A8E3D4-6711-4A10-9F22-510C93D4C802">
-              <File Source="$(var.AssetsDir)\themes\liquid_glass.json" KeyPath="yes" />
-              <File Source="$(var.AssetsDir)\themes\frosted_matte.json" />
-              <File Source="$(var.AssetsDir)\themes\oled_pure.json" />
-              <File Source="$(var.AssetsDir)\themes\crystal_light.json" />
-            </Component>
-          </Directory>
           <Directory Id="IconsDir" Name="icons">
             <Component Id="IconsComponent" Guid="D10E4A22-91D4-47E9-8C33-6F1272B9A903">
               <File Source="$(var.AssetsDir)\icons\miniglass.ico" KeyPath="yes" />
@@ -151,8 +136,6 @@
     <Feature Id="MainFeature" Title="MiniGlass" Level="1">
       <ComponentRef Id="MainExeComponent" />
       <ComponentRef Id="AutostartComponent" />
-      <ComponentRef Id="ShadersComponent" />
-      <ComponentRef Id="ThemesComponent" />
       <ComponentRef Id="IconsComponent" />
       <ComponentRef Id="StartMenuShortcut" />
     </Feature>
