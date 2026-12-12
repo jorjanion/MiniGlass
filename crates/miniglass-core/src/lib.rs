@@ -10,6 +10,7 @@ pub mod i18n;
 pub mod icon_extract;
 pub mod lyrics;
 pub mod monitors;
+pub mod notifications;
 pub mod pinned_apps;
 pub mod power;
 pub mod profiles;
@@ -71,6 +72,10 @@ pub use lyrics::{
 };
 pub use monitors::{
     cursor_monitor, enable_per_monitor_dpi_v2, enumerate_monitors, MonitorInfo,
+};
+pub use notifications::{
+    open_native_notification_center, windows_ticks_to_unix, NotificationItem, NotificationService,
+    NotificationsSnapshot,
 };
 pub use pinned_apps::import_windows_pinned_taskbar_apps;
 pub use power::{

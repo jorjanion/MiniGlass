@@ -88,6 +88,7 @@ windows = { version = "0.58", features = [
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
     "Devices_Bluetooth",
+    "ApplicationModel",
     "Devices_Bluetooth_GenericAttributeProfile",
     "Devices_Enumeration",
     "Devices_Power",
