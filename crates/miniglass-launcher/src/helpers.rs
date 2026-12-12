@@ -22,7 +22,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId,
-    SetForegroundWindow, ASFW_ANY,
+    IsIconic, IsWindow, SetForegroundWindow, ShowWindow, ASFW_ANY, SW_RESTORE,
 };
 
 use miniglass_render::d2d_color;
@@ -182,6 +182,23 @@ pub(crate) fn force_foreground(hwnd: windows::Win32::Foundation::HWND) {
             let _ = AttachThreadInput(cur_tid, fg_tid, false);
         }
     }
+}
+
+pub fn focus_window_hwnd(hwnd_raw: isize) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return false;
+        }
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+    }
+    force_foreground(hwnd);
+    true
 }
 
 pub(crate) fn local_time_and_date() -> (String, String) {

@@ -1,5 +1,9 @@
 pub mod apps_index;
 pub mod calculator;
+pub mod clipboard;
+pub mod converter;
+pub mod file_search;
+pub mod frecency;
 pub mod launchpad;
 pub mod search;
 pub mod win_hook;
@@ -8,6 +12,9 @@ mod helpers;
 mod modals;
 mod render_launchpad;
 mod render_spotlight;
+
+pub use helpers::focus_window_hwnd as focus_window;
+pub use search::OpenWindowEntry;
 
 use anyhow::Result;
 use std::collections::HashMap;
@@ -41,9 +48,13 @@ use miniglass_render::{
 };
 
 use crate::apps_index::{index_installed_apps, AppIconCache, IndexedApp};
+use crate::clipboard::ClipboardHistory;
+use crate::converter::FxRatesService;
+use crate::file_search::FileSearchService;
+use crate::frecency::{app_frecency_key, cmd_frecency_key, now_unix_secs, FrecencyStore};
 use crate::helpers::{
-    copy_to_clipboard, filter_apps, force_foreground, pick_path_dialog, point_in_rect,
-    read_clipboard_text, scale_rect, shell_open,
+    copy_to_clipboard, filter_apps, focus_window_hwnd, force_foreground, pick_path_dialog,
+    point_in_rect, read_clipboard_text, scale_rect, shell_open,
 };
 use crate::launchpad::{
     add_section, compute_drop_target, compute_launchpad_plan, delete_section, duplicate_tile,
@@ -59,7 +70,10 @@ use crate::render_launchpad::{
     draw_launcher_power_button, draw_launcher_power_popover, draw_launchpad_sections,
 };
 use crate::render_spotlight::{draw_spotlight_results, draw_spotlight_search_bar};
-use crate::search::{build_spotlight_results, SearchResult, SearchResultKind};
+use crate::search::{
+    build_spotlight_results_ext, parse_clipboard_query, parse_file_search_query, SearchResult,
+    SearchResultKind, SpotlightSearchContext,
+};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum LauncherAction {
@@ -221,6 +235,12 @@ pub struct LauncherController {
     selected_idx: usize,
     apps: Vec<IndexedApp>,
     apps_rx: mpsc::Receiver<Vec<IndexedApp>>,
+    open_windows: Vec<OpenWindowEntry>,
+    frecency: FrecencyStore,
+    clipboard: ClipboardHistory,
+    clipboard_persistence_loaded: bool,
+    file_search: FileSearchService,
+    fx_service: FxRatesService,
     results: Vec<SearchResult>,
     hits: Vec<HitRect>,
     hover_pos_px: Option<[f32; 2]>,
@@ -266,6 +286,12 @@ impl LauncherController {
             selected_idx: 0,
             apps: Vec::new(),
             apps_rx,
+            open_windows: Vec::new(),
+            frecency: FrecencyStore::load_default(),
+            clipboard: ClipboardHistory::default(),
+            clipboard_persistence_loaded: false,
+            file_search: FileSearchService::new(),
+            fx_service: FxRatesService::new(),
             results: Vec::new(),
             hits: Vec::new(),
             hover_pos_px: None,
@@ -297,10 +323,57 @@ impl LauncherController {
         self.hits.clear();
     }
 
+    pub fn set_open_windows(&mut self, windows: Vec<OpenWindowEntry>) {
+        self.open_windows = windows;
+        if self.is_open && !self.query.is_empty() {
+            self.refresh_results();
+        }
+    }
+
+    pub fn push_clipboard_text(&mut self, text: String, cfg: &LauncherConfig) {
+        if !cfg.enable_clipboard_history {
+            return;
+        }
+        self.sync_clipboard_persistence(cfg);
+        let unchanged_top = self
+            .clipboard
+            .entries()
+            .first()
+            .is_some_and(|e| e.text == text);
+        if unchanged_top {
+            return;
+        }
+        self.clipboard.push(text);
+        if cfg.persist_clipboard_history {
+            self.clipboard.save_default();
+        }
+        if self.is_open && parse_clipboard_query(&self.query).is_some() {
+            self.refresh_results();
+        }
+    }
+
+    fn sync_clipboard_persistence(&mut self, cfg: &LauncherConfig) {
+        self.clipboard.set_max_items(cfg.clipboard_max_items);
+        if cfg.persist_clipboard_history && !self.clipboard_persistence_loaded {
+            let mut loaded = ClipboardHistory::load_default(cfg.clipboard_max_items);
+            for existing in self.clipboard.entries().iter().rev() {
+                loaded.push_at(existing.text.clone(), existing.copied_unix);
+            }
+            self.clipboard = loaded;
+            self.clipboard_persistence_loaded = true;
+        }
+    }
+
     pub fn poll_apps_index(&mut self) -> bool {
         let mut updated = false;
         while let Ok(apps) = self.apps_rx.try_recv() {
             self.apps = apps;
+            updated = true;
+        }
+        if self.file_search.poll() {
+            updated = true;
+        }
+        if self.fx_service.poll() {
             updated = true;
         }
         if updated && self.is_open {
@@ -328,6 +401,7 @@ impl LauncherController {
         self.open_spring.is_active()
             || self.results_spring.is_active()
             || self.drop_h_spring.is_active()
+            || self.file_search.is_searching()
             || (!self.is_closing && self.caret_is_on() != self.last_caret_on)
     }
 
@@ -570,6 +644,15 @@ impl LauncherController {
 
         self.last_external_cfg = Some(cfg.launcher.clone());
         self.working_cfg = Some(cfg.launcher.clone());
+        if cfg.launcher.enable_clipboard_history {
+            self.sync_clipboard_persistence(&cfg.launcher);
+            if let Some(current_clip) = read_clipboard_text() {
+                self.push_clipboard_text(current_clip, &cfg.launcher);
+            }
+        }
+        if cfg.launcher.enable_currency_converter {
+            self.fx_service.trigger_refresh_if_stale();
+        }
 
         let resuming_from_close = self.is_open && self.is_closing;
         if !resuming_from_close {
@@ -640,6 +723,7 @@ impl LauncherController {
         self.power_menu_open = false;
         self.pending_power_confirm = None;
         self.open_spring.set_target(0.0);
+        self.file_search.cancel();
         if let Some(surf) = &self.surface {
             unsafe {
                 let _ = KillTimer(surf.hwnd, CARET_BLINK_TIMER_ID);
@@ -663,6 +747,7 @@ impl LauncherController {
         self.drop_h_spring.snap(0.0);
         self.query.clear();
         self.results.clear();
+        self.file_search.cancel();
         if let Some(surf) = &self.surface {
             unsafe {
                 let _ = KillTimer(surf.hwnd, CARET_BLINK_TIMER_ID);
@@ -1545,7 +1630,38 @@ impl LauncherController {
     }
 
     fn refresh_results(&mut self) {
-        self.results = build_spotlight_results(&self.query, &self.apps);
+        let lc = self
+            .working_cfg
+            .as_ref()
+            .or(self.last_external_cfg.as_ref())
+            .cloned()
+            .unwrap_or_default();
+
+        if lc.enable_file_search {
+            if let Some(file_q) = parse_file_search_query(&self.query) {
+                if !file_q.is_empty() {
+                    self.file_search.request_search(file_q);
+                } else {
+                    self.file_search.cancel();
+                }
+            } else {
+                self.file_search.cancel();
+            }
+        } else {
+            self.file_search.cancel();
+        }
+
+        let ctx = SpotlightSearchContext {
+            apps: &self.apps,
+            open_windows: &self.open_windows,
+            file_matches: self.file_search.results(),
+            clipboard: Some(&self.clipboard),
+            frecency: Some(&self.frecency),
+            fx_rates: Some(self.fx_service.rates()),
+            cfg: &lc,
+            now_unix: now_unix_secs(),
+        };
+        self.results = build_spotlight_results_ext(&self.query, &ctx);
         self.selected_idx = 0;
         self.results_spring
             .set_target(if self.results.is_empty() { 0.0 } else { 1.0 });
@@ -1558,9 +1674,33 @@ impl LauncherController {
         let out = match res.kind {
             SearchResultKind::Calculator { value } => {
                 copy_to_clipboard(&value);
+                self.push_clipboard_text(value, &cfg.launcher);
+                LauncherAction::None
+            }
+            SearchResultKind::UnitConversion { raw_value, .. } => {
+                copy_to_clipboard(&raw_value);
+                self.push_clipboard_text(raw_value, &cfg.launcher);
+                LauncherAction::None
+            }
+            SearchResultKind::OpenWindow { hwnd_raw, .. } => {
+                self.close();
+                let _ = focus_window_hwnd(hwnd_raw);
+                return LauncherAction::None;
+            }
+            SearchResultKind::FileEntry { path, .. } => {
+                shell_open(&path);
+                LauncherAction::None
+            }
+            SearchResultKind::ClipboardEntry { text, .. } => {
+                copy_to_clipboard(&text);
+                self.push_clipboard_text(text, &cfg.launcher);
                 LauncherAction::None
             }
             SearchResultKind::App { exec_path } => {
+                if cfg.launcher.enable_frecency {
+                    self.frecency.record_use(&app_frecency_key(&exec_path));
+                    self.frecency.save_default();
+                }
                 shell_open(&exec_path);
                 LauncherAction::None
             }
@@ -1571,6 +1711,10 @@ impl LauncherController {
                 LauncherAction::None
             }
             SearchResultKind::SystemCommand { command_id } => {
+                if cfg.launcher.enable_frecency {
+                    self.frecency.record_use(&cmd_frecency_key(&command_id));
+                    self.frecency.save_default();
+                }
                 if command_id == "settings" {
                     LauncherAction::OpenSettings
                 } else {
@@ -1611,6 +1755,10 @@ impl LauncherController {
     ) -> Result<bool> {
         if !self.is_open {
             return Ok(false);
+        }
+        let async_updated = self.file_search.poll() | self.fx_service.poll();
+        if async_updated {
+            self.refresh_results();
         }
         self.last_accent = accent;
         let open_anim = self.open_spring.step(dt);

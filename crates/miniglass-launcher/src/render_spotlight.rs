@@ -291,15 +291,13 @@ pub(crate) fn draw_spotlight_results(
 
         // Right-side category pill + Enter shortcut keycap on active row
         let show_enter = selected || hovered;
-        let enter_text = if matches!(res.kind, SearchResultKind::Calculator { .. }) {
-            "Enter · Copy"
-        } else {
-            "Enter"
-        };
-        let enter_w = if matches!(res.kind, SearchResultKind::Calculator { .. }) {
-            82.0
-        } else {
-            50.0
+        let (enter_text, enter_w) = match res.kind {
+            SearchResultKind::Calculator { .. }
+            | SearchResultKind::UnitConversion { .. }
+            | SearchResultKind::ClipboardEntry { .. } => ("Enter · Copy", 82.0),
+            SearchResultKind::OpenWindow { .. } => ("Enter · Focus", 88.0),
+            SearchResultKind::FileEntry { .. } => ("Enter · Open", 82.0),
+            _ => ("Enter", 50.0),
         };
         let right_pad = 12.0;
         let badge_w = 46.0;
@@ -449,6 +447,106 @@ fn draw_result_icon(
             draw_glass_pill(ctx, [bx, cy - 4.2, bw, 2.5], 1.25, tint, [0.0; 4], 0.0);
             draw_glass_pill(ctx, [bx, cy + 1.7, bw, 2.5], 1.25, tint, [0.0; 4], 0.0);
         }
+        SearchResultKind::UnitConversion { .. } => {
+            draw_glass_pill(ctx, icon_r, 10.0, fill, rim, 0.85);
+            // Bidirectional conversion bars glyph
+            let bw = icon_r[2] * 0.42;
+            let bx = icon_r[0] + (icon_r[2] - bw) * 0.5;
+            let cy = icon_r[1] + icon_r[3] * 0.5;
+            draw_glass_pill(ctx, [bx, cy - 5.0, bw, 2.4], 1.2, tint, [0.0; 4], 0.0);
+            draw_glass_pill(ctx, [bx + bw - 3.6, cy - 7.0, 3.6, 6.2], 1.4, tint, [0.0; 4], 0.0);
+            draw_glass_pill(ctx, [bx, cy + 2.6, bw, 2.4], 1.2, tint, [0.0; 4], 0.0);
+            draw_glass_pill(ctx, [bx, cy + 0.8, 3.6, 6.2], 1.4, tint, [0.0; 4], 0.0);
+        }
+        SearchResultKind::OpenWindow { exe_path, .. } => {
+            if !exe_path.is_empty()
+                && draw_cached_bitmap_icon(
+                    ctx,
+                    inset_rect(icon_r, 1.0),
+                    exe_path,
+                    48,
+                    icon_rgba_cache,
+                    icon_bmp_cache,
+                )
+            {
+                // Small active-window indicator dot in bottom-right corner
+                draw_glass_pill(
+                    ctx,
+                    [icon_r[0] + icon_r[2] - 8.5, icon_r[1] + icon_r[3] - 8.5, 7.5, 7.5],
+                    3.75,
+                    tint,
+                    [0.0, 0.0, 0.0, 0.45],
+                    1.0,
+                );
+                return;
+            }
+            draw_glass_pill(ctx, icon_r, 10.0, fill, rim, 0.85);
+            let frame = inset_rect(icon_r, 7.0);
+            draw_glass_pill(ctx, frame, 4.0, [0.0; 4], tint, 1.4);
+            draw_glass_pill(
+                ctx,
+                [frame[0] + 1.5, frame[1] + 2.0, frame[2] - 3.0, 3.2],
+                1.4,
+                tint,
+                [0.0; 4],
+                0.0,
+            );
+        }
+        SearchResultKind::FileEntry { is_dir, .. } => {
+            draw_glass_pill(ctx, icon_r, 10.0, fill, rim, 0.85);
+            if *is_dir {
+                draw_folder_icon(ctx, inset_rect(icon_r, 4.0), tint);
+            } else {
+                let doc = [icon_r[0] + 9.0, icon_r[1] + 6.5, icon_r[2] - 18.0, icon_r[3] - 13.0];
+                draw_glass_pill(ctx, doc, 3.0, [0.0; 4], tint, 1.4);
+                draw_glass_pill(
+                    ctx,
+                    [doc[0] + 3.2, doc[1] + 6.0, doc[2] - 6.4, 1.8],
+                    0.9,
+                    tint,
+                    [0.0; 4],
+                    0.0,
+                );
+                draw_glass_pill(
+                    ctx,
+                    [doc[0] + 3.2, doc[1] + 10.5, (doc[2] - 9.0).max(4.0), 1.8],
+                    0.9,
+                    tint,
+                    [0.0; 4],
+                    0.0,
+                );
+            }
+        }
+        SearchResultKind::ClipboardEntry { .. } => {
+            draw_glass_pill(ctx, icon_r, 10.0, fill, rim, 0.85);
+            let board = [icon_r[0] + 9.0, icon_r[1] + 8.0, icon_r[2] - 18.0, icon_r[3] - 14.5];
+            draw_glass_pill(ctx, board, 3.2, [0.0; 4], tint, 1.4);
+            let clip_w = (board[2] * 0.56).max(6.0);
+            draw_glass_pill(
+                ctx,
+                [board[0] + (board[2] - clip_w) * 0.5, board[1] - 2.2, clip_w, 4.0],
+                1.8,
+                tint,
+                [0.0; 4],
+                0.0,
+            );
+            draw_glass_pill(
+                ctx,
+                [board[0] + 3.2, board[1] + 6.2, board[2] - 6.4, 1.7],
+                0.85,
+                tint,
+                [0.0; 4],
+                0.0,
+            );
+            draw_glass_pill(
+                ctx,
+                [board[0] + 3.2, board[1] + 10.2, (board[2] - 8.8).max(4.0), 1.7],
+                0.85,
+                tint,
+                [0.0; 4],
+                0.0,
+            );
+        }
         SearchResultKind::WebSearch { .. } => {
             draw_glass_pill(ctx, icon_r, 10.0, fill, rim, 0.85);
             draw_external_icon(ctx, d2d_factory, inset_rect(icon_r, 5.0), tint);
@@ -459,8 +557,18 @@ fn draw_result_icon(
 fn result_category_color(kind: &SearchResultKind, accent: [f32; 4]) -> [f32; 4] {
     match kind {
         SearchResultKind::Calculator { .. } => [0.30, 0.86, 0.68, 0.96],
+        SearchResultKind::UnitConversion { .. } => [0.98, 0.72, 0.30, 0.96],
         SearchResultKind::SystemCommand { .. } => accent,
+        SearchResultKind::OpenWindow { .. } => [0.34, 0.86, 0.96, 0.96],
         SearchResultKind::App { .. } => [0.46, 0.78, 1.0, 0.96],
+        SearchResultKind::FileEntry { is_dir, .. } => {
+            if *is_dir {
+                [0.96, 0.78, 0.36, 0.96]
+            } else {
+                [0.54, 0.80, 0.98, 0.96]
+            }
+        }
+        SearchResultKind::ClipboardEntry { .. } => [0.78, 0.58, 0.98, 0.96],
         SearchResultKind::WebSearch { .. } => [0.64, 0.72, 1.0, 0.96],
     }
 }
