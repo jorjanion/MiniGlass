@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory1, D2D1_CAP_STYLE_ROUND,
@@ -17,7 +17,9 @@ use miniglass_render::{
 
 use crate::events::{DockHitZone, HitAction, PinnedDragState};
 use crate::layout::hover_magnification_factor;
-use crate::windows_enum::{app_matches_window, extract_window_hicon, RunningWindow};
+use crate::windows_enum::{
+    app_matches_window, extract_title_progress, extract_window_hicon, RunningWindow,
+};
 use crate::{pt_in_rect, step_hover, step_smooth_val};
 
 fn step_scale(
@@ -234,6 +236,9 @@ fn draw_app_slot(
     hwnd_raw: isize,
     is_running: bool,
     is_foreground: bool,
+    is_flashing: bool,
+    attention_pulse: f32,
+    progress: Option<f32>,
     force_lift_scale: Option<f32>,
     accent: [f32; 4],
     text_sec: [f32; 4],
@@ -279,6 +284,43 @@ fn draw_app_slot(
     };
     let icon_rect = [icon_x, icon_y, sz, sz];
 
+    if is_flashing && force_lift_scale.is_none() {
+        let halo_sz = (sz + 7.0 + 1.5 * attention_pulse)
+            .min(slot[2].min(slot[3]) + 3.0)
+            .min(43.0);
+        let halo_cx = icon_x + sz * 0.5;
+        let halo_cy = icon_y + sz * 0.5;
+        let attn_col = [
+            (accent[0] * 0.65 + 0.35).min(1.0),
+            (accent[1] * 0.55 + 0.25).min(1.0),
+            (accent[2] * 0.50 + 0.10).min(1.0),
+            1.0,
+        ];
+        draw_glass_pill(
+            ctx,
+            [
+                halo_cx - halo_sz * 0.5,
+                halo_cy - halo_sz * 0.5,
+                halo_sz,
+                halo_sz,
+            ],
+            11.5,
+            [
+                attn_col[0],
+                attn_col[1],
+                attn_col[2],
+                0.10 + 0.14 * attention_pulse,
+            ],
+            [
+                attn_col[0],
+                attn_col[1],
+                attn_col[2],
+                0.30 + 0.36 * attention_pulse,
+            ],
+            0.95,
+        );
+    }
+
     if h_t > 0.01 {
         let aura_sz = (sz + 6.0).min(slot[2].min(slot[3]) + 2.0).min(42.0);
         let aura_cx = icon_x + sz * 0.5;
@@ -311,7 +353,71 @@ fn draw_app_slot(
         icon_cache,
     );
 
-    if is_running && force_lift_scale.is_none() {
+    if is_flashing && force_lift_scale.is_none() {
+        let dot_cx = (icon_x + sz - 2.0).min(slot[0] + slot[2] - 4.0);
+        let dot_cy = (icon_y + 2.0).max(slot[1] + 4.0);
+        let glow_d = 9.0 + 2.4 * attention_pulse;
+        draw_status_dot(
+            ctx,
+            dot_cx,
+            dot_cy,
+            glow_d,
+            [accent[0], accent[1], accent[2], 0.22 + 0.26 * attention_pulse],
+        );
+        draw_status_dot(
+            ctx,
+            dot_cx,
+            dot_cy,
+            5.4 + 0.8 * attention_pulse,
+            [accent[0].max(0.45), accent[1].max(0.75), 1.0, 0.96],
+        );
+    }
+
+    if let Some(pct) = progress.filter(|_| force_lift_scale.is_none()) {
+        let p = pct.clamp(0.0, 1.0);
+        let bar_w = (slot[2] - 8.0).clamp(18.0, 28.0);
+        let bar_h = 3.2;
+        let bar_x = slot_cx - bar_w * 0.5;
+        let bar_y = match position {
+            DockPosition::Top => cap_bounds[1] + 2.4,
+            DockPosition::Bottom => cap_bounds[1] + cap_bounds[3] - 5.8,
+            DockPosition::Left | DockPosition::Right => slot[1] + slot[3] - 5.2,
+        };
+        draw_glass_pill(
+            ctx,
+            [bar_x, bar_y, bar_w, bar_h],
+            bar_h * 0.5,
+            [0.08, 0.10, 0.14, 0.58],
+            [1.0, 1.0, 1.0, 0.16],
+            0.5,
+        );
+        let fill_w = (bar_w * p).max(if p > 0.0 { 3.5 } else { 0.0 });
+        if fill_w > 0.1 {
+            // Soft outer glow
+            draw_glass_pill(
+                ctx,
+                [bar_x - 1.0, bar_y - 1.0, (fill_w + 2.0).min(bar_w + 2.0), bar_h + 2.0],
+                (bar_h + 2.0) * 0.5,
+                [accent[0], accent[1], accent[2], 0.30],
+                [0.0; 4],
+                0.0,
+            );
+            // Crisp progress fill
+            draw_glass_pill(
+                ctx,
+                [bar_x, bar_y, fill_w, bar_h],
+                bar_h * 0.5,
+                [
+                    (accent[0] * 0.85 + 0.15).min(1.0),
+                    (accent[1] * 0.90 + 0.10).min(1.0),
+                    (accent[2] * 0.90 + 0.10).min(1.0),
+                    0.96,
+                ],
+                [0.0; 4],
+                0.0,
+            );
+        }
+    } else if is_running && force_lift_scale.is_none() {
         let dot_len = if is_foreground { 10.0 } else { 4.5 };
         let dot_col = if is_foreground {
             accent
@@ -385,11 +491,16 @@ pub(crate) fn draw_apps_strip(
     pinned: &[PinnedApp],
     all_running: &[RunningWindow],
     unpinned_running: &[&RunningWindow],
+    flashing_hwnds: &HashSet<isize>,
+    show_attention_badges: bool,
+    attention_pulse: f32,
+    show_progress_indicators: bool,
     cursor_dip: Option<[f32; 2]>,
     max_mag: f32,
     dt: f32,
     drag_state: Option<&PinnedDragState>,
     last_pinned_slots: &mut Vec<[f32; 4]>,
+    last_apps_strip_rect: &mut [f32; 4],
     hits: &mut Vec<DockHitZone>,
     icon_cache: &mut HashMap<String, Option<ID2D1Bitmap1>>,
     hover_weights: &mut HashMap<String, f32>,
@@ -414,6 +525,7 @@ pub(crate) fn draw_apps_strip(
     } else {
         [cur, cap_y, apps_avail, cap_h]
     };
+    *last_apps_strip_rect = apps_strip_rect;
     let strip_active = drag_state.is_none_or(|d| !d.active) && pt_in_rect(cursor_dip, apps_strip_rect);
 
     let active_drag = drag_state.filter(|d| d.active);
@@ -467,9 +579,15 @@ pub(crate) fn draw_apps_strip(
             [base_slot[0] + offset, base_slot[1], base_slot[2], base_slot[3]]
         };
 
-        let matched_win = all_running
+        let matched_wins: Vec<&RunningWindow> = all_running
             .iter()
-            .find(|w| app_matches_window(app, &w.exe_path, w.aumid.as_deref()));
+            .filter(|w| app_matches_window(app, &w.exe_path, w.aumid.as_deref()))
+            .collect();
+        let matched_win = matched_wins
+            .iter()
+            .copied()
+            .find(|w| w.is_foreground)
+            .or_else(|| matched_wins.first().copied());
         let win_hwnd = matched_win.map(|w| w.hwnd_raw).unwrap_or(0);
         let win_exe = matched_win
             .map(|w| w.exe_path.as_str())
@@ -477,6 +595,18 @@ pub(crate) fn draw_apps_strip(
         let win_aumid = matched_win
             .and_then(|w| w.aumid.as_deref())
             .or_else(|| extract_aumid_from_exec_path(&app.exec_path));
+        let is_flashing = show_attention_badges
+            && matched_wins
+                .iter()
+                .any(|w| flashing_hwnds.contains(&w.hwnd_raw));
+        let progress = if show_progress_indicators {
+            matched_wins
+                .iter()
+                .filter_map(|w| extract_title_progress(&w.title))
+                .reduce(f32::max)
+        } else {
+            None
+        };
         let cache_key = format!("pin:{}:{}:{}", app.exec_path, app.args, app.icon_path);
 
         draw_app_slot(
@@ -497,6 +627,9 @@ pub(crate) fn draw_apps_strip(
             win_hwnd,
             matched_win.is_some(),
             matched_win.is_some_and(|w| w.is_foreground),
+            is_flashing,
+            attention_pulse,
+            progress,
             None,
             accent,
             text_sec,
@@ -534,6 +667,12 @@ pub(crate) fn draw_apps_strip(
                 [cur, cap_y + 3.0, slot_len, cap_h - 6.0]
             };
             let cache_key = format!("hwnd:{}", w.hwnd_raw);
+            let is_flashing = show_attention_badges && flashing_hwnds.contains(&w.hwnd_raw);
+            let progress = if show_progress_indicators {
+                extract_title_progress(&w.title)
+            } else {
+                None
+            };
 
             draw_app_slot(
                 ctx,
@@ -553,6 +692,9 @@ pub(crate) fn draw_apps_strip(
                 w.hwnd_raw,
                 true,
                 w.is_foreground,
+                is_flashing,
+                attention_pulse,
+                progress,
                 None,
                 accent,
                 text_sec,
@@ -603,6 +745,9 @@ pub(crate) fn draw_apps_strip(
             0,
             false,
             false,
+            false,
+            0.0,
+            None,
             Some(1.16),
             accent,
             text_sec,

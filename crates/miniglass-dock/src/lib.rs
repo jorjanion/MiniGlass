@@ -7,24 +7,32 @@ pub mod timers_flyout;
 pub mod tray_flyout;
 pub mod widget_popups;
 pub mod widgets_render;
+pub mod window_preview;
 pub mod windows_enum;
 
-pub use events::{apply_dock_event, DockEvent};
+pub use events::{apply_dock_event, pin_dropped_app_event, DockEvent};
+pub use window_preview::{
+    compute_preview_layout, fit_thumbnail_rect_px, point_in_hover_bridge, PreviewCardLayout,
+    PreviewPopupLayout, WindowPreviewPopup,
+};
+pub use windows_enum::{extract_title_progress, trigger_windows_notification_center};
 
 use anyhow::Result;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, ReleaseCapture, SetCapture, VK_LBUTTON, VK_RBUTTON,
 };
+use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, DragQueryPoint, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_RBUTTONUP,
+    GetCursorPos, WM_CAPTURECHANGED, WM_DROPFILES, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_RBUTTONUP,
 };
 
 use miniglass_core::{
@@ -63,9 +71,12 @@ use crate::render_strip::compute_apps_strip_layout;
 use crate::timers_flyout::{DockTimerState, TimerInputOutcome};
 use crate::tray_flyout::DockTrayFlyout;
 use crate::widget_popups::{DockWidgetPopup, PopupOutcome, PopupRenderContext, WidgetPopupKind};
+use crate::window_preview::{PreviewHoverTarget, PreviewMouseOutcome, PreviewWindowEntry};
 use crate::windows_enum::{
     activate_or_toggle_window, app_matches_window, close_window, enumerate_open_window_rects,
-    enumerate_running_windows, launch_app, RunningWindow,
+    enumerate_running_windows, launch_app, launch_app_with_files, open_files_with_shell,
+    resolve_dropped_app_to_pinned, windows_for_pinned_app, windows_for_running_window,
+    RunningWindow,
 };
 
 pub(crate) const SHADOW_PAD_DIP: f32 = 10.0;
@@ -164,6 +175,8 @@ struct DockMonitorInstance {
     drag_state: Option<PinnedDragState>,
     cached_mcfg: DockMonitorConfig,
     last_pinned_slots: Vec<[f32; 4]>,
+    last_apps_strip_rect: [f32; 4],
+    drop_files_enabled: bool,
     backdrop_dirty: bool,
     last_backdrop_rect: [i32; 4],
     last_backdrop_refresh: Instant,
@@ -315,10 +328,42 @@ fn is_desktop_auto_hide_pinned(
         && !dock_overlapped_by_window
 }
 
+struct QueuedFileDrop {
+    hwnd_raw: isize,
+    pt_px: [i32; 2],
+    files: Vec<String>,
+}
+
+fn extract_hdrop_files_and_point(hdrop: HDROP) -> ([i32; 2], Vec<String>) {
+    let mut pt = POINT::default();
+    let mut files = Vec::new();
+    unsafe {
+        let _ = DragQueryPoint(hdrop, &mut pt);
+        let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
+        for idx in 0..count {
+            let len = DragQueryFileW(hdrop, idx, None);
+            if len == 0 {
+                continue;
+            }
+            let mut buf = vec![0u16; (len as usize) + 1];
+            let copied = DragQueryFileW(hdrop, idx, Some(&mut buf));
+            if copied > 0 {
+                files.push(String::from_utf16_lossy(&buf[..copied as usize]));
+            }
+        }
+        DragFinish(hdrop);
+    }
+    ([pt.x, pt.y], files)
+}
+
 pub struct DockController {
     device: Arc<RenderDevice>,
     instances: Vec<DockMonitorInstance>,
     running_windows: Vec<RunningWindow>,
+    flashing_hwnds: HashSet<isize>,
+    pending_events: Vec<DockEvent>,
+    queued_surface_drops: Arc<Mutex<Vec<QueuedFileDrop>>>,
+    consumed_hdrops: Arc<Mutex<HashSet<isize>>>,
     monitors_with_dock_overlap: HashSet<isize>,
     audio: AudioStatus,
     last_work_area_applied_at: HashMap<String, (Instant, [i32; 4])>,
@@ -330,6 +375,7 @@ pub struct DockController {
     timers: DockTimerState,
     tray_flyout: DockTrayFlyout,
     widget_popup: DockWidgetPopup,
+    window_preview: WindowPreviewPopup,
     last_weather: WeatherSnapshot,
     last_lyrics: LyricsState,
     last_system_battery: SystemBatteryStatus,
@@ -356,6 +402,10 @@ impl DockController {
             device,
             instances: Vec::new(),
             running_windows: Vec::new(),
+            flashing_hwnds: HashSet::new(),
+            pending_events: Vec::new(),
+            queued_surface_drops: Arc::new(Mutex::new(Vec::new())),
+            consumed_hdrops: Arc::new(Mutex::new(HashSet::new())),
             monitors_with_dock_overlap: HashSet::new(),
             audio: get_master_volume(),
             last_work_area_applied_at: HashMap::new(),
@@ -367,6 +417,7 @@ impl DockController {
             timers: DockTimerState::default(),
             tray_flyout: DockTrayFlyout::default(),
             widget_popup: DockWidgetPopup::default(),
+            window_preview: WindowPreviewPopup::default(),
             last_weather: WeatherSnapshot::default(),
             last_lyrics: LyricsState::default(),
             last_system_battery: query_system_battery_status(),
@@ -383,12 +434,171 @@ impl DockController {
         }
     }
 
+    /// Snapshot of currently tracked top-level running windows (for Spotlight/Wave 3).
+    pub fn running_windows_snapshot(&self) -> &[RunningWindow] {
+        &self.running_windows
+    }
+
+    /// Marks or clears a window's attention/flashing badge (`HSHELL_FLASH`).
+    pub fn mark_window_flashing(&mut self, hwnd_raw: isize, flashing: bool) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        let changed = if flashing {
+            let already_fg = self
+                .running_windows
+                .iter()
+                .any(|w| w.hwnd_raw == hwnd_raw && w.is_foreground);
+            if already_fg {
+                self.flashing_hwnds.remove(&hwnd_raw)
+            } else {
+                self.flashing_hwnds.insert(hwnd_raw)
+            }
+        } else {
+            self.flashing_hwnds.remove(&hwnd_raw)
+        };
+        if changed {
+            for inst in &mut self.instances {
+                inst.force_redraw = true;
+            }
+        }
+    }
+
+    pub fn is_window_flashing(&self, hwnd_raw: isize) -> bool {
+        self.flashing_hwnds.contains(&hwnd_raw)
+    }
+
+    fn clear_foreground_and_stale_flashing(&mut self) -> bool {
+        if self.flashing_hwnds.is_empty() {
+            return false;
+        }
+        let before = self.flashing_hwnds.len();
+        self.flashing_hwnds.retain(|&hwnd| {
+            self.running_windows
+                .iter()
+                .find(|w| w.hwnd_raw == hwnd)
+                .is_some_and(|w| !w.is_foreground)
+        });
+        let changed = self.flashing_hwnds.len() != before;
+        if changed {
+            for inst in &mut self.instances {
+                inst.force_redraw = true;
+            }
+        }
+        changed
+    }
+
+    /// Drains queued `DockEvent`s generated asynchronously (for example, dropped `.exe`/`.lnk` pins).
+    pub fn take_pending_events(&mut self) -> Vec<DockEvent> {
+        std::mem::take(&mut self.pending_events)
+    }
+
+    /// Handles a `WM_DROPFILES` message routed to a dock surface (`hdrop_raw` = `wParam`).
+    /// Calls `DragFinish` cleanly and queues any `DockEvent::PinRunningApp` events into `take_pending_events()`.
+    pub fn handle_drop_files(
+        &mut self,
+        hwnd_raw: isize,
+        hdrop_raw: isize,
+        cfg: &MiniGlassConfig,
+    ) -> bool {
+        if hdrop_raw == 0 || !self.instances.iter().any(|i| i.surface.hwnd.0 as isize == hwnd_raw) {
+            return false;
+        }
+        if let Ok(mut guard) = self.consumed_hdrops.lock() {
+            guard.insert(hdrop_raw);
+        }
+        let (pt_px, files) = extract_hdrop_files_and_point(HDROP(hdrop_raw as *mut _));
+        if !cfg.dock.enable_drag_drop || files.is_empty() {
+            return false;
+        }
+        self.process_file_drop(hwnd_raw, pt_px, &files, cfg)
+    }
+
+    fn process_file_drop(
+        &mut self,
+        hwnd_raw: isize,
+        pt_px: [i32; 2],
+        files: &[String],
+        cfg: &MiniGlassConfig,
+    ) -> bool {
+        if !cfg.dock.enable_drag_drop || files.is_empty() {
+            return false;
+        }
+        let Some(inst) = self
+            .instances
+            .iter()
+            .find(|i| i.surface.hwnd.0 as isize == hwnd_raw)
+        else {
+            return false;
+        };
+        let scale = inst.monitor.scale_factor.max(0.5);
+        let dip_pt = [pt_px[0] as f32 / scale, pt_px[1] as f32 / scale];
+
+        let hit_kind = inst
+            .hits
+            .iter()
+            .rev()
+            .find(|h| pt_in_rect(Some(dip_pt), h.rect))
+            .map(|h| h.kind.clone());
+
+        match hit_kind {
+            Some(HitAction::PinnedApp { exec, args, .. }) => {
+                launch_app_with_files(&exec, &args, files);
+                return true;
+            }
+            Some(HitAction::RunningWin { exe_path, .. }) => {
+                if !exe_path.is_empty() {
+                    launch_app_with_files(&exe_path, "", files);
+                } else {
+                    open_files_with_shell(files);
+                }
+                return true;
+            }
+            _ => {}
+        }
+
+        let in_apps_strip = inst.last_apps_strip_rect[2] > 0.0
+            && inst.last_apps_strip_rect[3] > 0.0
+            && pt_in_rect(Some(dip_pt), inst.last_apps_strip_rect);
+        let on_empty_dock_bg = hit_kind.is_none();
+        if in_apps_strip || on_empty_dock_bg {
+            let mut pinned_any = false;
+            for file in files {
+                let Some(app) = resolve_dropped_app_to_pinned(Path::new(file)) else {
+                    continue;
+                };
+                let exec_low = app.exec_path.to_ascii_lowercase();
+                let args_low = app.args.to_ascii_lowercase();
+                let already_cfg = cfg.dock.pinned_apps.iter().any(|p| {
+                    p.exec_path.to_ascii_lowercase() == exec_low
+                        && p.args.to_ascii_lowercase() == args_low
+                });
+                let already_pending = self.pending_events.iter().any(|ev| {
+                    matches!(
+                        ev,
+                        DockEvent::PinRunningApp { exec_path, args, .. }
+                            if exec_path.to_ascii_lowercase() == exec_low
+                                && args.to_ascii_lowercase() == args_low
+                    )
+                });
+                if !already_cfg && !already_pending {
+                    self.pending_events.push(pin_dropped_app_event(app));
+                    pinned_any = true;
+                }
+            }
+            return pinned_any;
+        }
+
+        false
+    }
+
     pub fn replace_device(&mut self, device: Arc<RenderDevice>) {
         self.device = device;
         self.instances.clear();
         self.timers.close_immediately();
         self.tray_flyout.close_immediately();
         self.widget_popup.close_immediately();
+        self.window_preview.close_immediately();
         self.cached_backdrops.clear();
     }
 
@@ -531,6 +741,7 @@ impl DockController {
             self.instances.clear();
             self.timers.close_flyout();
             self.tray_flyout.close_flyout();
+            self.window_preview.close_immediately();
             if changed_work_area {
                 sync_reserved_appbars_async(reservations, fallback_rects, cfg.taskbar.hide_native);
             }
@@ -554,6 +765,10 @@ impl DockController {
             if let Some(existing) = self.instances.iter_mut().find(|i| i.monitor.id == m.id) {
                 existing.monitor = m.clone();
                 existing.cached_mcfg = mcfg;
+                if existing.drop_files_enabled != cfg.dock.enable_drag_drop {
+                    existing.surface.enable_drop_files(cfg.dock.enable_drag_drop);
+                    existing.drop_files_enabled = cfg.dock.enable_drag_drop;
+                }
                 if !existing.was_fullscreen_topmost && !existing.is_topmost {
                     existing.surface.set_topmost(true);
                     existing.is_topmost = true;
@@ -576,6 +791,34 @@ impl DockController {
             );
             let scfg = surface_cfg(&mcfg);
             let rect = compute_dock_rect(m, &scfg, init_len, surf_thick, 0.0);
+            let queued_drops = self.queued_surface_drops.clone();
+            let consumed_hdrops = self.consumed_hdrops.clone();
+            let drop_cb: miniglass_render::surface::WindowMsgCallback = Box::new(move |hwnd: HWND, msg: u32, wparam: WPARAM, _lparam: LPARAM| {
+                if msg == WM_DROPFILES {
+                    let hdrop_raw = wparam.0 as isize;
+                    if hdrop_raw == 0 {
+                        return Some(LRESULT(0));
+                    }
+                    if let Ok(mut guard) = consumed_hdrops.lock() {
+                        if guard.remove(&hdrop_raw) {
+                            return Some(LRESULT(0));
+                        }
+                    }
+                    let (pt_px, files) =
+                        extract_hdrop_files_and_point(HDROP(hdrop_raw as *mut _));
+                    if !files.is_empty() {
+                        if let Ok(mut guard) = queued_drops.lock() {
+                            guard.push(QueuedFileDrop {
+                                hwnd_raw: hwnd.0 as isize,
+                                pt_px,
+                                files,
+                            });
+                        }
+                    }
+                    return Some(LRESULT(0));
+                }
+                None
+            });
             let mut surface = CompositionSurface::new(
                 self.device.clone(),
                 "MiniGlassDockWindow",
@@ -590,8 +833,9 @@ impl DockController {
                     no_activate: true,
                 },
                 m.scale_factor,
-                None,
+                Some(drop_cb),
             )?;
+            surface.enable_drop_files(cfg.dock.enable_drag_drop);
             // Apply clean wallpaper backdrop BEFORE showing when available; only fall back to GDI capture if absent.
             if let Some(bd) = self
                 .backdrop_for_monitor(&m.id)
@@ -625,6 +869,8 @@ impl DockController {
                 drag_state: None,
                 cached_mcfg: mcfg,
                 last_pinned_slots: Vec::new(),
+                last_apps_strip_rect: [0.0; 4],
+                drop_files_enabled: cfg.dock.enable_drag_drop,
                 backdrop_dirty: false,
                 last_backdrop_rect: [rect.x, rect.y, rect.width, rect.height],
                 last_backdrop_refresh: Instant::now(),
@@ -697,6 +943,9 @@ impl DockController {
         if let Some(h) = self.widget_popup.hwnd() {
             out.push(h);
         }
+        if let Some(h) = self.window_preview.hwnd() {
+            out.push(h);
+        }
     }
 
     pub fn apply_shared_backdrop(&mut self, cfg: &MiniGlassConfig, backdrop: &SharedBackdrop) {
@@ -739,6 +988,7 @@ impl DockController {
         self.tray_flyout.apply_shared_backdrop(backdrop);
         self.timers.apply_shared_backdrop(backdrop);
         self.widget_popup.apply_shared_backdrop(backdrop);
+        self.window_preview.apply_shared_backdrop(backdrop);
     }
 
     pub fn apply_monitor_backdrops(
@@ -801,6 +1051,11 @@ impl DockController {
                 self.widget_popup.apply_shared_backdrop(bd);
             }
         }
+        if let Some(mon_id) = self.window_preview.active_monitor_id() {
+            if let Some((_, bd)) = backdrops.iter().find(|(m, _)| m.id == mon_id) {
+                self.window_preview.apply_shared_backdrop(bd);
+            }
+        }
     }
 
     pub fn active_popup_monitor_id(&self) -> Option<&str> {
@@ -808,6 +1063,7 @@ impl DockController {
             .active_monitor_id()
             .or_else(|| self.tray_flyout.active_monitor_id())
             .or_else(|| self.widget_popup.active_monitor_id())
+            .or_else(|| self.window_preview.active_monitor_id())
     }
 
     pub fn has_active_popup(&self) -> bool {
@@ -833,6 +1089,7 @@ impl DockController {
             || self.timers.owns_hwnd(hwnd_raw)
             || self.tray_flyout.owns_hwnd(hwnd_raw)
             || self.widget_popup.owns_hwnd(hwnd_raw)
+            || self.window_preview.owns_hwnd(hwnd_raw)
     }
 
     pub fn handle_flyout_deactivate(&mut self, hwnd_raw: isize) {
@@ -865,6 +1122,9 @@ impl DockController {
         }
         if self.widget_popup.is_open_active() {
             self.widget_popup.close_popup();
+        }
+        if self.window_preview.is_visible() {
+            self.window_preview.close();
         }
     }
 
@@ -958,7 +1218,10 @@ impl DockController {
     }
 
     pub fn handle_flyout_key(&mut self, hwnd_raw: isize, vk: u16) -> (bool, Vec<DockEvent>) {
-        if self.tray_flyout.handle_key(hwnd_raw, vk) || self.widget_popup.handle_key(hwnd_raw, vk) {
+        if self.tray_flyout.handle_key(hwnd_raw, vk)
+            || self.widget_popup.handle_key(hwnd_raw, vk)
+            || self.window_preview.handle_key(hwnd_raw, vk)
+        {
             return (true, Vec::new());
         }
         match self.timers.handle_key(hwnd_raw, vk) {
@@ -1003,6 +1266,8 @@ impl DockController {
             || self.timers.is_visible()
             || self.tray_flyout.is_visible()
             || self.widget_popup.is_visible()
+            || self.window_preview.is_visible()
+            || self.window_preview.has_pending_hover()
             || self
                 .instances
                 .iter()
@@ -1065,6 +1330,9 @@ impl DockController {
     ) -> bool {
         if !cfg.dock.enabled {
             return false;
+        }
+        if self.window_preview.needs_state_tick(cursor_screen) {
+            return true;
         }
         let popup_mon = self.active_popup_monitor_id();
         for inst in &self.instances {
@@ -1142,6 +1410,7 @@ impl DockController {
                     || a.rect != b.rect
             });
         self.running_windows = next;
+        let flash_cleared = self.clear_foreground_and_stale_flashing();
         let active_keys: HashSet<String> = self
             .running_windows
             .iter()
@@ -1155,7 +1424,7 @@ impl DockController {
                 !raw_key.starts_with("hwnd:") || active_keys.contains(raw_key)
             });
         }
-        changed
+        changed || flash_cleared
     }
 
     pub fn handle_mouse_input(
@@ -1167,6 +1436,19 @@ impl DockController {
         wheel_delta: i16,
     ) -> Vec<DockEvent> {
         let mut out = Vec::new();
+        if self.window_preview.owns_hwnd(hwnd_raw) {
+            match self.window_preview.handle_mouse(hwnd_raw, msg, x_px, y_px) {
+                PreviewMouseOutcome::None => {}
+                PreviewMouseOutcome::FocusedWindow(hwnd) => {
+                    self.flashing_hwnds.remove(&hwnd);
+                }
+                PreviewMouseOutcome::ClosedWindow(hwnd) => {
+                    self.flashing_hwnds.remove(&hwnd);
+                    out.push(DockEvent::CloseAppWindow { hwnd });
+                }
+            }
+            return out;
+        }
         if self.timers.owns_hwnd(hwnd_raw) {
             if let Some(updated_alarms) =
                 self.timers
@@ -1287,6 +1569,8 @@ impl DockController {
         let timers_active = self.timers.is_open_active();
         let popup_kind_active = self.widget_popup.open_kind();
         let mut dismiss_active_popup = false;
+        let mut close_window_preview = false;
+        let mut trigger_notifications = false;
         let mut toggle_flyout_req: Option<(MonitorInfo, DockPosition, DockRect, f32, f32)> = None;
         let mut toggle_tray_flyout_req: Option<(MonitorInfo, DockPosition, DockRect, f32, f32)> =
             None;
@@ -1399,6 +1683,7 @@ impl DockController {
                     .sqrt();
                     if !ds.active && dist >= DRAG_THRESHOLD_DIP {
                         ds.active = true;
+                        close_window_preview = true;
                     }
                     if ds.active && !ds.slot_rects.is_empty() {
                         let mut best_idx = ds.current_index;
@@ -1456,15 +1741,19 @@ impl DockController {
                             running_hwnd,
                             ..
                         } => {
+                            close_window_preview = true;
                             if exec == "miniglass://settings" {
                                 out.push(DockEvent::OpenSettings);
                             } else if let Some(hwnd) = running_hwnd {
+                                self.flashing_hwnds.remove(hwnd);
                                 activate_or_toggle_window(*hwnd);
                             } else {
                                 launch_app(exec, args);
                             }
                         }
                         HitAction::RunningWin { hwnd, .. } => {
+                            close_window_preview = true;
+                            self.flashing_hwnds.remove(hwnd);
                             activate_or_toggle_window(*hwnd);
                         }
                         HitAction::MediaPrev => {
@@ -1578,6 +1867,11 @@ impl DockController {
                                 ));
                             }
                         }
+                        HitAction::Notifications { .. } => {
+                            dismiss_active_popup = true;
+                            close_window_preview = true;
+                            trigger_notifications = true;
+                        }
                         HitAction::VolumeMute { .. } => {
                             if let Some(rect) = inst.last_rect {
                                 toggle_widget_popup_req = Some((
@@ -1628,6 +1922,7 @@ impl DockController {
                     }
                 }
             } else if msg == WM_RBUTTONUP {
+                close_window_preview = true;
                 let hit = inst
                     .hits
                     .iter()
@@ -1791,6 +2086,7 @@ impl DockController {
                         | HitAction::Connectivity { .. }
                         | HitAction::VolumeMute { .. }
                         | HitAction::Clock { .. }
+                        | HitAction::Notifications { .. }
                         | HitAction::TrayOverflow { .. }
                         | HitAction::Settings { .. }
                         | HitAction::Power { .. }
@@ -1829,6 +2125,9 @@ impl DockController {
                             }
                             HitAction::Clock { widget_id } => {
                                 (widget_id.clone(), DockWidgetKind::Clock)
+                            }
+                            HitAction::Notifications { widget_id } => {
+                                (widget_id.clone(), DockWidgetKind::Notifications)
                             }
                             HitAction::TrayOverflow { widget_id } => {
                                 (widget_id.clone(), DockWidgetKind::TrayOverflow)
@@ -1878,10 +2177,17 @@ impl DockController {
             }
         }
 
+        if close_window_preview {
+            self.window_preview.close_immediately();
+        }
         if dismiss_active_popup {
             self.close_all_popups();
         }
+        if trigger_notifications {
+            trigger_windows_notification_center();
+        }
         if let Some((mon, pos, dock_rect, cx, cy)) = toggle_flyout_req {
+            self.window_preview.close_immediately();
             self.tray_flyout.close_immediately();
             self.widget_popup.close_immediately();
             let bd = self
@@ -1899,6 +2205,7 @@ impl DockController {
             );
         }
         if let Some((mon, pos, dock_rect, cx, cy)) = toggle_tray_flyout_req {
+            self.window_preview.close_immediately();
             self.timers.close_immediately();
             self.widget_popup.close_immediately();
             let bd = self
@@ -1916,6 +2223,7 @@ impl DockController {
             );
         }
         if let Some((kind, mon, pos, dock_rect, cx, cy)) = toggle_widget_popup_req {
+            self.window_preview.close_immediately();
             if kind == WidgetPopupKind::SystemBattery {
                 self.last_system_battery = query_system_battery_status();
                 self.last_system_battery_poll = Instant::now();
@@ -1968,6 +2276,24 @@ impl DockController {
         };
         self.widgets_edit_mode = cfg.widgets.edit_mode;
         self.timers.sync_alarms_from_config(&cfg.dock.alarms);
+
+        // Drain any WM_DROPFILES captured by a dock surface's WndProc callback.
+        let surface_drops: Vec<QueuedFileDrop> = match self.queued_surface_drops.lock() {
+            Ok(mut guard) => std::mem::take(&mut *guard),
+            Err(_) => Vec::new(),
+        };
+        for drop_req in surface_drops {
+            let _ = self.process_file_drop(drop_req.hwnd_raw, drop_req.pt_px, &drop_req.files, cfg);
+        }
+
+        // Drain any WM_MBUTTONUP close clicks captured by the preview popup callback.
+        let closed_from_preview = self.window_preview.drain_queued_middle_clicks();
+        if !closed_from_preview.is_empty() {
+            for hwnd in closed_from_preview {
+                self.flashing_hwnds.remove(&hwnd);
+            }
+            let _ = self.refresh_running_windows();
+        }
 
         let mut any_animating = self.timers.tick(dt);
         if self.last_system_battery_poll.elapsed() >= Duration::from_secs(5) {
@@ -2034,6 +2360,10 @@ impl DockController {
         let album_sig = format!("{}:{}:{}", media.title, media.artist, thumb_len);
 
         for inst in &mut self.instances {
+            if inst.drop_files_enabled != cfg.dock.enable_drag_drop {
+                inst.surface.enable_drop_files(cfg.dock.enable_drag_drop);
+                inst.drop_files_enabled = cfg.dock.enable_drag_drop;
+            }
             if inst.last_album_sig != album_sig {
                 inst.last_album_sig = album_sig.clone();
                 inst.album_art_bmp = media.thumbnail_bytes.as_ref().and_then(|bytes| {
@@ -2364,6 +2694,15 @@ impl DockController {
                 cfg.dock.clock_show_seconds.hash(&mut h);
                 cfg.dock.show_lyrics_in_dock.hash(&mut h);
                 cfg.dock.weather_fahrenheit.hash(&mut h);
+                cfg.dock.show_attention_badges.hash(&mut h);
+                cfg.dock.show_progress_indicators.hash(&mut h);
+                if cfg.dock.show_attention_badges && !self.flashing_hwnds.is_empty() {
+                    let mut sorted_flashing: Vec<isize> =
+                        self.flashing_hwnds.iter().copied().collect();
+                    sorted_flashing.sort_unstable();
+                    sorted_flashing.hash(&mut h);
+                    ((time_sec * 16.0).round() as i32).hash(&mut h);
+                }
                 max_mag.to_bits().hash(&mut h);
                 now_str.0.hash(&mut h);
                 now_str.1.hash(&mut h);
@@ -2505,8 +2844,16 @@ impl DockController {
             );
             let last_pinned_slots = &mut inst.last_pinned_slots;
             last_pinned_slots.clear();
+            let last_apps_strip_rect = &mut inst.last_apps_strip_rect;
             let album_bmp = inst.album_art_bmp.as_ref();
             let mut frame_animating = false;
+
+            let attention_pulse = if cfg.dock.show_attention_badges && !self.flashing_hwnds.is_empty() {
+                frame_animating = true;
+                (time_sec * 4.5).sin() * 0.5 + 0.5
+            } else {
+                0.0
+            };
 
             let battery_pulse = if cfg.battery.enabled
                 && cfg
@@ -2548,6 +2895,8 @@ impl DockController {
                     pinned,
                     all_running,
                     &unpinned_running,
+                    &self.flashing_hwnds,
+                    attention_pulse,
                     timer_badge.as_deref(),
                     timer_active,
                     cursor_dip,
@@ -2555,6 +2904,7 @@ impl DockController {
                     dt,
                     drag_ref,
                     last_pinned_slots,
+                    last_apps_strip_rect,
                     hits,
                     icon_cache,
                     hover_weights,
@@ -2568,6 +2918,131 @@ impl DockController {
             any_animating |= frame_animating;
             inst.last_render_hash = render_hash;
             inst.force_redraw = false;
+        }
+
+        // Update live DWM window hover preview popup
+        let other_popup_open = self.tray_flyout.is_open_active()
+            || self.timers.is_open_active()
+            || self.widget_popup.is_open_active();
+        let any_drag_active = self
+            .instances
+            .iter()
+            .any(|inst| inst.drag_state.as_ref().is_some_and(|d| d.active));
+        let allow_preview =
+            cfg.dock.show_window_previews && !other_popup_open && !any_drag_active;
+
+        let mut hover_target: Option<PreviewHoverTarget> = None;
+        if allow_preview {
+            for inst in &self.instances {
+                if inst.hide_spring.value > 0.25 {
+                    continue;
+                }
+                let (Some(cursor_dip), Some(dock_rect)) = (inst.cursor_local, inst.last_rect) else {
+                    continue;
+                };
+                let Some(hit) = inst
+                    .hits
+                    .iter()
+                    .rev()
+                    .find(|h| pt_in_rect(Some(cursor_dip), h.rect))
+                else {
+                    continue;
+                };
+                let scale = inst.monitor.scale_factor.max(0.5);
+                let icon_rect_px = [
+                    dock_rect.x + (hit.rect[0] * scale).round() as i32,
+                    dock_rect.y + (hit.rect[1] * scale).round() as i32,
+                    dock_rect.x + ((hit.rect[0] + hit.rect[2]) * scale).round() as i32,
+                    dock_rect.y + ((hit.rect[1] + hit.rect[3]) * scale).round() as i32,
+                ];
+                let (app_key, matched_windows): (String, Vec<&RunningWindow>) = match &hit.kind {
+                    HitAction::PinnedApp { pinned_index, id, .. } => {
+                        let Some(papp) = cfg.dock.pinned_apps.get(*pinned_index) else {
+                            continue;
+                        };
+                        (
+                            format!("pin:{id}"),
+                            windows_for_pinned_app(papp, &self.running_windows),
+                        )
+                    }
+                    HitAction::RunningWin {
+                        hwnd,
+                        exe_path,
+                        aumid,
+                        ..
+                    } => {
+                        let group_key = aumid
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .map(|s| format!("aumid:{}", s.to_ascii_lowercase()))
+                            .or_else(|| {
+                                (!exe_path.is_empty())
+                                    .then(|| format!("exe:{}", exe_path.to_ascii_lowercase()))
+                            })
+                            .unwrap_or_else(|| format!("hwnd:{hwnd}"));
+                        (
+                            group_key,
+                            windows_for_running_window(
+                                *hwnd,
+                                exe_path,
+                                aumid.as_deref(),
+                                &self.running_windows,
+                            ),
+                        )
+                    }
+                    _ => continue,
+                };
+                if !matched_windows.is_empty() {
+                    let entries: Vec<PreviewWindowEntry> = matched_windows
+                        .into_iter()
+                        .map(|w| PreviewWindowEntry {
+                            hwnd_raw: w.hwnd_raw,
+                            title: w.title.clone(),
+                            is_minimized: w.is_minimized,
+                            is_foreground: w.is_foreground,
+                        })
+                        .collect();
+                    hover_target = Some(PreviewHoverTarget {
+                        app_key,
+                        monitor: inst.monitor.clone(),
+                        dock_position: inst.cached_mcfg.position,
+                        dock_rect,
+                        anchor_x_dip: hit.rect[0] + hit.rect[2] * 0.5,
+                        anchor_y_dip: hit.rect[1] + hit.rect[3] * 0.5,
+                        icon_rect_px,
+                        windows: entries,
+                    });
+                    break;
+                }
+            }
+        }
+
+        let preview_backdrop = hover_target
+            .as_ref()
+            .and_then(|t| {
+                self.backdrop_for_monitor(&t.monitor.id).or_else(|| {
+                    self.backdrop_for_rect(
+                        t.monitor.x,
+                        t.monitor.y,
+                        t.monitor.width,
+                        t.monitor.height,
+                    )
+                })
+            })
+            .cloned();
+        if self.window_preview.update_hover(
+            &self.device,
+            allow_preview,
+            hover_target,
+            cursor_screen,
+            preview_backdrop.as_ref(),
+        )? {
+            any_animating = true;
+        }
+        if self.window_preview.is_visible() {
+            any_animating |= self
+                .window_preview
+                .render(tokens, accent, popup_opacity, time_sec, dt)?;
         }
 
         Ok(any_animating)
@@ -3245,5 +3720,212 @@ mod tests {
             vertical_widget_height_dip(&w, &cfg, &BatterySnapshot::default(), &laptop_batt, None)
                 > 25.0
         );
+    }
+
+    #[test]
+    fn extract_title_progress_parses_standard_patterns_and_rejects_invalid() {
+        assert!((extract_title_progress("42% - Downloading update").unwrap() - 0.42).abs() < 1e-4);
+        assert!((extract_title_progress("Copying files (78%)").unwrap() - 0.78).abs() < 1e-4);
+        assert!((extract_title_progress("Archive (progress 78%)").unwrap() - 0.78).abs() < 1e-4);
+        assert!((extract_title_progress("65% complete").unwrap() - 0.65).abs() < 1e-4);
+        assert!((extract_title_progress("[99.5%] Steam").unwrap() - 0.995).abs() < 1e-4);
+        assert!((extract_title_progress("0% - Starting").unwrap() - 0.0).abs() < 1e-4);
+        assert!((extract_title_progress("100% done").unwrap() - 1.0).abs() < 1e-4);
+
+        assert_eq!(extract_title_progress("Visual Studio Code"), None);
+        assert_eq!(extract_title_progress("Zoom 150%"), None);
+        assert_eq!(extract_title_progress("Sale -25% off"), None);
+        assert_eq!(extract_title_progress("foo50%bar"), None);
+        assert_eq!(extract_title_progress("Only % symbol"), None);
+    }
+
+    #[test]
+    fn flashing_hwnds_tracks_marks_and_autoclears_on_foreground_or_close() {
+        let dev = RenderDevice::new().expect("render device");
+        let mut dock = DockController::new(dev);
+
+        dock.running_windows = vec![
+            RunningWindow {
+                hwnd_raw: 101,
+                title: "Discord".into(),
+                exe_path: r"C:\Apps\Discord.exe".into(),
+                aumid: None,
+                is_foreground: false,
+                is_minimized: false,
+                rect: [0, 0, 800, 600],
+            },
+            RunningWindow {
+                hwnd_raw: 202,
+                title: "Slack".into(),
+                exe_path: r"C:\Apps\Slack.exe".into(),
+                aumid: None,
+                is_foreground: false,
+                is_minimized: true,
+                rect: [0, 0, 800, 600],
+            },
+        ];
+        assert_eq!(dock.running_windows_snapshot().len(), 2);
+
+        dock.mark_window_flashing(101, true);
+        dock.mark_window_flashing(202, true);
+        assert!(dock.is_window_flashing(101));
+        assert!(dock.is_window_flashing(202));
+
+        // Explicit clear removes 202
+        dock.mark_window_flashing(202, false);
+        assert!(!dock.is_window_flashing(202));
+        assert!(dock.is_window_flashing(101));
+
+        // Becoming foreground auto-clears 101
+        dock.running_windows[0].is_foreground = true;
+        assert!(dock.clear_foreground_and_stale_flashing());
+        assert!(!dock.is_window_flashing(101));
+
+        // Marking an already-foreground window does not stick
+        dock.mark_window_flashing(101, true);
+        assert!(!dock.is_window_flashing(101));
+
+        // Stale HWND no longer in running_windows is also purged
+        dock.mark_window_flashing(999, true);
+        assert!(dock.is_window_flashing(999));
+        assert!(dock.clear_foreground_and_stale_flashing());
+        assert!(!dock.is_window_flashing(999));
+    }
+
+    #[test]
+    fn dropped_exe_on_apps_strip_emits_pin_event_and_deduplicates_in_config() {
+        let dev = RenderDevice::new().expect("render device");
+        let mon = sample_monitor();
+        let mut cfg = MiniGlassConfig::default();
+        let tokens = ThemeTokens::from_preset(cfg.theme);
+        let hw = HardwareSnapshot::default();
+        let media = MediaSnapshot::default();
+
+        let mut dock = DockController::new(dev);
+        dock.sync_monitors(&cfg, std::slice::from_ref(&mon))
+            .expect("sync dock");
+        let no_fs = FullscreenReport::default();
+        let _ = dock
+            .update_and_render(
+                &cfg,
+                &tokens,
+                [0.4, 0.7, 1.0, 1.0],
+                &hw,
+                &media,
+                &BatterySnapshot::default(),
+                &ConnectivitySnapshot::default(),
+                0.016,
+                0.1,
+                None,
+                &no_fs,
+            )
+            .expect("render dock");
+
+        let hwnd_raw = dock.instances[0].surface.hwnd.0 as isize;
+        let strip = dock.instances[0].last_apps_strip_rect;
+        assert!(strip[2] > 0.0 && strip[3] > 0.0);
+
+        // Drop an .exe onto empty space inside the apps strip (to the right of the last pinned icon)
+        let drop_pt_px = [
+            (strip[0] + strip[2] - 2.0).round() as i32,
+            (strip[1] + strip[3] * 0.5).round() as i32,
+        ];
+        // Clear any hit directly at that point to ensure we test the apps strip drop branch
+        dock.instances[0].hits.clear();
+        let handled = dock.process_file_drop(
+            hwnd_raw,
+            drop_pt_px,
+            &[r"C:\Tools\MyEditor.exe".to_string()],
+            &cfg,
+        );
+        assert!(handled);
+
+        let events = dock.take_pending_events();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            &events[0],
+            DockEvent::PinRunningApp { name, exec_path, .. }
+                if name == "MyEditor" && exec_path == r"C:\Tools\MyEditor.exe"
+        ));
+
+        // Applying once pins the app; applying again returns false (no duplicate)
+        assert!(apply_dock_event(&mut cfg, &events[0]));
+        assert!(cfg
+            .dock
+            .pinned_apps
+            .iter()
+            .any(|p| p.exec_path == r"C:\Tools\MyEditor.exe"));
+        assert!(!apply_dock_event(&mut cfg, &events[0]));
+
+        // Dropping a non-exe/non-lnk file on empty strip does not pin
+        let ignored = dock.process_file_drop(
+            hwnd_raw,
+            drop_pt_px,
+            &[r"C:\Docs\readme.txt".to_string()],
+            &cfg,
+        );
+        assert!(!ignored);
+        assert!(dock.take_pending_events().is_empty());
+    }
+
+    #[test]
+    fn notifications_widget_has_nonzero_size_and_toggles_cleanly() {
+        let mut cfg = MiniGlassConfig::default();
+        let w = DockWidgetConfig {
+            id: "notifications".into(),
+            kind: DockWidgetKind::Notifications,
+            zone: DockZone::Right,
+            visible: true,
+            ..Default::default()
+        };
+        let sys_batt = SystemBatteryStatus::default();
+        assert_eq!(
+            horizontal_widget_width_dip(
+                &w,
+                &cfg,
+                false,
+                &MediaSnapshot::default(),
+                None,
+                &WeatherSnapshot::default(),
+                &BatterySnapshot::default(),
+                &sys_batt,
+                None,
+                200.0,
+            ),
+            32.0
+        );
+        assert_eq!(
+            vertical_widget_height_dip(&w, &cfg, &BatterySnapshot::default(), &sys_batt, None),
+            32.0
+        );
+
+        // Toggle on -> visible, toggle again -> hidden
+        assert!(apply_dock_event(
+            &mut cfg,
+            &DockEvent::AddDockWidget {
+                monitor_id: "DISPLAY1".into(),
+                kind: DockWidgetKind::Notifications,
+            }
+        ));
+        assert!(cfg
+            .dock
+            .config_for_monitor("DISPLAY1")
+            .effective_widgets(&cfg.dock.custom_buttons)
+            .iter()
+            .any(|ew| ew.kind == DockWidgetKind::Notifications && ew.visible));
+
+        assert!(apply_dock_event(
+            &mut cfg,
+            &DockEvent::AddDockWidget {
+                monitor_id: "DISPLAY1".into(),
+                kind: DockWidgetKind::Notifications,
+            }
+        ));
+        assert!(!cfg
+            .dock
+            .config_for_monitor("DISPLAY1")
+            .effective_widgets(&cfg.dock.custom_buttons)
+            .iter()
+            .any(|ew| ew.kind == DockWidgetKind::Notifications && ew.visible));
     }
 }

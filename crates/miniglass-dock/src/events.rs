@@ -107,6 +107,16 @@ pub enum DockEvent {
     PowerAction(PowerAction),
 }
 
+/// Builds a `DockEvent` that pins a resolved dropped app if not already present.
+pub fn pin_dropped_app_event(app: PinnedApp) -> DockEvent {
+    DockEvent::PinRunningApp {
+        name: app.name,
+        exec_path: app.exec_path,
+        args: app.args,
+        icon_path: app.icon_path,
+    }
+}
+
 /// Applies config-mutating `DockEvent`s cleanly to `MiniGlassConfig`.
 /// Returns `true` if `cfg` was modified and should be saved/re-synced.
 pub fn apply_dock_event(cfg: &mut MiniGlassConfig, event: &DockEvent) -> bool {
@@ -195,7 +205,14 @@ pub fn apply_dock_event(cfg: &mut MiniGlassConfig, event: &DockEvent) -> bool {
         }
         DockEvent::AddDockWidget { monitor_id, kind } => {
             let mcfg = cfg.dock.config_for_monitor_mut(monitor_id);
-            let cur = mcfg.legacy_flag_visible(*kind);
+            let cur = if *kind == DockWidgetKind::Notifications {
+                mcfg.widgets
+                    .iter()
+                    .find(|w| w.kind == DockWidgetKind::Notifications)
+                    .is_some_and(|w| w.visible)
+            } else {
+                mcfg.legacy_flag_visible(*kind)
+            };
             mcfg.set_widget_visible(kind.default_id(), *kind, !cur);
             true
         }
@@ -313,6 +330,9 @@ pub(crate) enum HitAction {
         widget_id: String,
     },
     Clock {
+        widget_id: String,
+    },
+    Notifications {
         widget_id: String,
     },
     TrayOverflow {

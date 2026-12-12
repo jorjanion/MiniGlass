@@ -1,8 +1,12 @@
-use std::collections::HashMap;
-use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use std::collections::{HashMap, HashSet};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_F,
+};
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory1, ID2D1RenderTarget,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+    ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory1, ID2D1RenderTarget, D2D1_ARC_SEGMENT,
+    D2D1_ARC_SIZE_SMALL, D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_LINE_JOIN_ROUND,
+    D2D1_STROKE_STYLE_PROPERTIES1, D2D1_SWEEP_DIRECTION_CLOCKWISE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -94,7 +98,7 @@ pub(crate) fn horizontal_widget_width_dip(
                 58.0
             }
         }
-        DockWidgetKind::Notifications => 0.0,
+        DockWidgetKind::Notifications => 32.0,
         DockWidgetKind::TrayOverflow => 28.0,
         DockWidgetKind::TraySettings => 32.0,
         DockWidgetKind::Power => 32.0,
@@ -145,7 +149,7 @@ pub(crate) fn vertical_widget_height_dip(
         DockWidgetKind::Connectivity => 32.0,
         DockWidgetKind::QuickControls => 34.0,
         DockWidgetKind::Clock => 31.0,
-        DockWidgetKind::Notifications => 0.0,
+        DockWidgetKind::Notifications => 32.0,
         DockWidgetKind::TrayOverflow => 28.0,
         DockWidgetKind::TraySettings => 32.0,
         DockWidgetKind::Power => 32.0,
@@ -285,6 +289,112 @@ fn draw_text_vcenter(
     }
 }
 
+fn draw_bell_icon(
+    ctx: &ID2D1DeviceContext,
+    d2d_factory: &ID2D1Factory1,
+    rect: [f32; 4],
+    color: [f32; 4],
+) {
+    let sz = rect[2].min(rect[3]);
+    let cx = rect[0] + rect[2] * 0.5;
+    let cy = rect[1] + rect[3] * 0.5;
+    let sw = (sz * 0.088).clamp(1.35, 2.0);
+    let r = sz * 0.27;
+    let dome_cy = cy - sz * 0.08;
+    let base_y = cy + sz * 0.24;
+    let flare = sz * 0.08;
+
+    unsafe {
+        let stroke = d2d_factory
+            .CreateStrokeStyle(
+                &D2D1_STROKE_STYLE_PROPERTIES1 {
+                    startCap: D2D1_CAP_STYLE_ROUND,
+                    endCap: D2D1_CAP_STYLE_ROUND,
+                    lineJoin: D2D1_LINE_JOIN_ROUND,
+                    ..Default::default()
+                },
+                None,
+            )
+            .ok();
+        let brush = ctx.CreateSolidColorBrush(&d2d_color(color), None).ok();
+        let path = d2d_factory.CreatePathGeometry().ok();
+        if let (Some(brush), Some(stroke), Some(path)) = (brush, stroke, path) {
+            if let Ok(sink) = path.Open() {
+                sink.BeginFigure(
+                    D2D_POINT_2F {
+                        x: cx - r - flare,
+                        y: base_y,
+                    },
+                    D2D1_FIGURE_BEGIN_HOLLOW,
+                );
+                sink.AddLine(D2D_POINT_2F {
+                    x: cx - r,
+                    y: base_y - sz * 0.10,
+                });
+                sink.AddLine(D2D_POINT_2F {
+                    x: cx - r,
+                    y: dome_cy,
+                });
+                sink.AddArc(&D2D1_ARC_SEGMENT {
+                    point: D2D_POINT_2F {
+                        x: cx + r,
+                        y: dome_cy,
+                    },
+                    size: D2D_SIZE_F {
+                        width: r,
+                        height: r,
+                    },
+                    rotationAngle: 0.0,
+                    sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                    arcSize: D2D1_ARC_SIZE_SMALL,
+                });
+                sink.AddLine(D2D_POINT_2F {
+                    x: cx + r,
+                    y: base_y - sz * 0.10,
+                });
+                sink.AddLine(D2D_POINT_2F {
+                    x: cx + r + flare,
+                    y: base_y,
+                });
+                sink.AddLine(D2D_POINT_2F {
+                    x: cx - r - flare,
+                    y: base_y,
+                });
+                sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                let _ = sink.Close();
+            }
+            ctx.DrawGeometry(&path, &brush, sw, &stroke);
+
+            ctx.DrawLine(
+                D2D_POINT_2F {
+                    x: cx,
+                    y: dome_cy - r - sz * 0.07,
+                },
+                D2D_POINT_2F {
+                    x: cx,
+                    y: dome_cy - r,
+                },
+                &brush,
+                sw,
+                &stroke,
+            );
+
+            let clapper_r = (sz * 0.085).max(1.3);
+            ctx.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F {
+                        x: cx,
+                        y: base_y + sz * 0.12,
+                    },
+                    radiusX: clapper_r,
+                    radiusY: clapper_r,
+                },
+                &brush,
+            );
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_widget_h(
     ctx: &ID2D1DeviceContext,
@@ -346,7 +456,44 @@ fn draw_widget_h(
                 kind: HitAction::Launcher,
             });
         }
-        DockWidgetKind::AppsStrip | DockWidgetKind::Notifications => {}
+        DockWidgetKind::AppsStrip => {}
+        DockWidgetKind::Notifications => {
+            let h = step_hover(
+                hover_weights,
+                &format!("notif:{}", w.id),
+                pt_in_rect(cursor_dip, r),
+                dt,
+                any_animating,
+            );
+            if h > 0.01 {
+                draw_glass_pill(
+                    ctx,
+                    r,
+                    10.0,
+                    [hover_bg[0], hover_bg[1], hover_bg[2], hover_bg[3] * h],
+                    [accent[0], accent[1], accent[2], 0.24 * h],
+                    0.7,
+                );
+            }
+            let bell_col = [
+                text_sec[0] + (text_pri[0] - text_sec[0]) * (0.50 + 0.50 * h),
+                text_sec[1] + (text_pri[1] - text_sec[1]) * (0.50 + 0.50 * h),
+                text_sec[2] + (text_pri[2] - text_sec[2]) * (0.50 + 0.50 * h),
+                0.94,
+            ];
+            draw_bell_icon(
+                ctx,
+                d2d_factory,
+                [r[0] + (r[2] - 20.0) * 0.5, center_y - 10.0, 20.0, 20.0],
+                bell_col,
+            );
+            hits.push(DockHitZone {
+                rect: r,
+                kind: HitAction::Notifications {
+                    widget_id: w.id.clone(),
+                },
+            });
+        }
         DockWidgetKind::TrayOverflow => {
             let open = hover_weights.get("_tray_flyout_open").copied().unwrap_or(0.0) > 0.5;
             let h = step_hover(
@@ -1207,7 +1354,45 @@ fn draw_widget_v(
                 kind: HitAction::Launcher,
             });
         }
-        DockWidgetKind::AppsStrip | DockWidgetKind::Notifications => {}
+        DockWidgetKind::AppsStrip => {}
+        DockWidgetKind::Notifications => {
+            let btn = [center_x - 16.0, top, 32.0, 32.0];
+            let h = step_hover(
+                hover_weights,
+                &format!("notif:{}", w.id),
+                pt_in_rect(cursor_dip, btn),
+                dt,
+                any_animating,
+            );
+            if h > 0.01 {
+                draw_glass_pill(
+                    ctx,
+                    btn,
+                    10.0,
+                    [hover_bg[0], hover_bg[1], hover_bg[2], hover_bg[3] * h],
+                    [accent[0], accent[1], accent[2], 0.24 * h],
+                    0.7,
+                );
+            }
+            let bell_col = [
+                text_sec[0] + (text_pri[0] - text_sec[0]) * (0.50 + 0.50 * h),
+                text_sec[1] + (text_pri[1] - text_sec[1]) * (0.50 + 0.50 * h),
+                text_sec[2] + (text_pri[2] - text_sec[2]) * (0.50 + 0.50 * h),
+                0.94,
+            ];
+            draw_bell_icon(
+                ctx,
+                d2d_factory,
+                [center_x - 10.0, top + 6.0, 20.0, 20.0],
+                bell_col,
+            );
+            hits.push(DockHitZone {
+                rect: btn,
+                kind: HitAction::Notifications {
+                    widget_id: w.id.clone(),
+                },
+            });
+        }
         DockWidgetKind::TrayOverflow => {
             let open = hover_weights.get("_tray_flyout_open").copied().unwrap_or(0.0) > 0.5;
             let btn = [center_x - 14.0, top, 28.0, 28.0];
@@ -1882,6 +2067,8 @@ pub(crate) fn draw_dock_d2d(
     pinned: &[PinnedApp],
     all_running: &[RunningWindow],
     unpinned_running: &[&RunningWindow],
+    flashing_hwnds: &HashSet<isize>,
+    attention_pulse: f32,
     alarm_lbl: Option<&str>,
     alarm_active: bool,
     cursor_dip: Option<[f32; 2]>,
@@ -1889,6 +2076,7 @@ pub(crate) fn draw_dock_d2d(
     dt: f32,
     drag_state: Option<&PinnedDragState>,
     last_pinned_slots: &mut Vec<[f32; 4]>,
+    last_apps_strip_rect: &mut [f32; 4],
     hits: &mut Vec<DockHitZone>,
     icon_cache: &mut HashMap<String, Option<ID2D1Bitmap1>>,
     hover_weights: &mut HashMap<String, f32>,
@@ -2035,11 +2223,16 @@ pub(crate) fn draw_dock_d2d(
             pinned,
             all_running,
             unpinned_running,
+            flashing_hwnds,
+            cfg.dock.show_attention_badges,
+            attention_pulse,
+            cfg.dock.show_progress_indicators,
             cursor_dip,
             max_mag,
             dt,
             drag_state,
             last_pinned_slots,
+            last_apps_strip_rect,
             hits,
             icon_cache,
             hover_weights,
@@ -2221,7 +2414,10 @@ pub(crate) fn draw_dock_d2d(
         }
         right -= ww;
         let h = match w.kind {
-            DockWidgetKind::TraySettings | DockWidgetKind::Power | DockWidgetKind::Clock => 32.0,
+            DockWidgetKind::TraySettings
+            | DockWidgetKind::Power
+            | DockWidgetKind::Clock
+            | DockWidgetKind::Notifications => 32.0,
             DockWidgetKind::AlarmsTimers if alarm_lbl.is_some() => 25.0,
             _ => 30.0,
         };
@@ -2297,11 +2493,16 @@ pub(crate) fn draw_dock_d2d(
         pinned,
         all_running,
         unpinned_running,
+        flashing_hwnds,
+        cfg.dock.show_attention_badges,
+        attention_pulse,
+        cfg.dock.show_progress_indicators,
         cursor_dip,
         max_mag,
         dt,
         drag_state,
         last_pinned_slots,
+        last_apps_strip_rect,
         hits,
         icon_cache,
         hover_weights,

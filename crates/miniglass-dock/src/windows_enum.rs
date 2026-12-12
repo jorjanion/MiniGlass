@@ -1,7 +1,9 @@
 use miniglass_core::{
-    extract_aumid_from_exec_path, extract_clean_hicon, query_process_aumid, ExtractedIconHandle,
+    extract_aumid_from_exec_path, extract_clean_hicon, query_process_aumid, resolve_shortcut_lnk,
+    ExtractedIconHandle, PinnedApp,
 };
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, WPARAM};
@@ -10,6 +12,10 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+    VK_LWIN, VK_N,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GetClassNameW, GetForegroundWindow, GetWindow,
@@ -406,6 +412,19 @@ pub fn close_window(hwnd_raw: isize) {
     }
 }
 
+pub fn focus_window_restore(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    unsafe {
+        let hwnd = HWND(hwnd_raw as *mut _);
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
 pub fn activate_or_toggle_window(hwnd_raw: isize) {
     if hwnd_raw == 0 {
         return;
@@ -421,6 +440,55 @@ pub fn activate_or_toggle_window(hwnd_raw: isize) {
             }
             let _ = SetForegroundWindow(hwnd);
         }
+    }
+}
+
+/// Triggers Windows 11 Notification Center using an injected `Win+N` chord (`SendInput`).
+/// Injected events carry `LLKHF_INJECTED` so MiniGlass's low-level Win key hook ignores them.
+pub fn trigger_windows_notification_center() {
+    let inputs = [
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_LWIN,
+                    dwFlags: KEYEVENTF_EXTENDEDKEY,
+                    ..Default::default()
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_N,
+                    ..Default::default()
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_N,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    ..Default::default()
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_LWIN,
+                    dwFlags: KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP,
+                    ..Default::default()
+                },
+            },
+        },
+    ];
+    unsafe {
+        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
     }
 }
 
@@ -453,6 +521,224 @@ pub fn launch_app(exec_path: &str, args: &str) {
             windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
         );
     }
+}
+
+/// Formats file paths as safely quoted Windows command-line arguments.
+pub fn format_dropped_file_args(base_args: &str, files: &[String]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let trimmed_base = base_args.trim();
+    if !trimmed_base.is_empty() {
+        parts.push(trimmed_base.to_string());
+    }
+    for file in files {
+        let trimmed = file.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let escaped = trimmed.replace('"', "\\\"");
+        parts.push(format!("\"{escaped}\""));
+    }
+    parts.join(" ")
+}
+
+/// Launches an app with dropped file paths as arguments (falling back to opening files via ShellExecuteW).
+pub fn launch_app_with_files(exec_path: &str, base_args: &str, files: &[String]) {
+    if files.is_empty() {
+        return;
+    }
+    let trimmed_exec = exec_path.trim();
+    if trimmed_exec.is_empty()
+        || trimmed_exec.eq_ignore_ascii_case("miniglass://settings")
+        || extract_aumid_from_exec_path(trimmed_exec).is_some()
+        || trimmed_exec
+            .to_ascii_lowercase()
+            .ends_with("applicationframehost.exe")
+    {
+        open_files_with_shell(files);
+        return;
+    }
+    let combined_args = format_dropped_file_args(base_args, files);
+    launch_app(trimmed_exec, &combined_args);
+}
+
+pub fn open_files_with_shell(files: &[String]) {
+    let verb: Vec<u16> = "open\0".encode_utf16().collect();
+    for file in files {
+        let trimmed = file.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let file_w: Vec<u16> = trimmed.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let _ = windows::Win32::UI::Shell::ShellExecuteW(
+                None,
+                PCWSTR(verb.as_ptr()),
+                PCWSTR(file_w.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+            );
+        }
+    }
+}
+
+/// Resolves a dropped `.exe` or `.lnk` file into a `PinnedApp` descriptor.
+pub fn resolve_dropped_app_to_pinned(path: &Path) -> Option<PinnedApp> {
+    let ext = path.extension()?.to_str()?;
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+
+    let (exec_path, args, icon_path) = if ext.eq_ignore_ascii_case("lnk") {
+        if let Some(resolved) = resolve_shortcut_lnk(path) {
+            let icon = if !resolved.icon_location_path.is_empty() {
+                if resolved.icon_index != 0 {
+                    format!("{},{}", resolved.icon_location_path, resolved.icon_index)
+                } else {
+                    resolved.icon_location_path
+                }
+            } else {
+                String::new()
+            };
+            (resolved.target_path, resolved.args, icon)
+        } else {
+            (path.to_string_lossy().into_owned(), String::new(), String::new())
+        }
+    } else if ext.eq_ignore_ascii_case("exe") {
+        (path.to_string_lossy().into_owned(), String::new(), String::new())
+    } else {
+        return None;
+    };
+
+    if exec_path.trim().is_empty() {
+        return None;
+    }
+
+    let id = slug_for_app_name(&stem);
+    Some(PinnedApp {
+        id,
+        name: stem,
+        exec_path,
+        args,
+        icon_path,
+    })
+}
+
+fn slug_for_app_name(name: &str) -> String {
+    let base: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>()
+        .split('-')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    if base.is_empty() {
+        "pinned-app".to_string()
+    } else {
+        base
+    }
+}
+
+/// Returns all open windows matching a pinned dock app.
+pub fn windows_for_pinned_app<'a>(
+    pinned: &PinnedApp,
+    running: &'a [RunningWindow],
+) -> Vec<&'a RunningWindow> {
+    running
+        .iter()
+        .filter(|w| app_matches_window(pinned, &w.exe_path, w.aumid.as_deref()))
+        .collect()
+}
+
+/// Returns all open windows belonging to the same app as `target` (always including `target` if present).
+pub fn windows_for_running_window<'a>(
+    target_hwnd: isize,
+    target_exe: &str,
+    target_aumid: Option<&str>,
+    running: &'a [RunningWindow],
+) -> Vec<&'a RunningWindow> {
+    let mut matches: Vec<&'a RunningWindow> = running
+        .iter()
+        .filter(|w| {
+            if w.hwnd_raw == target_hwnd {
+                return true;
+            }
+            if let (Some(a), Some(b)) = (target_aumid, w.aumid.as_deref()) {
+                return a.eq_ignore_ascii_case(b);
+            }
+            !target_exe.is_empty() && w.exe_path.eq_ignore_ascii_case(target_exe)
+        })
+        .collect();
+    if matches.is_empty() {
+        if let Some(exact) = running.iter().find(|w| w.hwnd_raw == target_hwnd) {
+            matches.push(exact);
+        }
+    }
+    matches
+}
+
+/// Parses a progress percentage from a window title (e.g. `"42% - Copying"`, `"Build (78%)"`, `"65% complete"`)
+/// into a normalized `0.0..=1.0` ratio.
+pub fn extract_title_progress(title: &str) -> Option<f32> {
+    let bytes = title.as_bytes();
+    for (pct_idx, &b) in bytes.iter().enumerate() {
+        if b != b'%' {
+            continue;
+        }
+        // Check trailing boundary after `%`
+        if let Some(after) = title[pct_idx + 1..].chars().next() {
+            if after.is_alphanumeric() {
+                continue;
+            }
+        }
+        // Walk backwards over digits and at most one decimal dot
+        let mut start = pct_idx;
+        let mut dot_count = 0usize;
+        let mut digit_count = 0usize;
+        while start > 0 {
+            let prev = bytes[start - 1];
+            if prev.is_ascii_digit() {
+                digit_count += 1;
+                start -= 1;
+            } else if prev == b'.' && dot_count == 0 && digit_count > 0 {
+                dot_count += 1;
+                start -= 1;
+            } else {
+                break;
+            }
+        }
+        if digit_count == 0 {
+            continue;
+        }
+        // Reject leading dot without integer digits (e.g. `.5%`)
+        if bytes[start] == b'.' {
+            continue;
+        }
+        // Check leading boundary before the number (reject alphanumeric, `-`, `+`)
+        if start > 0 {
+            if let Some(before) = title[..start].chars().next_back() {
+                if before.is_alphanumeric() || before == '-' || before == '+' {
+                    continue;
+                }
+            }
+        }
+        if let Ok(val) = title[start..pct_idx].parse::<f32>() {
+            if (0.0..=100.0).contains(&val) {
+                return Some((val / 100.0).clamp(0.0, 1.0));
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]

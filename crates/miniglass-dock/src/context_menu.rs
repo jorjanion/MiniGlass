@@ -64,6 +64,7 @@ const CMD_ZONE_CENTER: u32 = 2031;
 const CMD_ZONE_RIGHT: u32 = 2032;
 
 const CMD_ADD_CUSTOM_BTN: u32 = 2040;
+const CMD_ADD_NOTIFICATIONS: u32 = 2041;
 const CMD_ADD_WIDGET_BASE: u32 = 2100;
 
 fn dock_widget_icon(kind: DockWidgetKind) -> MenuIcon {
@@ -88,6 +89,19 @@ fn build_add_widget_items(mcfg: &DockMonitorConfig) -> Vec<MenuItem> {
                 .checked(active),
         );
     }
+    let notif_active = mcfg
+        .widgets
+        .iter()
+        .find(|w| w.kind == DockWidgetKind::Notifications)
+        .is_some_and(|w| w.visible);
+    items.push(
+        MenuItem::action(
+            CMD_ADD_NOTIFICATIONS,
+            DockWidgetKind::Notifications.display_name(),
+        )
+        .with_icon(dock_widget_icon(DockWidgetKind::Notifications))
+        .checked(notif_active),
+    );
     items.push(MenuItem::separator());
     items.push(
         MenuItem::action(CMD_ADD_CUSTOM_BTN, "Custom Shortcut Button...")
@@ -103,6 +117,7 @@ fn map_common_choice(cmd: u32) -> Option<DockContextChoice> {
         CMD_TOGGLE_WIDGET_EDIT => Some(DockContextChoice::ToggleDesktopWidgetsEdit),
         CMD_OPEN_TRAY_MENU => Some(DockContextChoice::OpenTrayMenu),
         CMD_ADD_CUSTOM_BTN => Some(DockContextChoice::AddCustomButton),
+        CMD_ADD_NOTIFICATIONS => Some(DockContextChoice::AddWidget(DockWidgetKind::Notifications)),
         c if c >= CMD_ADD_WIDGET_BASE => {
             let idx = (c - CMD_ADD_WIDGET_BASE) as usize;
             DockWidgetKind::toggleable_modules()
