@@ -12,6 +12,40 @@ Built for multi-monitor high-refresh-rate setups (180Hz / 165Hz / 75Hz) and **OL
 
 ---
 
+## Installation
+
+### Winget
+```powershell
+winget install jorjanion.MiniGlass
+```
+
+### Scoop (portable)
+```powershell
+scoop install https://raw.githubusercontent.com/jorjanion/MiniGlass/main/packaging/scoop/miniglass.json
+```
+
+### Manual
+Download the `.msi` installer or the portable `.zip` from the [latest release](https://github.com/jorjanion/MiniGlass/releases/latest) and verify it against `SHA256SUMS.txt`. The manifests used by Winget and Scoop live in [`packaging/`](packaging).
+
+---
+
+## What's New in v2
+
+- **10 languages**: English, Spanish, French, Portuguese, German, Italian, Chinese, Japanese, Korean, and Russian, switchable at runtime.
+- **First-run onboarding wizard**: a three-step Liquid Glass assistant (language, theme and opacity, taskbar and `Win` key behavior) that can be relaunched from Settings. Existing users are not interrupted.
+- **DWM window thumbnails** when hovering running apps in the dock.
+- **Per-app audio mixer and visualizer**: individual volume and mute for each app in the audio flyout, plus a WASAPI loopback spectrum shown in the Media widget, desktop media player, and screensaver.
+- **Folder Stacks**, **Virtual Desktops**, and **Focus Mode** (Pomodoro) dock widgets.
+- **Liquid Glass Tiling**: halves, thirds, quadrants, and vertical split zones with `Win+Alt+Arrows` or `Shift` while dragging a window.
+- **Advanced Spotlight quick actions**: emoji search (`e:`), browser bookmarks (`b:`), `timer`, `todo`, `audio:`, `kill:`, `color`, and `focus` commands.
+- **Live wallpapers**: real-time HLSL shaders (*Liquid Caustics*, *Aurora Drift*, *Weather Sky*) and looping `.mp4`/`.webm` video, paused automatically on fullscreen apps and battery saver.
+- **Color Picker**: a magnifier overlay that copies `#HEX` or `rgb()` values.
+- **Visual Theme Editor** with live preview, saving themes to `%APPDATA%\MiniGlass\themes`.
+- **Diagnostics export**: FPS, memory, and hook status in Settings, with a `.zip` export that anonymizes personal notes, to-dos, and weather city.
+- Optional **live refraction** through DXGI Desktop Duplication, and an in-app notifications flyout.
+
+---
+
 ## Key Features
 
 ### Liquid Glass Engine, Themes & Context Menus (`miniglass-render`)
@@ -104,7 +138,7 @@ Built for multi-monitor high-refresh-rate setups (180Hz / 165Hz / 75Hz) and **OL
 ```powershell
 cargo check --workspace
 cargo test --workspace
-cargo clippy --workspace
+cargo clippy --workspace --all-targets -- -D warnings
 cargo build --release
 ```
 
@@ -125,7 +159,7 @@ Configuration is stored at `%APPDATA%\MiniGlass\config.toml`.
 | `--version` | Prints the MiniGlass version and exits |
 
 ### Packaging
-Windows `.msi` installer definitions live in [`installer/wix/Product.wxs`](installer/wix/Product.wxs), and tagged GitHub Releases (`v*`) are built via [`.github/workflows/release.yml`](.github/workflows/release.yml) to produce the x64 `.msi` installer, portable `.zip` archive, and `SHA256SUMS.txt`.
+Windows `.msi` installer definitions live in [`installer/wix/Product.wxs`](installer/wix/Product.wxs), and Winget and Scoop manifests live in [`packaging/`](packaging). Tagged GitHub Releases (`v*`) are built via [`.github/workflows/release.yml`](.github/workflows/release.yml) to produce the x64 `.msi` installer, portable `.zip` archive, and `SHA256SUMS.txt`.
 
 ---
 
