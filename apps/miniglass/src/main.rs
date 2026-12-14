@@ -47,19 +47,22 @@ use miniglass_core::{
     enumerate_monitors, evaluate_battery_policy, execute_power_action, hide_native_taskbar,
     is_system_audio_playing, open_windows_bluetooth_settings, open_windows_network_settings,
     open_windows_power_settings, query_fullscreen_report, query_smtc_snapshot,
-    query_system_battery_status, query_windows_apps_use_light_theme, remove_all_reserved_appbars,
-    resolve_effective_theme_with_battery, resolve_theme_tokens, restore_native_taskbar,
-    smtc_snapshot_revision, AccentMode, BatteryAutomationEffect, BatterySnapshot,
-    ConnectivityService, DockWidgetKind, FullscreenReport, MiniGlassConfig, MonitorInfo,
-    PowerAction, Rgba, SystemBatteryStatus, TelemetryCollector, ThemeId, ThemeScheduleMode,
-    ThemeTokens, WidgetInstanceConfig, WidgetKind,
+    query_system_battery_status, query_virtual_desktops, query_windows_apps_use_light_theme,
+    remove_all_reserved_appbars, resolve_effective_theme_with_battery, resolve_theme_tokens,
+    restore_native_taskbar, smtc_snapshot_revision, AccentMode, AudioSpectrumService,
+    BatteryAutomationEffect, BatterySnapshot, ConnectivityService, DiagnosticsSnapshot,
+    DockWidgetKind, FocusModeState, FullscreenReport, MiniGlassConfig, MonitorInfo,
+    NotificationService, NotificationsSnapshot, PowerAction, Rgba, SystemBatteryStatus,
+    TelemetryCollector, ThemeId, ThemeScheduleMode, ThemeTokens, VirtualDesktopSnapshot,
+    WidgetInstanceConfig, WidgetKind,
 };
-use miniglass_dock::{DockController, DockEvent};
+use miniglass_dock::{DockController, DockEvent, FocusAction, NotificationAction};
 use miniglass_launcher::win_hook::WinHotkeyGuard;
 use miniglass_launcher::{LauncherAction, LauncherController, OpenWindowEntry};
 use miniglass_render::{
     capture_shared_desktop_backdrop, is_device_lost_hresult, load_native_wallpaper_backdrops,
-    GlassMenuTheme, RenderDevice,
+    DesktopDuplicator, DuplicationConfig, DuplicationStatus, GlassMenuTheme, RenderDevice,
+    SharedBackdrop,
 };
 use miniglass_screensaver::ScreensaverController;
 use miniglass_updater::{
@@ -304,6 +307,46 @@ fn run_app() -> Result<()> {
     let mut last_connectivity_rev = connectivity_snap.revision;
     let mut last_connectivity_popup_open = false;
 
+    let audio_spectrum_svc = AudioSpectrumService::new();
+    audio_spectrum_svc.set_enabled(cfg.enable_audio_visualizer);
+    let mut audio_spectrum_was_active = false;
+
+    let notifications_svc = NotificationService::new();
+    notifications_svc.set_enabled(has_visible_dock_widget(
+        &cfg,
+        &monitors,
+        DockWidgetKind::Notifications,
+    ));
+    let mut last_notifications_snap = NotificationsSnapshot::default();
+
+    let mut last_virtual_desktops =
+        if has_visible_dock_widget(&cfg, &monitors, DockWidgetKind::VirtualDesktops) {
+            let snap = query_virtual_desktops();
+            dock.set_virtual_desktops(snap.clone());
+            snap
+        } else {
+            VirtualDesktopSnapshot::default()
+        };
+
+    let mut focus_state = FocusModeState::new(cfg.focus.to_durations());
+    let mut last_focus_tick = Instant::now();
+    let mut last_focus_display_sig = focus_display_signature(&focus_state);
+    dock.set_focus_state(focus_state.clone());
+    widgets.set_focus_dimming(cfg.focus.dim_secondary_widgets && focus_state.is_focusing());
+
+    let mut desktop_dup: Option<DesktopDuplicator> = if cfg.live_refraction_enabled {
+        Some(DesktopDuplicator::new(
+            device.clone(),
+            live_refraction_dup_config(),
+        ))
+    } else {
+        None
+    };
+    let mut live_refraction_had_frames = false;
+
+    let mut fps_tracker = FpsTracker::new();
+    let mut device_lost_recoveries: u32 = 0;
+
     dock.refresh_running_windows();
     dock.refresh_desktop_window_presence(&cfg);
 
@@ -371,6 +414,17 @@ fn run_app() -> Result<()> {
         cfg.wallpaper.pack_mode,
         cfg.wallpaper.folder_path.clone(),
     );
+    let mut settings_was_open = settings.is_open();
+    if settings_was_open {
+        settings.set_diagnostics(DiagnosticsSnapshot::capture(
+            fps_tracker.fps(),
+            cfg.launcher.enabled,
+            cfg.context_menu.desktop_enabled
+                && !fullscreen_report.is_any_fullscreen()
+                && !screensaver.is_active(),
+            device_lost_recoveries,
+        ));
+    }
     let mut needs_redraw = true;
     let mut running = true;
 
@@ -780,6 +834,9 @@ fn run_app() -> Result<()> {
                     }
                     let _ = widgets.sync_widgets(&cfg, &monitors);
                     let _ = wallpaper.sync_monitors(&cfg, &monitors);
+                    if let Some(dup) = &mut desktop_dup {
+                        dup.rebuild(now);
+                    }
                     if cfg.taskbar.hide_native {
                         enforce_native_taskbars_hidden();
                     }
@@ -1017,6 +1074,115 @@ fn run_app() -> Result<()> {
             needs_redraw = true;
         }
 
+        // Keep v2 background services synchronized with live configuration.
+        if audio_spectrum_svc.is_enabled() != cfg.enable_audio_visualizer {
+            audio_spectrum_svc.set_enabled(cfg.enable_audio_visualizer);
+        }
+        let want_notifications =
+            has_visible_dock_widget(&cfg, &monitors, DockWidgetKind::Notifications);
+        notifications_svc.set_enabled(want_notifications);
+        let desired_focus_durations = cfg.focus.to_durations();
+        if focus_state.durations() != desired_focus_durations {
+            focus_state.set_durations(desired_focus_durations);
+        }
+        if cfg.live_refraction_enabled && desktop_dup.is_none() {
+            desktop_dup = Some(DesktopDuplicator::new(
+                device.clone(),
+                live_refraction_dup_config(),
+            ));
+            live_refraction_had_frames = false;
+        } else if !cfg.live_refraction_enabled && desktop_dup.is_some() {
+            desktop_dup = None;
+            live_refraction_had_frames = false;
+            let _ = apply_clean_backdrops(
+                &cfg,
+                &device,
+                &monitors,
+                &wallpaper,
+                &mut dock,
+                &mut widgets,
+                &mut settings,
+            );
+            needs_redraw = true;
+        }
+
+        // Process notification actions triggered from the dock Notifications flyout.
+        let notif_actions = dock.take_notification_actions();
+        if !notif_actions.is_empty() {
+            for action in notif_actions {
+                match action {
+                    NotificationAction::Dismiss(id) => notifications_svc.dismiss_notification(id),
+                    NotificationAction::ClearAll => notifications_svc.clear_all(),
+                    NotificationAction::MarkAllRead => notifications_svc.mark_all_read(),
+                }
+            }
+            let snap = notifications_svc.snapshot();
+            if snap != last_notifications_snap {
+                last_notifications_snap = snap.clone();
+                dock.set_notifications_snapshot(snap);
+            }
+            needs_redraw = true;
+        }
+
+        // Process Pomodoro Focus Mode actions from the dock and advance wall-clock timer.
+        let focus_actions = dock.take_focus_actions();
+        let mut focus_changed = !focus_actions.is_empty();
+        for action in focus_actions {
+            match action {
+                FocusAction::TogglePause => focus_state.toggle_pause(),
+                FocusAction::Reset => focus_state.reset(),
+                FocusAction::SkipPhase => focus_state.skip_phase(),
+                FocusAction::StartWork => focus_state.start_work(),
+            }
+        }
+        let focus_dt = now.saturating_duration_since(last_focus_tick);
+        last_focus_tick = now;
+        if focus_state.is_running() {
+            if let Some(next_phase) = focus_state.tick(focus_dt) {
+                focus_changed = true;
+                tracing::info!("Focus Mode advanced to {:?}", next_phase);
+                settings.status_banner = format!("Focus Mode: {:?}", next_phase);
+            }
+        }
+        let next_focus_sig = focus_display_signature(&focus_state);
+        if focus_changed || next_focus_sig != last_focus_display_sig {
+            last_focus_display_sig = next_focus_sig;
+            dock.set_focus_state(focus_state.clone());
+            needs_redraw = true;
+        }
+        widgets.set_focus_dimming(cfg.focus.dim_secondary_widgets && focus_state.is_focusing());
+
+        // Feed WASAPI loopback audio spectrum only while audio is actually playing (0% CPU in silence).
+        let mut audio_viz_animating = false;
+        if cfg.enable_audio_visualizer {
+            let spectrum_active = audio_spectrum_svc.is_active() || !audio_spectrum_svc.is_silent();
+            if spectrum_active {
+                let bands = audio_spectrum_svc.bands();
+                dock.set_audio_spectrum(&bands);
+                widgets.set_audio_spectrum(&bands);
+                screensaver.set_audio_spectrum(&bands);
+                audio_spectrum_was_active = true;
+                if !fullscreen_report.is_any_fullscreen() || screensaver.is_active() {
+                    audio_viz_animating = true;
+                    needs_redraw = true;
+                }
+            } else if audio_spectrum_was_active {
+                let zero = [0.0f32; 16];
+                dock.set_audio_spectrum(&zero);
+                widgets.set_audio_spectrum(&zero);
+                screensaver.set_audio_spectrum(&zero);
+                audio_spectrum_was_active = false;
+                needs_redraw = true;
+            }
+        } else if audio_spectrum_was_active {
+            let zero = [0.0f32; 16];
+            dock.set_audio_spectrum(&zero);
+            widgets.set_audio_spectrum(&zero);
+            screensaver.set_audio_spectrum(&zero);
+            audio_spectrum_was_active = false;
+            needs_redraw = true;
+        }
+
         // Foreground window transition triggers immediate running-app & taskbar checks
         let fg_hwnd = unsafe { GetForegroundWindow().0 as isize };
         let fg_changed = fg_hwnd != last_fg_hwnd;
@@ -1116,7 +1282,38 @@ fn run_app() -> Result<()> {
                     ThemeSyncState::Idle | ThemeSyncState::Syncing(_) => {}
                 }
             }
+            if want_notifications {
+                let notif_snap = notifications_svc.snapshot();
+                if notif_snap != last_notifications_snap {
+                    last_notifications_snap = notif_snap.clone();
+                    dock.set_notifications_snapshot(notif_snap);
+                    needs_redraw = true;
+                }
+            }
+            if settings.is_open() {
+                settings.set_diagnostics(DiagnosticsSnapshot::capture(
+                    fps_tracker.fps(),
+                    cfg.launcher.enabled,
+                    cfg.context_menu.desktop_enabled
+                        && !fullscreen_report.is_any_fullscreen()
+                        && !screensaver.is_active(),
+                    device_lost_recoveries,
+                ));
+            }
         }
+
+        let settings_open_now = settings.is_open();
+        if settings_open_now && !settings_was_open {
+            settings.set_diagnostics(DiagnosticsSnapshot::capture(
+                fps_tracker.fps(),
+                cfg.launcher.enabled,
+                cfg.context_menu.desktop_enabled
+                    && !fullscreen_report.is_any_fullscreen()
+                    && !screensaver.is_active(),
+                device_lost_recoveries,
+            ));
+        }
+        settings_was_open = settings_open_now;
 
         // Refresh running windows on foreground change or every 1.5s
         if fg_changed || now - last_windows_check >= Duration::from_millis(1500) {
@@ -1132,6 +1329,14 @@ fn run_app() -> Result<()> {
             }
             if dock.refresh_desktop_window_presence(&cfg) {
                 needs_redraw = true;
+            }
+            if has_visible_dock_widget(&cfg, &monitors, DockWidgetKind::VirtualDesktops) {
+                let vd_snap = query_virtual_desktops();
+                if vd_snap != last_virtual_desktops {
+                    last_virtual_desktops = vd_snap.clone();
+                    dock.set_virtual_desktops(vd_snap);
+                    needs_redraw = true;
+                }
             }
         }
 
@@ -1214,6 +1419,62 @@ fn run_app() -> Result<()> {
             needs_redraw = true;
         }
 
+        // Poll DXGI Desktop Duplication only when live refraction is enabled, on AC power, and not fullscreen.
+        if let Some(dup) = &mut desktop_dup {
+            let pause_live_dup = fullscreen_report.is_any_fullscreen()
+                || screensaver.is_active()
+                || !sys_battery.ac_online
+                || sys_battery.battery_saver
+                || idle_battery_policy.active;
+            dup.set_paused(pause_live_dup);
+            if pause_live_dup {
+                if live_refraction_had_frames {
+                    live_refraction_had_frames = false;
+                    let _ = apply_clean_backdrops(
+                        &cfg,
+                        &device,
+                        &monitors,
+                        &wallpaper,
+                        &mut dock,
+                        &mut widgets,
+                        &mut settings,
+                    );
+                    needs_redraw = true;
+                }
+            } else {
+                match dup.update() {
+                    DuplicationStatus::Updated => {
+                        let live_mbs = collect_live_duplication_backdrops(dup, &monitors);
+                        if !live_mbs.is_empty() {
+                            dock.apply_monitor_backdrops(&cfg, &live_mbs);
+                            widgets.apply_monitor_backdrops(&live_mbs);
+                            settings.apply_monitor_backdrops(&live_mbs);
+                            live_refraction_had_frames = true;
+                            needs_redraw = true;
+                        }
+                    }
+                    DuplicationStatus::Unavailable => {
+                        if live_refraction_had_frames {
+                            live_refraction_had_frames = false;
+                            let _ = apply_clean_backdrops(
+                                &cfg,
+                                &device,
+                                &monitors,
+                                &wallpaper,
+                                &mut dock,
+                                &mut widgets,
+                                &mut settings,
+                            );
+                            needs_redraw = true;
+                        }
+                    }
+                    DuplicationStatus::NoChange
+                    | DuplicationStatus::Throttled
+                    | DuplicationStatus::Paused => {}
+                }
+            }
+        }
+
         if launcher.needs_redraw() {
             needs_redraw = true;
         }
@@ -1246,18 +1507,25 @@ fn run_app() -> Result<()> {
             let pause_wallpaper = any_fullscreen || battery_policy.pause_wallpaper_rotation;
             let mut render_err: Option<anyhow::Error> = None;
 
+            wallpaper.set_accent(accent);
+            wallpaper.set_battery_state(!sys_battery.ac_online, sys_battery.battery_saver);
+            if let Some([cx, cy]) = cursor_pt {
+                wallpaper.set_cursor_pos(cx, cy);
+            }
+
             match wallpaper.update_and_render(&cfg, dt, pause_wallpaper) {
                 Ok(a) => animating |= a,
                 Err(err) => render_err = Some(err),
             }
             if render_err.is_none() && !device.is_device_lost() {
-                if wallpaper.take_live_backdrops_updated() {
+                if !live_refraction_had_frames && wallpaper.take_live_backdrops_updated() {
                     let mbs = wallpaper.monitor_backdrops();
                     dock.apply_monitor_backdrops(&cfg, &mbs);
                     widgets.apply_monitor_backdrops(&mbs);
                     settings.apply_monitor_backdrops(&mbs);
                 }
-                if wallpaper.take_backdrop_invalidated()
+                if !live_refraction_had_frames
+                    && wallpaper.take_backdrop_invalidated()
                     && !apply_clean_backdrops(
                         &cfg,
                         &device,
@@ -1270,7 +1538,8 @@ fn run_app() -> Result<()> {
                 {
                     schedule_backdrop_refresh(&mut pending_backdrop_refreshes, now, false);
                 }
-                if due_backdrop_refresh
+                if !live_refraction_had_frames
+                    && due_backdrop_refresh
                     && !apply_clean_backdrops(
                         &cfg,
                         &device,
@@ -1433,7 +1702,17 @@ fn run_app() -> Result<()> {
                 miniglass_render::clear_d2d_resource_caches();
                 match RenderDevice::new() {
                     Ok(new_device) => {
+                        device_lost_recoveries = device_lost_recoveries.saturating_add(1);
                         device = new_device;
+                        desktop_dup = if cfg.live_refraction_enabled {
+                            Some(DesktopDuplicator::new(
+                                device.clone(),
+                                live_refraction_dup_config(),
+                            ))
+                        } else {
+                            None
+                        };
+                        live_refraction_had_frames = false;
                         dock.replace_device(device.clone());
                         widgets.replace_device(device.clone());
                         launcher.replace_device(device.clone());
@@ -1491,12 +1770,13 @@ fn run_app() -> Result<()> {
                 return Err(err);
             } else {
                 device.commit_frame();
+                fps_tracker.record_frame(now);
                 needs_redraw = animating || launcher.needs_redraw();
             }
         }
 
         // Pace active animations to VSync with DwmFlush; sleep event-driven when idle (~0% CPU)
-        if animating || launcher.needs_redraw() {
+        if animating || launcher.needs_redraw() || audio_viz_animating {
             let mut msg = MSG::default();
             let has_msg = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE).as_bool() };
             if !has_msg && unsafe { DwmFlush().is_err() } {
@@ -1508,6 +1788,14 @@ fn run_app() -> Result<()> {
             } else {
                 500
             };
+            if let Some(dup) = &desktop_dup {
+                if let Some(next_poll) = dup.next_poll_in() {
+                    let dup_ms = next_poll
+                        .as_millis()
+                        .clamp(16, u128::from(wait_ms)) as u32;
+                    wait_ms = wait_ms.min(dup_ms);
+                }
+            }
             if let Some(&next_t) = pending_backdrop_refreshes.first() {
                 let rem = next_t
                     .saturating_duration_since(Instant::now())
@@ -1522,6 +1810,9 @@ fn run_app() -> Result<()> {
     }
 
     // Guaranteed clean restoration on exit
+    drop(desktop_dup);
+    drop(audio_spectrum_svc);
+    drop(notifications_svc);
     if let Some(mut engine) = battery_engine.take() {
         engine.stop();
     }
@@ -2694,6 +2985,93 @@ fn schedule_backdrop_refresh(
     queue.truncate(3);
 }
 
+fn has_visible_dock_widget(
+    cfg: &MiniGlassConfig,
+    monitors: &[MonitorInfo],
+    kind: DockWidgetKind,
+) -> bool {
+    if !cfg.dock.enabled {
+        return false;
+    }
+    if monitors.is_empty() {
+        return cfg
+            .dock
+            .default_monitor
+            .effective_widgets(&cfg.dock.custom_buttons)
+            .iter()
+            .any(|w| w.visible && w.kind == kind);
+    }
+    monitors.iter().any(|m| {
+        let mcfg = cfg.dock.config_for_monitor(&m.id);
+        mcfg.enabled
+            && mcfg
+                .effective_widgets(&cfg.dock.custom_buttons)
+                .iter()
+                .any(|w| w.visible && w.kind == kind)
+    })
+}
+
+fn focus_display_signature(state: &FocusModeState) -> (miniglass_core::FocusPhase, bool, u64) {
+    let rem_secs = state.remaining().as_secs() + u64::from(state.remaining().subsec_nanos() > 0);
+    (state.phase(), state.is_paused(), rem_secs)
+}
+
+fn live_refraction_dup_config() -> DuplicationConfig {
+    DuplicationConfig {
+        min_interval_ms: 33,
+        idle_after_ms: 1500,
+        idle_poll_interval_ms: 250,
+        blur_passes: 2,
+    }
+}
+
+fn collect_live_duplication_backdrops(
+    dup: &DesktopDuplicator,
+    monitors: &[MonitorInfo],
+) -> Vec<(MonitorInfo, SharedBackdrop)> {
+    monitors
+        .iter()
+        .filter_map(|m| {
+            dup.backdrop_for_rect(m.x, m.y, m.width, m.height)
+                .map(|bd| (m.clone(), bd))
+        })
+        .collect()
+}
+
+struct FpsTracker {
+    last_frame_at: Option<Instant>,
+    smoothed_fps: f32,
+}
+
+impl FpsTracker {
+    fn new() -> Self {
+        Self {
+            last_frame_at: None,
+            smoothed_fps: 0.0,
+        }
+    }
+
+    fn record_frame(&mut self, now: Instant) {
+        if let Some(prev) = self.last_frame_at {
+            let dt = now.saturating_duration_since(prev).as_secs_f32();
+            // Ignore long idle gaps so recent FPS reflects active rendering cadence.
+            if (0.001..=0.25).contains(&dt) {
+                let inst_fps = (1.0 / dt).clamp(1.0, 240.0);
+                if self.smoothed_fps <= 0.1 {
+                    self.smoothed_fps = inst_fps;
+                } else {
+                    self.smoothed_fps = self.smoothed_fps * 0.85 + inst_fps * 0.15;
+                }
+            }
+        }
+        self.last_frame_at = Some(now);
+    }
+
+    fn fps(&self) -> f32 {
+        self.smoothed_fps
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2838,5 +3216,39 @@ mod tests {
         assert_eq!(reduced_custom.id, "aurora");
         assert!(reduced_custom.blur_radius < custom.blur_radius);
         assert!(reduced_custom.blur_radius <= 8.0);
+    }
+
+    #[test]
+    fn fps_tracker_smooths_active_frames_and_ignores_idle_gaps() {
+        let mut tracker = FpsTracker::new();
+        let t0 = Instant::now();
+        tracker.record_frame(t0);
+        assert_eq!(tracker.fps(), 0.0);
+
+        for i in 1..=10 {
+            tracker.record_frame(t0 + Duration::from_millis(i * 16));
+        }
+        assert!(tracker.fps() > 55.0 && tracker.fps() < 66.0);
+
+        // A long 5-second idle gap must not drag the measured active FPS down.
+        let before_idle = tracker.fps();
+        tracker.record_frame(t0 + Duration::from_secs(6));
+        assert_eq!(tracker.fps(), before_idle);
+    }
+
+    #[test]
+    fn focus_display_signature_tracks_phase_pause_and_rounded_seconds() {
+        let mut state = FocusModeState::default();
+        let idle = focus_display_signature(&state);
+        assert_eq!(idle, (miniglass_core::FocusPhase::Idle, false, 0));
+
+        state.start_work();
+        let started = focus_display_signature(&state);
+        assert_eq!(started, (miniglass_core::FocusPhase::Work, false, 25 * 60));
+
+        state.tick(Duration::from_millis(250));
+        assert_eq!(focus_display_signature(&state).2, 25 * 60);
+        state.tick(Duration::from_millis(800));
+        assert_eq!(focus_display_signature(&state).2, 25 * 60 - 1);
     }
 }
