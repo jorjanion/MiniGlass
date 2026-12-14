@@ -2,6 +2,7 @@ use miniglass_core::i18n::tr;
 use miniglass_core::{glass_presets_for_theme, AccentMode, ThemeId, ThemeScheduleMode, ThemeTokens};
 use miniglass_render::{draw_checkbox_icon, draw_glass_pill, draw_hairline_h, draw_text, draw_text_centered, draw_toggle_switch_animated, hairline_color, surface_fill};
 use super::state::{pt_in, step_toggle, GlassSliderKind, HitBtn, TabDrawCtx};
+use super::theme_editor;
 use super::widgets_helpers::{draw_compact_btn, draw_glass_opacity_slider_row, draw_section_label, draw_value_pill, push_clipped_hit};
 
 pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
@@ -585,6 +586,65 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
         cy += slider_h;
     }
     cy += 16.0;
+
+    // Live Refraction (DXGI Desktop Duplication) card
+    let refr_r = [cx, cy, cw, 54.0];
+    draw_glass_pill(ctx, refr_r, 14.0, soft_group, card_border, 0.75);
+    if pt_in(cursor_dip, refr_r) {
+        draw_glass_pill(
+            ctx,
+            [refr_r[0] + 4.0, refr_r[1] + 3.0, refr_r[2] - 8.0, refr_r[3] - 6.0],
+            10.0,
+            surface_fill(tokens, 0.045),
+            [0.0; 4],
+            0.0,
+        );
+    }
+    draw_text(
+        ctx,
+        dwrite,
+        tr(lang, "themes.live_refraction"),
+        [refr_r[0] + 16.0, refr_r[1] + 9.0, cw - 92.0, 18.0],
+        12.8,
+        600,
+        pri,
+        false,
+        false,
+    );
+    draw_text(
+        ctx,
+        dwrite,
+        tr(lang, "themes.live_refraction_hint"),
+        [refr_r[0] + 16.0, refr_r[1] + 28.0, cw - 92.0, 16.0],
+        10.6,
+        400,
+        sec,
+        false,
+        true,
+    );
+    let refr_prog = step_toggle(
+        toggle_anim,
+        "live_refraction",
+        cfg.live_refraction_enabled,
+        dt,
+        any_anim,
+    );
+    draw_toggle_switch_animated(
+        ctx,
+        [refr_r[0] + cw - 58.0, refr_r[1] + 16.0, 42.0, 22.0],
+        refr_prog,
+        accent,
+        tokens,
+    );
+    push_clipped_hit(hits, refr_r, HitBtn::ToggleLiveRefraction, vp.top, vp.bottom);
+    cy += 70.0;
+
+    // Visual Theme Editor
+    let editor_state = c.view.theme_editor;
+    c.cy = cy;
+    theme_editor::draw_section(c, editor_state);
+    cy = c.cy;
+    let hits = &mut *c.hits;
 
     // Theme Schedule & Automation section
     draw_section_label(ctx, dwrite, tr(lang, "automation.theme_schedule"), cx, cy, cw, sec);

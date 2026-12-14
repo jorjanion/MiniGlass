@@ -656,6 +656,38 @@ pub(super) fn pick_import_toml_path(owner: HWND) -> Option<PathBuf> {
     }
 }
 
+pub(super) fn pick_export_diagnostics_zip_path(owner: HWND) -> Option<PathBuf> {
+    unsafe {
+        let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let res = (|| -> Option<PathBuf> {
+            let dialog: IFileSaveDialog =
+                CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            let filter = [COMDLG_FILTERSPEC {
+                pszName: w!("MiniGlass Diagnostics (*.zip)"),
+                pszSpec: w!("*.zip"),
+            }];
+            let _ = dialog.SetFileTypes(&filter);
+            let _ = dialog.SetFileTypeIndex(1);
+            let _ = dialog.SetDefaultExtension(w!("zip"));
+            let _ = dialog.SetFileName(w!("miniglass-diagnostics.zip"));
+            let _ = dialog.SetTitle(w!("Export MiniGlass Diagnostics"));
+            if let Ok(opts) = dialog.GetOptions() {
+                let _ = dialog.SetOptions(opts | FOS_OVERWRITEPROMPT | FOS_PATHMUSTEXIST);
+            }
+            dialog.Show(owner).ok()?;
+            let item: IShellItem = dialog.GetResult().ok()?;
+            let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let path = pwstr.to_string().ok().map(PathBuf::from);
+            CoTaskMemFree(Some(pwstr.0 as *const _));
+            path
+        })();
+        if com_ok {
+            CoUninitialize();
+        }
+        res
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_search_bar(
     ctx: &ID2D1DeviceContext,

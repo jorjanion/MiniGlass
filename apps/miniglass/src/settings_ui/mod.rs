@@ -8,6 +8,7 @@ mod tab_themes;
 mod tab_updates;
 mod tab_wallpaper;
 mod tab_widgets;
+mod theme_editor;
 mod widgets_helpers;
 
 use anyhow::Result;
@@ -33,6 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use miniglass_core::config::{ContextMenuConfig, LauncherHotkeyMode, WallpaperPackMode};
+use miniglass_core::diagnostics::{export_diagnostics_zip, DiagnosticsSnapshot};
 use miniglass_core::i18n::{tr, Language};
 use miniglass_core::{
     autostart::{is_autostart_enabled, set_autostart},
@@ -63,10 +65,11 @@ use state::{
     ScrollViewport, SettingsViewState, TabDrawCtx, DEFAULT_WIN_H_DIP, DEFAULT_WIN_W_DIP,
     MIN_WIN_H_DIP, MIN_WIN_W_DIP, RESIZE_CORNER_DIP,
 };
+use theme_editor::{ThemeEditorSlider, ThemeEditorState};
 use widgets_helpers::{
     browse_for_folder, draw_compact_btn, draw_search_bar, draw_search_dropdown, draw_tab_icon,
-    make_settings_glass_uniform, pick_export_toml_path, pick_import_toml_path,
-    sidebar_version_label,
+    make_settings_glass_uniform, pick_export_diagnostics_zip_path, pick_export_toml_path,
+    pick_import_toml_path, sidebar_version_label,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,6 +205,7 @@ pub struct SettingsWindow {
     highlighted_desktop_widget_id: Option<String>,
     cached_backdrops: Vec<(MonitorInfo, SharedBackdrop)>,
     active_slider: Option<(GlassSliderKind, f32, f32)>,
+    active_theme_slider: Option<(ThemeEditorSlider, f32, f32)>,
     editing_battery_device_id: Option<String>,
     editing_battery_name_buf: String,
     wallpaper_paths: Vec<PathBuf>,
@@ -210,6 +214,8 @@ pub struct SettingsWindow {
     search_focused: bool,
     search_selected: usize,
     user_themes: Vec<ThemeTokens>,
+    theme_editor: ThemeEditorState,
+    diagnostics: DiagnosticsSnapshot,
     profiles: Vec<String>,
     editing_profile_name: bool,
     editing_profile_name_buf: String,
@@ -255,6 +261,7 @@ impl SettingsWindow {
             highlighted_desktop_widget_id: None,
             cached_backdrops: Vec::new(),
             active_slider: None,
+            active_theme_slider: None,
             editing_battery_device_id: None,
             editing_battery_name_buf: String::new(),
             wallpaper_paths: Vec::new(),
@@ -263,6 +270,8 @@ impl SettingsWindow {
             search_focused: false,
             search_selected: 0,
             user_themes: Vec::new(),
+            theme_editor: ThemeEditorState::default(),
+            diagnostics: DiagnosticsSnapshot::capture(0.0, false, false, 0),
             profiles: Vec::new(),
             editing_profile_name: false,
             editing_profile_name_buf: String::new(),
@@ -276,10 +285,15 @@ impl SettingsWindow {
     }
 
     pub fn replace_device(&mut self, device: Arc<RenderDevice>) {
-        if self.dragging || self.resizing.is_some() || self.active_slider.is_some() {
+        if self.dragging
+            || self.resizing.is_some()
+            || self.active_slider.is_some()
+            || self.active_theme_slider.is_some()
+        {
             self.dragging = false;
             self.resizing = None;
             self.active_slider = None;
+            self.active_theme_slider = None;
             unsafe {
                 let _ = ReleaseCapture();
             }
@@ -291,6 +305,16 @@ impl SettingsWindow {
         self.hits.clear();
         self.dirty = true;
         self.last_render_sig = 0;
+    }
+
+    #[allow(dead_code)]
+    pub fn set_diagnostics(&mut self, snapshot: DiagnosticsSnapshot) {
+        if self.diagnostics != snapshot {
+            self.diagnostics = snapshot;
+            if self.tab == SettingsTab::Updates {
+                self.dirty = true;
+            }
+        }
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -327,6 +351,22 @@ impl SettingsWindow {
             ut.id.hash(&mut hasher);
             ut.name.hash(&mut hasher);
         }
+        self.theme_editor.name_buf.hash(&mut hasher);
+        self.theme_editor.editing_name.hash(&mut hasher);
+        self.theme_editor.draft.dark.hash(&mut hasher);
+        for v in self.theme_editor.draft.tint {
+            v.to_bits().hash(&mut hasher);
+        }
+        self.theme_editor.draft.specular[3].to_bits().hash(&mut hasher);
+        self.theme_editor.draft.text_primary[0].to_bits().hash(&mut hasher);
+        self.theme_editor.draft.corner_radius.to_bits().hash(&mut hasher);
+        self.theme_editor.draft.refraction_strength.to_bits().hash(&mut hasher);
+        self.diagnostics.fps.to_bits().hash(&mut hasher);
+        self.diagnostics.memory_mb.to_bits().hash(&mut hasher);
+        self.diagnostics.kbd_hook_active.hash(&mut hasher);
+        self.diagnostics.mouse_hook_active.hash(&mut hasher);
+        self.diagnostics.device_lost_recoveries.hash(&mut hasher);
+        cfg.live_refraction_enabled.hash(&mut hasher);
         self.profiles.hash(&mut hasher);
         self.editing_profile_name.hash(&mut hasher);
         self.editing_profile_name_buf.hash(&mut hasher);
@@ -732,10 +772,12 @@ impl SettingsWindow {
         if self.tab != tab {
             self.tab = tab;
             self.active_slider = None;
+            self.active_theme_slider = None;
             self.editing_battery_device_id = None;
             self.editing_battery_name_buf.clear();
             self.editing_profile_name = false;
             self.editing_profile_name_buf.clear();
+            self.theme_editor.editing_name = false;
             self.scroll_y = 0.0;
             self.target_scroll_y = 0.0;
             self.max_scroll_y = 0.0;
@@ -858,6 +900,7 @@ impl SettingsWindow {
         self.is_open = false;
         self.is_closing = false;
         self.active_slider = None;
+        self.active_theme_slider = None;
         self.dirty = false;
         self.was_animating = false;
         self.open_spring.snap(0.0);
@@ -890,6 +933,13 @@ impl SettingsWindow {
         if self.editing_profile_name {
             if !ch.is_control() && self.editing_profile_name_buf.chars().count() < 32 {
                 self.editing_profile_name_buf.push(ch);
+                self.dirty = true;
+            }
+            return SettingsEvent::None;
+        }
+        if self.theme_editor.editing_name {
+            if !ch.is_control() && self.theme_editor.name_buf.chars().count() < 32 {
+                self.theme_editor.name_buf.push(ch);
                 self.dirty = true;
             }
             return SettingsEvent::None;
@@ -953,6 +1003,24 @@ impl SettingsWindow {
                 0x1B => {
                     self.editing_profile_name = false;
                     self.editing_profile_name_buf.clear();
+                    self.dirty = true;
+                }
+                _ => {}
+            }
+            return SettingsEvent::None;
+        }
+        if self.theme_editor.editing_name {
+            match vk {
+                0x08 => {
+                    self.theme_editor.name_buf.pop();
+                    self.dirty = true;
+                }
+                0x0D => {
+                    self.theme_editor.editing_name = false;
+                    self.dirty = true;
+                }
+                0x1B => {
+                    self.theme_editor.editing_name = false;
                     self.dirty = true;
                 }
                 _ => {}
@@ -1113,6 +1181,13 @@ impl SettingsWindow {
                 }
                 return SettingsEvent::None;
             }
+            if let Some((field, track_x, track_w)) = self.active_theme_slider {
+                let t = ((dip_x - track_x) / track_w.max(1.0)).clamp(0.0, 1.0);
+                if self.theme_editor.set_slider_normalized(field, t) {
+                    self.dirty = true;
+                }
+                return SettingsEvent::None;
+            }
             if let Some(edge) = self.resizing {
                 let mut pt = POINT::default();
                 unsafe {
@@ -1211,6 +1286,17 @@ impl SettingsWindow {
                 self.dirty = true;
                 return SettingsEvent::ConfigChanged;
             }
+            if let Some((field, track_x, track_w)) = self.active_theme_slider.take() {
+                if msg == WM_LBUTTONUP {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                    let t = ((dip_x - track_x) / track_w.max(1.0)).clamp(0.0, 1.0);
+                    self.theme_editor.set_slider_normalized(field, t);
+                }
+                self.dirty = true;
+                return SettingsEvent::None;
+            }
             if self.resizing.take().is_some() {
                 self.resize_cursor_kind.store(0, Ordering::Relaxed);
                 self.dirty = true;
@@ -1287,6 +1373,12 @@ impl SettingsWindow {
                     ) {
                         self.editing_profile_name = false;
                     }
+                    if !matches!(
+                        h.btn,
+                        HitBtn::ThemeEditorStartEditName | HitBtn::ThemeEditorSaveJson
+                    ) {
+                        self.theme_editor.editing_name = false;
+                    }
                     if let HitBtn::GlassSlider {
                         kind,
                         track_x,
@@ -1302,11 +1394,29 @@ impl SettingsWindow {
                         Self::set_glass_slider(cfg, kind, dip_x, track_x, track_w);
                         return SettingsEvent::None;
                     }
+                    if let HitBtn::ThemeEditorSlider {
+                        field,
+                        track_x,
+                        track_w,
+                    } = h.btn
+                    {
+                        self.active_theme_slider = Some((field, track_x, track_w));
+                        if let Some(s) = &self.surface {
+                            unsafe {
+                                SetCapture(s.hwnd);
+                            }
+                        }
+                        let t = ((dip_x - track_x) / track_w.max(1.0)).clamp(0.0, 1.0);
+                        self.theme_editor.set_slider_normalized(field, t);
+                        self.dirty = true;
+                        return SettingsEvent::None;
+                    }
                     return self.apply_btn(h.btn.clone(), cfg, monitors);
                 }
             }
             self.search_focused = false;
             self.editing_profile_name = false;
+            self.theme_editor.editing_name = false;
             if dip_y <= 54.0 {
                 let mut pt = POINT::default();
                 let use_gdi_drag = self.cached_backdrops.is_empty();
@@ -1457,6 +1567,7 @@ impl SettingsWindow {
                         cfg.manual_accent_hex = def.manual_accent_hex;
                         cfg.glass = def.glass;
                         cfg.blur_strength = def.blur_strength;
+                        cfg.live_refraction_enabled = def.live_refraction_enabled;
                         cfg.automation.theme_schedule_mode = def.automation.theme_schedule_mode;
                         cfg.automation.day_theme = def.automation.day_theme;
                         cfg.automation.night_theme = def.automation.night_theme;
@@ -1748,6 +1859,53 @@ impl SettingsWindow {
                 self.dirty = true;
                 SettingsEvent::None
             }
+            HitBtn::ToggleLiveRefraction => {
+                cfg.live_refraction_enabled = !cfg.live_refraction_enabled;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::ThemeEditorLoadActive => {
+                let active = resolve_theme_tokens(cfg);
+                self.theme_editor.sync_from_tokens(&active);
+                self.status_banner = format!("Loaded '{}' into Theme Editor", active.name);
+                self.dirty = true;
+                SettingsEvent::None
+            }
+            HitBtn::ThemeEditorStartEditName => {
+                self.theme_editor.editing_name = true;
+                self.editing_profile_name = false;
+                self.editing_battery_device_id = None;
+                self.search_focused = false;
+                self.dirty = true;
+                SettingsEvent::None
+            }
+            HitBtn::ThemeEditorToggleDark => {
+                self.theme_editor.toggle_dark();
+                self.dirty = true;
+                SettingsEvent::None
+            }
+            HitBtn::ThemeEditorSaveJson => {
+                self.theme_editor.editing_name = false;
+                let tok = self.theme_editor.to_saveable_tokens();
+                match save_user_theme_json(&tok) {
+                    Ok(path) => {
+                        self.user_themes = list_user_themes();
+                        cfg.active_custom_theme = Some(tok.id.clone());
+                        self.status_banner = format!(
+                            "{}: {}",
+                            tr(cfg.language, "theme_editor.saved"),
+                            path.display()
+                        );
+                        self.dirty = true;
+                        SettingsEvent::ConfigChanged
+                    }
+                    Err(err) => {
+                        self.status_banner = format!("Failed to save theme JSON: {err}");
+                        self.dirty = true;
+                        SettingsEvent::None
+                    }
+                }
+            }
+            HitBtn::ThemeEditorSlider { .. } => SettingsEvent::None,
             HitBtn::SetThemeScheduleMode(mode) => {
                 cfg.automation.theme_schedule_mode = mode;
                 self.status_banner = format!("Theme schedule: {}", mode.display_name());
@@ -2289,6 +2447,28 @@ impl SettingsWindow {
                 SettingsEvent::ConfigChanged
             }
             HitBtn::CheckUpdatesNow => SettingsEvent::CheckUpdatesNow,
+            HitBtn::ExportDiagnosticsZip => {
+                let hwnd = self.surface.as_ref().map(|s| s.hwnd).unwrap_or_default();
+                if let Some(path) = pick_export_diagnostics_zip_path(hwnd) {
+                    match export_diagnostics_zip(&path, cfg) {
+                        Ok(()) => {
+                            self.status_banner = format!(
+                                "{}: {}",
+                                tr(cfg.language, "diagnostics.exported"),
+                                path.display()
+                            );
+                        }
+                        Err(err) => {
+                            self.status_banner = format!(
+                                "{}: {err}",
+                                tr(cfg.language, "diagnostics.export_failed")
+                            );
+                        }
+                    }
+                }
+                self.dirty = true;
+                SettingsEvent::None
+            }
             HitBtn::ToggleBatteryHideWhenEmpty => {
                 cfg.battery.hide_when_empty = !cfg.battery.hide_when_empty;
                 SettingsEvent::ConfigChanged
@@ -2545,6 +2725,8 @@ impl SettingsWindow {
         let cur_wp = self.current_wallpaper_path.clone();
         let search_q = self.search_query.clone();
         let user_themes = self.user_themes.clone();
+        let theme_editor = self.theme_editor.clone();
+        let diagnostics = self.diagnostics.clone();
         let profiles = self.profiles.clone();
         let edit_prof_buf = self.editing_profile_name_buf.clone();
         let view = SettingsViewState {
@@ -2565,6 +2747,8 @@ impl SettingsWindow {
             search_focused: self.search_focused,
             search_selected: self.search_selected,
             user_themes: &user_themes,
+            theme_editor: &theme_editor,
+            diagnostics: &diagnostics,
             profiles: &profiles,
             editing_profile_name: self.editing_profile_name,
             editing_profile_name_buf: &edit_prof_buf,

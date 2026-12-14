@@ -1,7 +1,8 @@
+use miniglass_core::diagnostics::process_memory_mb;
 use miniglass_core::i18n::tr;
 use miniglass_render::{draw_brand_mark, draw_glass_pill, draw_hairline_h, draw_text, draw_text_centered, draw_toggle_switch_animated};
 use super::state::{step_toggle, HitBtn, TabDrawCtx};
-use super::widgets_helpers::{draw_section_label, push_clipped_hit};
+use super::widgets_helpers::{draw_section_label, draw_value_pill, push_clipped_hit};
 
 pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     let ctx = c.ctx;
@@ -122,7 +123,90 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
         false,
         false,
     );
-    cy += 48.0;
+    cy += 58.0;
+
+    // Diagnostics & Performance panel
+    draw_section_label(ctx, dwrite, tr(lang, "diagnostics.title"), cx, cy, cw, sec);
+    cy += 22.0;
+
+    let diag = c.view.diagnostics;
+    let d_row_h = 40.0;
+    draw_glass_pill(ctx, [cx, cy, cw, d_row_h * 4.0], 14.0, soft_group, card_border, 0.75);
+
+    let fps_str = if diag.fps > 0.1 {
+        format!("{:.1} FPS", diag.fps)
+    } else {
+        "0.0 FPS (Idle)".to_string()
+    };
+    let dr1 = [cx, cy, cw, d_row_h];
+    draw_text(ctx, dwrite, tr(lang, "diagnostics.fps"), [dr1[0] + 16.0, dr1[1] + 11.0, cw * 0.52, 20.0], 12.8, 500, pri, false, false);
+    draw_value_pill(ctx, dwrite, dr1, &fps_str, tokens, accent, diag.fps > 0.1);
+    draw_hairline_h(ctx, cx + 16.0, cy + d_row_h, cw - 32.0, row_divider);
+    cy += d_row_h;
+
+    let mem_mb = if diag.memory_mb > 0.0 {
+        diag.memory_mb
+    } else {
+        process_memory_mb()
+    };
+    let mem_str = format!("{mem_mb:.1} MB");
+    let dr2 = [cx, cy, cw, d_row_h];
+    draw_text(ctx, dwrite, tr(lang, "diagnostics.memory"), [dr2[0] + 16.0, dr2[1] + 11.0, cw * 0.52, 20.0], 12.8, 500, pri, false, false);
+    draw_value_pill(ctx, dwrite, dr2, &mem_str, tokens, accent, false);
+    draw_hairline_h(ctx, cx + 16.0, cy + d_row_h, cw - 32.0, row_divider);
+    cy += d_row_h;
+
+    let kbd_lbl = if diag.kbd_hook_active {
+        tr(lang, "diagnostics.hook_active")
+    } else {
+        tr(lang, "diagnostics.hook_inactive")
+    };
+    let mouse_lbl = if diag.mouse_hook_active {
+        tr(lang, "diagnostics.hook_active")
+    } else {
+        tr(lang, "diagnostics.hook_inactive")
+    };
+    let hooks_str = format!("Kbd: {kbd_lbl} | Mouse: {mouse_lbl}");
+    let dr3 = [cx, cy, cw, d_row_h];
+    draw_text(ctx, dwrite, tr(lang, "diagnostics.hooks"), [dr3[0] + 16.0, dr3[1] + 11.0, cw * 0.42, 20.0], 12.8, 500, pri, false, false);
+    draw_value_pill(
+        ctx,
+        dwrite,
+        dr3,
+        &hooks_str,
+        tokens,
+        accent,
+        diag.kbd_hook_active || diag.mouse_hook_active,
+    );
+    draw_hairline_h(ctx, cx + 16.0, cy + d_row_h, cw - 32.0, row_divider);
+    cy += d_row_h;
+
+    let rec_str = format!("{}", diag.device_lost_recoveries);
+    let dr4 = [cx, cy, cw, d_row_h];
+    draw_text(ctx, dwrite, tr(lang, "diagnostics.gpu_recoveries"), [dr4[0] + 16.0, dr4[1] + 11.0, cw * 0.52, 20.0], 12.8, 500, pri, false, false);
+    draw_value_pill(
+        ctx,
+        dwrite,
+        dr4,
+        &rec_str,
+        tokens,
+        accent,
+        diag.device_lost_recoveries > 0,
+    );
+    cy += d_row_h + 14.0;
+
+    let exp_r = [cx, cy, 240.0, 38.0];
+    draw_glass_pill(
+        ctx,
+        exp_r,
+        10.0,
+        [accent[0], accent[1], accent[2], if tokens.dark { 0.24 } else { 0.16 }],
+        [accent[0], accent[1], accent[2], 0.36],
+        0.8,
+    );
+    draw_text_centered(ctx, dwrite, tr(lang, "diagnostics.export"), exp_r, 12.6, 600, pri);
+    push_clipped_hit(hits, exp_r, HitBtn::ExportDiagnosticsZip, vp.top, vp.bottom);
+    cy += 50.0;
 
     c.cy = cy;
 }

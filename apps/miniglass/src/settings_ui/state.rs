@@ -7,6 +7,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use miniglass_core::config::{ScreensaverStyle, WallpaperPackMode};
+use miniglass_core::diagnostics::DiagnosticsSnapshot;
 use miniglass_core::{
     AccentMode, BatterySnapshot, CustomDockButton, DockMonitorConfig, DockPosition,
     DockVisibilityMode, DockWidgetConfig, DockWidgetKind, Language, MiniGlassConfig, MonitorInfo,
@@ -14,6 +15,7 @@ use miniglass_core::{
 };
 use miniglass_render::UiTokens;
 
+use super::theme_editor::{ThemeEditorSlider, ThemeEditorState};
 use super::SettingsTab;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +94,18 @@ pub const SETTINGS_SEARCH_CATALOG: &[SettingsSearchEntry] = &[
         title: "Glass Opacity & Presets",
         subtitle: "Master opacity sync and per-surface glass transparency sliders",
         keywords: "glass opacity transparency slider sync all surfaces presets blur",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Themes,
+        title: "Visual Theme Editor",
+        subtitle: "Tune tint RGBA, specular highlight, text color, corner radius, refraction, and save JSON",
+        keywords: "theme editor visual tint rgba specular corner radius refraction preview json custom",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Themes,
+        title: "Live Refraction (DXGI)",
+        subtitle: "Refract the real desktop live behind glass surfaces",
+        keywords: "live refraction dxgi desktop duplication blur glass gpu",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Themes,
@@ -195,6 +209,12 @@ pub const SETTINGS_SEARCH_CATALOG: &[SettingsSearchEntry] = &[
         title: "Updates & About MiniGlass",
         subtitle: "Silent auto-update, fullscreen defer, check GitHub releases, version info",
         keywords: "updates auto update check releases version about license gpl",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Updates,
+        title: "Diagnostics and Performance",
+        subtitle: "View recent FPS, memory usage, hook status, GPU recoveries, and export diagnostics zip",
+        keywords: "diagnostics performance fps memory hooks gpu device lost export zip logs",
     },
 ];
 
@@ -347,6 +367,16 @@ pub(super) enum HitBtn {
     OpenThemesFolder,
     SaveCurrentThemeJson,
     RefreshUserThemes,
+    ToggleLiveRefraction,
+    ThemeEditorLoadActive,
+    ThemeEditorStartEditName,
+    ThemeEditorToggleDark,
+    ThemeEditorSaveJson,
+    ThemeEditorSlider {
+        field: ThemeEditorSlider,
+        track_x: f32,
+        track_w: f32,
+    },
     SetThemeScheduleMode(ThemeScheduleMode),
     CycleScheduleDayTheme,
     CycleScheduleNightTheme,
@@ -420,6 +450,7 @@ pub(super) enum HitBtn {
     CycleSaverBrightness,
     ToggleDeferFullscreen,
     CheckUpdatesNow,
+    ExportDiagnosticsZip,
     ToggleBatteryHideWhenEmpty,
     ToggleBatteryShowPct,
     ToggleBatteryAutoCompact,
@@ -609,6 +640,8 @@ pub(super) struct SettingsViewState<'a> {
     pub(super) search_focused: bool,
     pub(super) search_selected: usize,
     pub(super) user_themes: &'a [ThemeTokens],
+    pub(super) theme_editor: &'a ThemeEditorState,
+    pub(super) diagnostics: &'a DiagnosticsSnapshot,
     pub(super) profiles: &'a [String],
     pub(super) editing_profile_name: bool,
     pub(super) editing_profile_name_buf: &'a str,
