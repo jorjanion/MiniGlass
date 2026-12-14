@@ -29,7 +29,7 @@ use miniglass_render::{
 use crate::layout::DockRect;
 use crate::widgets_render::{
     compute_flyout_placement, force_foreground, make_deactivate_callback, pop_opacity_layer,
-    push_opacity_layer, FlyoutTransition,
+    pop_origin_transform, push_opacity_layer, push_origin_transform, FlyoutTransition,
 };
 
 const FLYOUT_W_DIP: f32 = 308.0;
@@ -442,6 +442,7 @@ impl DockTrayFlyout {
             self.close_immediately();
             return Ok(false);
         }
+        let origin_sample = self.transition.current_sample();
 
         let dwrite = surf.device.dwrite_factory.clone();
         let apps = &self.apps;
@@ -457,6 +458,7 @@ impl DockTrayFlyout {
         let scroll_y = self.scroll_y;
 
         surf.render_frame(&[glass], |ctx, _dip_w, _dip_h| {
+            let xform_pushed = push_origin_transform(ctx, origin_sample);
             let pushed = push_opacity_layer(ctx, fade);
             draw_tray_flyout_d2d(
                 ctx,
@@ -471,6 +473,7 @@ impl DockTrayFlyout {
                 hits,
             );
             pop_opacity_layer(ctx, pushed);
+            pop_origin_transform(ctx, xform_pushed);
         })?;
         Ok(animating)
     }

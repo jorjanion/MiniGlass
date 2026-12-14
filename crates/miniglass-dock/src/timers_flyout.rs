@@ -26,7 +26,7 @@ use miniglass_render::{
 use crate::layout::DockRect;
 use crate::widgets_render::{
     compute_flyout_placement, force_foreground, make_deactivate_callback, pop_opacity_layer,
-    push_opacity_layer, FlyoutTransition,
+    pop_origin_transform, push_opacity_layer, push_origin_transform, FlyoutTransition,
 };
 
 const FLYOUT_W_DIP: f32 = 316.0;
@@ -1015,6 +1015,7 @@ impl DockTimerState {
             self.close_immediately();
             return Ok(false);
         }
+        let origin_sample = self.transition.current_sample();
 
         let dwrite = surface.device.dwrite_factory.clone();
         let active_tab = self.active_tab;
@@ -1035,6 +1036,7 @@ impl DockTimerState {
         hits.clear();
 
         surface.render_frame(&[glass], |ctx, dip_w, dip_h| {
+            let xform_pushed = push_origin_transform(ctx, origin_sample);
             let pushed = push_opacity_layer(ctx, fade);
             draw_flyout_d2d(
                 ctx,
@@ -1060,6 +1062,7 @@ impl DockTimerState {
                 hits,
             );
             pop_opacity_layer(ctx, pushed);
+            pop_origin_transform(ctx, xform_pushed);
         })?;
         self.alarms_scroll_y = alarms_scroll_y;
         self.alarms_max_scroll_y = alarms_max_scroll_y;

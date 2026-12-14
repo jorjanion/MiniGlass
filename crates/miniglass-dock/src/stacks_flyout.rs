@@ -30,7 +30,7 @@ use miniglass_render::{
 use crate::layout::DockRect;
 use crate::widgets_render::{
     compute_flyout_placement, force_foreground, make_deactivate_callback, pop_opacity_layer,
-    push_opacity_layer, FlyoutTransition,
+    pop_origin_transform, push_opacity_layer, push_origin_transform, FlyoutTransition,
 };
 
 const STACKS_W_DIP: f32 = 348.0;
@@ -569,6 +569,7 @@ impl DockStacksFlyout {
             self.close_immediately();
             return Ok(false);
         }
+        let origin_sample = self.transition.current_sample();
 
         let dwrite = surf.device.dwrite_factory.clone();
         let cursor = self.cursor_local;
@@ -582,6 +583,7 @@ impl DockStacksFlyout {
         let mut max_scroll_y = self.max_scroll_y;
 
         surf.render_frame(&[glass], |ctx, dip_w, dip_h| {
+            let xform_pushed = push_origin_transform(ctx, origin_sample);
             let pushed = push_opacity_layer(ctx, fade);
             let px = STACKS_PAD_DIP + 14.0;
             let py = STACKS_PAD_DIP + 12.0;
@@ -862,6 +864,7 @@ impl DockStacksFlyout {
             }
 
             pop_opacity_layer(ctx, pushed);
+            pop_origin_transform(ctx, xform_pushed);
         })?;
 
         self.scroll_y = scroll_y;

@@ -44,7 +44,7 @@ use miniglass_render::{
 use crate::layout::DockRect;
 use crate::widgets_render::{
     compute_flyout_placement, force_foreground, make_deactivate_callback, pop_opacity_layer,
-    push_opacity_layer, FlyoutTransition,
+    pop_origin_transform, push_opacity_layer, push_origin_transform, FlyoutTransition,
 };
 
 use audio::{draw_volume_popup, session_target_id, sort_app_sessions};
@@ -957,6 +957,7 @@ impl DockWidgetPopup {
             self.close_immediately();
             return Ok(false);
         }
+        let origin_sample = self.transition.current_sample();
 
         let dwrite = surf.device.dwrite_factory.clone();
         let d2d_factory = surf.device.d2d_factory.clone();
@@ -994,6 +995,7 @@ impl DockWidgetPopup {
         let media_seek_preview = self.media_seek_preview;
 
         surf.render_frame(&[glass], |ctx, dip_w, dip_h| {
+            let xform_pushed = push_origin_transform(ctx, origin_sample);
             let pushed = push_opacity_layer(ctx, fade);
             let mut body = PopupDrawState {
                 ctx,
@@ -1046,6 +1048,7 @@ impl DockWidgetPopup {
                 }
             }
             pop_opacity_layer(ctx, pushed);
+            pop_origin_transform(ctx, xform_pushed);
         })?;
 
         self.scroll_y = scroll_y;

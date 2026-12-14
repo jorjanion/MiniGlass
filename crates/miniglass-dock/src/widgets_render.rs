@@ -29,7 +29,7 @@ use miniglass_render::surface::WindowMsgCallback;
 use miniglass_render::{
     battery_status_color, draw_battery_meter, draw_charging_bolt_icon, draw_hairline_v,
     draw_peripheral_icon, hairline_color, surface_fill, CompositionSurface, GlassUniforms,
-    SpringValue,
+    OriginTransition, OriginTransitionSample,
 };
 
 use crate::layout::DockRect;
@@ -73,7 +73,8 @@ pub(crate) struct FlyoutPlacement {
     pub y: i32,
     pub width: i32,
     pub height: i32,
-    pub slide_offset_px: [f32; 2],
+    pub origin_dip: [f32; 2],
+    pub slide_dip: [f32; 2],
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -94,57 +95,64 @@ pub(crate) fn compute_flyout_placement(
     let anchor_gy = dock_rect.y + (anchor_y_dip * scale).round() as i32;
     let gap = (8.0 * scale).round() as i32;
 
-    let (raw_x, raw_y, slide_offset_px) = match position {
+    let (raw_x, raw_y, slide_dip) = match position {
         DockPosition::Bottom => (
             anchor_gx - width / 2,
             dock_rect.y - height + gap,
-            [0.0, 16.0 * scale],
+            [0.0, 12.0],
         ),
         DockPosition::Top => (
             anchor_gx - width / 2,
             dock_rect.y + dock_rect.height - gap,
-            [0.0, -16.0 * scale],
+            [0.0, -12.0],
         ),
         DockPosition::Left => (
             dock_rect.x + dock_rect.width - gap,
             anchor_gy - height / 2,
-            [-16.0 * scale, 0.0],
+            [-12.0, 0.0],
         ),
         DockPosition::Right => (
             dock_rect.x - width + gap,
             anchor_gy - height / 2,
-            [16.0 * scale, 0.0],
+            [12.0, 0.0],
         ),
     };
 
     let x = raw_x.clamp(monitor.x + 8, (monitor.x + monitor.width - width - 8).max(monitor.x));
     let y = raw_y.clamp(monitor.y + 8, (monitor.y + monitor.height - height - 8).max(monitor.y));
+    let local_anchor_x = ((anchor_gx - x) as f32 / scale).clamp(pad_dip, pad_dip + w_dip);
+    let local_anchor_y = ((anchor_gy - y) as f32 / scale).clamp(pad_dip, pad_dip + h_dip);
+    let origin_dip = match position {
+        DockPosition::Bottom => [local_anchor_x, pad_dip + h_dip],
+        DockPosition::Top => [local_anchor_x, pad_dip],
+        DockPosition::Left => [pad_dip, local_anchor_y],
+        DockPosition::Right => [pad_dip + w_dip, local_anchor_y],
+    };
     FlyoutPlacement {
         x,
         y,
         width,
         height,
-        slide_offset_px,
+        origin_dip,
+        slide_dip,
     }
 }
 
 pub(crate) struct FlyoutTransition {
-    pub open_spring: SpringValue,
+    pub origin: OriginTransition,
     pub closing: bool,
     pub target_pos: [i32; 2],
     pub last_pos: [i32; 2],
-    pub slide_offset_px: [f32; 2],
     pub size_px: [i32; 2],
 }
 
 impl Default for FlyoutTransition {
     fn default() -> Self {
         Self {
-            open_spring: SpringValue::with_params(0.0, 320.0, 28.0),
+            origin: OriginTransition::new([0.0, 0.0]),
             closing: false,
             target_pos: [0, 0],
             last_pos: [0, 0],
-            slide_offset_px: [0.0, 0.0],
             size_px: [0, 0],
         }
     }
@@ -154,37 +162,56 @@ impl FlyoutTransition {
     pub fn start_open(&mut self, pl: &FlyoutPlacement) {
         self.closing = false;
         self.target_pos = [pl.x, pl.y];
-        self.slide_offset_px = pl.slide_offset_px;
+        self.last_pos = [pl.x, pl.y];
         self.size_px = [pl.width, pl.height];
-        self.last_pos = [
-            pl.x + pl.slide_offset_px[0].round() as i32,
-            pl.y + pl.slide_offset_px[1].round() as i32,
-        ];
-        self.open_spring = SpringValue::with_params(0.0, 320.0, 28.0);
-        self.open_spring.set_target(1.0);
+        self.origin = OriginTransition::new(pl.origin_dip)
+            .with_slide(pl.slide_dip)
+            .with_min_scale(0.88);
+        self.origin.open();
     }
 
     pub fn start_close(&mut self) {
         self.closing = true;
-        self.open_spring.set_target(0.0);
+        self.origin.close();
+    }
+
+    pub fn snap_open(&mut self, pl: &FlyoutPlacement) {
+        self.closing = false;
+        self.target_pos = [pl.x, pl.y];
+        self.last_pos = [pl.x, pl.y];
+        self.size_px = [pl.width, pl.height];
+        self.origin = OriginTransition::new(pl.origin_dip)
+            .with_slide(pl.slide_dip)
+            .with_min_scale(0.88);
+        self.origin.snap_open();
+    }
+
+    pub fn current_sample(&self) -> OriginTransitionSample {
+        self.origin.sample()
     }
 
     pub fn step_and_apply(
         &mut self,
-        surf: &mut CompositionSurface,
+        _surf: &mut CompositionSurface,
         scale: f32,
         dt: f32,
         glass: &mut GlassUniforms,
     ) -> (bool, f32, bool) {
-        let mut anim = self.open_spring.step(dt);
-        let t = self.open_spring.value.clamp(0.0, 1.0);
-        let cur_x = (self.target_pos[0] as f32 + self.slide_offset_px[0] * (1.0 - t)).round() as i32;
-        let cur_y = (self.target_pos[1] as f32 + self.slide_offset_px[1] * (1.0 - t)).round() as i32;
-        if self.last_pos != [cur_x, cur_y] {
-            let _ = surf.set_bounds(cur_x, cur_y, self.size_px[0], self.size_px[1], scale);
-            self.last_pos = [cur_x, cur_y];
-        }
+        let mut anim = self.origin.step(dt);
+        let sample = self.origin.sample();
+        let inv_scale = 1.0 / scale.max(0.5);
+        let rect_dip = [
+            glass.panel_origin[0] * inv_scale,
+            glass.panel_origin[1] * inv_scale,
+            glass.panel_size[0] * inv_scale,
+            glass.panel_size[1] * inv_scale,
+        ];
+        let anim_dip = sample.transform_rect(rect_dip);
+        glass.panel_origin = [anim_dip[0] * scale, anim_dip[1] * scale];
+        glass.panel_size = [anim_dip[2] * scale, anim_dip[3] * scale];
+        glass.corner_radius *= sample.scale;
 
+        let t = sample.opacity;
         glass.tint_color[3] *= t;
         glass.specular_color[3] *= t;
         glass.accent_color[3] *= t;
@@ -193,11 +220,43 @@ impl FlyoutTransition {
         glass.chromatic_strength *= t;
         glass.noise_dither *= t;
 
-        let finished_closing = self.closing && self.open_spring.value <= 0.03;
+        let finished_closing = self.closing && self.origin.is_closed();
         if self.closing && !finished_closing {
             anim = true;
         }
         (anim, t, finished_closing)
+    }
+}
+
+pub(crate) fn push_origin_transform(
+    ctx: &ID2D1DeviceContext,
+    sample: OriginTransitionSample,
+) -> bool {
+    if (sample.scale - 1.0).abs() < 0.001
+        && sample.offset[0].abs() < 0.05
+        && sample.offset[1].abs() < 0.05
+    {
+        return false;
+    }
+    let xform = Matrix3x2 {
+        M11: sample.scale,
+        M12: 0.0,
+        M21: 0.0,
+        M22: sample.scale,
+        M31: sample.offset[0],
+        M32: sample.offset[1],
+    };
+    unsafe {
+        ctx.SetTransform(&xform);
+    }
+    true
+}
+
+pub(crate) fn pop_origin_transform(ctx: &ID2D1DeviceContext, pushed: bool) {
+    if pushed {
+        unsafe {
+            ctx.SetTransform(&Matrix3x2::identity());
+        }
     }
 }
 

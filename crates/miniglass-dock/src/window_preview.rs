@@ -627,13 +627,7 @@ impl WindowPreviewPopup {
                 if let Some(bd) = backdrop {
                     surf.set_shared_backdrop(bd, pl.x, pl.y, pl.width, pl.height);
                 }
-                self.transition.target_pos = [pl.x, pl.y];
-                self.transition.last_pos = [pl.x, pl.y];
-                self.transition.size_px = [pl.width, pl.height];
-                self.transition.slide_offset_px = pl.slide_offset_px;
-                self.transition.closing = false;
-                self.transition.open_spring.value = 1.0;
-                self.transition.open_spring.set_target(1.0);
+                self.transition.snap_open(&pl);
             }
         } else {
             self.surface = None;
@@ -710,7 +704,7 @@ impl WindowPreviewPopup {
             return;
         };
         let popup_hwnd = surf.hwnd;
-        let init_alpha = self.transition.open_spring.value.clamp(0.0, 1.0);
+        let init_alpha = self.transition.current_sample().opacity.clamp(0.0, 1.0);
         let init_opacity = (init_alpha * 255.0).round() as u8;
         let init_visible = init_alpha > 0.05;
 
