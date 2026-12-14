@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use windows::core::{w, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
 };
@@ -21,15 +21,29 @@ use windows::Win32::UI::Accessibility::{
     IUIAutomationLegacyIAccessiblePattern, TreeScope_Descendants, UIA_ButtonControlTypeId,
     UIA_InvokePatternId, UIA_LegacyIAccessiblePatternId,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
+    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    MOUSEINPUT, VK_APPS, VK_ESCAPE,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, FindWindowW, GetWindowThreadProcessId, IsWindowVisible,
-    PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW, WM_CLOSE,
+    EnumWindows, FindWindowExW, FindWindowW, GetWindowLongW, GetWindowRect,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW, SetCursorPos,
+    SetForegroundWindow, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW, WM_CLOSE, WS_CAPTION,
+    WS_EX_TOOLWINDOW, WS_THICKFRAME,
 };
 
 use crate::icon_extract::expand_env_vars;
 
 const NOTIFY_ICON_SETTINGS_SUBKEY: &str = r"Control Panel\NotifyIconSettings";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayInvokeAction {
+    OpenOrFocus,
+    NativeLeftClick,
+    NativeRightClick,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SystemTrayApp {
@@ -253,6 +267,17 @@ fn snapshot_running_processes() -> Vec<RunningProc> {
     out
 }
 
+fn is_show_hidden_icons_button(auto_id: &str, class_name: &str, name: &str) -> bool {
+    let al = auto_id.to_ascii_lowercase();
+    let cl = class_name.to_ascii_lowercase();
+    let nl = name.to_ascii_lowercase();
+    al == "showhiddeniconsbutton"
+        || al.contains("showhiddenicons")
+        || (al == "systemtrayicon" && cl == "systemtray.normalbutton")
+        || nl.contains("show hidden icons")
+        || nl.contains("mostrar iconos ocultos")
+}
+
 fn is_ignored_uia_tray_button(name: &str, auto_id: &str) -> bool {
     let nl = name.to_ascii_lowercase();
     let al = auto_id.to_ascii_lowercase();
@@ -262,6 +287,124 @@ fn is_ignored_uia_tray_button(name: &str, auto_id: &str) -> bool {
         || nl.contains("mostrar iconos ocultos")
         || nl.contains("system tray overflow")
         || nl.contains("desbordamiento")
+}
+
+fn is_tray_notify_button(name: &str, auto_id: &str, class_name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || is_show_hidden_icons_button(auto_id, class_name, trimmed)
+        || is_ignored_uia_tray_button(trimmed, auto_id)
+    {
+        return false;
+    }
+
+    let al = auto_id.to_ascii_lowercase();
+    let cl = class_name.to_ascii_lowercase();
+    if cl.contains("tasklistbutton") || al.starts_with("appid:") {
+        return false;
+    }
+    if matches!(
+        al.as_str(),
+        "startbutton" | "searchbutton" | "taskviewbutton" | "widgetsbutton" | "systemtrayicon"
+    ) {
+        return false;
+    }
+    if matches!(
+        cl.as_str(),
+        "systemtray.showdesktopbutton"
+            | "systemtray.omnibuttonleft"
+            | "systemtray.omnibuttonright"
+            | "systemtray.accentbutton"
+            | "systemtray.accenttext"
+    ) {
+        return false;
+    }
+
+    true
+}
+
+fn tray_element_matches_app(el_name: &str, app: &SystemTrayApp) -> bool {
+    let el_trimmed = el_name.trim();
+    if el_trimmed.is_empty() {
+        return false;
+    }
+    let el_lower = el_trimmed.to_ascii_lowercase();
+    let el_first_line = el_trimmed
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+
+    if let Some(uia_name) = app.uia_name.as_deref() {
+        let target = uia_name.trim().to_ascii_lowercase();
+        if !target.is_empty() && el_lower == target {
+            return true;
+        }
+    }
+
+    let app_name = app.name.trim().to_ascii_lowercase();
+    if !app_name.is_empty()
+        && (el_lower == app_name
+            || el_first_line == app_name
+            || (app_name.len() >= 3 && el_lower.contains(&app_name)))
+    {
+        return true;
+    }
+
+    let stem = Path::new(&app.exe_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    stem.len() >= 3 && el_lower.contains(&stem)
+}
+
+unsafe fn push_bridge_and_host(
+    containers: &mut Vec<(HWND, HWND, bool)>,
+    host: HWND,
+    is_overflow: bool,
+) {
+    if host.0.is_null() {
+        return;
+    }
+    if let Ok(bridge) = FindWindowExW(
+        host,
+        None,
+        w!("Windows.UI.Composition.DesktopWindowContentBridge"),
+        None,
+    ) {
+        if !bridge.0.is_null() {
+            containers.push((bridge, host, is_overflow));
+        }
+    }
+    containers.push((host, host, is_overflow));
+}
+
+unsafe fn collect_tray_container_hwnds(include_shell_tray: bool) -> Vec<(HWND, HWND, bool)> {
+    let mut containers = Vec::new();
+    if let Ok(overflow) = FindWindowW(w!("TopLevelWindowForOverflowXamlIsland"), None) {
+        push_bridge_and_host(&mut containers, overflow, true);
+    }
+    if let Ok(legacy_ov) = FindWindowW(w!("NotifyIconOverflowWindow"), None) {
+        if !legacy_ov.0.is_null() {
+            containers.push((legacy_ov, legacy_ov, true));
+        }
+    }
+    if include_shell_tray {
+        if let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None) {
+            if !tray.0.is_null() {
+                if let Ok(notify) = FindWindowExW(tray, None, w!("TrayNotifyWnd"), None) {
+                    if !notify.0.is_null() {
+                        containers.push((notify, tray, false));
+                    }
+                }
+                push_bridge_and_host(&mut containers, tray, false);
+            }
+        }
+    }
+    containers
 }
 
 fn collect_uia_tray_buttons() -> Vec<(String, u32, bool)> {
@@ -277,30 +420,10 @@ fn collect_uia_tray_buttons() -> Vec<(String, u32, bool)> {
             return items;
         };
 
-        let mut containers: Vec<(HWND, bool)> = Vec::new();
-        if let Ok(overflow) = FindWindowW(w!("TopLevelWindowForOverflowXamlIsland"), None) {
-            if !overflow.0.is_null() {
-                containers.push((overflow, true));
-            }
-        }
-        if let Ok(legacy_ov) = FindWindowW(w!("NotifyIconOverflowWindow"), None) {
-            if !legacy_ov.0.is_null() {
-                containers.push((legacy_ov, true));
-            }
-        }
-        if let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None) {
-            if !tray.0.is_null() {
-                if let Ok(notify) = FindWindowExW(tray, None, w!("TrayNotifyWnd"), None) {
-                    if !notify.0.is_null() {
-                        containers.push((notify, false));
-                    }
-                }
-                containers.push((tray, false));
-            }
-        }
+        let containers = collect_tray_container_hwnds(true);
 
         let mut seen = HashSet::new();
-        for (hwnd, is_overflow) in containers {
+        for (hwnd, _, is_overflow) in containers {
             let Ok(root) = ui.ElementFromHandle(hwnd) else {
                 continue;
             };
@@ -325,7 +448,11 @@ fn collect_uia_tray_buttons() -> Vec<(String, u32, bool)> {
                     .CurrentAutomationId()
                     .map(|b| b.to_string())
                     .unwrap_or_default();
-                if is_ignored_uia_tray_button(&name, &auto_id) {
+                let class_name = el
+                    .CurrentClassName()
+                    .map(|b| b.to_string())
+                    .unwrap_or_default();
+                if !is_tray_notify_button(&name, &auto_id, &class_name) {
                     continue;
                 }
                 let pid = el.CurrentProcessId().unwrap_or(0).max(0) as u32;
@@ -461,24 +588,31 @@ pub fn enumerate_system_tray_apps() -> Vec<SystemTrayApp> {
     out
 }
 
-unsafe fn find_uia_element_by_name(name: &str) -> Option<IUIAutomationElement> {
-    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-    let ui: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_ALL).ok()?;
-    let cond = ui.CreateTrueCondition().ok()?;
-    let target_l = name.to_ascii_lowercase();
-
-    for class in [
-        w!("TopLevelWindowForOverflowXamlIsland"),
-        w!("NotifyIconOverflowWindow"),
-        w!("Shell_TrayWnd"),
-    ] {
-        let Ok(hwnd) = FindWindowW(class, None) else {
-            continue;
-        };
-        if hwnd.0.is_null() {
-            continue;
+unsafe fn invoke_show_hidden_icons_button(ui: &IUIAutomation) -> bool {
+    let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None) else {
+        return false;
+    };
+    if tray.0.is_null() {
+        return false;
+    }
+    let Ok(cond) = ui.CreateTrueCondition() else {
+        return false;
+    };
+    let mut roots = Vec::new();
+    if let Ok(bridge) = FindWindowExW(
+        tray,
+        None,
+        w!("Windows.UI.Composition.DesktopWindowContentBridge"),
+        None,
+    ) {
+        if !bridge.0.is_null() {
+            roots.push(bridge);
         }
-        let Ok(root) = ui.ElementFromHandle(hwnd) else {
+    }
+    roots.push(tray);
+
+    for root_hwnd in roots {
+        let Ok(root) = ui.ElementFromHandle(root_hwnd) else {
             continue;
         };
         let Ok(arr) = root.FindAll(TreeScope_Descendants, &cond) else {
@@ -489,14 +623,195 @@ unsafe fn find_uia_element_by_name(name: &str) -> Option<IUIAutomationElement> {
             let Ok(el) = arr.GetElement(i) else {
                 continue;
             };
-            if let Ok(el_name) = el.CurrentName() {
-                if el_name.to_string().trim().to_ascii_lowercase() == target_l {
-                    return Some(el);
+            if el.CurrentControlType().ok() != Some(UIA_ButtonControlTypeId) {
+                continue;
+            }
+            let aid = el
+                .CurrentAutomationId()
+                .map(|b| b.to_string())
+                .unwrap_or_default();
+            let class_name = el
+                .CurrentClassName()
+                .map(|b| b.to_string())
+                .unwrap_or_default();
+            let name = el
+                .CurrentName()
+                .map(|b| b.to_string())
+                .unwrap_or_default();
+            if is_show_hidden_icons_button(&aid, &class_name, &name) {
+                if let Ok(inv) =
+                    el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                {
+                    if inv.Invoke().is_ok() {
+                        return true;
+                    }
+                }
+                if let Ok(legacy) =
+                    el.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
+                        UIA_LegacyIAccessiblePatternId,
+                    )
+                {
+                    if legacy.DoDefaultAction().is_ok() {
+                        return true;
+                    }
                 }
             }
         }
     }
+    false
+}
+
+unsafe fn find_matching_uia_in_containers(
+    ui: &IUIAutomation,
+    containers: &[(HWND, HWND, bool)],
+    app: &SystemTrayApp,
+) -> Option<(IUIAutomationElement, HWND)> {
+    let cond = ui.CreateTrueCondition().ok()?;
+    for &(search_hwnd, host_hwnd, _) in containers {
+        let Ok(root) = ui.ElementFromHandle(search_hwnd) else {
+            continue;
+        };
+        let Ok(arr) = root.FindAll(TreeScope_Descendants, &cond) else {
+            continue;
+        };
+        let len = arr.Length().unwrap_or(0);
+        for i in 0..len {
+            let Ok(el) = arr.GetElement(i) else {
+                continue;
+            };
+            if el.CurrentControlType().ok() != Some(UIA_ButtonControlTypeId) {
+                continue;
+            }
+            let el_name = el
+                .CurrentName()
+                .map(|b| b.to_string())
+                .unwrap_or_default();
+            let auto_id = el
+                .CurrentAutomationId()
+                .map(|b| b.to_string())
+                .unwrap_or_default();
+            let class_name = el
+                .CurrentClassName()
+                .map(|b| b.to_string())
+                .unwrap_or_default();
+            if is_tray_notify_button(&el_name, &auto_id, &class_name)
+                && tray_element_matches_app(&el_name, app)
+            {
+                return Some((el, host_hwnd));
+            }
+        }
+    }
     None
+}
+
+unsafe fn send_key_tap(vk: u16) {
+    let inputs = [
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(vk),
+                    ..Default::default()
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(vk),
+                    dwFlags: KEYEVENTF_KEYUP,
+                    ..Default::default()
+                },
+            },
+        },
+    ];
+    let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+}
+
+unsafe fn send_mouse_click_at(x: i32, y: i32, right_button: bool) -> bool {
+    if SetCursorPos(x, y).is_err() {
+        return false;
+    }
+    let (down_flag, up_flag) = if right_button {
+        (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP)
+    } else {
+        (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
+    };
+    let inputs = [
+        INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dwFlags: down_flag,
+                    ..Default::default()
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dwFlags: up_flag,
+                    ..Default::default()
+                },
+            },
+        },
+    ];
+    SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) == 2
+}
+
+unsafe fn send_context_menu_key() {
+    send_key_tap(VK_APPS.0);
+}
+
+unsafe fn find_tray_uia_element_for_app(
+    app: &SystemTrayApp,
+    allow_open_overflow: bool,
+) -> Option<(IUIAutomationElement, HWND, bool)> {
+    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    let ui: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_ALL).ok()?;
+
+    let existing = collect_tray_container_hwnds(true);
+    if let Some((el, host)) = find_matching_uia_in_containers(&ui, &existing, app) {
+        return Some((el, host, false));
+    }
+
+    if !allow_open_overflow {
+        return None;
+    }
+
+    if !invoke_show_hidden_icons_button(&ui) {
+        return None;
+    }
+
+    for _ in 0..14 {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let ov_containers = collect_tray_container_hwnds(false);
+        if let Some((el, host)) = find_matching_uia_in_containers(&ui, &ov_containers, app) {
+            return Some((el, host, true));
+        }
+    }
+
+    send_key_tap(VK_ESCAPE.0);
+    None
+}
+
+unsafe fn is_restorable_app_window(hwnd: HWND) -> bool {
+    let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+    if (ex & WS_EX_TOOLWINDOW.0) != 0 {
+        return false;
+    }
+    if IsWindowVisible(hwnd).as_bool() {
+        let mut r = RECT::default();
+        return GetWindowRect(hwnd, &mut r).is_ok()
+            && (r.right - r.left) > 1
+            && (r.bottom - r.top) > 1;
+    }
+    let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+    IsIconic(hwnd).as_bool()
+        || (style & WS_CAPTION.0) == WS_CAPTION.0
+        || (style & WS_THICKFRAME.0) != 0
 }
 
 unsafe fn find_main_window_for_pid(pid: u32) -> Option<HWND> {
@@ -504,54 +819,57 @@ unsafe fn find_main_window_for_pid(pid: u32) -> Option<HWND> {
         pid: u32,
         found: Option<HWND>,
     }
-    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    unsafe extern "system" fn enum_visible_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let st = &mut *(lparam.0 as *mut Search);
         let mut wpid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut wpid));
-        if wpid == st.pid && IsWindowVisible(hwnd).as_bool() {
+        if wpid == st.pid && IsWindowVisible(hwnd).as_bool() && is_restorable_app_window(hwnd) {
             st.found = Some(hwnd);
             return BOOL(0);
         }
         BOOL(1)
     }
     let mut search = Search { pid, found: None };
-    let _ = EnumWindows(Some(enum_proc), LPARAM(&mut search as *mut Search as isize));
+    let _ = EnumWindows(
+        Some(enum_visible_proc),
+        LPARAM(&mut search as *mut Search as isize),
+    );
     if search.found.is_some() {
         return search.found;
     }
 
-    unsafe extern "system" fn enum_any_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    unsafe extern "system" fn enum_restorable_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let st = &mut *(lparam.0 as *mut Search);
         let mut wpid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut wpid));
-        if wpid == st.pid {
+        if wpid == st.pid && is_restorable_app_window(hwnd) {
             st.found = Some(hwnd);
             return BOOL(0);
         }
         BOOL(1)
     }
     let _ = EnumWindows(
-        Some(enum_any_proc),
+        Some(enum_restorable_proc),
         LPARAM(&mut search as *mut Search as isize),
     );
     search.found
 }
 
-pub fn invoke_tray_app(app: &SystemTrayApp, right_click: bool) -> bool {
+pub fn invoke_tray_app_action(app: &SystemTrayApp, action: TrayInvokeAction) -> bool {
     unsafe {
-        if let Some(uia_name) = app.uia_name.as_deref() {
-            if let Some(el) = find_uia_element_by_name(uia_name) {
-                if right_click {
-                    if let Ok(legacy) =
-                        el.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
-                            UIA_LegacyIAccessiblePatternId,
-                        )
-                    {
-                        if legacy.DoDefaultAction().is_ok() {
-                            return true;
-                        }
-                    }
-                } else {
+        match action {
+            TrayInvokeAction::OpenOrFocus => {
+                if let Some(hwnd) = find_main_window_for_pid(app.pid) {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    let _ = SetForegroundWindow(hwnd);
+                    return true;
+                }
+                invoke_tray_app_action(app, TrayInvokeAction::NativeLeftClick)
+            }
+            TrayInvokeAction::NativeLeftClick => {
+                if let Some((el, host_hwnd, opened_overflow)) =
+                    find_tray_uia_element_for_app(app, true)
+                {
                     if let Ok(inv) =
                         el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
                     {
@@ -568,17 +886,63 @@ pub fn invoke_tray_app(app: &SystemTrayApp, right_click: bool) -> bool {
                             return true;
                         }
                     }
+                    if let Ok(rect) = el.CurrentBoundingRectangle() {
+                        if rect.right > rect.left
+                            && rect.bottom > rect.top
+                            && IsWindowVisible(host_hwnd).as_bool()
+                        {
+                            if opened_overflow {
+                                std::thread::sleep(std::time::Duration::from_millis(30));
+                            }
+                            let cx = (rect.left + rect.right) / 2;
+                            let cy = (rect.top + rect.bottom) / 2;
+                            return send_mouse_click_at(cx, cy, false);
+                        }
+                    }
                 }
+
+                if let Some(hwnd) = find_main_window_for_pid(app.pid) {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    let _ = SetForegroundWindow(hwnd);
+                    return true;
+                }
+                false
+            }
+            TrayInvokeAction::NativeRightClick => {
+                if let Some((el, host_hwnd, opened_overflow)) =
+                    find_tray_uia_element_for_app(app, true)
+                {
+                    if let Ok(rect) = el.CurrentBoundingRectangle() {
+                        if rect.right > rect.left
+                            && rect.bottom > rect.top
+                            && IsWindowVisible(host_hwnd).as_bool()
+                        {
+                            if opened_overflow {
+                                std::thread::sleep(std::time::Duration::from_millis(30));
+                            }
+                            let cx = (rect.left + rect.right) / 2;
+                            let cy = (rect.top + rect.bottom) / 2;
+                            return send_mouse_click_at(cx, cy, true);
+                        }
+                    }
+                    if el.SetFocus().is_ok() {
+                        send_context_menu_key();
+                        return true;
+                    }
+                }
+                false
             }
         }
-
-        if let Some(hwnd) = find_main_window_for_pid(app.pid) {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-            let _ = SetForegroundWindow(hwnd);
-            return true;
-        }
     }
-    false
+}
+
+pub fn invoke_tray_app(app: &SystemTrayApp, right_click: bool) -> bool {
+    let action = if right_click {
+        TrayInvokeAction::NativeRightClick
+    } else {
+        TrayInvokeAction::OpenOrFocus
+    };
+    invoke_tray_app_action(app, action)
 }
 
 pub fn close_tray_app(app: &SystemTrayApp) -> bool {
@@ -619,42 +983,8 @@ pub fn open_native_tray_overflow(anchor_x: i32, anchor_y: i32) -> bool {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         if let Ok(ui) = CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_ALL) {
-            if let (Ok(tray), Ok(cond)) = (
-                FindWindowW(w!("Shell_TrayWnd"), None),
-                ui.CreateTrueCondition(),
-            ) {
-                if !tray.0.is_null() {
-                    if let (Ok(root), Ok(arr)) = (
-                        ui.ElementFromHandle(tray),
-                        ui.ElementFromHandle(tray)
-                            .and_then(|r| r.FindAll(TreeScope_Descendants, &cond)),
-                    ) {
-                        let _ = root;
-                        let len = arr.Length().unwrap_or(0);
-                        for i in 0..len {
-                            let Ok(el) = arr.GetElement(i) else {
-                                continue;
-                            };
-                            let aid = el
-                                .CurrentAutomationId()
-                                .map(|b| b.to_string())
-                                .unwrap_or_default();
-                            if aid.eq_ignore_ascii_case("ShowHiddenIconsButton")
-                                || aid.to_ascii_lowercase().contains("showhiddenicons")
-                            {
-                                if let Ok(inv) = el
-                                    .GetCurrentPatternAs::<IUIAutomationInvokePattern>(
-                                        UIA_InvokePatternId,
-                                    )
-                                {
-                                    if inv.Invoke().is_ok() {
-                                        return true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+            if invoke_show_hidden_icons_button(&ui) {
+                return true;
             }
         }
 
@@ -716,5 +1046,49 @@ mod tests {
             normalize_tray_display_name("   \n ", r"C:\Program Files\Steam\steam.exe"),
             "steam"
         );
+    }
+
+    #[test]
+    fn tray_notify_button_filters_taskbar_and_system_buttons() {
+        assert!(is_tray_notify_button(
+            "Tailscale",
+            "NotifyItemIcon",
+            "SystemTray.NormalButton"
+        ));
+        assert!(!is_tray_notify_button(
+            "Mostrar iconos ocultos",
+            "SystemTrayIcon",
+            "SystemTray.NormalButton"
+        ));
+        assert!(!is_tray_notify_button(
+            "Brave: 1 ventana",
+            "Appid: Brave",
+            "Taskbar.TaskListButtonAutomationPeer"
+        ));
+        assert!(!is_tray_notify_button(
+            "Volumen 96%",
+            "SystemTrayIcon",
+            "SystemTray.OmniButtonRight"
+        ));
+        assert!(is_show_hidden_icons_button(
+            "SystemTrayIcon",
+            "SystemTray.NormalButton",
+            "Show hidden icons"
+        ));
+    }
+
+    #[test]
+    fn tray_element_matches_app_by_uia_name_display_name_or_exe_stem() {
+        let app = SystemTrayApp {
+            id: "tray-1".into(),
+            name: "Discord".into(),
+            exe_path: r"C:\Users\jorge\AppData\Local\Discord\Discord.exe".into(),
+            pid: 1234,
+            uia_name: Some("Discord\nConnected".into()),
+            is_overflow: true,
+        };
+        assert!(tray_element_matches_app("Discord\nConnected", &app));
+        assert!(tray_element_matches_app("Discord - Voice", &app));
+        assert!(!tray_element_matches_app("Steam", &app));
     }
 }

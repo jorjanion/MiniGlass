@@ -117,8 +117,8 @@ pub use tiling::{
     TilingLayout, TilingZone,
 };
 pub use tray_apps::{
-    close_tray_app, enumerate_system_tray_apps, invoke_tray_app, open_native_tray_overflow,
-    SystemTrayApp,
+    close_tray_app, enumerate_system_tray_apps, invoke_tray_app, invoke_tray_app_action,
+    open_native_tray_overflow, SystemTrayApp, TrayInvokeAction,
 };
 pub use virtual_desktops::{
     create_virtual_desktop, query_virtual_desktops, switch_virtual_desktop,

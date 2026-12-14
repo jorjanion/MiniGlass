@@ -14,8 +14,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use miniglass_core::{
     close_tray_app, enumerate_system_tray_apps, extract_clean_hicon, extract_store_app_icon_bgra,
-    invoke_tray_app, open_native_tray_overflow, query_process_aumid, DockPosition, MonitorInfo,
-    SystemTrayApp, ThemeTokens,
+    invoke_tray_app_action, open_native_tray_overflow, query_process_aumid, DockPosition,
+    MonitorInfo, SystemTrayApp, ThemeTokens, TrayInvokeAction,
 };
 use miniglass_render::d2d_helpers::draw_app_icon_fallback;
 use miniglass_render::surface::make_glass_uniforms_from_theme;
@@ -358,15 +358,19 @@ impl DockTrayFlyout {
                 let Some(app) = self.apps.get(idx).cloned() else {
                     return false;
                 };
-                if msg == WM_LBUTTONUP {
-                    let _ = invoke_tray_app(&app, false);
-                    self.close_flyout();
-                    return true;
-                }
-
                 let Some(hwnd) = self.surface.as_ref().map(|s| s.hwnd) else {
                     return false;
                 };
+                if msg == WM_LBUTTONUP {
+                    if invoke_tray_app_action(&app, TrayInvokeAction::OpenOrFocus) {
+                        self.close_flyout();
+                    } else {
+                        force_foreground(hwnd);
+                        self.deactivated_flag.store(false, Ordering::Release);
+                    }
+                    return true;
+                }
+
                 self.menu_open = true;
                 let choice = show_tray_app_context_menu(device, theme, &app);
                 self.menu_open = false;
@@ -374,20 +378,39 @@ impl DockTrayFlyout {
 
                 match choice {
                     Some(TrayAppMenuChoice::OpenFocus) => {
-                        let _ = invoke_tray_app(&app, false);
-                        self.close_flyout();
+                        if invoke_tray_app_action(&app, TrayInvokeAction::OpenOrFocus) {
+                            self.close_flyout();
+                        } else {
+                            force_foreground(hwnd);
+                            self.deactivated_flag.store(false, Ordering::Release);
+                        }
                     }
-                    Some(TrayAppMenuChoice::NativeMenu) => {
-                        let _ = invoke_tray_app(&app, true);
+                    Some(TrayAppMenuChoice::NativeContextMenu) => {
+                        if invoke_tray_app_action(&app, TrayInvokeAction::NativeRightClick) {
+                            self.close_flyout();
+                        } else {
+                            force_foreground(hwnd);
+                            self.deactivated_flag.store(false, Ordering::Release);
+                        }
+                    }
+                    Some(TrayAppMenuChoice::NativeAction) => {
+                        if invoke_tray_app_action(&app, TrayInvokeAction::NativeLeftClick) {
+                            self.close_flyout();
+                        } else {
+                            force_foreground(hwnd);
+                            self.deactivated_flag.store(false, Ordering::Release);
+                        }
                     }
                     Some(TrayAppMenuChoice::CloseApp) => {
                         let _ = close_tray_app(&app);
                         std::thread::sleep(std::time::Duration::from_millis(80));
                         self.refresh_apps();
                         force_foreground(hwnd);
+                        self.deactivated_flag.store(false, Ordering::Release);
                     }
                     None => {
                         force_foreground(hwnd);
+                        self.deactivated_flag.store(false, Ordering::Release);
                     }
                 }
                 true
@@ -482,8 +505,9 @@ impl DockTrayFlyout {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TrayAppMenuChoice {
     OpenFocus = 1,
-    NativeMenu = 2,
-    CloseApp = 3,
+    NativeContextMenu = 2,
+    NativeAction = 3,
+    CloseApp = 4,
 }
 
 fn show_tray_app_context_menu(
@@ -496,8 +520,16 @@ fn show_tray_app_context_menu(
         MenuItem::separator(),
         MenuItem::action(TrayAppMenuChoice::OpenFocus as u32, "Open / Focus Window")
             .with_icon(MenuIcon::External),
-        MenuItem::action(TrayAppMenuChoice::NativeMenu as u32, "Trigger Native Tray Action")
-            .with_icon(MenuIcon::More),
+        MenuItem::action(
+            TrayAppMenuChoice::NativeContextMenu as u32,
+            "Open Native Tray Menu (Right-Click)",
+        )
+        .with_icon(MenuIcon::More),
+        MenuItem::action(
+            TrayAppMenuChoice::NativeAction as u32,
+            "Trigger Native Tray Action (Left-Click)",
+        )
+        .with_icon(MenuIcon::Sparkles),
         MenuItem::separator(),
         MenuItem::action(
             TrayAppMenuChoice::CloseApp as u32,
@@ -509,8 +541,9 @@ fn show_tray_app_context_menu(
 
     match show_glass_context_menu(device, theme, &items, None)? {
         1 => Some(TrayAppMenuChoice::OpenFocus),
-        2 => Some(TrayAppMenuChoice::NativeMenu),
-        3 => Some(TrayAppMenuChoice::CloseApp),
+        2 => Some(TrayAppMenuChoice::NativeContextMenu),
+        3 => Some(TrayAppMenuChoice::NativeAction),
+        4 => Some(TrayAppMenuChoice::CloseApp),
         _ => None,
     }
 }
@@ -710,7 +743,7 @@ fn draw_tray_flyout_d2d(
     draw_text(
         ctx,
         dwrite,
-        "Click to open or focus  |  Right-click to close",
+        "Click to open  |  Right-click for native menu & actions",
         [px, footer_y, pw, 14.0],
         10.0,
         500,
