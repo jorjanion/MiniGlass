@@ -423,7 +423,15 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
             let title = if dw.kind == DockWidgetKind::CustomButton && !dw.label.is_empty() {
                 format!("{} ({})", dw.label, dw.command)
             } else {
-                dw.kind.display_name().to_string()
+                match dw.kind {
+                    DockWidgetKind::Notifications => tr(lang, "notifications.title").to_string(),
+                    DockWidgetKind::FolderStack => tr(lang, "stacks.title").to_string(),
+                    DockWidgetKind::VirtualDesktops => {
+                        tr(lang, "virtual_desktops.title").to_string()
+                    }
+                    DockWidgetKind::FocusMode => tr(lang, "focus.title").to_string(),
+                    other => other.display_name().to_string(),
+                }
             };
             draw_text(
                 ctx,
@@ -439,7 +447,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
 
             let zone_lbl = match dw.zone {
                 DockZone::Left => tr(lang, "dock.position_left"),
-                DockZone::Center => "Center",
+                DockZone::Center => tr(lang, "dock.zone_center"),
                 DockZone::Right => tr(lang, "dock.position_right"),
             };
             let mut bx = wr[0] + cw - 208.0;
@@ -522,7 +530,11 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
                 dwrite,
                 hits,
                 vis_btn,
-                if dw.visible { "On" } else { "Off" },
+                if dw.visible {
+                    tr(lang, "common.on")
+                } else {
+                    tr(lang, "common.off")
+                },
                 HitBtn::ToggleDockWidget {
                     widget_id: dw.id.clone(),
                     kind: dw.kind,
@@ -547,7 +559,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     draw_section_label(
         ctx,
         dwrite,
-        &format!("Pinned Dock Apps ({})", cfg.dock.pinned_apps.len()),
+        &format!("{} ({})", tr(lang, "dock.pinned_apps"), cfg.dock.pinned_apps.len()),
         cx,
         cy,
         cw,
@@ -691,7 +703,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
         draw_text(
             ctx,
             dwrite,
-            "No custom folder stacks configured yet. Defaults to Downloads when Folder Stack is enabled.",
+            tr(lang, "stacks.empty_config"),
             [empty_s[0] + 16.0, empty_s[1] + 11.0, cw - 32.0, 18.0],
             11.8,
             400,
@@ -714,7 +726,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
         for (si, st) in cfg.dock.stacks.iter().enumerate() {
             let sr = [cx, cy, cw, s_row_h];
             let path_disp = if st.folder_path.is_empty() {
-                "Downloads (Default)".to_string()
+                tr(lang, "stacks.downloads_default").to_string()
             } else {
                 st.folder_path.clone()
             };

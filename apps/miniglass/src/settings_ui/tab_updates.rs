@@ -136,7 +136,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     let fps_str = if diag.fps > 0.1 {
         format!("{:.1} FPS", diag.fps)
     } else {
-        "0.0 FPS (Idle)".to_string()
+        format!("0.0 FPS ({})", tr(lang, "diagnostics.idle"))
     };
     let dr1 = [cx, cy, cw, d_row_h];
     draw_text(ctx, dwrite, tr(lang, "diagnostics.fps"), [dr1[0] + 16.0, dr1[1] + 11.0, cw * 0.52, 20.0], 12.8, 500, pri, false, false);
@@ -166,7 +166,11 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     } else {
         tr(lang, "diagnostics.hook_inactive")
     };
-    let hooks_str = format!("Kbd: {kbd_lbl} | Mouse: {mouse_lbl}");
+    let hooks_str = format!(
+        "{}: {kbd_lbl} | {}: {mouse_lbl}",
+        tr(lang, "diagnostics.kbd"),
+        tr(lang, "diagnostics.mouse")
+    );
     let dr3 = [cx, cy, cw, d_row_h];
     draw_text(ctx, dwrite, tr(lang, "diagnostics.hooks"), [dr3[0] + 16.0, dr3[1] + 11.0, cw * 0.42, 20.0], 12.8, 500, pri, false, false);
     draw_value_pill(

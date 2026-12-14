@@ -1938,7 +1938,11 @@ impl SettingsWindow {
             HitBtn::ThemeEditorLoadActive => {
                 let active = resolve_theme_tokens(cfg);
                 self.theme_editor.sync_from_tokens(&active);
-                self.status_banner = format!("Loaded '{}' into Theme Editor", active.name);
+                self.status_banner = format!(
+                    "{}: {}",
+                    tr(cfg.language, "theme_editor.loaded"),
+                    active.name
+                );
                 self.dirty = true;
                 SettingsEvent::None
             }
@@ -1971,7 +1975,10 @@ impl SettingsWindow {
                         SettingsEvent::ConfigChanged
                     }
                     Err(err) => {
-                        self.status_banner = format!("Failed to save theme JSON: {err}");
+                        self.status_banner = format!(
+                            "{}: {err}",
+                            tr(cfg.language, "theme_editor.save_failed")
+                        );
                         self.dirty = true;
                         SettingsEvent::None
                     }
@@ -2336,7 +2343,7 @@ impl SettingsWindow {
                     folder_path,
                     max_items: 12,
                 });
-                self.status_banner = format!("Added folder stack: {name}");
+                self.status_banner = format!("{}: {name}", tr(cfg.language, "stacks.add"));
                 SettingsEvent::ConfigChanged
             }
             HitBtn::PickDockStackFolder(idx) => {

@@ -502,10 +502,11 @@ impl TilingOverlay {
                 let mut sub_col = tokens.text_secondary;
                 sub_col[3] *= alpha_t;
 
+                let zone_lbl = localized_zone_label(&zone.label, lang);
                 draw_text_centered(
                     ctx,
                     dwrite,
-                    &zone.label,
+                    zone_lbl,
                     [bx + 8.0, by + 6.0, badge_w - 16.0, 24.0],
                     14.0,
                     700,
@@ -530,6 +531,22 @@ impl TilingOverlay {
         })?;
 
         Ok(animating || self.flash_until.is_some())
+    }
+}
+
+fn localized_zone_label(raw: &str, lang: Language) -> &str {
+    match raw {
+        "Left" => tr(lang, "tiling.zone_left"),
+        "Right" => tr(lang, "tiling.zone_right"),
+        "Top" => tr(lang, "tiling.zone_top"),
+        "Bottom" => tr(lang, "tiling.zone_bottom"),
+        "Center" => tr(lang, "tiling.zone_center"),
+        "Middle" => tr(lang, "tiling.zone_middle"),
+        "Top left" => tr(lang, "tiling.zone_top_left"),
+        "Top right" => tr(lang, "tiling.zone_top_right"),
+        "Bottom left" => tr(lang, "tiling.zone_bottom_left"),
+        "Bottom right" => tr(lang, "tiling.zone_bottom_right"),
+        other => other,
     }
 }
 
@@ -678,5 +695,13 @@ mod tests {
             select_zone_for_direction(&vert, TilingDirection::Down, None),
             Some(1)
         );
+    }
+
+    #[test]
+    fn zone_labels_localize_across_languages() {
+        assert_eq!(localized_zone_label("Left", Language::En), "Left");
+        assert_eq!(localized_zone_label("Left", Language::Es), "Izquierda");
+        assert_eq!(localized_zone_label("Top right", Language::Ja), "右上");
+        assert_eq!(localized_zone_label("Custom Zone", Language::Es), "Custom Zone");
     }
 }

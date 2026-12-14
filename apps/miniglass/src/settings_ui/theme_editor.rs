@@ -175,7 +175,7 @@ pub(super) fn draw_section(c: &mut TabDrawCtx<'_>, editor: &ThemeEditorState) {
         dwrite,
         hits,
         [cx + cw - 124.0, cy - 4.0, 124.0, 24.0],
-        "Load Active",
+        tr(lang, "theme_editor.load_active"),
         HitBtn::ThemeEditorLoadActive,
         tokens,
         accent,
@@ -226,7 +226,7 @@ pub(super) fn draw_section(c: &mut TabDrawCtx<'_>, editor: &ThemeEditorState) {
         1.4,
     );
     let preview_title = if editor.name_buf.trim().is_empty() {
-        "Custom Theme"
+        tr(lang, "theme_editor.default_name")
     } else {
         editor.name_buf.trim()
     };
@@ -273,7 +273,11 @@ pub(super) fn draw_section(c: &mut TabDrawCtx<'_>, editor: &ThemeEditorState) {
     draw_text_centered(
         ctx,
         dwrite,
-        if draft.dark { "Dark" } else { "Light" },
+        if draft.dark {
+            tr(lang, "theme_editor.dark")
+        } else {
+            tr(lang, "theme_editor.light")
+        },
         sample_pill,
         11.2,
         600,
@@ -380,7 +384,11 @@ pub(super) fn draw_section(c: &mut TabDrawCtx<'_>, editor: &ThemeEditorState) {
         dwrite,
         hits,
         [cx + cw - 220.0, cy + 8.0, 74.0, 28.0],
-        if draft.dark { "Dark" } else { "Light" },
+        if draft.dark {
+            tr(lang, "theme_editor.dark")
+        } else {
+            tr(lang, "theme_editor.light")
+        },
         HitBtn::ThemeEditorToggleDark,
         tokens,
         accent,

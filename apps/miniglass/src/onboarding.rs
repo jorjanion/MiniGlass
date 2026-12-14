@@ -843,9 +843,9 @@ impl OnboardingWindow {
                         r2,
                         tr(lang, "launcher.hotkey"),
                         if win_key_on {
-                            "Win key opens MiniGlass Launcher"
+                            tr(lang, "onboarding.hotkey_win")
                         } else {
-                            "Alt+Space opens MiniGlass Launcher"
+                            tr(lang, "onboarding.hotkey_alt_space")
                         },
                         win_key_on,
                         pt_in(cursor, r2),

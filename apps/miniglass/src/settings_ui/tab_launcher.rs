@@ -236,14 +236,14 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     }
     cy += 118.0;
 
-    draw_section_label(ctx, dwrite, "Spotlight Quick Commands & Prefixes", cx, cy, cw, sec);
+    draw_section_label(ctx, dwrite, tr(lang, "launcher.quick_commands_title"), cx, cy, cw, sec);
     cy += 22.0;
     let qc_r = [cx, cy, cw, 108.0];
     draw_glass_pill(ctx, qc_r, 14.0, soft_group, card_border, 0.75);
     draw_text(
         ctx,
         dwrite,
-        "Type these prefixes in Spotlight for emojis, browser bookmarks, timers, to-dos, audio switching, process kill, Color Picker, or Focus Mode:",
+        tr(lang, "launcher.quick_commands_hint"),
         [qc_r[0] + 16.0, qc_r[1] + 12.0, cw - 32.0, 34.0],
         11.8,
         400,
