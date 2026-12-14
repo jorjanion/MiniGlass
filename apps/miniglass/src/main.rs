@@ -1,5 +1,7 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+#[allow(dead_code)]
+mod color_picker;
 mod desktop_menu;
 #[allow(dead_code)]
 mod onboarding;
