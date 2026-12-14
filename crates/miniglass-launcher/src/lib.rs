@@ -17,6 +17,8 @@ mod render_launchpad;
 mod render_spotlight;
 
 pub use helpers::focus_window_hwnd as focus_window;
+pub use quick_actions::QuickCommand as LauncherQuickCommand;
+pub use quick_actions::QuickCommand;
 pub use search::OpenWindowEntry;
 
 use anyhow::Result;
@@ -39,6 +41,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_RBUTTONUP,
 };
 
+use miniglass_core::audio::{list_audio_output_devices, AudioOutputDevice};
 use miniglass_core::config::{LauncherConfig, LaunchpadSectionKind, LaunchpadTile};
 use miniglass_core::{
     cursor_monitor, enumerate_monitors, HardwareSnapshot, MediaSnapshot, MiniGlassConfig,
@@ -51,10 +54,14 @@ use miniglass_render::{
 };
 
 use crate::apps_index::{index_installed_apps, AppIconCache, IndexedApp};
+use crate::bookmarks::{parse_bookmark_query, BookmarkCache};
 use crate::clipboard::ClipboardHistory;
 use crate::converter::FxRatesService;
 use crate::file_search::FileSearchService;
 use crate::frecency::{app_frecency_key, cmd_frecency_key, now_unix_secs, FrecencyStore};
+use crate::quick_actions::{
+    list_killable_processes, parse_audio_query, parse_kill_query, RunningProcess,
+};
 use crate::helpers::{
     copy_to_clipboard, filter_apps, focus_window_hwnd, force_foreground, pick_path_dialog,
     point_in_rect, read_clipboard_text, scale_rect, shell_open,
@@ -244,6 +251,10 @@ pub struct LauncherController {
     clipboard_persistence_loaded: bool,
     file_search: FileSearchService,
     fx_service: FxRatesService,
+    bookmark_cache: BookmarkCache,
+    cached_audio_devices: Vec<AudioOutputDevice>,
+    cached_processes: Vec<RunningProcess>,
+    pending_quick_command: Option<LauncherQuickCommand>,
     results: Vec<SearchResult>,
     hits: Vec<HitRect>,
     hover_pos_px: Option<[f32; 2]>,
@@ -295,6 +306,10 @@ impl LauncherController {
             clipboard_persistence_loaded: false,
             file_search: FileSearchService::new(),
             fx_service: FxRatesService::new(),
+            bookmark_cache: BookmarkCache::new(),
+            cached_audio_devices: Vec::new(),
+            cached_processes: Vec::new(),
+            pending_quick_command: None,
             results: Vec::new(),
             hits: Vec::new(),
             hover_pos_px: None,
@@ -331,6 +346,10 @@ impl LauncherController {
         if self.is_open && !self.query.is_empty() {
             self.refresh_results();
         }
+    }
+
+    pub fn take_quick_command(&mut self) -> Option<LauncherQuickCommand> {
+        self.pending_quick_command.take()
     }
 
     pub fn push_clipboard_text(&mut self, text: String, cfg: &LauncherConfig) {
@@ -750,6 +769,8 @@ impl LauncherController {
         self.drop_h_spring.snap(0.0);
         self.query.clear();
         self.results.clear();
+        self.cached_audio_devices.clear();
+        self.cached_processes.clear();
         self.file_search.cancel();
         if let Some(surf) = &self.surface {
             unsafe {
@@ -1654,10 +1675,33 @@ impl LauncherController {
             self.file_search.cancel();
         }
 
+        if parse_bookmark_query(&self.query).is_some() {
+            self.bookmark_cache.refresh_if_stale();
+        }
+
+        if parse_audio_query(&self.query).is_some() {
+            if self.cached_audio_devices.is_empty() {
+                self.cached_audio_devices = list_audio_output_devices();
+            }
+        } else {
+            self.cached_audio_devices.clear();
+        }
+
+        if parse_kill_query(&self.query).is_some() {
+            if self.cached_processes.is_empty() {
+                self.cached_processes = list_killable_processes();
+            }
+        } else {
+            self.cached_processes.clear();
+        }
+
         let ctx = SpotlightSearchContext {
             apps: &self.apps,
             open_windows: &self.open_windows,
             file_matches: self.file_search.results(),
+            bookmarks: self.bookmark_cache.cached_entries(),
+            audio_devices: &self.cached_audio_devices,
+            processes: &self.cached_processes,
             clipboard: Some(&self.clipboard),
             frecency: Some(&self.frecency),
             fx_rates: Some(self.fx_service.rates()),
@@ -1697,6 +1741,19 @@ impl LauncherController {
             SearchResultKind::ClipboardEntry { text, .. } => {
                 copy_to_clipboard(&text);
                 self.push_clipboard_text(text, &cfg.launcher);
+                LauncherAction::None
+            }
+            SearchResultKind::Emoji { glyph, .. } => {
+                copy_to_clipboard(&glyph);
+                self.push_clipboard_text(glyph, &cfg.launcher);
+                LauncherAction::None
+            }
+            SearchResultKind::Bookmark { url, .. } => {
+                shell_open(&url);
+                LauncherAction::None
+            }
+            SearchResultKind::QuickAction { command } => {
+                self.pending_quick_command = Some(command);
                 LauncherAction::None
             }
             SearchResultKind::App { exec_path } => {
@@ -2659,5 +2716,30 @@ mod tests {
         );
         apply_launcher_panel_opacity(&mut oled_glass, &oled_tokens, 0.84);
         assert!(oled_glass.tint_color[3] >= 0.90);
+    }
+
+    #[test]
+    fn launcher_controller_queues_and_drains_quick_commands() {
+        use super::{LauncherAction, LauncherController, LauncherQuickCommand};
+        use miniglass_render::RenderDevice;
+
+        let device = RenderDevice::new().expect("render device");
+        let mut ctrl = LauncherController::new(device);
+        let cfg = MiniGlassConfig::default();
+
+        assert_eq!(ctrl.take_quick_command(), None);
+
+        ctrl.query = "timer 5m stretch".to_string();
+        ctrl.refresh_results();
+        let action = ctrl.execute_result(0, &cfg);
+        assert_eq!(action, LauncherAction::None);
+        assert_eq!(
+            ctrl.take_quick_command(),
+            Some(LauncherQuickCommand::StartTimer {
+                secs: 300,
+                label: "stretch".to_string(),
+            })
+        );
+        assert_eq!(ctrl.take_quick_command(), None);
     }
 }

@@ -15,6 +15,7 @@ use crate::helpers::{
     draw_text_left_vcentered, draw_text_right_vcentered, inset_rect, measure_text_width,
     point_in_rect,
 };
+use crate::quick_actions::QuickCommand;
 use crate::render_launchpad::{draw_cached_bitmap_icon, tile_squircle_colors};
 use crate::search::{SearchResult, SearchResultKind};
 use crate::{ClickTarget, HitRect, LauncherLayout};
@@ -283,6 +284,7 @@ pub(crate) fn draw_spotlight_results(
         let icon_r = [row_r[0] + 15.0, row_r[1] + 10.0, 34.0, 34.0];
         draw_result_icon(
             ctx,
+            dwrite,
             d2d_factory,
             icon_r,
             &res.kind,
@@ -297,19 +299,19 @@ pub(crate) fn draw_spotlight_results(
         let (enter_text, enter_w) = match res.kind {
             SearchResultKind::Calculator { .. }
             | SearchResultKind::UnitConversion { .. }
-            | SearchResultKind::ClipboardEntry { .. } => {
+            | SearchResultKind::ClipboardEntry { .. }
+            | SearchResultKind::Emoji { .. } => {
                 (format!("Enter · {}", tr(lang, "context_menu.copy")), 92.0)
             }
-            SearchResultKind::OpenWindow { .. } => {
-                (format!("Enter · {}", tr(lang, "context_menu.open")), 92.0)
-            }
-            SearchResultKind::FileEntry { .. } => {
+            SearchResultKind::OpenWindow { .. }
+            | SearchResultKind::FileEntry { .. }
+            | SearchResultKind::Bookmark { .. } => {
                 (format!("Enter · {}", tr(lang, "context_menu.open")), 92.0)
             }
             _ => ("Enter".to_string(), 50.0),
         };
         let right_pad = 12.0;
-        let badge_w = 46.0;
+        let badge_w = 50.0;
         let badge_h = 22.0;
 
         let badge_x = if show_enter {
@@ -408,6 +410,7 @@ pub(crate) fn draw_spotlight_results(
 #[allow(clippy::too_many_arguments)]
 fn draw_result_icon(
     ctx: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
     d2d_factory: &ID2D1Factory1,
     icon_r: [f32; 4],
     kind: &SearchResultKind,
@@ -558,6 +561,78 @@ fn draw_result_icon(
                 0.0,
             );
         }
+        SearchResultKind::Emoji { glyph, .. } => {
+            draw_glass_pill(ctx, icon_r, 10.0, fill, rim, 0.85);
+            draw_text_centered(ctx, dwrite, glyph, icon_r, 18.0, 500, tokens.text_primary);
+        }
+        SearchResultKind::Bookmark { .. } => {
+            draw_glass_pill(ctx, icon_r, 10.0, fill, rim, 0.85);
+            let rib = [
+                icon_r[0] + 10.5,
+                icon_r[1] + 7.5,
+                icon_r[2] - 21.0,
+                icon_r[3] - 15.0,
+            ];
+            draw_glass_pill(ctx, rib, 2.5, [0.0; 4], tint, 1.5);
+            draw_glass_pill(
+                ctx,
+                [rib[0] + 3.0, rib[1] + 4.5, rib[2] - 6.0, 2.0],
+                1.0,
+                tint,
+                [0.0; 4],
+                0.0,
+            );
+            draw_glass_pill(
+                ctx,
+                [rib[0] + 3.0, rib[1] + 9.0, rib[2] - 6.0, 2.0],
+                1.0,
+                tint,
+                [0.0; 4],
+                0.0,
+            );
+        }
+        SearchResultKind::QuickAction { command } => {
+            draw_glass_pill(ctx, icon_r, 10.0, fill, rim, 0.85);
+            let cx = icon_r[0] + icon_r[2] * 0.5;
+            let cy = icon_r[1] + icon_r[3] * 0.5;
+            match command {
+                QuickCommand::StartTimer { .. } => {
+                    let dial = inset_rect(icon_r, 8.0);
+                    draw_glass_pill(ctx, dial, dial[2] * 0.5, [0.0; 4], tint, 1.5);
+                    draw_glass_pill(ctx, [cx - 1.0, cy - 5.5, 2.0, 6.2], 1.0, tint, [0.0; 4], 0.0);
+                    draw_glass_pill(ctx, [cx - 0.5, cy - 1.0, 5.2, 2.0], 1.0, tint, [0.0; 4], 0.0);
+                }
+                QuickCommand::AddTodo(_) => {
+                    let box_r = inset_rect(icon_r, 8.5);
+                    draw_glass_pill(ctx, box_r, 4.0, [0.0; 4], tint, 1.5);
+                    draw_glass_pill(ctx, [cx - 4.5, cy - 1.0, 9.0, 2.0], 1.0, tint, [0.0; 4], 0.0);
+                    draw_glass_pill(ctx, [cx - 1.0, cy - 4.5, 2.0, 9.0], 1.0, tint, [0.0; 4], 0.0);
+                }
+                QuickCommand::SwitchAudioDevice(_) => {
+                    draw_glass_pill(ctx, [cx - 6.5, cy - 3.0, 3.0, 6.0], 1.5, tint, [0.0; 4], 0.0);
+                    draw_glass_pill(ctx, [cx - 1.5, cy - 6.5, 3.0, 13.0], 1.5, tint, [0.0; 4], 0.0);
+                    draw_glass_pill(ctx, [cx + 3.5, cy - 4.5, 3.0, 9.0], 1.5, tint, [0.0; 4], 0.0);
+                }
+                QuickCommand::KillProcess { .. } => {
+                    let ring = inset_rect(icon_r, 8.0);
+                    draw_glass_pill(ctx, ring, ring[2] * 0.5, [0.0; 4], tint, 1.6);
+                    draw_glass_pill(ctx, [cx - 5.0, cy - 1.2, 10.0, 2.4], 1.2, tint, [0.0; 4], 0.0);
+                }
+                QuickCommand::OpenColorPicker => {
+                    let ring = inset_rect(icon_r, 8.0);
+                    draw_glass_pill(ctx, ring, ring[2] * 0.5, [0.0; 4], tint, 1.5);
+                    let dot = inset_rect(icon_r, 12.5);
+                    draw_glass_pill(ctx, dot, dot[2] * 0.5, tint, [0.0; 4], 0.0);
+                }
+                QuickCommand::ToggleFocusMode => {
+                    let outer = inset_rect(icon_r, 7.5);
+                    draw_glass_pill(ctx, outer, outer[2] * 0.5, [0.0; 4], tint, 1.5);
+                    let inner = inset_rect(icon_r, 11.5);
+                    draw_glass_pill(ctx, inner, inner[2] * 0.5, [0.0; 4], tint, 1.3);
+                    draw_glass_pill(ctx, [cx - 2.0, cy - 2.0, 4.0, 4.0], 2.0, tint, [0.0; 4], 0.0);
+                }
+            }
+        }
         SearchResultKind::WebSearch { .. } => {
             draw_glass_pill(ctx, icon_r, 10.0, fill, rim, 0.85);
             draw_external_icon(ctx, d2d_factory, inset_rect(icon_r, 5.0), tint);
@@ -580,6 +655,16 @@ fn result_category_color(kind: &SearchResultKind, accent: [f32; 4]) -> [f32; 4] 
             }
         }
         SearchResultKind::ClipboardEntry { .. } => [0.78, 0.58, 0.98, 0.96],
+        SearchResultKind::Emoji { .. } => [0.98, 0.78, 0.32, 0.96],
+        SearchResultKind::Bookmark { .. } => [0.36, 0.78, 0.98, 0.96],
+        SearchResultKind::QuickAction { command } => match command {
+            QuickCommand::StartTimer { .. } => [0.98, 0.64, 0.28, 0.96],
+            QuickCommand::AddTodo(_) => [0.32, 0.88, 0.62, 0.96],
+            QuickCommand::SwitchAudioDevice(_) => [0.44, 0.78, 0.98, 0.96],
+            QuickCommand::KillProcess { .. } => [0.98, 0.38, 0.42, 0.96],
+            QuickCommand::OpenColorPicker => [0.94, 0.52, 0.86, 0.96],
+            QuickCommand::ToggleFocusMode => [0.68, 0.58, 0.98, 0.96],
+        },
         SearchResultKind::WebSearch { .. } => [0.64, 0.72, 1.0, 0.96],
     }
 }

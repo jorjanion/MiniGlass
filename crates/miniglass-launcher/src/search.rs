@@ -1,13 +1,19 @@
 use std::path::Path;
 
+use miniglass_core::audio::AudioOutputDevice;
 use miniglass_core::config::LauncherConfig;
 
 use crate::apps_index::IndexedApp;
+use crate::bookmarks::{parse_bookmark_query, search_bookmarks_slice, BookmarkEntry};
 use crate::calculator::{evaluate_expression, format_calc_result};
 use crate::clipboard::{format_relative_time, ClipboardHistory};
 use crate::converter::{convert_query, FxRates};
+use crate::emojis::{parse_emoji_query, search_emojis};
 use crate::file_search::FileMatch;
 use crate::frecency::{app_frecency_key, cmd_frecency_key, now_unix_secs, FrecencyStore};
+use crate::quick_actions::{
+    parse_audio_query, parse_kill_query, parse_quick_action_results, QuickCommand, RunningProcess,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenWindowEntry {
@@ -25,6 +31,9 @@ pub enum SearchResultKind {
     App { exec_path: String },
     FileEntry { path: String, is_dir: bool },
     ClipboardEntry { index: usize, text: String },
+    Emoji { glyph: String, name: String },
+    Bookmark { url: String, browser: String },
+    QuickAction { command: QuickCommand },
     WebSearch { query: String },
 }
 
@@ -41,6 +50,9 @@ pub struct SpotlightSearchContext<'a> {
     pub apps: &'a [IndexedApp],
     pub open_windows: &'a [OpenWindowEntry],
     pub file_matches: &'a [FileMatch],
+    pub bookmarks: &'a [BookmarkEntry],
+    pub audio_devices: &'a [AudioOutputDevice],
+    pub processes: &'a [RunningProcess],
     pub clipboard: Option<&'a ClipboardHistory>,
     pub frecency: Option<&'a FrecencyStore>,
     pub fx_rates: Option<&'a FxRates>,
@@ -76,6 +88,9 @@ pub fn build_spotlight_results(query: &str, apps: &[IndexedApp]) -> Vec<SearchRe
         apps,
         open_windows: &[],
         file_matches: &[],
+        bookmarks: &[],
+        audio_devices: &[],
+        processes: &[],
         clipboard: None,
         frecency: None,
         fx_rates: None,
@@ -92,6 +107,64 @@ pub fn build_spotlight_results_ext(
     let q = query.trim();
     if q.is_empty() {
         return Vec::new();
+    }
+
+    // Dedicated emoji search mode via `e:` or `emoji:`
+    if let Some(emoji_q) = parse_emoji_query(q) {
+        return search_emojis(emoji_q, 7)
+            .into_iter()
+            .enumerate()
+            .map(|(rank, entry)| SearchResult {
+                title: format!("{}  {}", entry.glyph, entry.name),
+                subtitle: format!("{} · Copy emoji to clipboard", entry.category),
+                badge: "EMOJI".into(),
+                kind: SearchResultKind::Emoji {
+                    glyph: entry.glyph.to_string(),
+                    name: entry.name.to_string(),
+                },
+                score: 940 - rank as i32,
+            })
+            .collect();
+    }
+
+    // Dedicated browser bookmark search mode via `b:` / `bm:` / `bmk:` / `bookmark:`
+    if let Some(bmk_q) = parse_bookmark_query(q) {
+        return search_bookmarks_slice(ctx.bookmarks, bmk_q, 7)
+            .into_iter()
+            .enumerate()
+            .map(|(rank, entry)| {
+                let subtitle = if entry.folder.is_empty() {
+                    format!("{} · {}", entry.browser, entry.url)
+                } else {
+                    format!("{} · {} · {}", entry.browser, entry.folder, entry.url)
+                };
+                SearchResult {
+                    title: entry.title,
+                    subtitle,
+                    badge: "BMK".into(),
+                    kind: SearchResultKind::Bookmark {
+                        url: entry.url,
+                        browser: entry.browser,
+                    },
+                    score: 930 - rank as i32,
+                }
+            })
+            .collect();
+    }
+
+    // Dedicated audio output switcher (`audio:`) and process terminator (`kill:`)
+    if parse_audio_query(q).is_some() || parse_kill_query(q).is_some() {
+        return parse_quick_action_results(q, ctx.audio_devices, ctx.processes)
+            .into_iter()
+            .take(7)
+            .map(|m| SearchResult {
+                title: m.title,
+                subtitle: m.subtitle,
+                badge: m.badge.into(),
+                kind: SearchResultKind::QuickAction { command: m.command },
+                score: m.score,
+            })
+            .collect();
     }
 
     // Dedicated clipboard history mode via `cb:` or `clip:`
@@ -193,6 +266,17 @@ pub fn build_spotlight_results_ext(
                 query: web_q.to_string(),
             },
             score: 950,
+        });
+    }
+
+    // 3b. Inline Quick Actions (timer, todo, color picker, focus/pomodoro)
+    for m in parse_quick_action_results(q, ctx.audio_devices, ctx.processes) {
+        results.push(SearchResult {
+            title: m.title,
+            subtitle: m.subtitle,
+            badge: m.badge.into(),
+            kind: SearchResultKind::QuickAction { command: m.command },
+            score: m.score,
         });
     }
 
@@ -693,6 +777,9 @@ mod tests {
             apps: &apps,
             open_windows: &windows,
             file_matches: &files,
+            bookmarks: &[],
+            audio_devices: &[],
+            processes: &[],
             clipboard: Some(&clip),
             frecency: Some(&frecency),
             fx_rates: None,
@@ -743,6 +830,110 @@ mod tests {
         assert_eq!(file_res.len(), 2);
         assert_eq!(file_res[0].badge, "FILE");
         assert_eq!(file_res[1].badge, "DIR");
+    }
+
+    #[test]
+    fn spotlight_supports_emojis_bookmarks_and_quick_action_badges() {
+        let bookmarks = vec![BookmarkEntry {
+            title: "MiniGlass GitHub".into(),
+            url: "https://github.com/jorjanion/MiniGlass".into(),
+            folder: "Bookmarks Bar".into(),
+            browser: "Chrome".into(),
+        }];
+        let audio_devices = vec![AudioOutputDevice {
+            id: "usb-dac".into(),
+            name: "USB DAC Headphones".into(),
+            is_default: false,
+        }];
+        let processes = vec![RunningProcess {
+            pid: 9876,
+            name: "notepad.exe".into(),
+        }];
+        let cfg = LauncherConfig::default();
+        let ctx = SpotlightSearchContext {
+            apps: &[],
+            open_windows: &[],
+            file_matches: &[],
+            bookmarks: &bookmarks,
+            audio_devices: &audio_devices,
+            processes: &processes,
+            clipboard: None,
+            frecency: None,
+            fx_rates: None,
+            cfg: &cfg,
+            now_unix: 1_700_000_000,
+        };
+
+        let emoji_res = build_spotlight_results_ext("e: fuego", &ctx);
+        assert_eq!(emoji_res[0].badge, "EMOJI");
+        assert!(matches!(
+            emoji_res[0].kind,
+            SearchResultKind::Emoji { ref glyph, .. } if glyph == "🔥"
+        ));
+
+        let bmk_res = build_spotlight_results_ext("b: github", &ctx);
+        assert_eq!(bmk_res.len(), 1);
+        assert_eq!(bmk_res[0].badge, "BMK");
+        assert!(matches!(
+            bmk_res[0].kind,
+            SearchResultKind::Bookmark { ref url, .. } if url.contains("github.com")
+        ));
+
+        let timer_res = build_spotlight_results_ext("timer 10m standup", &ctx);
+        assert_eq!(timer_res[0].badge, "TIMER");
+        assert!(matches!(
+            timer_res[0].kind,
+            SearchResultKind::QuickAction {
+                command: QuickCommand::StartTimer { secs: 600, ref label }
+            } if label == "standup"
+        ));
+
+        let todo_res = build_spotlight_results_ext("todo ship v2", &ctx);
+        assert_eq!(todo_res[0].badge, "TODO");
+        assert!(matches!(
+            todo_res[0].kind,
+            SearchResultKind::QuickAction {
+                command: QuickCommand::AddTodo(ref text)
+            } if text == "ship v2"
+        ));
+
+        let audio_res = build_spotlight_results_ext("audio: dac", &ctx);
+        assert_eq!(audio_res.len(), 1);
+        assert_eq!(audio_res[0].badge, "AUDIO");
+        assert!(matches!(
+            audio_res[0].kind,
+            SearchResultKind::QuickAction {
+                command: QuickCommand::SwitchAudioDevice(ref id)
+            } if id == "usb-dac"
+        ));
+
+        let kill_res = build_spotlight_results_ext("kill: notepad", &ctx);
+        assert_eq!(kill_res.len(), 1);
+        assert_eq!(kill_res[0].badge, "KILL");
+        assert!(matches!(
+            kill_res[0].kind,
+            SearchResultKind::QuickAction {
+                command: QuickCommand::KillProcess { pid: 9876, ref name }
+            } if name == "notepad.exe"
+        ));
+
+        let color_res = build_spotlight_results_ext("color", &ctx);
+        assert_eq!(color_res[0].badge, "TOOL");
+        assert!(matches!(
+            color_res[0].kind,
+            SearchResultKind::QuickAction {
+                command: QuickCommand::OpenColorPicker
+            }
+        ));
+
+        let focus_res = build_spotlight_results_ext("pomodoro", &ctx);
+        assert_eq!(focus_res[0].badge, "TOOL");
+        assert!(matches!(
+            focus_res[0].kind,
+            SearchResultKind::QuickAction {
+                command: QuickCommand::ToggleFocusMode
+            }
+        ));
     }
 
     #[test]
