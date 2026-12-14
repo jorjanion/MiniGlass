@@ -4,12 +4,14 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
-  build-release:
+  build-windows:
+    name: Build Windows Release & Installer
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -24,28 +26,41 @@ jobs:
         uses: actions/cache@v4
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
             target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.toml', 'crates/**/Cargo.toml', 'apps/**/Cargo.toml') }}
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
 
       - name: Run workspace tests
         run: cargo test --workspace
 
       - name: Build release binary
-        run: cargo build --release --bin miniglass
+        run: cargo build --release --locked --bin miniglass
 
       - name: Install WiX v5
         run: |
           dotnet tool install --global wix --version 5.0.2
           wix extension add --global WixToolset.UI.wixext/5.0.2
 
-      - name: Extract version from tag
+      - name: Extract version from tag or Cargo.toml
         id: ver
         shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}"
-          $version = $tag.TrimStart('v')
+          if ("${{ github.ref }}".StartsWith("refs/tags/v")) {
+            $tag = "${{ github.ref_name }}"
+            $version = $tag.TrimStart('v')
+          } else {
+            $toml = Get-Content Cargo.toml -Raw
+            if ($toml -match '(?m)^version\s*=\s*"([^"]+)"') {
+              $version = $Matches[1]
+            } else {
+              $version = "1.0.0"
+            }
+            $tag = "v$version"
+          }
           echo "tag=$tag" >> $env:GITHUB_OUTPUT
           echo "version=$version" >> $env:GITHUB_OUTPUT
 
@@ -81,7 +96,17 @@ jobs:
             "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)"
           } | Out-File -FilePath SHA256SUMS.txt -Encoding ascii
 
+      - name: Upload Windows Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: MiniGlass-${{ steps.ver.outputs.tag }}-windows-x64
+          path: |
+            dist/*.msi
+            dist/*.zip
+            dist/SHA256SUMS.txt
+
       - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: |
