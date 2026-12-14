@@ -10,17 +10,19 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, PostMessageW, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WM_NULL,
+    GetCursorPos, GetSystemMetrics, IsWindowVisible, PostMessageW, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, WM_NULL,
 };
 
 use miniglass_core::config::WallpaperPackMode;
 use miniglass_core::{
-    extract_adaptive_palette, AdaptivePalette, MiniGlassConfig, MonitorInfo, ThemeId,
+    extract_adaptive_palette, query_system_battery_status, AdaptivePalette, LiveShaderKind,
+    MiniGlassConfig, MonitorInfo, ThemeId, WeatherSnapshot,
 };
 use miniglass_render::shaders::TransitionUniforms;
 use miniglass_render::{
@@ -28,10 +30,36 @@ use miniglass_render::{
     WindowPlacement,
 };
 
+use live_shaders::{build_live_uniforms, should_pause_live_wallpaper, LiveShaderPipeline};
 pub use packs::{
     ensure_starter_packs_installed, resolve_pack_folder, theme_pack_dir, ThemeSyncState,
 };
 use progman::{attach_to_desktop_layer, ensure_desktop_layer_attached};
+use video::VideoWallpaperPlayer;
+
+const LIVE_SHADER_FRAME_INTERVAL: Duration = Duration::from_millis(33);
+const DYNAMIC_BLUR_INTERVAL: Duration = Duration::from_millis(250);
+const POWER_POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WallpaperActiveMode {
+    StaticImage,
+    LiveShader(LiveShaderKind),
+    Video,
+}
+
+pub fn resolve_active_mode(
+    video_valid: bool,
+    live_shader: LiveShaderKind,
+) -> WallpaperActiveMode {
+    if video_valid {
+        WallpaperActiveMode::Video
+    } else if live_shader != LiveShaderKind::None {
+        WallpaperActiveMode::LiveShader(live_shader)
+    } else {
+        WallpaperActiveMode::StaticImage
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SourceKey {
@@ -215,6 +243,19 @@ pub struct WallpaperController {
     load_tx: mpsc::Sender<WallpaperLoadBatch>,
     load_rx: mpsc::Receiver<WallpaperLoadBatchResult>,
     pending_generation: u64,
+    live_pipeline: Option<LiveShaderPipeline>,
+    live_time: f32,
+    last_live_render: Option<Instant>,
+    video_player: Option<VideoWallpaperPlayer>,
+    last_video_path: Option<PathBuf>,
+    active_mode: WallpaperActiveMode,
+    weather: WeatherSnapshot,
+    accent_color: Option<[f32; 4]>,
+    cursor_override: Option<[i32; 2]>,
+    battery_override: Option<(bool, bool)>,
+    last_power_poll: Option<Instant>,
+    cached_on_battery: bool,
+    cached_battery_saver: bool,
     pub current_palette: AdaptivePalette,
 }
 
@@ -241,6 +282,19 @@ impl WallpaperController {
             load_tx,
             load_rx,
             pending_generation: 0,
+            live_pipeline: None,
+            live_time: 0.0,
+            last_live_render: None,
+            video_player: None,
+            last_video_path: None,
+            active_mode: WallpaperActiveMode::StaticImage,
+            weather: WeatherSnapshot::default(),
+            accent_color: None,
+            cursor_override: None,
+            battery_override: None,
+            last_power_poll: None,
+            cached_on_battery: false,
+            cached_battery_saver: false,
             current_palette: AdaptivePalette::default(),
         }
     }
@@ -248,8 +302,35 @@ impl WallpaperController {
     pub fn replace_device(&mut self, device: Arc<RenderDevice>) {
         self.device = device;
         self.surfaces.clear();
+        self.live_pipeline = None;
+        self.last_live_render = None;
+        if let Some(player) = &mut self.video_player {
+            player.reset_gpu_resources();
+        }
         self.backdrop_invalidated = true;
         self.live_backdrops_updated = false;
+    }
+
+    pub fn set_weather(&mut self, weather: &WeatherSnapshot) {
+        self.weather = weather.clone();
+    }
+
+    pub fn set_accent(&mut self, accent: [f32; 4]) {
+        self.accent_color = Some(accent);
+    }
+
+    pub fn set_battery_state(&mut self, on_battery: bool, battery_saver: bool) {
+        self.battery_override = Some((on_battery, battery_saver));
+        self.cached_on_battery = on_battery;
+        self.cached_battery_saver = battery_saver;
+    }
+
+    pub fn set_cursor_pos(&mut self, screen_x: i32, screen_y: i32) {
+        self.cursor_override = Some([screen_x, screen_y]);
+    }
+
+    pub fn active_mode(&self) -> WallpaperActiveMode {
+        self.active_mode
     }
 
     pub fn take_backdrop_invalidated(&mut self) -> bool {
@@ -674,6 +755,7 @@ impl WallpaperController {
     ) -> bool {
         if !cfg.wallpaper.enabled
             || self.surfaces.is_empty()
+            || self.active_mode != WallpaperActiveMode::StaticImage
             || self.play_order.len() <= 1
             || (cfg.wallpaper.pause_in_fullscreen && fullscreen_active)
         {
@@ -688,6 +770,302 @@ impl WallpaperController {
         false
     }
 
+    fn sync_video_player(&mut self, cfg: &MiniGlassConfig) {
+        let configured = cfg
+            .wallpaper
+            .video_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        if configured != self.last_video_path {
+            self.last_video_path = configured.clone();
+            self.video_player = configured.map(VideoWallpaperPlayer::open);
+        }
+    }
+
+    fn refresh_battery_state(&mut self) -> (bool, bool) {
+        if let Some(pair) = self.battery_override {
+            return pair;
+        }
+        let should_poll = self
+            .last_power_poll
+            .is_none_or(|t| t.elapsed() >= POWER_POLL_INTERVAL);
+        if should_poll {
+            let status = query_system_battery_status();
+            self.cached_on_battery = status.has_battery && !status.ac_online;
+            self.cached_battery_saver = status.battery_saver;
+            self.last_power_poll = Some(Instant::now());
+        }
+        (self.cached_on_battery, self.cached_battery_saver)
+    }
+
+    fn resolve_cursor_screen_pos(&self) -> Option<[i32; 2]> {
+        if let Some(pos) = self.cursor_override {
+            return Some(pos);
+        }
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt).is_ok() } {
+            Some([pt.x, pt.y])
+        } else {
+            None
+        }
+    }
+
+    fn effective_accent(&self) -> [f32; 4] {
+        self.accent_color
+            .unwrap_or_else(|| self.current_palette.accent.to_array())
+    }
+
+    fn render_video_surfaces(
+        &mut self,
+        video_srv: &ID3D11ShaderResourceView,
+        video_aspect: f32,
+        force_blur: bool,
+    ) {
+        for mw in &mut self.surfaces {
+            if mw.surface.width == 0 || mw.surface.height == 0 {
+                continue;
+            }
+            if !unsafe { IsWindowVisible(mw.surface.hwnd).as_bool() } {
+                continue;
+            }
+            let Some(rtv) = mw.surface.rtv.as_ref() else {
+                continue;
+            };
+            mw.needs_present = false;
+
+            let w = mw.surface.width as f32;
+            let h = mw.surface.height as f32;
+            let uni = TransitionUniforms {
+                resolution: [w, h],
+                origin_uv: [0.5, 0.5],
+                progress: 1.0,
+                mode: 0,
+                aspect: w / h.max(1.0),
+                dither_amp: 1.0 / 255.0,
+                old_tex_aspect: video_aspect,
+                new_tex_aspect: video_aspect,
+                _pad: [0.0, 0.0],
+            };
+
+            let _guard = self.device.lock.lock();
+            unsafe {
+                let ctx = &self.device.d3d_context;
+                let vp = windows::Win32::Graphics::Direct3D11::D3D11_VIEWPORT {
+                    TopLeftX: 0.0,
+                    TopLeftY: 0.0,
+                    Width: w,
+                    Height: h,
+                    MinDepth: 0.0,
+                    MaxDepth: 1.0,
+                };
+                self.device
+                    .update_constant_buffer(&self.device.shaders.transition_cb, &uni);
+                ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+                ctx.RSSetViewports(Some(&[vp]));
+                ctx.IASetPrimitiveTopology(
+                    windows::Win32::Graphics::Direct3D::D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                );
+                ctx.VSSetShader(&self.device.shaders.transition_vs, None);
+                ctx.PSSetShader(&self.device.shaders.transition_ps, None);
+                ctx.PSSetConstantBuffers(
+                    0,
+                    Some(&[Some(self.device.shaders.transition_cb.clone())]),
+                );
+                ctx.PSSetSamplers(
+                    0,
+                    Some(&[Some(self.device.shaders.linear_clamp.clone())]),
+                );
+                ctx.PSSetShaderResources(
+                    0,
+                    Some(&[Some(video_srv.clone()), Some(video_srv.clone())]),
+                );
+                ctx.Draw(3, 0);
+                ctx.PSSetShaderResources(0, Some(&[None, None]));
+                ctx.OMSetRenderTargets(None, None);
+
+                let hr = mw
+                    .surface
+                    .swapchain
+                    .Present(0, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0));
+                if miniglass_render::is_device_lost_hresult(hr.0) {
+                    self.device.note_device_lost();
+                    break;
+                }
+
+                let should_update_blur = force_blur
+                    || mw.blurred_backdrop.is_none()
+                    || mw
+                        .last_blur_update
+                        .is_none_or(|t| t.elapsed() >= DYNAMIC_BLUR_INTERVAL);
+                if should_update_blur {
+                    let qw = (mw.surface.width / 4).max(64);
+                    let qh = (mw.surface.height / 4).max(64);
+                    let need_new_rt = mw
+                        .blur_src_rt
+                        .as_ref()
+                        .is_none_or(|(_, _, _, rw, rh)| *rw != qw || *rh != qh);
+                    if need_new_rt {
+                        mw.blur_src_rt = self
+                            .device
+                            .create_rt_pair(qw, qh)
+                            .ok()
+                            .map(|(t, r, s)| (t, r, s, qw, qh));
+                    }
+                    if let Some((_, q_rtv, q_srv, _, _)) = &mw.blur_src_rt {
+                        let mut uni_q = uni;
+                        uni_q.resolution = [qw as f32, qh as f32];
+                        let qvp = windows::Win32::Graphics::Direct3D11::D3D11_VIEWPORT {
+                            TopLeftX: 0.0,
+                            TopLeftY: 0.0,
+                            Width: qw as f32,
+                            Height: qh as f32,
+                            MinDepth: 0.0,
+                            MaxDepth: 1.0,
+                        };
+                        self.device
+                            .update_constant_buffer(&self.device.shaders.transition_cb, &uni_q);
+                        ctx.OMSetRenderTargets(Some(&[Some(q_rtv.clone())]), None);
+                        ctx.RSSetViewports(Some(&[qvp]));
+                        ctx.PSSetShaderResources(
+                            0,
+                            Some(&[Some(video_srv.clone()), Some(video_srv.clone())]),
+                        );
+                        ctx.Draw(3, 0);
+                        ctx.PSSetShaderResources(0, Some(&[None, None]));
+                        ctx.OMSetRenderTargets(None, None);
+                        if let Ok(blurred) = self.device.blur_backdrop_into(
+                            q_srv,
+                            qw,
+                            qh,
+                            1,
+                            &mut mw.blur_scratch,
+                        ) {
+                            mw.blurred_backdrop = Some(blurred);
+                            mw.last_blur_update = Some(Instant::now());
+                            self.live_backdrops_updated = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn render_live_shader_surfaces(
+        &mut self,
+        cfg: &MiniGlassConfig,
+        kind: LiveShaderKind,
+        force_blur: bool,
+    ) -> bool {
+        if self.live_pipeline.is_none() {
+            match LiveShaderPipeline::new(&self.device.d3d_device) {
+                Ok(p) => self.live_pipeline = Some(p),
+                Err(err) => {
+                    tracing::warn!("failed to compile live wallpaper shaders: {err:?}");
+                    return false;
+                }
+            }
+        }
+        let Some(pipeline) = self.live_pipeline.as_ref() else {
+            return false;
+        };
+
+        let cursor_screen = self.resolve_cursor_screen_pos();
+        let accent = self.effective_accent();
+        let live_time = self.live_time;
+        let weather = &self.weather;
+
+        for mw in &mut self.surfaces {
+            if mw.surface.width == 0 || mw.surface.height == 0 {
+                continue;
+            }
+            if !unsafe { IsWindowVisible(mw.surface.hwnd).as_bool() } {
+                continue;
+            }
+            let Some(rtv) = mw.surface.rtv.as_ref() else {
+                continue;
+            };
+            mw.needs_present = false;
+
+            let cursor_uv = cursor_screen
+                .map(|[cx, cy]| {
+                    let u = (cx - mw.monitor.x) as f32 / mw.monitor.width.max(1) as f32;
+                    let v = (cy - mw.monitor.y) as f32 / mw.monitor.height.max(1) as f32;
+                    [u.clamp(0.0, 1.0), v.clamp(0.0, 1.0)]
+                })
+                .unwrap_or([0.5, 0.5]);
+
+            let uni = build_live_uniforms(
+                kind,
+                mw.surface.width,
+                mw.surface.height,
+                cursor_uv,
+                live_time,
+                cfg.theme,
+                accent,
+                weather,
+            );
+
+            let _guard = self.device.lock.lock();
+            unsafe {
+                pipeline.render_locked(
+                    &self.device,
+                    rtv,
+                    mw.surface.width,
+                    mw.surface.height,
+                    &uni,
+                );
+                let hr = mw
+                    .surface
+                    .swapchain
+                    .Present(0, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0));
+                if miniglass_render::is_device_lost_hresult(hr.0) {
+                    self.device.note_device_lost();
+                    break;
+                }
+
+                let should_update_blur = force_blur
+                    || mw.blurred_backdrop.is_none()
+                    || mw
+                        .last_blur_update
+                        .is_none_or(|t| t.elapsed() >= DYNAMIC_BLUR_INTERVAL);
+                if should_update_blur {
+                    let qw = (mw.surface.width / 4).max(64);
+                    let qh = (mw.surface.height / 4).max(64);
+                    let need_new_rt = mw
+                        .blur_src_rt
+                        .as_ref()
+                        .is_none_or(|(_, _, _, rw, rh)| *rw != qw || *rh != qh);
+                    if need_new_rt {
+                        mw.blur_src_rt = self
+                            .device
+                            .create_rt_pair(qw, qh)
+                            .ok()
+                            .map(|(t, r, s)| (t, r, s, qw, qh));
+                    }
+                    if let Some((_, q_rtv, q_srv, _, _)) = &mw.blur_src_rt {
+                        let mut uni_q = uni;
+                        uni_q.resolution = [qw as f32, qh as f32];
+                        pipeline.render_locked(&self.device, q_rtv, qw, qh, &uni_q);
+                        if let Ok(blurred) = self.device.blur_backdrop_into(
+                            q_srv,
+                            qw,
+                            qh,
+                            1,
+                            &mut mw.blur_scratch,
+                        ) {
+                            mw.blurred_backdrop = Some(blurred);
+                            mw.last_blur_update = Some(Instant::now());
+                            self.live_backdrops_updated = true;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
     pub fn update_and_render(
         &mut self,
         cfg: &MiniGlassConfig,
@@ -699,6 +1077,9 @@ impl WallpaperController {
             if !self.surfaces.is_empty() {
                 self.surfaces.clear();
                 self.backdrop_invalidated = true;
+            }
+            if let Some(player) = &self.video_player {
+                player.set_paused(true);
             }
             return Ok(false);
         }
@@ -714,8 +1095,108 @@ impl WallpaperController {
             self.last_sync_across_monitors != cfg.wallpaper.sync_across_monitors;
         self.last_sync_across_monitors = cfg.wallpaper.sync_across_monitors;
 
+        // Sync video decoder and enforce strict priority:
+        // valid video_path > live_shader != None > static image with transitions.
+        self.sync_video_player(cfg);
+        let (on_battery, battery_saver) = self.refresh_battery_state();
+        let any_surface_visible = self.surfaces.iter().any(|mw| {
+            mw.surface.width > 0
+                && mw.surface.height > 0
+                && unsafe { IsWindowVisible(mw.surface.hwnd).as_bool() }
+        });
+        let dynamic_paused = should_pause_live_wallpaper(
+            cfg.wallpaper.pause_in_fullscreen,
+            fullscreen_active,
+            battery_saver,
+            on_battery,
+        ) || !any_surface_visible;
+
+        let mut video_valid = self.video_player.as_ref().is_some_and(|p| !p.is_failed());
+        let mut uploaded_video_frame = false;
+        if video_valid {
+            if let Some(player) = &mut self.video_player {
+                player.set_paused(dynamic_paused);
+                if !dynamic_paused {
+                    match player.poll_upload(&self.device) {
+                        Ok(uploaded) => uploaded_video_frame = uploaded,
+                        Err(err) => {
+                            tracing::warn!("video wallpaper texture upload error: {err:?}");
+                        }
+                    }
+                }
+                if player.is_failed() {
+                    video_valid = false;
+                }
+            }
+        } else if let Some(player) = &self.video_player {
+            player.set_paused(true);
+        }
+
+        let target_mode = resolve_active_mode(video_valid, cfg.wallpaper.live_shader);
+        let mode_changed = target_mode != self.active_mode;
+        self.active_mode = target_mode;
+
         if self.surfaces.is_empty() {
             return Ok(false);
+        }
+
+        if target_mode == WallpaperActiveMode::Video {
+            let any_needs_present = self.surfaces.iter().any(|mw| mw.needs_present);
+            let video_srv = self
+                .video_player
+                .as_ref()
+                .and_then(|p| p.current_srv());
+            if let Some((srv, aspect)) = video_srv {
+                if uploaded_video_frame || mode_changed || any_needs_present {
+                    self.render_video_surfaces(&srv, aspect, mode_changed);
+                    if mode_changed {
+                        self.backdrop_invalidated = true;
+                    }
+                }
+            }
+            return Ok(!dynamic_paused);
+        }
+
+        if let WallpaperActiveMode::LiveShader(kind) = target_mode {
+            if let Some(player) = &self.video_player {
+                player.set_paused(true);
+            }
+            let any_needs_present = self.surfaces.iter().any(|mw| mw.needs_present);
+            if dynamic_paused && !mode_changed && !any_needs_present {
+                return Ok(false);
+            }
+            let due = mode_changed
+                || any_needs_present
+                || self
+                    .last_live_render
+                    .is_none_or(|t| t.elapsed() >= LIVE_SHADER_FRAME_INTERVAL);
+            if due {
+                if !dynamic_paused {
+                    self.live_time = (self.live_time + dt.clamp(0.0, 0.1)) % 36_000.0;
+                }
+                if self.render_live_shader_surfaces(cfg, kind, mode_changed) {
+                    self.last_live_render = Some(Instant::now());
+                    if mode_changed {
+                        self.backdrop_invalidated = true;
+                    }
+                    return Ok(!dynamic_paused);
+                }
+                // Non-fatal fallback to static image if live shader compilation failed.
+                self.active_mode = WallpaperActiveMode::StaticImage;
+            } else {
+                return Ok(!dynamic_paused);
+            }
+        }
+
+        // Static image mode with transitions
+        if mode_changed {
+            for mw in &mut self.surfaces {
+                mw.needs_present = true;
+            }
+            if self.surfaces.iter().any(|mw| mw.new_srv.is_none()) && !self.image_paths.is_empty()
+            {
+                let _ = self.apply_current_wallpaper();
+            }
         }
 
         if (source_changed || shuffle_changed || excluded_changed || sync_mode_changed)
@@ -1070,5 +1551,51 @@ mod tests {
         }
         let fallback = build_play_order(&paths, &wcfg.excluded_wallpapers, false, None);
         assert_eq!(fallback, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn wallpaper_mode_priority_video_over_live_shader_over_static() {
+        assert_eq!(
+            resolve_active_mode(true, LiveShaderKind::AuroraDrift),
+            WallpaperActiveMode::Video
+        );
+        assert_eq!(
+            resolve_active_mode(true, LiveShaderKind::None),
+            WallpaperActiveMode::Video
+        );
+        assert_eq!(
+            resolve_active_mode(false, LiveShaderKind::LiquidCaustics),
+            WallpaperActiveMode::LiveShader(LiveShaderKind::LiquidCaustics)
+        );
+        assert_eq!(
+            resolve_active_mode(false, LiveShaderKind::WeatherSky),
+            WallpaperActiveMode::LiveShader(LiveShaderKind::WeatherSky)
+        );
+        assert_eq!(
+            resolve_active_mode(false, LiveShaderKind::None),
+            WallpaperActiveMode::StaticImage
+        );
+    }
+
+    #[test]
+    fn controller_falls_back_from_invalid_video_to_live_shader_and_static() {
+        let dev = RenderDevice::new().expect("render device");
+        let mut ctrl = WallpaperController::new(dev);
+
+        let mut cfg = MiniGlassConfig::default();
+        cfg.wallpaper.enabled = true;
+        cfg.wallpaper.video_path = Some("C:/nonexistent/missing_loop.mp4".into());
+        cfg.wallpaper.live_shader = LiveShaderKind::AuroraDrift;
+
+        let _ = ctrl.update_and_render(&cfg, 0.016, false).expect("render");
+        assert_eq!(
+            ctrl.active_mode(),
+            WallpaperActiveMode::LiveShader(LiveShaderKind::AuroraDrift)
+        );
+
+        // Clearing live shader falls back cleanly to static image mode.
+        cfg.wallpaper.live_shader = LiveShaderKind::None;
+        let _ = ctrl.update_and_render(&cfg, 0.016, false).expect("render");
+        assert_eq!(ctrl.active_mode(), WallpaperActiveMode::StaticImage);
     }
 }
