@@ -1,4 +1,5 @@
 pub mod apps_index;
+pub mod bookmarks;
 pub mod calculator;
 pub mod clipboard;
 pub mod converter;
