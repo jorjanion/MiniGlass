@@ -465,9 +465,82 @@ fn draw_widget_h(
             });
         }
         DockWidgetKind::AppsStrip
-        | DockWidgetKind::FolderStack
         | DockWidgetKind::VirtualDesktops
         | DockWidgetKind::FocusMode => {}
+        DockWidgetKind::FolderStack => {
+            let open = hover_weights
+                .get("_stacks_flyout_open")
+                .copied()
+                .unwrap_or(0.0)
+                > 0.5;
+            let h = step_hover(
+                hover_weights,
+                &format!("stack:{}", w.id),
+                pt_in_rect(cursor_dip, r),
+                dt,
+                any_animating,
+            );
+            let bg_mix = if open { 1.0 } else { h };
+            if bg_mix > 0.01 {
+                draw_glass_pill(
+                    ctx,
+                    r,
+                    10.0,
+                    [hover_bg[0], hover_bg[1], hover_bg[2], hover_bg[3] * bg_mix],
+                    [
+                        accent[0],
+                        accent[1],
+                        accent[2],
+                        if open { 0.36 } else { 0.24 * h },
+                    ],
+                    0.7,
+                );
+            }
+            let cx = r[0] + r[2] * 0.5;
+            let cy = center_y;
+            let back_col = [
+                text_sec[0] + (accent[0] - text_sec[0]) * (0.25 + 0.45 * bg_mix),
+                text_sec[1] + (accent[1] - text_sec[1]) * (0.25 + 0.45 * bg_mix),
+                text_sec[2] + (accent[2] - text_sec[2]) * (0.25 + 0.45 * bg_mix),
+                0.55,
+            ];
+            let front_col = [
+                text_sec[0] + (text_pri[0] - text_sec[0]) * (0.55 + 0.45 * bg_mix),
+                text_sec[1] + (text_pri[1] - text_sec[1]) * (0.55 + 0.45 * bg_mix),
+                text_sec[2] + (text_pri[2] - text_sec[2]) * (0.55 + 0.45 * bg_mix),
+                0.94,
+            ];
+            draw_glass_pill(
+                ctx,
+                [cx - 7.5, cy - 8.5, 15.0, 11.0],
+                3.0,
+                back_col,
+                [1.0, 1.0, 1.0, 0.20],
+                0.6,
+            );
+            draw_glass_pill(
+                ctx,
+                [cx - 8.5, cy - 5.5, 7.5, 4.0],
+                1.8,
+                front_col,
+                [0.0; 4],
+                0.0,
+            );
+            draw_glass_pill(
+                ctx,
+                [cx - 9.0, cy - 3.5, 18.0, 12.5],
+                3.5,
+                [accent[0], accent[1], accent[2], 0.28 + 0.22 * bg_mix],
+                front_col,
+                1.1,
+            );
+            hits.push(DockHitZone {
+                rect: r,
+                kind: HitAction::FolderStack {
+                    widget_id: w.id.clone(),
+                },
+            });
+        }
         DockWidgetKind::Notifications => {
             let open = hover_weights
                 .get("_notif_popup_open")
@@ -1416,9 +1489,83 @@ fn draw_widget_v(
             });
         }
         DockWidgetKind::AppsStrip
-        | DockWidgetKind::FolderStack
         | DockWidgetKind::VirtualDesktops
         | DockWidgetKind::FocusMode => {}
+        DockWidgetKind::FolderStack => {
+            let open = hover_weights
+                .get("_stacks_flyout_open")
+                .copied()
+                .unwrap_or(0.0)
+                > 0.5;
+            let btn = [center_x - 16.0, top, 32.0, 32.0];
+            let h = step_hover(
+                hover_weights,
+                &format!("stack:{}", w.id),
+                pt_in_rect(cursor_dip, btn),
+                dt,
+                any_animating,
+            );
+            let bg_mix = if open { 1.0 } else { h };
+            if bg_mix > 0.01 {
+                draw_glass_pill(
+                    ctx,
+                    btn,
+                    10.0,
+                    [hover_bg[0], hover_bg[1], hover_bg[2], hover_bg[3] * bg_mix],
+                    [
+                        accent[0],
+                        accent[1],
+                        accent[2],
+                        if open { 0.36 } else { 0.24 * h },
+                    ],
+                    0.7,
+                );
+            }
+            let cx = center_x;
+            let cy = top + 16.0;
+            let back_col = [
+                text_sec[0] + (accent[0] - text_sec[0]) * (0.25 + 0.45 * bg_mix),
+                text_sec[1] + (accent[1] - text_sec[1]) * (0.25 + 0.45 * bg_mix),
+                text_sec[2] + (accent[2] - text_sec[2]) * (0.25 + 0.45 * bg_mix),
+                0.55,
+            ];
+            let front_col = [
+                text_sec[0] + (text_pri[0] - text_sec[0]) * (0.55 + 0.45 * bg_mix),
+                text_sec[1] + (text_pri[1] - text_sec[1]) * (0.55 + 0.45 * bg_mix),
+                text_sec[2] + (text_pri[2] - text_sec[2]) * (0.55 + 0.45 * bg_mix),
+                0.94,
+            ];
+            draw_glass_pill(
+                ctx,
+                [cx - 7.5, cy - 8.5, 15.0, 11.0],
+                3.0,
+                back_col,
+                [1.0, 1.0, 1.0, 0.20],
+                0.6,
+            );
+            draw_glass_pill(
+                ctx,
+                [cx - 8.5, cy - 5.5, 7.5, 4.0],
+                1.8,
+                front_col,
+                [0.0; 4],
+                0.0,
+            );
+            draw_glass_pill(
+                ctx,
+                [cx - 9.0, cy - 3.5, 18.0, 12.5],
+                3.5,
+                [accent[0], accent[1], accent[2], 0.28 + 0.22 * bg_mix],
+                front_col,
+                1.1,
+            );
+            hits.push(DockHitZone {
+                rect: btn,
+                kind: HitAction::FolderStack {
+                    widget_id: w.id.clone(),
+                },
+            });
+        }
         DockWidgetKind::Notifications => {
             let open = hover_weights
                 .get("_notif_popup_open")

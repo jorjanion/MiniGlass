@@ -349,6 +349,9 @@ pub(crate) enum HitAction {
         command: String,
         args: String,
     },
+    FolderStack {
+        widget_id: String,
+    },
 }
 
 #[derive(Debug, Clone)]

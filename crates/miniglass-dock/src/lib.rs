@@ -3,6 +3,7 @@ mod events;
 pub mod layout;
 mod render_dock_widgets;
 mod render_strip;
+pub mod stacks_flyout;
 pub mod timers_flyout;
 pub mod tray_flyout;
 pub mod widget_popups;
@@ -42,7 +43,8 @@ use miniglass_core::{
     remove_all_reserved_appbars, restore_all_work_areas, send_media_action,
     set_power_performance_mode, sync_reserved_appbars_async, AppBarReservation, AudioStatus,
     BatterySnapshot, ConnectivitySnapshot, DockConfig, DockMonitorConfig, DockPosition,
-    DockVisibilityMode, DockWidgetConfig, DockWidgetKind, FullscreenReport, HardwareSnapshot,
+    DockVisibilityMode, DockWidgetConfig, DockWidgetKind, DockStackConfig, FullscreenReport,
+    HardwareSnapshot,
     LyricsService, LyricsState, MediaAction, MediaSnapshot, MiniGlassConfig, MonitorInfo,
     NotificationsSnapshot, SystemBatteryStatus, ThemeId, ThemeTokens, WeatherService,
     WeatherSnapshot,
@@ -70,6 +72,7 @@ use crate::render_dock_widgets::{
 use crate::render_dock_widgets::{horizontal_widget_width_dip, vertical_widget_height_dip};
 #[cfg(test)]
 use crate::render_strip::compute_apps_strip_layout;
+use crate::stacks_flyout::DockStacksFlyout;
 use crate::timers_flyout::{DockTimerState, TimerInputOutcome};
 use crate::tray_flyout::DockTrayFlyout;
 use crate::widget_popups::{DockWidgetPopup, PopupOutcome, PopupRenderContext, WidgetPopupKind};
@@ -383,6 +386,7 @@ pub struct DockController {
     weather: WeatherService,
     timers: DockTimerState,
     tray_flyout: DockTrayFlyout,
+    stacks_flyout: DockStacksFlyout,
     widget_popup: DockWidgetPopup,
     window_preview: WindowPreviewPopup,
     last_weather: WeatherSnapshot,
@@ -428,6 +432,7 @@ impl DockController {
             weather: WeatherService::new(),
             timers: DockTimerState::default(),
             tray_flyout: DockTrayFlyout::default(),
+            stacks_flyout: DockStacksFlyout::default(),
             widget_popup: DockWidgetPopup::default(),
             window_preview: WindowPreviewPopup::default(),
             last_weather: WeatherSnapshot::default(),
@@ -628,6 +633,7 @@ impl DockController {
         self.instances.clear();
         self.timers.close_immediately();
         self.tray_flyout.close_immediately();
+        self.stacks_flyout.close_immediately();
         self.widget_popup.close_immediately();
         self.window_preview.close_immediately();
         self.cached_backdrops.clear();
@@ -773,6 +779,7 @@ impl DockController {
             self.instances.clear();
             self.timers.close_flyout();
             self.tray_flyout.close_flyout();
+            self.stacks_flyout.close_flyout();
             self.window_preview.close_immediately();
             if changed_work_area {
                 sync_reserved_appbars_async(reservations, fallback_rects, cfg.taskbar.hide_native);
@@ -969,6 +976,9 @@ impl DockController {
         if let Some(h) = self.tray_flyout.hwnd() {
             out.push(h);
         }
+        if let Some(h) = self.stacks_flyout.hwnd() {
+            out.push(h);
+        }
         if let Some(h) = self.timers.hwnd() {
             out.push(h);
         }
@@ -1018,6 +1028,7 @@ impl DockController {
             inst.backdrop_dirty = inst.hide_spring.value > 0.05;
         }
         self.tray_flyout.apply_shared_backdrop(backdrop);
+        self.stacks_flyout.apply_shared_backdrop(backdrop);
         self.timers.apply_shared_backdrop(backdrop);
         self.widget_popup.apply_shared_backdrop(backdrop);
         self.window_preview.apply_shared_backdrop(backdrop);
@@ -1073,6 +1084,11 @@ impl DockController {
                 self.tray_flyout.apply_shared_backdrop(bd);
             }
         }
+        if let Some(mon_id) = self.stacks_flyout.active_monitor_id() {
+            if let Some((_, bd)) = backdrops.iter().find(|(m, _)| m.id == mon_id) {
+                self.stacks_flyout.apply_shared_backdrop(bd);
+            }
+        }
         if let Some(mon_id) = self.timers.active_monitor_id() {
             if let Some((_, bd)) = backdrops.iter().find(|(m, _)| m.id == mon_id) {
                 self.timers.apply_shared_backdrop(bd);
@@ -1094,6 +1110,7 @@ impl DockController {
         self.timers
             .active_monitor_id()
             .or_else(|| self.tray_flyout.active_monitor_id())
+            .or_else(|| self.stacks_flyout.active_monitor_id())
             .or_else(|| self.widget_popup.active_monitor_id())
             .or_else(|| self.window_preview.active_monitor_id())
     }
@@ -1120,6 +1137,7 @@ impl DockController {
             .any(|inst| inst.surface.hwnd.0 as isize == hwnd_raw)
             || self.timers.owns_hwnd(hwnd_raw)
             || self.tray_flyout.owns_hwnd(hwnd_raw)
+            || self.stacks_flyout.owns_hwnd(hwnd_raw)
             || self.widget_popup.owns_hwnd(hwnd_raw)
             || self.window_preview.owns_hwnd(hwnd_raw)
     }
@@ -1141,6 +1159,7 @@ impl DockController {
             return;
         }
         self.tray_flyout.handle_deactivate(hwnd_raw);
+        self.stacks_flyout.handle_deactivate(hwnd_raw);
         self.timers.handle_deactivate(hwnd_raw);
         self.widget_popup.handle_deactivate(hwnd_raw);
     }
@@ -1148,6 +1167,9 @@ impl DockController {
     pub fn close_all_popups(&mut self) {
         if self.tray_flyout.is_open_active() {
             self.tray_flyout.close_flyout();
+        }
+        if self.stacks_flyout.is_open_active() {
+            self.stacks_flyout.close_flyout();
         }
         if self.timers.is_open_active() {
             self.timers.close_flyout();
@@ -1162,6 +1184,7 @@ impl DockController {
 
     pub fn poll_outside_dismiss(&mut self) -> bool {
         let any_active = self.tray_flyout.is_open_active()
+            || self.stacks_flyout.is_open_active()
             || self.timers.is_open_active()
             || self.widget_popup.is_open_active();
         if !any_active {
@@ -1187,6 +1210,10 @@ impl DockController {
                 self.tray_flyout.close_flyout();
                 dismissed = true;
             }
+            if self.stacks_flyout.take_deactivated() {
+                self.stacks_flyout.close_flyout();
+                dismissed = true;
+            }
             if self.timers.take_deactivated() {
                 self.timers.close_flyout();
                 dismissed = true;
@@ -1207,6 +1234,8 @@ impl DockController {
 
         let active_elapsed = if self.tray_flyout.is_open_active() {
             self.tray_flyout.opened_elapsed()
+        } else if self.stacks_flyout.is_open_active() {
+            self.stacks_flyout.opened_elapsed()
         } else if self.timers.is_open_active() {
             self.timers.opened_elapsed()
         } else {
@@ -1226,6 +1255,7 @@ impl DockController {
             if unsafe { GetCursorPos(&mut pt).is_ok() } {
                 let in_popup = [
                     self.tray_flyout.window_rect(),
+                    self.stacks_flyout.window_rect(),
                     self.timers.window_rect(),
                     self.widget_popup.window_rect(),
                 ]
@@ -1251,6 +1281,7 @@ impl DockController {
 
     pub fn handle_flyout_key(&mut self, hwnd_raw: isize, vk: u16) -> (bool, Vec<DockEvent>) {
         if self.tray_flyout.handle_key(hwnd_raw, vk)
+            || self.stacks_flyout.handle_key(hwnd_raw, vk)
             || self.widget_popup.handle_key(hwnd_raw, vk)
             || self.window_preview.handle_key(hwnd_raw, vk)
         {
@@ -1297,6 +1328,7 @@ impl DockController {
             || self.has_active_hover()
             || self.timers.is_visible()
             || self.tray_flyout.is_visible()
+            || self.stacks_flyout.is_visible()
             || self.widget_popup.is_visible()
             || self.window_preview.is_visible()
             || self.window_preview.has_pending_hover()
@@ -1504,6 +1536,12 @@ impl DockController {
             );
             return out;
         }
+        if self.stacks_flyout.owns_hwnd(hwnd_raw) {
+            let _ = self
+                .stacks_flyout
+                .handle_mouse(hwnd_raw, msg, x_px, y_px, wheel_delta);
+            return out;
+        }
         if self.widget_popup.owns_hwnd(hwnd_raw) {
             match self.widget_popup.handle_mouse(
                 hwnd_raw,
@@ -1622,6 +1660,7 @@ impl DockController {
 
         let pinned_count = self.cached_dock_cfg.pinned_apps.len();
         let tray_active = self.tray_flyout.is_open_active();
+        let stacks_active = self.stacks_flyout.is_open_active();
         let timers_active = self.timers.is_open_active();
         let popup_kind_active = self.widget_popup.open_kind();
         let mut dismiss_active_popup = false;
@@ -1629,6 +1668,14 @@ impl DockController {
         let mut toggle_flyout_req: Option<(MonitorInfo, DockPosition, DockRect, f32, f32)> = None;
         let mut toggle_tray_flyout_req: Option<(MonitorInfo, DockPosition, DockRect, f32, f32)> =
             None;
+        let mut toggle_stacks_flyout_req: Option<(
+            String,
+            MonitorInfo,
+            DockPosition,
+            DockRect,
+            f32,
+            f32,
+        )> = None;
         let mut toggle_widget_popup_req: Option<(
             WidgetPopupKind,
             MonitorInfo,
@@ -1667,6 +1714,7 @@ impl DockController {
                 let keeps_same_toggle = msg == WM_LBUTTONDOWN
                     && match hit_kind {
                         Some(HitAction::TrayOverflow { .. }) => tray_active,
+                        Some(HitAction::FolderStack { .. }) => stacks_active,
                         Some(HitAction::AlarmsTimers { .. }) => timers_active,
                         Some(HitAction::MediaWidgetZone { .. }) => {
                             popup_kind_active == Some(WidgetPopupKind::Media)
@@ -1984,6 +2032,18 @@ impl DockController {
                                 launch_app(command, args);
                             }
                         }
+                        HitAction::FolderStack { widget_id } => {
+                            if let Some(rect) = inst.last_rect {
+                                toggle_stacks_flyout_req = Some((
+                                    widget_id.clone(),
+                                    inst.monitor.clone(),
+                                    inst.cached_mcfg.position,
+                                    rect,
+                                    h.rect[0] + h.rect[2] * 0.5,
+                                    h.rect[1] + h.rect[3] * 0.5,
+                                ));
+                            }
+                        }
                     }
                 }
             } else if msg == WM_RBUTTONUP {
@@ -2161,7 +2221,8 @@ impl DockController {
                         | HitAction::TrayOverflow { .. }
                         | HitAction::Settings { .. }
                         | HitAction::Power { .. }
-                        | HitAction::CustomButton { .. }),
+                        | HitAction::CustomButton { .. }
+                        | HitAction::FolderStack { .. }),
                     ) => {
                         let (wid, wkind) = match act {
                             HitAction::MediaPrev
@@ -2211,6 +2272,9 @@ impl DockController {
                             }
                             HitAction::CustomButton { widget_id, .. } => {
                                 (widget_id.clone(), DockWidgetKind::CustomButton)
+                            }
+                            HitAction::FolderStack { widget_id } => {
+                                (widget_id.clone(), DockWidgetKind::FolderStack)
                             }
                             _ => unreachable!(),
                         };
@@ -2262,6 +2326,7 @@ impl DockController {
         if let Some((mon, pos, dock_rect, cx, cy)) = toggle_flyout_req {
             self.window_preview.close_immediately();
             self.tray_flyout.close_immediately();
+            self.stacks_flyout.close_immediately();
             self.widget_popup.close_immediately();
             let bd = self
                 .backdrop_for_monitor(&mon.id)
@@ -2280,6 +2345,7 @@ impl DockController {
         if let Some((mon, pos, dock_rect, cx, cy)) = toggle_tray_flyout_req {
             self.window_preview.close_immediately();
             self.timers.close_immediately();
+            self.stacks_flyout.close_immediately();
             self.widget_popup.close_immediately();
             let bd = self
                 .backdrop_for_monitor(&mon.id)
@@ -2287,6 +2353,34 @@ impl DockController {
                 .cloned();
             let _ = self.tray_flyout.toggle_flyout(
                 &self.device,
+                &mon,
+                pos,
+                dock_rect,
+                cx,
+                cy,
+                bd.as_ref(),
+            );
+        }
+        if let Some((widget_id, mon, pos, dock_rect, cx, cy)) = toggle_stacks_flyout_req {
+            self.window_preview.close_immediately();
+            self.timers.close_immediately();
+            self.tray_flyout.close_immediately();
+            self.widget_popup.close_immediately();
+            let stack_cfg = self
+                .cached_dock_cfg
+                .stacks
+                .iter()
+                .find(|s| s.id == widget_id)
+                .or_else(|| self.cached_dock_cfg.stacks.first())
+                .cloned()
+                .unwrap_or_else(DockStackConfig::default);
+            let bd = self
+                .backdrop_for_monitor(&mon.id)
+                .or_else(|| self.backdrop_for_rect(mon.x, mon.y, mon.width, mon.height))
+                .cloned();
+            let _ = self.stacks_flyout.toggle_flyout(
+                &self.device,
+                &stack_cfg,
                 &mon,
                 pos,
                 dock_rect,
@@ -2312,6 +2406,7 @@ impl DockController {
             }
             self.timers.close_immediately();
             self.tray_flyout.close_immediately();
+            self.stacks_flyout.close_immediately();
             let bd = self
                 .backdrop_for_monitor(&mon.id)
                 .or_else(|| self.backdrop_for_rect(mon.x, mon.y, mon.width, mon.height))
@@ -2416,6 +2511,11 @@ impl DockController {
         if self.tray_flyout.is_visible() {
             any_animating |=
                 self.tray_flyout
+                    .render_flyout(tokens, accent, popup_opacity, time_sec, dt)?;
+        }
+        if self.stacks_flyout.is_visible() {
+            any_animating |=
+                self.stacks_flyout
                     .render_flyout(tokens, accent, popup_opacity, time_sec, dt)?;
         }
         if self.widget_popup.is_visible() {
@@ -2909,6 +3009,12 @@ impl DockController {
                 "_tray_flyout_open".into(),
                 if tray_open { 1.0 } else { 0.0 },
             );
+            let stacks_open = self.stacks_flyout.is_open_active()
+                && self.stacks_flyout.active_monitor_id() == Some(inst.monitor.id.as_str());
+            hover_weights.insert(
+                "_stacks_flyout_open".into(),
+                if stacks_open { 1.0 } else { 0.0 },
+            );
             let conn_open = self.widget_popup.open_kind() == Some(WidgetPopupKind::Connectivity)
                 && self.widget_popup.active_monitor_id() == Some(inst.monitor.id.as_str());
             hover_weights.insert(
@@ -3018,6 +3124,7 @@ impl DockController {
 
         // Update live DWM window hover preview popup
         let other_popup_open = self.tray_flyout.is_open_active()
+            || self.stacks_flyout.is_open_active()
             || self.timers.is_open_active()
             || self.widget_popup.is_open_active();
         let any_drag_active = self
