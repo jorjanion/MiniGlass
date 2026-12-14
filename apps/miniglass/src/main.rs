@@ -1,12 +1,9 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
-#[allow(dead_code)]
 mod color_picker;
 mod desktop_menu;
-#[allow(dead_code)]
 mod onboarding;
 mod settings_ui;
-#[allow(dead_code)]
 mod tiling_overlay;
 mod tray;
 
@@ -15,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HGLOBAL, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HGLOBAL, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, GetClipboardData, OpenClipboard,
@@ -26,7 +23,13 @@ use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
 use windows::Win32::System::StationsAndDesktops::{
     GetUserObjectInformationW, UOI_NAME,
 };
-use windows::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
+use windows::Win32::System::Threading::{
+    CreateMutexW, GetCurrentThreadId, OpenProcess, TerminateProcess, PROCESS_TERMINATE,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_NOREPEAT, MOD_WIN, VK_DOWN,
+    VK_LEFT, VK_RIGHT, VK_UP,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DeregisterShellHookWindow, DispatchMessageW, FindWindowW,
     GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, MessageBoxW, MsgWaitForMultipleObjects,
@@ -36,12 +39,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SPI_GETDESKWALLPAPER, SPI_SETDESKWALLPAPER, SPI_SETWORKAREA,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR,
     WM_CLIPBOARDUPDATE, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_DROPFILES, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCCREATE, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_THEMECHANGED,
-    WM_TIMER, WNDCLASSEXW,
+    WM_DROPFILES, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW,
 };
 
 use miniglass_battery::{build_hardware_diagnostics_report, BatteryEngine};
+use miniglass_core::config::TodoItem;
 use miniglass_core::{
     enable_per_monitor_dpi_v2, enforce_native_taskbars_hidden, ensure_taskbar_recovered_on_startup,
     enumerate_monitors, evaluate_battery_policy, execute_power_action, hide_native_taskbar,
@@ -49,16 +53,19 @@ use miniglass_core::{
     open_windows_power_settings, query_fullscreen_report, query_smtc_snapshot,
     query_system_battery_status, query_virtual_desktops, query_windows_apps_use_light_theme,
     remove_all_reserved_appbars, resolve_effective_theme_with_battery, resolve_theme_tokens,
-    restore_native_taskbar, smtc_snapshot_revision, AccentMode, AudioSpectrumService,
-    BatteryAutomationEffect, BatterySnapshot, ConnectivityService, DiagnosticsSnapshot,
-    DockWidgetKind, FocusModeState, FullscreenReport, MiniGlassConfig, MonitorInfo,
-    NotificationService, NotificationsSnapshot, PowerAction, Rgba, SystemBatteryStatus,
-    TelemetryCollector, ThemeId, ThemeScheduleMode, ThemeTokens, VirtualDesktopSnapshot,
-    WidgetInstanceConfig, WidgetKind,
+    restore_native_taskbar, set_default_audio_output_device, smtc_snapshot_revision, AccentMode,
+    AudioSpectrumService, BatteryAutomationEffect, BatterySnapshot, ConnectivityService,
+    DiagnosticsSnapshot, DockWidgetKind, FocusModeState, FullscreenReport, MiniGlassConfig,
+    MonitorInfo, NotificationService, NotificationsSnapshot, PowerAction, Rgba,
+    SystemBatteryStatus, TelemetryCollector, ThemeId, ThemeScheduleMode, ThemeTokens,
+    VirtualDesktopSnapshot, WidgetInstanceConfig, WidgetKind,
 };
 use miniglass_dock::{DockController, DockEvent, FocusAction, NotificationAction};
+use miniglass_launcher::quick_actions::is_protected_system_process;
 use miniglass_launcher::win_hook::WinHotkeyGuard;
-use miniglass_launcher::{LauncherAction, LauncherController, OpenWindowEntry};
+use miniglass_launcher::{
+    LauncherAction, LauncherController, LauncherQuickCommand, OpenWindowEntry,
+};
 use miniglass_render::{
     capture_shared_desktop_backdrop, is_device_lost_hresult, load_native_wallpaper_backdrops,
     DesktopDuplicator, DuplicationConfig, DuplicationStatus, GlassMenuTheme, RenderDevice,
@@ -73,10 +80,13 @@ use miniglass_widgets::{
     centered_widget_origin_dip, next_unique_widget_id, WidgetEvent, WidgetsController,
 };
 
+use crate::color_picker::{ColorPickerEvent, ColorPickerOverlay, RgbColor};
 use crate::desktop_menu::{
     show_context_menu_for_trigger, ContextMenuTrigger, DesktopContextHookGuard, DesktopMenuOutcome,
 };
+use crate::onboarding::{OnboardingEvent, OnboardingWindow};
 use crate::settings_ui::{SettingsEvent, SettingsTab, SettingsWindow};
+use crate::tiling_overlay::{TilingDirection, TilingEvent, TilingOverlay};
 use crate::tray::{TrayCommand, TrayIcon, WM_OPEN_SETTINGS, WM_TRAY_CALLBACK};
 
 enum BgUpdateMsg {
@@ -87,6 +97,10 @@ enum BgUpdateMsg {
 
 const CF_UNICODETEXT: u32 = 13;
 const HSHELL_FLASH: usize = 0x8006;
+const HOTKEY_TILE_LEFT: i32 = 9101;
+const HOTKEY_TILE_RIGHT: i32 = 9102;
+const HOTKEY_TILE_UP: i32 = 9103;
+const HOTKEY_TILE_DOWN: i32 = 9104;
 
 #[derive(Debug, Clone, Copy)]
 enum HostEvent {
@@ -100,6 +114,7 @@ enum HostEvent {
     WindowFlashing(isize),
     ThemeSettingChanged,
     PowerStatusChanged,
+    TilingArrow(TilingDirection),
 }
 
 struct HostState {
@@ -278,6 +293,11 @@ fn run_app() -> Result<()> {
 
     let mut screensaver = ScreensaverController::new(device.clone());
     let mut settings = SettingsWindow::new(device.clone());
+    let mut onboarding = OnboardingWindow::new(device.clone());
+    let mut color_picker = ColorPickerOverlay::new(device.clone());
+    let mut tiling_overlay = TilingOverlay::new(device.clone());
+    let mut tiling_hotkeys_registered = false;
+    sync_tiling_hotkeys(host_hwnd, cfg.tiling.enabled, &mut tiling_hotkeys_registered);
     let _ = apply_clean_backdrops(
         &cfg,
         &device,
@@ -286,6 +306,8 @@ fn run_app() -> Result<()> {
         &mut dock,
         &mut widgets,
         &mut settings,
+        &mut onboarding,
+        &mut tiling_overlay,
     );
 
     // Initialize slower background polling services after desktop surfaces are ready.
@@ -371,7 +393,11 @@ fn run_app() -> Result<()> {
     }
     if args.iter().any(|a| a == "--screensaver") {
         let _ = screensaver.trigger_preview(&cfg, &monitors);
+    } else if !cfg.onboarding_completed {
+        let _ = onboarding.open(&monitors);
     }
+
+    let mut quick_timer: Option<QuickTimer> = None;
 
     let (upd_tx, upd_rx) = mpsc::channel::<BgUpdateMsg>();
     let mut pending_update: Option<(String, PathBuf)> = None;
@@ -458,6 +484,108 @@ fn run_app() -> Result<()> {
                         enforce_native_taskbars_hidden();
                     }
                     needs_redraw = true;
+                } else if color_picker.owns_hwnd(hwnd_raw) {
+                    if msg.message == WM_CLOSE {
+                        color_picker.close();
+                        needs_redraw = true;
+                        continue;
+                    }
+                    match msg.message {
+                        WM_MOUSEMOVE => {
+                            color_picker.on_mouse_move(lx, ly);
+                            if color_picker.is_dirty() {
+                                needs_redraw = true;
+                            }
+                        }
+                        WM_LBUTTONDOWN => {
+                            if let ColorPickerEvent::CopiedHex(hex) = color_picker.on_left_click() {
+                                settings.status_banner = format!("Copied {hex}");
+                                tracing::info!("Color Picker copied HEX {hex}");
+                            }
+                            needs_redraw = true;
+                        }
+                        WM_RBUTTONDOWN => {
+                            if let ColorPickerEvent::CopiedRgb(rgb) = color_picker.on_right_click()
+                            {
+                                settings.status_banner = format!("Copied {rgb}");
+                                tracing::info!("Color Picker copied RGB {rgb}");
+                            }
+                            needs_redraw = true;
+                        }
+                        WM_KEYDOWN => {
+                            let ev = color_picker.on_key_down(msg.wParam.0 as u32);
+                            if !matches!(ev, ColorPickerEvent::None) {
+                                needs_redraw = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if onboarding.owns_hwnd(hwnd_raw) {
+                    if msg.message == WM_CLOSE {
+                        cfg.onboarding_completed = true;
+                        let _ = cfg.save(&cfg_path);
+                        onboarding.close();
+                        needs_redraw = true;
+                        continue;
+                    }
+                    let ev = match msg.message {
+                        WM_MOUSEMOVE => onboarding.on_mouse_move(lx, ly, &mut cfg),
+                        WM_LBUTTONDOWN => onboarding.on_mouse_down(lx, ly, &mut cfg),
+                        WM_LBUTTONUP | WM_CAPTURECHANGED => {
+                            onboarding.on_mouse_up();
+                            OnboardingEvent::None
+                        }
+                        WM_KEYDOWN => onboarding.on_key_down(msg.wParam.0 as u32, &mut cfg),
+                        _ => OnboardingEvent::None,
+                    };
+                    if !matches!(ev, OnboardingEvent::None) {
+                        custom_theme_cache = None;
+                        if matches!(ev, OnboardingEvent::Completed | OnboardingEvent::Skipped) {
+                            cfg.onboarding_completed = true;
+                        }
+                        apply_config_changes(
+                            &cfg,
+                            &cfg_path,
+                            &mut monitors,
+                            &mut last_hide_native,
+                            &hotkey_guard,
+                            &desktop_hook,
+                            &mut dock,
+                            &mut widgets,
+                            &mut wallpaper,
+                            &mut battery_engine,
+                            fullscreen_report.is_any_fullscreen(),
+                        );
+                        let next_backdrop_cfg_key = (
+                            cfg.wallpaper.enabled,
+                            cfg.theme,
+                            cfg.wallpaper.pack_mode,
+                            cfg.wallpaper.folder_path.clone(),
+                        );
+                        if next_backdrop_cfg_key != last_backdrop_cfg_key {
+                            last_backdrop_cfg_key = next_backdrop_cfg_key;
+                            if !apply_clean_backdrops(
+                                &cfg,
+                                &device,
+                                &monitors,
+                                &wallpaper,
+                                &mut dock,
+                                &mut widgets,
+                                &mut settings,
+                                &mut onboarding,
+                                &mut tiling_overlay,
+                            ) && !cfg.wallpaper.enabled
+                            {
+                                schedule_backdrop_refresh(&mut pending_backdrop_refreshes, now, false);
+                            }
+                        }
+                        needs_redraw = true;
+                    } else if onboarding.is_dirty()
+                        || matches!(msg.message, WM_LBUTTONDOWN | WM_LBUTTONUP | WM_KEYDOWN)
+                    {
+                        tracing::debug!("Onboarding wizard step={:?}", onboarding.step());
+                        needs_redraw = true;
+                    }
                 } else if screensaver.owns_hwnd(hwnd_raw) {
                     if msg.message == WM_CLOSE {
                         screensaver.wake_up();
@@ -507,6 +635,8 @@ fn run_app() -> Result<()> {
                             &mut wallpaper,
                             &mut screensaver,
                             &mut settings,
+                            &mut onboarding,
+                            &mut tiling_overlay,
                             &mut battery_engine,
                             &mut battery_snap,
                             &mut last_battery_rev,
@@ -540,6 +670,8 @@ fn run_app() -> Result<()> {
                         &mut wallpaper,
                         &mut screensaver,
                         &mut settings,
+                        &mut onboarding,
+                        &mut tiling_overlay,
                         &mut battery_engine,
                         &mut battery_snap,
                         &mut last_battery_rev,
@@ -572,6 +704,8 @@ fn run_app() -> Result<()> {
                             &mut wallpaper,
                             &mut screensaver,
                             &mut settings,
+                            &mut onboarding,
+                            &mut tiling_overlay,
                             &mut battery_engine,
                             &mut battery_snap,
                             &mut last_battery_rev,
@@ -883,6 +1017,20 @@ fn run_app() -> Result<()> {
                         needs_redraw = true;
                     }
                 }
+                HostEvent::TilingArrow(dir) => {
+                    if cfg.tiling.enabled
+                        && !screensaver.is_active()
+                        && !fullscreen_report.is_any_fullscreen()
+                    {
+                        let tev = tiling_overlay.snap_foreground_by_arrow(dir, &cfg, &monitors);
+                        if matches!(tev, TilingEvent::Snapped { .. }) {
+                            dock.refresh_desktop_window_presence(&cfg);
+                        }
+                        if !matches!(tev, TilingEvent::None) {
+                            needs_redraw = true;
+                        }
+                    }
+                }
                 HostEvent::TrayClick(event) => {
                     tracing::info!("Tray callback event=0x{:x}", event);
                     if last_tray_menu_closed.elapsed() >= Duration::from_millis(180) {
@@ -939,13 +1087,16 @@ fn run_app() -> Result<()> {
         desktop_hook.set_enabled(
             cfg.context_menu.desktop_enabled
                 && !fullscreen_report.is_any_fullscreen()
-                && !screensaver.is_active(),
+                && !screensaver.is_active()
+                && !color_picker.is_open(),
         );
 
         // Check Win-key solo trigger
         while win_rx.try_recv().is_ok() {
             if screensaver.is_active() {
                 screensaver.wake_up();
+            } else if color_picker.is_open() {
+                color_picker.close();
             } else {
                 sync_launcher_open_windows(&dock, &mut launcher);
                 let _ = launcher.toggle(&cfg, None);
@@ -1075,6 +1226,87 @@ fn run_app() -> Result<()> {
         }
 
         // Keep v2 background services synchronized with live configuration.
+        sync_tiling_hotkeys(host_hwnd, cfg.tiling.enabled, &mut tiling_hotkeys_registered);
+        if settings.take_open_onboarding_request() {
+            let _ = onboarding.open(&monitors);
+            needs_redraw = true;
+        }
+        while let Some(qcmd) = launcher.take_quick_command() {
+            match qcmd {
+                LauncherQuickCommand::StartTimer { secs, label } => {
+                    let timer = QuickTimer::new(secs, label.clone(), now);
+                    let badge = timer.badge(now);
+                    quick_timer = Some(timer);
+                    dock.active_alarm_label = badge.or_else(|| widgets.active_timer_badge());
+                    last_alarm_badge = dock.active_alarm_label.clone();
+                    settings.status_banner = format!(
+                        "Timer started: {} ({})",
+                        label,
+                        format_quick_timer_clock(secs)
+                    );
+                    tracing::info!("Launcher started quick timer '{}' for {}s", label, secs);
+                }
+                LauncherQuickCommand::AddTodo(text) => {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        let id = next_unique_todo_id(&cfg.widgets.todos);
+                        cfg.widgets.todos.push(TodoItem {
+                            id,
+                            text: trimmed.to_string(),
+                            done: false,
+                            deadline: None,
+                        });
+                        let _ = cfg.save(&cfg_path);
+                        settings.status_banner = format!("Added to-do: {trimmed}");
+                        tracing::info!("Launcher added to-do item");
+                    }
+                }
+                LauncherQuickCommand::SwitchAudioDevice(device_id) => {
+                    if set_default_audio_output_device(&device_id) {
+                        dock.refresh_audio();
+                        settings.status_banner = "Switched default audio output".into();
+                        tracing::info!("Launcher switched audio output device to {device_id}");
+                    } else {
+                        settings.status_banner = "Failed to switch audio output".into();
+                        tracing::warn!("Launcher failed to switch audio device to {device_id}");
+                    }
+                }
+                LauncherQuickCommand::KillProcess { pid, name } => {
+                    if is_protected_system_process(&name, pid) {
+                        tracing::warn!("Blocked termination of protected process {name} (PID {pid})");
+                    } else if terminate_process_by_pid(pid) {
+                        dock.refresh_running_windows();
+                        dock.refresh_desktop_window_presence(&cfg);
+                        settings.status_banner = format!("Ended process {name} (PID {pid})");
+                        tracing::info!("Launcher terminated process {name} (PID {pid})");
+                    } else {
+                        settings.status_banner = format!("Could not end {name} (PID {pid})");
+                        tracing::warn!("Launcher failed to terminate {name} (PID {pid})");
+                    }
+                }
+                LauncherQuickCommand::OpenColorPicker => {
+                    dock.close_all_popups();
+                    let accent_rgb = RgbColor::new(
+                        (theme_anim.accent[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (theme_anim.accent[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (theme_anim.accent[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    );
+                    tracing::debug!("Opening Color Picker (active accent {})", accent_rgb.format_hex());
+                    if let Err(err) = color_picker.open(&monitors) {
+                        tracing::warn!("Failed to open Color Picker overlay: {err:#}");
+                    }
+                }
+                LauncherQuickCommand::ToggleFocusMode => {
+                    focus_state.toggle_pause();
+                    last_focus_display_sig = focus_display_signature(&focus_state);
+                    dock.set_focus_state(focus_state.clone());
+                    widgets.set_focus_dimming(
+                        cfg.focus.dim_secondary_widgets && focus_state.is_focusing(),
+                    );
+                }
+            }
+            needs_redraw = true;
+        }
         if audio_spectrum_svc.is_enabled() != cfg.enable_audio_visualizer {
             audio_spectrum_svc.set_enabled(cfg.enable_audio_visualizer);
         }
@@ -1102,6 +1334,8 @@ fn run_app() -> Result<()> {
                 &mut dock,
                 &mut widgets,
                 &mut settings,
+                &mut onboarding,
+                &mut tiling_overlay,
             );
             needs_redraw = true;
         }
@@ -1218,7 +1452,8 @@ fn run_app() -> Result<()> {
             if dock.refresh_audio() {
                 needs_redraw = true;
             }
-            let next_alarm = widgets.active_timer_badge();
+            let next_alarm =
+                resolve_active_alarm_badge(&mut quick_timer, now, widgets.active_timer_badge());
             if next_alarm != last_alarm_badge {
                 last_alarm_badge = next_alarm.clone();
                 dock.active_alarm_label = next_alarm;
@@ -1383,6 +1618,15 @@ fn run_app() -> Result<()> {
                 last_clock_sig = clock_sig;
                 needs_redraw = true;
             }
+            if quick_timer.is_some() {
+                let next_alarm =
+                    resolve_active_alarm_badge(&mut quick_timer, now, widgets.active_timer_badge());
+                if next_alarm != last_alarm_badge {
+                    last_alarm_badge = next_alarm.clone();
+                    dock.active_alarm_label = next_alarm;
+                    needs_redraw = true;
+                }
+            }
             let smtc_rev = smtc_snapshot_revision();
             if smtc_rev != last_smtc_rev {
                 last_smtc_rev = smtc_rev;
@@ -1419,6 +1663,33 @@ fn run_app() -> Result<()> {
             needs_redraw = true;
         }
 
+        // Poll Shift-drag window tiling overlay only outside fullscreen/screensaver/color picker.
+        if !fullscreen_report.is_any_fullscreen()
+            && !screensaver.is_active()
+            && !color_picker.is_open()
+        {
+            let tev = tiling_overlay.poll_shift_drag(&cfg, &monitors);
+            match tev {
+                TilingEvent::OverlayShown => {
+                    tracing::debug!(
+                        "Tiling overlay shown (layout={:?}, hovered={:?})",
+                        tiling_overlay.active_layout(),
+                        tiling_overlay.hovered_zone_id()
+                    );
+                }
+                TilingEvent::Snapped { .. } => {
+                    dock.refresh_desktop_window_presence(&cfg);
+                }
+                TilingEvent::None | TilingEvent::Cancelled => {}
+            }
+            if !matches!(tev, TilingEvent::None) || tiling_overlay.is_dirty() {
+                needs_redraw = true;
+            }
+        } else if tiling_overlay.is_open() {
+            tiling_overlay.close();
+            needs_redraw = true;
+        }
+
         // Poll DXGI Desktop Duplication only when live refraction is enabled, on AC power, and not fullscreen.
         if let Some(dup) = &mut desktop_dup {
             let pause_live_dup = fullscreen_report.is_any_fullscreen()
@@ -1438,6 +1709,8 @@ fn run_app() -> Result<()> {
                         &mut dock,
                         &mut widgets,
                         &mut settings,
+                        &mut onboarding,
+                        &mut tiling_overlay,
                     );
                     needs_redraw = true;
                 }
@@ -1449,6 +1722,8 @@ fn run_app() -> Result<()> {
                             dock.apply_monitor_backdrops(&cfg, &live_mbs);
                             widgets.apply_monitor_backdrops(&live_mbs);
                             settings.apply_monitor_backdrops(&live_mbs);
+                            onboarding.apply_monitor_backdrops(&live_mbs);
+                            tiling_overlay.apply_monitor_backdrops(&live_mbs);
                             live_refraction_had_frames = true;
                             needs_redraw = true;
                         }
@@ -1464,6 +1739,8 @@ fn run_app() -> Result<()> {
                                 &mut dock,
                                 &mut widgets,
                                 &mut settings,
+                                &mut onboarding,
+                                &mut tiling_overlay,
                             );
                             needs_redraw = true;
                         }
@@ -1475,7 +1752,11 @@ fn run_app() -> Result<()> {
             }
         }
 
-        if launcher.needs_redraw() {
+        if launcher.needs_redraw()
+            || onboarding.is_dirty()
+            || color_picker.is_dirty()
+            || tiling_overlay.is_dirty()
+        {
             needs_redraw = true;
         }
 
@@ -1523,6 +1804,8 @@ fn run_app() -> Result<()> {
                     dock.apply_monitor_backdrops(&cfg, &mbs);
                     widgets.apply_monitor_backdrops(&mbs);
                     settings.apply_monitor_backdrops(&mbs);
+                    onboarding.apply_monitor_backdrops(&mbs);
+                    tiling_overlay.apply_monitor_backdrops(&mbs);
                 }
                 if !live_refraction_had_frames
                     && wallpaper.take_backdrop_invalidated()
@@ -1534,6 +1817,8 @@ fn run_app() -> Result<()> {
                         &mut dock,
                         &mut widgets,
                         &mut settings,
+                        &mut onboarding,
+                        &mut tiling_overlay,
                     )
                 {
                     schedule_backdrop_refresh(&mut pending_backdrop_refreshes, now, false);
@@ -1548,6 +1833,8 @@ fn run_app() -> Result<()> {
                         &mut dock,
                         &mut widgets,
                         &mut settings,
+                        &mut onboarding,
+                        &mut tiling_overlay,
                     )
                 {
                     let mut overlay_hwnds = Vec::new();
@@ -1555,6 +1842,12 @@ fn run_app() -> Result<()> {
                     widgets.collect_overlay_hwnds(&mut overlay_hwnds);
                     if let Some(sh) = settings.hwnd() {
                         overlay_hwnds.push(sh);
+                    }
+                    if let Some(oh) = onboarding.hwnd() {
+                        overlay_hwnds.push(oh);
+                    }
+                    if let Some(ch) = color_picker.hwnd() {
+                        overlay_hwnds.push(ch);
                     }
                     if let Some(shared) = capture_shared_desktop_backdrop(&device, &overlay_hwnds, 2)
                     {
@@ -1684,6 +1977,24 @@ fn run_app() -> Result<()> {
                     Err(err) => render_err = Some(err),
                 }
             }
+            if render_err.is_none() && !device.is_device_lost() && onboarding.needs_render() {
+                match onboarding.render(&cfg, &tokens, accent, dt, elapsed) {
+                    Ok(a) => animating |= a,
+                    Err(err) => render_err = Some(err),
+                }
+            }
+            if render_err.is_none() && !device.is_device_lost() && tiling_overlay.needs_render() {
+                match tiling_overlay.render(cfg.language, &tokens, accent, dt, elapsed) {
+                    Ok(a) => animating |= a,
+                    Err(err) => render_err = Some(err),
+                }
+            }
+            if render_err.is_none() && !device.is_device_lost() && color_picker.needs_render() {
+                match color_picker.render(cfg.language, &tokens, accent, elapsed) {
+                    Ok(a) => animating |= a,
+                    Err(err) => render_err = Some(err),
+                }
+            }
 
             let device_lost = device.is_device_lost()
                 || render_err.as_ref().is_some_and(is_device_lost_error);
@@ -1699,6 +2010,7 @@ fn run_app() -> Result<()> {
                     );
                 }
                 let reopen_settings = settings.is_open();
+                let reopen_onboarding = onboarding.is_open();
                 miniglass_render::clear_d2d_resource_caches();
                 match RenderDevice::new() {
                     Ok(new_device) => {
@@ -1719,6 +2031,9 @@ fn run_app() -> Result<()> {
                         wallpaper.replace_device(device.clone());
                         screensaver.replace_device(device.clone());
                         settings.replace_device(device.clone());
+                        onboarding.replace_device(device.clone());
+                        color_picker.replace_device(device.clone());
+                        tiling_overlay.replace_device(device.clone());
                         monitors = enumerate_monitors();
                         if dock.sync_monitors(&cfg, &monitors).unwrap_or(false) {
                             monitors = enumerate_monitors();
@@ -1740,6 +2055,13 @@ fn run_app() -> Result<()> {
                                 );
                             }
                         }
+                        if reopen_onboarding {
+                            if let Err(err) = onboarding.open(&monitors) {
+                                tracing::warn!(
+                                    "onboarding.open failed after GPU device recovery: {err:#}"
+                                );
+                            }
+                        }
                         if cfg.taskbar.hide_native {
                             enforce_native_taskbars_hidden();
                         }
@@ -1751,6 +2073,8 @@ fn run_app() -> Result<()> {
                             &mut dock,
                             &mut widgets,
                             &mut settings,
+                            &mut onboarding,
+                            &mut tiling_overlay,
                         ) {
                             schedule_backdrop_refresh(&mut pending_backdrop_refreshes, now, false);
                         }
@@ -1783,8 +2107,16 @@ fn run_app() -> Result<()> {
                 std::thread::sleep(Duration::from_millis(8));
             }
         } else {
-            let mut wait_ms = if dock.needs_cursor_poll(&cfg) {
+            let mut wait_ms = if tiling_overlay.is_open() {
+                16
+            } else if dock.needs_cursor_poll(&cfg) {
                 60
+            } else if cfg.tiling.enabled
+                && cfg.tiling.hold_shift_to_tile
+                && !fullscreen_report.is_any_fullscreen()
+                && !screensaver.is_active()
+            {
+                120
             } else {
                 500
             };
@@ -1810,6 +2142,10 @@ fn run_app() -> Result<()> {
     }
 
     // Guaranteed clean restoration on exit
+    sync_tiling_hotkeys(host_hwnd, false, &mut tiling_hotkeys_registered);
+    drop(tiling_overlay);
+    drop(color_picker);
+    drop(onboarding);
     drop(desktop_dup);
     drop(audio_spectrum_svc);
     drop(notifications_svc);
@@ -1957,6 +2293,8 @@ fn handle_settings_event(
     wallpaper: &mut WallpaperController,
     screensaver: &mut ScreensaverController,
     settings: &mut SettingsWindow,
+    onboarding: &mut OnboardingWindow,
+    tiling_overlay: &mut TilingOverlay,
     battery_engine: &mut Option<BatteryEngine>,
     battery_snap: &mut BatterySnapshot,
     last_battery_rev: &mut u64,
@@ -1992,8 +2330,17 @@ fn handle_settings_event(
             );
             if next_backdrop_cfg_key != *last_backdrop_cfg_key {
                 *last_backdrop_cfg_key = next_backdrop_cfg_key;
-                if !apply_clean_backdrops(cfg, device, monitors, wallpaper, dock, widgets, settings)
-                    && !cfg.wallpaper.enabled
+                if !apply_clean_backdrops(
+                    cfg,
+                    device,
+                    monitors,
+                    wallpaper,
+                    dock,
+                    widgets,
+                    settings,
+                    onboarding,
+                    tiling_overlay,
+                ) && !cfg.wallpaper.enabled
                 {
                     schedule_backdrop_refresh(pending_backdrop_refreshes, now, false);
                 }
@@ -2027,8 +2374,17 @@ fn handle_settings_event(
             let _ = widgets.sync_widgets(cfg, monitors);
             let _ = wallpaper.sync_monitors(cfg, monitors);
             let _ = cfg.save(cfg_path);
-            if !apply_clean_backdrops(cfg, device, monitors, wallpaper, dock, widgets, settings)
-                && !cfg.wallpaper.enabled
+            if !apply_clean_backdrops(
+                cfg,
+                device,
+                monitors,
+                wallpaper,
+                dock,
+                widgets,
+                settings,
+                onboarding,
+                tiling_overlay,
+            ) && !cfg.wallpaper.enabled
             {
                 schedule_backdrop_refresh(pending_backdrop_refreshes, now, false);
             }
@@ -2851,6 +3207,19 @@ unsafe extern "system" fn host_wnd_proc(
         if msg == WM_POWERBROADCAST {
             let _ = st.tx.send(HostEvent::PowerStatusChanged);
         }
+        if msg == WM_HOTKEY {
+            let dir = match wparam.0 as i32 {
+                HOTKEY_TILE_LEFT => Some(TilingDirection::Left),
+                HOTKEY_TILE_RIGHT => Some(TilingDirection::Right),
+                HOTKEY_TILE_UP => Some(TilingDirection::Up),
+                HOTKEY_TILE_DOWN => Some(TilingDirection::Down),
+                _ => None,
+            };
+            if let Some(dir) = dir {
+                let _ = st.tx.send(HostEvent::TilingArrow(dir));
+                return LRESULT(0);
+            }
+        }
         if msg == WM_OPEN_SETTINGS {
             let _ = st.tx.send(HostEvent::OpenSettings);
             return LRESULT(0);
@@ -2939,6 +3308,7 @@ fn native_wallpaper_signature() -> NativeWallpaperSig {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_clean_backdrops(
     cfg: &MiniGlassConfig,
     device: &RenderDevice,
@@ -2947,6 +3317,8 @@ fn apply_clean_backdrops(
     dock: &mut DockController,
     widgets: &mut WidgetsController,
     settings: &mut SettingsWindow,
+    onboarding: &mut OnboardingWindow,
+    tiling_overlay: &mut TilingOverlay,
 ) -> bool {
     let mbs = if cfg.wallpaper.enabled {
         wallpaper.monitor_backdrops()
@@ -2959,6 +3331,8 @@ fn apply_clean_backdrops(
     dock.apply_monitor_backdrops(cfg, &mbs);
     widgets.apply_monitor_backdrops(&mbs);
     settings.apply_monitor_backdrops(&mbs);
+    onboarding.apply_monitor_backdrops(&mbs);
+    tiling_overlay.apply_monitor_backdrops(&mbs);
     true
 }
 
@@ -3070,6 +3444,126 @@ impl FpsTracker {
     fn fps(&self) -> f32 {
         self.smoothed_fps
     }
+}
+
+fn sync_tiling_hotkeys(host_hwnd: HWND, enabled: bool, registered: &mut bool) {
+    if host_hwnd.0.is_null() || enabled == *registered {
+        return;
+    }
+    let bindings = [
+        (HOTKEY_TILE_LEFT, VK_LEFT.0 as u32),
+        (HOTKEY_TILE_RIGHT, VK_RIGHT.0 as u32),
+        (HOTKEY_TILE_UP, VK_UP.0 as u32),
+        (HOTKEY_TILE_DOWN, VK_DOWN.0 as u32),
+    ];
+    if enabled {
+        let mods = HOT_KEY_MODIFIERS(MOD_WIN.0 | MOD_ALT.0 | MOD_NOREPEAT.0);
+        for (id, vk) in bindings {
+            unsafe {
+                if let Err(err) = RegisterHotKey(host_hwnd, id, mods, vk) {
+                    tracing::debug!("Could not register tiling hotkey id={id} vk={vk}: {err}");
+                }
+            }
+        }
+        *registered = true;
+    } else {
+        for (id, _) in bindings {
+            unsafe {
+                let _ = UnregisterHotKey(host_hwnd, id);
+            }
+        }
+        *registered = false;
+    }
+}
+
+fn terminate_process_by_pid(pid: u32) -> bool {
+    if pid <= 4 || pid == std::process::id() {
+        return false;
+    }
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_TERMINATE, false, pid) else {
+            return false;
+        };
+        let ok = TerminateProcess(handle, 1).is_ok();
+        let _ = CloseHandle(handle);
+        ok
+    }
+}
+
+fn next_unique_todo_id(todos: &[TodoItem]) -> String {
+    let mut n = todos.len() + 1;
+    loop {
+        let cand = format!("t-{n}");
+        if !todos.iter().any(|t| t.id == cand) {
+            return cand;
+        }
+        n += 1;
+    }
+}
+
+fn format_quick_timer_clock(total_secs: u64) -> String {
+    let h = total_secs / 3600;
+    let m = (total_secs % 3600) / 60;
+    let s = total_secs % 60;
+    if h > 0 {
+        format!("{h:02}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+struct QuickTimer {
+    label: String,
+    ends_at: Instant,
+    finished_at: Option<Instant>,
+}
+
+impl QuickTimer {
+    fn new(secs: u64, label: String, now: Instant) -> Self {
+        Self {
+            label,
+            ends_at: now + Duration::from_secs(secs.max(1)),
+            finished_at: None,
+        }
+    }
+
+    fn badge(&self, now: Instant) -> Option<String> {
+        if now < self.ends_at {
+            let rem = self.ends_at.saturating_duration_since(now);
+            let secs = rem.as_secs() + u64::from(rem.subsec_nanos() > 0);
+            Some(format_quick_timer_clock(secs))
+        } else if let Some(done_at) = self.finished_at {
+            if now.saturating_duration_since(done_at) < Duration::from_secs(5) {
+                if self.label.is_empty() || self.label == "Timer" {
+                    Some("00:00".to_string())
+                } else {
+                    Some(self.label.clone())
+                }
+            } else {
+                None
+            }
+        } else {
+            Some("00:00".to_string())
+        }
+    }
+}
+
+fn resolve_active_alarm_badge(
+    quick_timer: &mut Option<QuickTimer>,
+    now: Instant,
+    widget_badge: Option<String>,
+) -> Option<String> {
+    if let Some(qt) = quick_timer.as_mut() {
+        if now >= qt.ends_at && qt.finished_at.is_none() {
+            qt.finished_at = Some(now);
+            tracing::info!("Quick timer '{}' finished", qt.label);
+        }
+        if let Some(badge) = qt.badge(now) {
+            return Some(badge);
+        }
+        *quick_timer = None;
+    }
+    widget_badge
 }
 
 #[cfg(test)]
@@ -3250,5 +3744,48 @@ mod tests {
         assert_eq!(focus_display_signature(&state).2, 25 * 60);
         state.tick(Duration::from_millis(800));
         assert_eq!(focus_display_signature(&state).2, 25 * 60 - 1);
+    }
+
+    #[test]
+    fn quick_timer_formats_and_expires_to_widget_fallback() {
+        let t0 = Instant::now();
+        let mut qt = Some(QuickTimer::new(90, "Tea".into(), t0));
+        assert_eq!(
+            resolve_active_alarm_badge(&mut qt, t0, None),
+            Some("01:30".into())
+        );
+        assert_eq!(
+            resolve_active_alarm_badge(&mut qt, t0 + Duration::from_secs(90), None),
+            Some("Tea".into())
+        );
+        assert_eq!(
+            resolve_active_alarm_badge(
+                &mut qt,
+                t0 + Duration::from_secs(96),
+                Some("04:00".into())
+            ),
+            Some("04:00".into())
+        );
+        assert!(qt.is_none());
+        assert_eq!(format_quick_timer_clock(3661), "01:01:01");
+    }
+
+    #[test]
+    fn next_unique_todo_id_skips_existing_ids() {
+        let items = vec![
+            TodoItem {
+                id: "t-1".into(),
+                text: "One".into(),
+                done: false,
+                deadline: None,
+            },
+            TodoItem {
+                id: "t-3".into(),
+                text: "Three".into(),
+                done: false,
+                deadline: None,
+            },
+        ];
+        assert_eq!(next_unique_todo_id(&items), "t-4");
     }
 }
