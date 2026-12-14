@@ -352,6 +352,15 @@ pub(crate) enum HitAction {
     FolderStack {
         widget_id: String,
     },
+    VirtualDesktops {
+        widget_id: String,
+    },
+    FocusTogglePause {
+        widget_id: String,
+    },
+    FocusReset {
+        widget_id: String,
+    },
 }
 
 #[derive(Debug, Clone)]

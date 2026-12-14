@@ -40,14 +40,14 @@ use miniglass_core::i18n::Language;
 use miniglass_core::{
     adjust_master_volume, appbar_edge_for_position, current_work_area_for_monitor,
     get_master_volume, open_native_notification_center, query_system_battery_status,
-    remove_all_reserved_appbars, restore_all_work_areas, send_media_action,
-    set_power_performance_mode, sync_reserved_appbars_async, AppBarReservation, AudioStatus,
-    BatterySnapshot, ConnectivitySnapshot, DockConfig, DockMonitorConfig, DockPosition,
-    DockVisibilityMode, DockWidgetConfig, DockWidgetKind, DockStackConfig, FullscreenReport,
-    HardwareSnapshot,
+    query_virtual_desktops, remove_all_reserved_appbars, restore_all_work_areas, send_media_action,
+    set_power_performance_mode, switch_virtual_desktop, sync_reserved_appbars_async,
+    AppBarReservation, AudioStatus, BatterySnapshot, ConnectivitySnapshot, DockConfig,
+    DockMonitorConfig, DockPosition, DockStackConfig, DockVisibilityMode, DockWidgetConfig,
+    DockWidgetKind, FocusDurations, FocusModeState, FullscreenReport, HardwareSnapshot,
     LyricsService, LyricsState, MediaAction, MediaSnapshot, MiniGlassConfig, MonitorInfo,
-    NotificationsSnapshot, SystemBatteryStatus, ThemeId, ThemeTokens, WeatherService,
-    WeatherSnapshot,
+    NotificationsSnapshot, SystemBatteryStatus, ThemeId, ThemeTokens, VirtualDesktopSnapshot,
+    WeatherService, WeatherSnapshot,
 };
 #[cfg(test)]
 use miniglass_core::DockZone;
@@ -66,7 +66,7 @@ use crate::layout::{
     compute_dock_rect, compute_dock_reserve_px, compute_reserved_work_area, DockRect,
 };
 use crate::render_dock_widgets::{
-    compute_dock_length_dip, current_clock_strings, draw_dock_d2d,
+    compute_dock_length_dip, current_clock_strings, draw_dock_d2d, DockExtraState,
 };
 #[cfg(test)]
 use crate::render_dock_widgets::{horizontal_widget_width_dip, vertical_widget_height_dip};
@@ -368,6 +368,14 @@ pub enum NotificationAction {
     MarkAllRead,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusAction {
+    TogglePause,
+    Reset,
+    SkipPhase,
+    StartWork,
+}
+
 pub struct DockController {
     device: Arc<RenderDevice>,
     instances: Vec<DockMonitorInstance>,
@@ -393,6 +401,11 @@ pub struct DockController {
     last_lyrics: LyricsState,
     notifications_snapshot: NotificationsSnapshot,
     pending_notification_actions: Vec<NotificationAction>,
+    virtual_desktops: VirtualDesktopSnapshot,
+    last_vd_poll: Instant,
+    focus_state: FocusModeState,
+    external_focus_managed: bool,
+    pending_focus_actions: Vec<FocusAction>,
     last_system_battery: SystemBatteryStatus,
     last_system_battery_poll: Instant,
     cached_dock_cfg: DockConfig,
@@ -439,6 +452,11 @@ impl DockController {
             last_lyrics: LyricsState::default(),
             notifications_snapshot: NotificationsSnapshot::default(),
             pending_notification_actions: Vec::new(),
+            virtual_desktops: query_virtual_desktops(),
+            last_vd_poll: Instant::now(),
+            focus_state: FocusModeState::default(),
+            external_focus_managed: false,
+            pending_focus_actions: Vec::new(),
             last_system_battery: query_system_battery_status(),
             last_system_battery_poll: Instant::now(),
             cached_dock_cfg: DockConfig::default(),
@@ -527,6 +545,36 @@ impl DockController {
     /// Drains user-triggered notification actions (dismiss, clear-all, mark-all-read).
     pub fn take_notification_actions(&mut self) -> Vec<NotificationAction> {
         std::mem::take(&mut self.pending_notification_actions)
+    }
+
+    /// Updates the virtual desktops snapshot displayed in the `VirtualDesktops` dock pill.
+    pub fn set_virtual_desktops(&mut self, snapshot: VirtualDesktopSnapshot) {
+        if self.virtual_desktops != snapshot {
+            self.virtual_desktops = snapshot;
+            for inst in &mut self.instances {
+                inst.force_redraw = true;
+            }
+        }
+    }
+
+    /// Synchronizes the Pomodoro focus state from the host loop into the `FocusMode` dock pill.
+    pub fn set_focus_state(&mut self, state: FocusModeState) {
+        self.external_focus_managed = true;
+        if self.focus_state != state {
+            self.focus_state = state;
+            for inst in &mut self.instances {
+                inst.force_redraw = true;
+            }
+        }
+    }
+
+    pub fn focus_state(&self) -> &FocusModeState {
+        &self.focus_state
+    }
+
+    /// Drains user-triggered focus mode actions from the dock Pomodoro pill.
+    pub fn take_focus_actions(&mut self) -> Vec<FocusAction> {
+        std::mem::take(&mut self.pending_focus_actions)
     }
 
     /// Handles a `WM_DROPFILES` message routed to a dock surface (`hdrop_raw` = `wParam`).
@@ -1668,6 +1716,9 @@ impl DockController {
         let mut toggle_flyout_req: Option<(MonitorInfo, DockPosition, DockRect, f32, f32)> = None;
         let mut toggle_tray_flyout_req: Option<(MonitorInfo, DockPosition, DockRect, f32, f32)> =
             None;
+        let mut switch_vdesk_delta: Option<i32> = None;
+        let mut focus_toggle_clicked = false;
+        let mut focus_reset_clicked = false;
         let mut toggle_stacks_flyout_req: Option<(
             String,
             MonitorInfo,
@@ -1690,6 +1741,16 @@ impl DockController {
                 continue;
             }
             if msg == WM_MOUSEWHEEL {
+                let dip_x = x_px as f32 / inst.monitor.scale_factor.max(0.5);
+                let dip_y = y_px as f32 / inst.monitor.scale_factor.max(0.5);
+                let over_vdesk = inst.hits.iter().rev().any(|h| {
+                    matches!(h.kind, HitAction::VirtualDesktops { .. })
+                        && pt_in_rect(Some([dip_x, dip_y]), h.rect)
+                });
+                if over_vdesk && wheel_delta != 0 {
+                    switch_vdesk_delta = Some(if wheel_delta > 0 { -1 } else { 1 });
+                    continue;
+                }
                 let delta = (wheel_delta as f32 / 120.0) * 4.0;
                 let st = adjust_master_volume(delta);
                 self.audio = st;
@@ -2044,6 +2105,24 @@ impl DockController {
                                 ));
                             }
                         }
+                        HitAction::VirtualDesktops { .. } => {
+                            let count = self.virtual_desktops.count.max(1);
+                            let cur = self.virtual_desktops.current_index;
+                            let delta = if cur + 1 < count {
+                                1
+                            } else if cur > 0 {
+                                -(cur as i32)
+                            } else {
+                                1
+                            };
+                            switch_vdesk_delta = Some(delta);
+                        }
+                        HitAction::FocusTogglePause { .. } => {
+                            focus_toggle_clicked = true;
+                        }
+                        HitAction::FocusReset { .. } => {
+                            focus_reset_clicked = true;
+                        }
                     }
                 }
             } else if msg == WM_RBUTTONUP {
@@ -2222,7 +2301,10 @@ impl DockController {
                         | HitAction::Settings { .. }
                         | HitAction::Power { .. }
                         | HitAction::CustomButton { .. }
-                        | HitAction::FolderStack { .. }),
+                        | HitAction::FolderStack { .. }
+                        | HitAction::VirtualDesktops { .. }
+                        | HitAction::FocusTogglePause { .. }
+                        | HitAction::FocusReset { .. }),
                     ) => {
                         let (wid, wkind) = match act {
                             HitAction::MediaPrev
@@ -2276,6 +2358,13 @@ impl DockController {
                             HitAction::FolderStack { widget_id } => {
                                 (widget_id.clone(), DockWidgetKind::FolderStack)
                             }
+                            HitAction::VirtualDesktops { widget_id } => {
+                                (widget_id.clone(), DockWidgetKind::VirtualDesktops)
+                            }
+                            HitAction::FocusTogglePause { widget_id }
+                            | HitAction::FocusReset { widget_id } => {
+                                (widget_id.clone(), DockWidgetKind::FocusMode)
+                            }
                             _ => unreachable!(),
                         };
                         let effective = mcfg.effective_widgets(&self.cached_dock_cfg.custom_buttons);
@@ -2317,6 +2406,29 @@ impl DockController {
             }
         }
 
+        if let Some(delta) = switch_vdesk_delta {
+            if switch_virtual_desktop(delta) {
+                self.virtual_desktops = query_virtual_desktops();
+                self.last_vd_poll = Instant::now();
+                for inst in &mut self.instances {
+                    inst.force_redraw = true;
+                }
+            }
+        }
+        if focus_toggle_clicked {
+            self.focus_state.toggle_pause();
+            self.pending_focus_actions.push(FocusAction::TogglePause);
+            for inst in &mut self.instances {
+                inst.force_redraw = true;
+            }
+        }
+        if focus_reset_clicked {
+            self.focus_state.reset();
+            self.pending_focus_actions.push(FocusAction::Reset);
+            for inst in &mut self.instances {
+                inst.force_redraw = true;
+            }
+        }
         if close_window_preview {
             self.window_preview.close_immediately();
         }
@@ -2503,6 +2615,29 @@ impl DockController {
             self.timers.pill_badge(self.active_alarm_label.as_deref());
 
         let popup_opacity = cfg.glass.effective_popups();
+        if !self.external_focus_managed {
+            self.focus_state.set_durations(FocusDurations {
+                work_min: cfg.focus.work_minutes,
+                short_break_min: cfg.focus.short_break_minutes,
+                long_break_min: cfg.focus.long_break_minutes,
+                sessions_before_long_break: cfg.focus.sessions_before_long_break,
+            });
+            if self.focus_state.is_running() {
+                let _ = self.focus_state.tick(Duration::from_secs_f32(dt.clamp(0.0, 0.2)));
+                any_animating = true;
+            }
+        }
+        let has_vdesk_widget = self.instances.iter().any(|inst| {
+            cfg.dock
+                .config_for_monitor(&inst.monitor.id)
+                .effective_widgets(&cfg.dock.custom_buttons)
+                .iter()
+                .any(|w| w.visible && w.kind == DockWidgetKind::VirtualDesktops)
+        });
+        if has_vdesk_widget && self.last_vd_poll.elapsed() >= Duration::from_millis(1500) {
+            self.virtual_desktops = query_virtual_desktops();
+            self.last_vd_poll = Instant::now();
+        }
         if self.timers.is_visible() {
             any_animating |=
                 self.timers
@@ -2986,6 +3121,12 @@ impl DockController {
                 tray_open.hash(&mut h);
                 popup_active_here.hash(&mut h);
                 self.notifications_snapshot.unread_count.hash(&mut h);
+                self.virtual_desktops.current_index.hash(&mut h);
+                self.virtual_desktops.count.hash(&mut h);
+                self.virtual_desktops.current_name().hash(&mut h);
+                std::mem::discriminant(&self.focus_state.phase()).hash(&mut h);
+                self.focus_state.is_paused().hash(&mut h);
+                self.focus_state.remaining().as_secs().hash(&mut h);
                 h.finish()
             };
 
@@ -3070,6 +3211,10 @@ impl DockController {
                 0.0
             };
 
+            let extra_state = DockExtraState {
+                virtual_desktops: &self.virtual_desktops,
+                focus: &self.focus_state,
+            };
             let outcome = inst.surface.render_frame_deferred_commit(&[glass], |ctx, dip_w, dip_h| {
                 draw_dock_d2d(
                     ctx,
@@ -3110,6 +3255,7 @@ impl DockController {
                     hits,
                     icon_cache,
                     hover_weights,
+                    &extra_state,
                     &mut frame_animating,
                 );
             })?;

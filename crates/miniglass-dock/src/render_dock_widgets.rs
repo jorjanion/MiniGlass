@@ -16,8 +16,9 @@ use windows::Win32::Graphics::DirectWrite::{
 use miniglass_core::i18n::{month_short_name, truncate_chars, Language};
 use miniglass_core::{
     AudioStatus, BatterySnapshot, ConnectivitySnapshot, DockMonitorConfig, DockPosition,
-    DockWidgetConfig, DockWidgetKind, DockZone, HardwareSnapshot, MediaSnapshot, MiniGlassConfig,
-    NetworkKind, PinnedApp, SystemBatteryStatus, ThemeTokens, WeatherSnapshot,
+    DockWidgetConfig, DockWidgetKind, DockZone, FocusModeState, FocusPhase, HardwareSnapshot,
+    MediaSnapshot, MiniGlassConfig, NetworkKind, PinnedApp, SystemBatteryStatus, ThemeTokens,
+    VirtualDesktopSnapshot, WeatherSnapshot,
 };
 use miniglass_render::d2d_helpers::{create_text_format, d2d_color, draw_external_icon};
 use miniglass_render::{
@@ -36,6 +37,11 @@ use crate::widgets_render::{
 };
 use crate::windows_enum::RunningWindow;
 use crate::{pt_in_rect, step_hover, SHADOW_PAD_DIP};
+
+pub(crate) struct DockExtraState<'a> {
+    pub(crate) virtual_desktops: &'a VirtualDesktopSnapshot,
+    pub(crate) focus: &'a FocusModeState,
+}
 
 fn horizontal_media_width_dip(media: &MediaSnapshot, lyric: Option<&str>) -> f32 {
     if media.active && !media.title.is_empty() {
@@ -111,9 +117,9 @@ pub(crate) fn horizontal_widget_width_dip(
                 78.0
             }
         }
-        DockWidgetKind::FolderStack
-        | DockWidgetKind::VirtualDesktops
-        | DockWidgetKind::FocusMode => 32.0,
+        DockWidgetKind::FolderStack => 32.0,
+        DockWidgetKind::VirtualDesktops => 78.0,
+        DockWidgetKind::FocusMode => 106.0,
     }
 }
 
@@ -159,9 +165,9 @@ pub(crate) fn vertical_widget_height_dip(
         DockWidgetKind::TraySettings => 32.0,
         DockWidgetKind::Power => 32.0,
         DockWidgetKind::CustomButton => 32.0,
-        DockWidgetKind::FolderStack
-        | DockWidgetKind::VirtualDesktops
-        | DockWidgetKind::FocusMode => 32.0,
+        DockWidgetKind::FolderStack => 32.0,
+        DockWidgetKind::VirtualDesktops => 36.0,
+        DockWidgetKind::FocusMode => 46.0,
     }
 }
 
@@ -433,11 +439,14 @@ fn draw_widget_h(
     hits: &mut Vec<DockHitZone>,
     icon_cache: &mut HashMap<String, Option<ID2D1Bitmap1>>,
     hover_weights: &mut HashMap<String, f32>,
+    extra: &DockExtraState<'_>,
     any_animating: &mut bool,
 ) {
     let text_pri = tokens.text_primary;
     let text_sec = tokens.text_secondary;
     let hover_bg = surface_fill(tokens, 0.14);
+    let soft_bg = surface_fill(tokens, 0.08);
+    let soft_border = hairline_color(tokens, 0.16);
 
     match w.kind {
         DockWidgetKind::Launcher => {
@@ -464,9 +473,202 @@ fn draw_widget_h(
                 kind: HitAction::Launcher,
             });
         }
-        DockWidgetKind::AppsStrip
-        | DockWidgetKind::VirtualDesktops
-        | DockWidgetKind::FocusMode => {}
+        DockWidgetKind::AppsStrip => {}
+        DockWidgetKind::VirtualDesktops => {
+            let h = step_hover(
+                hover_weights,
+                &format!("vdesk:{}", w.id),
+                pt_in_rect(cursor_dip, r),
+                dt,
+                any_animating,
+            );
+            let pill = [r[0], center_y - 13.0, r[2], 26.0];
+            let bg = if h > 0.01 {
+                [
+                    soft_bg[0] + (hover_bg[0] - soft_bg[0]) * h,
+                    soft_bg[1] + (hover_bg[1] - soft_bg[1]) * h,
+                    soft_bg[2] + (hover_bg[2] - soft_bg[2]) * h,
+                    soft_bg[3] + (hover_bg[3] - soft_bg[3]) * h,
+                ]
+            } else {
+                soft_bg
+            };
+            let border = if h > 0.01 {
+                [accent[0], accent[1], accent[2], 0.18 + 0.24 * h]
+            } else {
+                soft_border
+            };
+            draw_glass_pill(ctx, pill, 9.0, bg, border, 0.75);
+
+            let vd = extra.virtual_desktops;
+            let idx_str = format!("{}/{}", vd.current_index + 1, vd.count.max(1));
+            let badge_r = [pill[0] + 5.0, pill[1] + 5.0, 24.0, 16.0];
+            draw_glass_pill(
+                ctx,
+                badge_r,
+                5.0,
+                [accent[0], accent[1], accent[2], 0.24 + 0.14 * h],
+                [accent[0], accent[1], accent[2], 0.42],
+                0.6,
+            );
+            draw_text_centered(ctx, dwrite, &idx_str, badge_r, 8.8, 700, text_pri);
+
+            let raw_name = vd.current_name();
+            let display_name = if raw_name.is_empty() {
+                format!("D{}", vd.current_index + 1)
+            } else {
+                raw_name.to_string()
+            };
+            draw_text(
+                ctx,
+                dwrite,
+                &display_name,
+                [pill[0] + 33.0, pill[1] + 5.0, (pill[2] - 38.0).max(20.0), 16.0],
+                9.8,
+                600,
+                text_pri,
+                false,
+                true,
+            );
+            hits.push(DockHitZone {
+                rect: pill,
+                kind: HitAction::VirtualDesktops {
+                    widget_id: w.id.clone(),
+                },
+            });
+        }
+        DockWidgetKind::FocusMode => {
+            let focus = extra.focus;
+            let phase = focus.phase();
+            let pill = [r[0], center_y - 13.0, r[2], 26.0];
+            let reset_btn = [pill[0] + pill[2] - 22.0, pill[1] + 3.0, 19.0, 20.0];
+            let main_zone = [pill[0], pill[1], (pill[2] - 24.0).max(40.0), pill[3]];
+
+            let h_main = step_hover(
+                hover_weights,
+                &format!("focus_main:{}", w.id),
+                pt_in_rect(cursor_dip, main_zone),
+                dt,
+                any_animating,
+            );
+            let h_reset = step_hover(
+                hover_weights,
+                &format!("focus_reset:{}", w.id),
+                pt_in_rect(cursor_dip, reset_btn),
+                dt,
+                any_animating,
+            );
+            let phase_col = match phase {
+                FocusPhase::Idle => text_sec,
+                FocusPhase::Work => accent,
+                FocusPhase::ShortBreak | FocusPhase::LongBreak => [0.30, 0.85, 0.56, 1.0],
+            };
+            let bg = if phase != FocusPhase::Idle {
+                [
+                    phase_col[0],
+                    phase_col[1],
+                    phase_col[2],
+                    0.15 + 0.10 * h_main,
+                ]
+            } else if h_main > 0.01 {
+                [
+                    soft_bg[0] + (hover_bg[0] - soft_bg[0]) * h_main,
+                    soft_bg[1] + (hover_bg[1] - soft_bg[1]) * h_main,
+                    soft_bg[2] + (hover_bg[2] - soft_bg[2]) * h_main,
+                    soft_bg[3] + (hover_bg[3] - soft_bg[3]) * h_main,
+                ]
+            } else {
+                soft_bg
+            };
+            let border = if phase != FocusPhase::Idle {
+                [phase_col[0], phase_col[1], phase_col[2], 0.38]
+            } else {
+                soft_border
+            };
+            draw_glass_pill(ctx, pill, 9.0, bg, border, 0.75);
+
+            if phase != FocusPhase::Idle {
+                let prog = focus.progress();
+                if prog > 0.01 {
+                    let bar_w = ((pill[2] - 12.0) * prog).max(4.0);
+                    draw_glass_pill(
+                        ctx,
+                        [pill[0] + 6.0, pill[1] + pill[3] - 3.0, bar_w, 2.0],
+                        1.0,
+                        phase_col,
+                        [0.0; 4],
+                        0.0,
+                    );
+                }
+            }
+
+            let dot_col = if focus.is_running() {
+                phase_col
+            } else if focus.is_paused() {
+                [0.98, 0.76, 0.24, 0.95]
+            } else {
+                [text_sec[0], text_sec[1], text_sec[2], 0.75]
+            };
+            draw_glass_pill(
+                ctx,
+                [pill[0] + 7.0, pill[1] + 9.5, 7.0, 7.0],
+                3.5,
+                dot_col,
+                [0.0; 4],
+                0.0,
+            );
+            let label = if phase == FocusPhase::Idle {
+                "Focus".to_string()
+            } else {
+                focus.format_remaining()
+            };
+            draw_text(
+                ctx,
+                dwrite,
+                &label,
+                [pill[0] + 18.0, pill[1] + 5.0, (main_zone[2] - 20.0).max(34.0), 16.0],
+                10.4,
+                700,
+                text_pri,
+                false,
+                true,
+            );
+
+            draw_glass_pill(
+                ctx,
+                reset_btn,
+                6.0,
+                surface_fill(tokens, if h_reset > 0.01 { 0.18 } else { 0.08 }),
+                [0.0; 4],
+                0.0,
+            );
+            draw_text_centered(
+                ctx,
+                dwrite,
+                "R",
+                reset_btn,
+                8.8,
+                700,
+                if phase == FocusPhase::Idle {
+                    text_sec
+                } else {
+                    text_pri
+                },
+            );
+
+            hits.push(DockHitZone {
+                rect: main_zone,
+                kind: HitAction::FocusTogglePause {
+                    widget_id: w.id.clone(),
+                },
+            });
+            hits.push(DockHitZone {
+                rect: reset_btn,
+                kind: HitAction::FocusReset {
+                    widget_id: w.id.clone(),
+                },
+            });
+        }
         DockWidgetKind::FolderStack => {
             let open = hover_weights
                 .get("_stacks_flyout_open")
@@ -1454,6 +1656,7 @@ fn draw_widget_v(
     hits: &mut Vec<DockHitZone>,
     icon_cache: &mut HashMap<String, Option<ID2D1Bitmap1>>,
     hover_weights: &mut HashMap<String, f32>,
+    extra: &DockExtraState<'_>,
     any_animating: &mut bool,
 ) {
     let text_pri = tokens.text_primary;
@@ -1488,9 +1691,118 @@ fn draw_widget_v(
                 kind: HitAction::Launcher,
             });
         }
-        DockWidgetKind::AppsStrip
-        | DockWidgetKind::VirtualDesktops
-        | DockWidgetKind::FocusMode => {}
+        DockWidgetKind::AppsStrip => {}
+        DockWidgetKind::VirtualDesktops => {
+            let btn = [cap_x + 5.0, top, cap_w - 10.0, 34.0];
+            let h = step_hover(
+                hover_weights,
+                &format!("vdesk:{}", w.id),
+                pt_in_rect(cursor_dip, btn),
+                dt,
+                any_animating,
+            );
+            draw_glass_pill(
+                ctx,
+                btn,
+                9.0,
+                surface_fill(tokens, 0.08 + 0.08 * h),
+                [accent[0], accent[1], accent[2], 0.18 + 0.24 * h],
+                0.75,
+            );
+            let vd = extra.virtual_desktops;
+            let idx_str = format!("{}/{}", vd.current_index + 1, vd.count.max(1));
+            draw_text_centered(
+                ctx,
+                dwrite,
+                "DESK",
+                [btn[0], btn[1] + 3.0, btn[2], 12.0],
+                7.6,
+                700,
+                text_sec,
+            );
+            draw_text_centered(
+                ctx,
+                dwrite,
+                &idx_str,
+                [btn[0], btn[1] + 15.0, btn[2], 16.0],
+                10.2,
+                700,
+                text_pri,
+            );
+            hits.push(DockHitZone {
+                rect: btn,
+                kind: HitAction::VirtualDesktops {
+                    widget_id: w.id.clone(),
+                },
+            });
+        }
+        DockWidgetKind::FocusMode => {
+            let focus = extra.focus;
+            let phase = focus.phase();
+            let box_r = [cap_x + 5.0, top, cap_w - 10.0, 44.0];
+            let top_btn = [box_r[0], box_r[1], box_r[2], 26.0];
+            let reset_btn = [box_r[0], box_r[1] + 28.0, box_r[2], 16.0];
+            let h_main = step_hover(
+                hover_weights,
+                &format!("focus_main:{}", w.id),
+                pt_in_rect(cursor_dip, top_btn),
+                dt,
+                any_animating,
+            );
+            let h_reset = step_hover(
+                hover_weights,
+                &format!("focus_reset:{}", w.id),
+                pt_in_rect(cursor_dip, reset_btn),
+                dt,
+                any_animating,
+            );
+            let phase_col = match phase {
+                FocusPhase::Idle => text_sec,
+                FocusPhase::Work => accent,
+                FocusPhase::ShortBreak | FocusPhase::LongBreak => [0.30, 0.85, 0.56, 1.0],
+            };
+            draw_glass_pill(
+                ctx,
+                top_btn,
+                8.0,
+                if phase != FocusPhase::Idle {
+                    [phase_col[0], phase_col[1], phase_col[2], 0.16 + 0.10 * h_main]
+                } else {
+                    surface_fill(tokens, 0.08 + 0.08 * h_main)
+                },
+                [phase_col[0], phase_col[1], phase_col[2], 0.32],
+                0.7,
+            );
+            let lbl = if phase == FocusPhase::Idle {
+                "Focus".to_string()
+            } else {
+                focus.format_remaining()
+            };
+            draw_text_centered(ctx, dwrite, &lbl, top_btn, 9.6, 700, text_pri);
+
+            draw_glass_pill(
+                ctx,
+                reset_btn,
+                6.0,
+                surface_fill(tokens, 0.06 + 0.10 * h_reset),
+                [0.0; 4],
+                0.0,
+            );
+            draw_text_centered(ctx, dwrite, "Reset", reset_btn, 7.8, 600, text_sec);
+
+            hits.push(DockHitZone {
+                rect: top_btn,
+                kind: HitAction::FocusTogglePause {
+                    widget_id: w.id.clone(),
+                },
+            });
+            hits.push(DockHitZone {
+                rect: reset_btn,
+                kind: HitAction::FocusReset {
+                    widget_id: w.id.clone(),
+                },
+            });
+        }
         DockWidgetKind::FolderStack => {
             let open = hover_weights
                 .get("_stacks_flyout_open")
@@ -2341,6 +2653,7 @@ pub(crate) fn draw_dock_d2d(
     hits: &mut Vec<DockHitZone>,
     icon_cache: &mut HashMap<String, Option<ID2D1Bitmap1>>,
     hover_weights: &mut HashMap<String, f32>,
+    extra: &DockExtraState<'_>,
     any_animating: &mut bool,
 ) {
     let is_vertical = matches!(position, DockPosition::Left | DockPosition::Right);
@@ -2412,6 +2725,7 @@ pub(crate) fn draw_dock_d2d(
                     hits,
                     icon_cache,
                     hover_weights,
+                    extra,
                     any_animating,
                 );
                 cur += h;
@@ -2458,6 +2772,7 @@ pub(crate) fn draw_dock_d2d(
                     hits,
                     icon_cache,
                     hover_weights,
+                    extra,
                     any_animating,
                 );
             }
@@ -2532,6 +2847,7 @@ pub(crate) fn draw_dock_d2d(
                 hits,
                 icon_cache,
                 hover_weights,
+                extra,
                 any_animating,
             );
             cy += h + 10.0;
@@ -2595,6 +2911,7 @@ pub(crate) fn draw_dock_d2d(
                 hits,
                 icon_cache,
                 hover_weights,
+                extra,
                 any_animating,
             );
             cur += ww;
@@ -2711,6 +3028,7 @@ pub(crate) fn draw_dock_d2d(
             hits,
             icon_cache,
             hover_weights,
+            extra,
             any_animating,
         );
         has_right = true;
@@ -2818,6 +3136,7 @@ pub(crate) fn draw_dock_d2d(
             hits,
             icon_cache,
             hover_weights,
+            extra,
             any_animating,
         );
         cx += ww + 7.0;
