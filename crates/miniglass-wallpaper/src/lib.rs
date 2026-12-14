@@ -1,3 +1,4 @@
+pub mod live_shaders;
 pub mod packs;
 pub mod progman;
 
