@@ -6,9 +6,9 @@
 ![License: GPL-3.0](https://img.shields.io/github/license/jorjanion/MiniGlass?style=flat-square)
 ![Last Commit](https://img.shields.io/github/last-commit/jorjanion/MiniGlass?style=flat-square)
 
-A modular, minimalist, GPU-accelerated **Liquid Glass** desktop environment suite for Windows 11 written in Rust with **Direct3D 11**, **DirectComposition**, **Direct2D/DirectWrite**, and custom **HLSL** shaders.
+MiniGlass is a modular, GPU-accelerated **Liquid Glass** desktop environment suite for Windows 11, written in Rust with **Direct3D 11**, **DirectComposition**, **Direct2D/DirectWrite**, and custom **HLSL** shaders.
 
-Built for multi-monitor high-refresh-rate setups (180Hz / 165Hz / 75Hz) and **OLED** displays, MiniGlass uses an event-driven zero-idle render loop (`MsgWaitForMultipleObjects`), Per-Monitor DPI V2 scaling, and full reversibility back to stock Windows at any time.
+Built for multi-monitor high-refresh-rate setups (180Hz / 165Hz / 75Hz) and **OLED** displays, MiniGlass uses an event-driven zero-idle render loop (`MsgWaitForMultipleObjects`), Per-Monitor DPI V2 scaling across mixed resolutions and orientations, and full reversibility back to stock Windows at any time.
 
 ---
 
@@ -29,44 +29,30 @@ Download the `.msi` installer or the portable `.zip` from the [latest release](h
 
 ---
 
-## What's New in v2
-
-- **10 languages**: English, Spanish, French, Portuguese, German, Italian, Chinese, Japanese, Korean, and Russian, switchable at runtime.
-- **First-run onboarding wizard**: a three-step Liquid Glass assistant (language, theme and opacity, taskbar and `Win` key behavior) that can be relaunched from Settings. Existing users are not interrupted.
-- **DWM window thumbnails** when hovering running apps in the dock.
-- **Per-app audio mixer and visualizer**: individual volume and mute for each app in the audio flyout, plus a WASAPI loopback spectrum shown in the Media widget, desktop media player, and screensaver.
-- **Folder Stacks**, **Virtual Desktops**, and **Focus Mode** (Pomodoro) dock widgets.
-- **Liquid Glass Tiling**: halves, thirds, quadrants, and vertical split zones with `Win+Alt+Arrows` or `Shift` while dragging a window.
-- **Advanced Spotlight quick actions**: emoji search (`e:`), browser bookmarks (`b:`), `timer`, `todo`, `audio:`, `kill:`, `color`, and `focus` commands.
-- **Live wallpapers**: real-time HLSL shaders (*Liquid Caustics*, *Aurora Drift*, *Weather Sky*) and looping `.mp4`/`.webm` video, paused automatically on fullscreen apps and battery saver.
-- **Color Picker**: a magnifier overlay that copies `#HEX` or `rgb()` values.
-- **Visual Theme Editor** with live preview, saving themes to `%APPDATA%\MiniGlass\themes`.
-- **Diagnostics export**: FPS, memory, and hook status in Settings, with a `.zip` export that anonymizes personal notes, to-dos, and weather city.
-- Optional **live refraction** through DXGI Desktop Duplication, and an in-app notifications flyout.
-
----
-
-## Key Features
+## Features
 
 ### Liquid Glass Engine, Themes & Context Menus (`miniglass-render`)
 - Dual-Kawase GPU blur, Fresnel edge refraction, directional specular rim highlights, adaptive wallpaper accent tinting, and OLED anti-banding dithering.
-- Real-time backdrop refraction during window dragging, synced automatically on wallpaper and display changes, with global or per-surface opacity controls (Dock, Widgets, Launcher, Popups, Settings) down to 0%.
+- Optional **live refraction** via DXGI Desktop Duplication during window dragging, synced automatically on wallpaper and display changes, with global or per-surface opacity controls (Dock, Widgets, Launcher, Popups, Settings) down to 0%.
 - Four built-in themes: **Liquid Glass**, **Frosted Matte**, **OLED Pure** (`#000000` backgrounds with low-luminance hairline borders), and **Crystal Light**.
-- Animated Liquid Glass context menu engine with submenus and keyboard navigation replacing native Win32 menus across the dock, widgets, launcher, tray, and optionally the Windows desktop background. Desktop right-click interception only applies to empty desktop space (right-clicking icons or holding `Shift+Right-Click` opens the classic Windows menu) and can be disabled independently.
+- Built-in **Visual Theme Editor** with live preview, saving custom themes to `%APPDATA%\MiniGlass\themes`.
+- Animated Liquid Glass context menu engine with submenus and keyboard navigation across the dock, widgets, launcher, tray, and optionally the Windows desktop background. Desktop right-click interception only applies to empty desktop space (right-clicking icons or holding `Shift+Right-Click` opens the classic Windows menu) and can be disabled independently.
 
-### Floating Multi-Monitor Dock (`miniglass-dock`)
+### Floating Multi-Monitor Dock & Flyouts (`miniglass-dock`)
 - Per-monitor or All Monitors configuration: screen edge (Bottom, Top, Left, Right), scale, edge margin, and visibility mode (*Reserve Work Area*, *Always On Top*, or *Auto-Hide* with optional stay-visible on empty desktop).
-- Automatic first-launch import of pinned Windows taskbar apps, drag reordering, hover magnification, native UWP/Store AUMID support, clean icon extraction without shortcut overlays, and smooth compacting on narrow displays.
+- Automatic first-launch import of pinned Windows taskbar apps, drag reordering, hover magnification, **DWM window thumbnails** on hover, native UWP/Store AUMID support, clean icon extraction without shortcut overlays, and smooth compacting on narrow displays.
 - Modular three-zone dock widgets (Left, Center, Right) with drag reordering and animated Liquid Glass flyouts:
-  - **Media & Lyrics**: SMTC playback controls, album art, interactive seekable progress bar, and live lyrics.
+  - **Media & Lyrics**: SMTC playback controls, album art, interactive seekable progress bar, live lyrics, and a real-time WASAPI loopback audio spectrum visualizer.
   - **Weather**: current conditions, day/night icons, and forecast.
   - **Alarms, Stopwatch & Timers**: configurable alarms and timers flyout.
   - **System Telemetry**: native user-mode CPU, RAM, multi-disk, and network metrics via Windows `PDH`, plus optional `NVML` (`nvml.dll`) GPU stats or an external telemetry bridge URL.
   - **Peripheral Batteries**: adaptive dock pills and detailed Liquid Glass flyout with meters and charge history sparklines.
   - **Network & Bluetooth**: live Wi-Fi, Ethernet, and Bluetooth status widget and interactive flyout.
-  - **Volume Control**: master volume and audio output device switching.
+  - **Per-App Audio Mixer & Volume Control**: master volume, audio output device switching, and per-app volume and mute controls.
   - **Clock & Date**: 12h/24h format, optional seconds, and world clocks.
-  - **System Tray Overflow (`^`)**: Liquid Glass flyout for background system tray icons.
+  - **System Tray Overflow (`^`)**: Liquid Glass flyout for background system tray icons with native right-click menu and left-click tray actions.
+  - **Notifications**: in-app notifications flyout with unread bell badge.
+  - **Folder Stacks**, **Virtual Desktops**, and **Focus Mode** (Pomodoro) dock widgets.
   - **Power & Session**: Lock, Switch User, Sign Out, Sleep, Restart, and Shut Down (with confirmation prompts for Sign Out, Restart, and Shut Down).
   - **Custom Shortcuts**: user-defined dock buttons with custom commands, arguments, and icons.
 
@@ -81,22 +67,28 @@ Download the `.msi` installer or the portable `.zip` from the [latest release](h
   - **Bluetooth / BLE** battery service devices
 - Per-device custom names, ordering, visibility toggles, low/critical alert thresholds, visual and audio alerts (with fullscreen deferral), charge history sparklines, and hardware diagnostics export.
 
-### Fullscreen Launchpad & Spotlight (`miniglass-launcher`)
-- Safe `WH_KEYBOARD_LL` hook: pressing standalone `Win` (or `Alt+Space`, or both) opens the Launchpad on the cursor's monitor, while all native shortcuts (`Win+E`, `Win+R`, `Win+Shift+S`, `Win+L`, `Win+Tab`, `Win+1..9`, etc.) pass through untouched.
-- Instant *Type-to-Search* for installed apps, inline calculator, configurable web search, and system/power actions.
+### Launchpad & Spotlight (`miniglass-launcher`)
+- Safe `WH_KEYBOARD_LL` hook: pressing standalone `Win` (or `Alt+Space`, or both) opens the Launchpad on the cursor's monitor, while all native Windows shortcuts (`Win+E`, `Win+R`, `Win+Shift+S`, `Win+L`, `Win+Tab`, `Win+1..9`, etc.) pass through untouched.
+- Instant *Type-to-Search* for installed apps, inline calculator, configurable web search, emoji search (`e:`), browser bookmarks (`b:`), and quick commands (`timer`, `todo`, `audio:`, `kill:`, `color`, `focus`).
 - Customizable sections (*Quick Widgets* strip, *Pinned & Apps* tile grid, *Shortcuts & Actions* bar) with drag reordering and Liquid Glass context menus.
 
 ### Desktop Glass Widgets (`miniglass-widgets`)
-- Draggable and resizable widgets across any monitor with toggleable grid snapping, alignment guides, per-widget opacity, and optional theme override:
-  - **Media Player**, **Clock & Calendar**, **To-Dos & Notes**, **Calculator**, **Alarms & Stopwatch**, **System Monitor**, and **Peripheral Batteries**.
+- Draggable and resizable widgets across any monitor with toggleable grid snapping, smart alignment guides, per-widget opacity, and optional theme override:
+  - **Media Player** (with live audio spectrum), **Clock & Calendar**, **To-Dos & Notes**, **Calculator**, **Alarms & Stopwatch**, **System Monitor**, and **Peripheral Batteries**.
 
-### Shader Wallpapers & OLED Screensaver (`miniglass-wallpaper`, `miniglass-screensaver`)
-- `Progman`/`WorkerW` wallpaper renderer with aspect-fill cropping, bundled minimalist starter packs matched to each theme, optional online pack sync, custom folder rotation, shuffle, and multi-monitor sync.
-- Six HLSL shader transitions: *Crossfade*, *Liquid Ripple*, *Ink Contagion*, *Radial Wipe*, *Glass Slide*, and *Iris Blur*, plus automatic accent palette extraction.
-- OLED-safe animated screensaver with three styles (*Liquid Aurora*, *Cosmic Orbit*, *Breathing Halo*), clock/date, seconds arc, animated media pill, brightness cap, pixel-shift anti-burn-in, and automatic suppression during fullscreen apps/games or active audio/video playback.
+### Window Tiling & Color Picker (`apps/miniglass`)
+- **Liquid Glass Window Tiling**: interactive overlay supporting halves, thirds, quadrants, and vertical split zones via `Win+Alt+Arrows` or by holding `Shift` while dragging a window.
+- **Color Picker**: screen magnifier overlay that copies `#HEX` or `rgb()` values to the clipboard.
 
-### Settings UI & Auto-Updater (`apps/miniglass`, `miniglass-updater`)
-- Built-in animated Liquid Glass Settings window with 8 tabs: *Modules*, *Themes*, *Dock*, *Launcher*, *Widgets*, *Peripherals & Battery*, *Wallpaper & OLED*, and *Updates*.
+### Live & Shader Wallpapers + OLED Screensaver (`miniglass-wallpaper`, `miniglass-screensaver`)
+- `Progman`/`WorkerW` wallpaper renderer supporting bundled minimalist starter packs matched to each theme, custom folder rotation with shuffle and multi-monitor sync, looping `.mp4`/`.webm` video wallpapers, and real-time HLSL live shaders (*Liquid Caustics*, *Aurora Drift*, *Weather Sky*).
+- Six HLSL shader transitions (*Crossfade*, *Liquid Ripple*, *Ink Contagion*, *Radial Wipe*, *Glass Slide*, *Iris Blur*) plus automatic accent palette extraction.
+- OLED-safe animated screensaver with three styles (*Liquid Aurora*, *Cosmic Orbit*, *Breathing Halo*), clock/date, seconds arc, animated media pill with audio spectrum, brightness cap, pixel-shift anti-burn-in, and automatic suppression during fullscreen apps/games or active audio/video playback.
+
+### Settings UI, Onboarding, Localization & Auto-Updater (`apps/miniglass`, `miniglass-updater`)
+- **10 languages**: English, Spanish, French, Portuguese, German, Italian, Chinese, Japanese, Korean, and Russian, switchable at runtime.
+- **First-run onboarding wizard**: three-step Liquid Glass assistant (language, theme and opacity, taskbar and `Win` key behavior) that can be relaunched from Settings.
+- Built-in animated Liquid Glass Settings window with instant search across tabs (*Modules*, *Themes*, *Dock*, *Launcher*, *Widgets*, *Peripherals & Battery*, *Wallpaper & OLED*, *Updates*), plus FPS, memory, and hook diagnostics with `.zip` export (anonymizing personal notes, to-dos, and weather city).
 - Optional GitHub Releases updater with SHA-256 checksum verification and fullscreen-aware silent restart deferral.
 
 ---
@@ -105,14 +97,14 @@ Download the `.msi` installer or the portable `.zip` from the [latest release](h
 
 | Crate | Role |
 | :--- | :--- |
-| `apps/miniglass` | Main desktop host, event loop, tray icon, desktop right-click menu, and Settings UI |
-| `crates/miniglass-core` | Configuration, monitors, Windows taskbar control, SMTC, telemetry, connectivity, power, and audio |
+| `apps/miniglass` | Main desktop host, event loop, tray icon, desktop menu, tiling overlay, color picker, onboarding, and Settings UI |
+| `crates/miniglass-core` | Configuration, monitors, Windows taskbar control, SMTC, telemetry, connectivity, power, i18n, and audio |
 | `crates/miniglass-render` | Direct3D 11, DirectComposition, Direct2D/DirectWrite, HLSL shaders, animations, and context menus |
 | `crates/miniglass-dock` | Multi-monitor dock layout, app strip, dock widgets, and Liquid Glass flyouts |
 | `crates/miniglass-launcher` | Safe `Win`-key hook, app indexing, Spotlight search, calculator, and Launchpad grid |
 | `crates/miniglass-widgets` | Desktop glass widgets, grid snap, alignment guides, and widget context menus |
 | `crates/miniglass-battery` | Wireless peripheral battery collectors, history store, intelligence, and alerts |
-| `crates/miniglass-wallpaper` | `Progman`/`WorkerW` wallpaper host, theme starter packs, and HLSL transition renderer |
+| `crates/miniglass-wallpaper` | `Progman`/`WorkerW` wallpaper host, theme starter packs, live shaders, video playback, and transitions |
 | `crates/miniglass-screensaver` | OLED-safe shader screensaver with clock, media pill, and pixel-shift |
 | `crates/miniglass-updater` | GitHub Releases checker, SHA-256 verifier, and fullscreen-aware update applier |
 
