@@ -182,8 +182,13 @@ fn build_apply_update_script(pid: u32, downloaded_pkg: &Path, current_exe: &Path
     {
         format!(
             "Wait-Process -Id {pid} -ErrorAction SilentlyContinue\n\
-             Start-Process msiexec.exe -ArgumentList '/i','\"{pkg}\"','/qn','/norestart' -Wait\n\
-             Start-Process -FilePath '{exe}'\n\
+             $msi = Start-Process msiexec.exe -ArgumentList '/i','\"{pkg}\"','/qn','/norestart' -Wait -PassThru\n\
+             $installedExe = Join-Path $env:LOCALAPPDATA 'MiniGlass\\miniglass.exe'\n\
+             if ($msi -and ($msi.ExitCode -eq 0 -or $msi.ExitCode -eq 3010) -and (Test-Path $installedExe)) {{\n\
+                 Start-Process -FilePath $installedExe\n\
+             }} else {{\n\
+                 Start-Process -FilePath '{exe}'\n\
+             }}\n\
              {cleanup}",
         )
     } else {
@@ -256,6 +261,8 @@ mod tests {
         let msi = Path::new(r"C:\Temp\MiniGlass-v0.2.0-x64.msi");
         let exe = Path::new(r"C:\Users\O'Connor\AppData\Local\MiniGlass\miniglass.exe");
         let script = build_apply_update_script(1234, msi, exe);
+        assert!(script.contains("$installedExe = Join-Path $env:LOCALAPPDATA 'MiniGlass\\miniglass.exe'"));
+        assert!(script.contains("Start-Process -FilePath $installedExe"));
         assert!(script.contains(
             "Start-Process -FilePath 'C:\\Users\\O''Connor\\AppData\\Local\\MiniGlass\\miniglass.exe'"
         ));
