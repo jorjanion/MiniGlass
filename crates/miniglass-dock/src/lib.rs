@@ -406,6 +406,7 @@ pub struct DockController {
     focus_state: FocusModeState,
     external_focus_managed: bool,
     pending_focus_actions: Vec<FocusAction>,
+    audio_spectrum: [f32; 16],
     last_system_battery: SystemBatteryStatus,
     last_system_battery_poll: Instant,
     cached_dock_cfg: DockConfig,
@@ -457,6 +458,7 @@ impl DockController {
             focus_state: FocusModeState::default(),
             external_focus_managed: false,
             pending_focus_actions: Vec::new(),
+            audio_spectrum: [0.0; 16],
             last_system_battery: query_system_battery_status(),
             last_system_battery_poll: Instant::now(),
             cached_dock_cfg: DockConfig::default(),
@@ -575,6 +577,26 @@ impl DockController {
     /// Drains user-triggered focus mode actions from the dock Pomodoro pill.
     pub fn take_focus_actions(&mut self) -> Vec<FocusAction> {
         std::mem::take(&mut self.pending_focus_actions)
+    }
+
+    /// Feeds the latest 16-band WASAPI loopback audio spectrum into the dock Media pill.
+    ///
+    /// When all bands remain effectively unchanged (such as during silence), this is a no-op
+    /// and triggers zero redraws.
+    pub fn set_audio_spectrum(&mut self, bands: &[f32; 16]) {
+        let mut changed = false;
+        for (dst, &src) in self.audio_spectrum.iter_mut().zip(bands.iter()) {
+            let clamped = src.clamp(0.0, 1.0);
+            if (*dst - clamped).abs() >= 0.012 {
+                *dst = clamped;
+                changed = true;
+            }
+        }
+        if changed {
+            for inst in &mut self.instances {
+                inst.force_redraw = true;
+            }
+        }
     }
 
     /// Handles a `WM_DROPFILES` message routed to a dock surface (`hdrop_raw` = `wParam`).
@@ -3127,6 +3149,11 @@ impl DockController {
                 std::mem::discriminant(&self.focus_state.phase()).hash(&mut h);
                 self.focus_state.is_paused().hash(&mut h);
                 self.focus_state.remaining().as_secs().hash(&mut h);
+                if cfg.enable_audio_visualizer && media.is_playing {
+                    for band in &self.audio_spectrum {
+                        ((band * 32.0).round() as i32).hash(&mut h);
+                    }
+                }
                 h.finish()
             };
 
@@ -3214,6 +3241,7 @@ impl DockController {
             let extra_state = DockExtraState {
                 virtual_desktops: &self.virtual_desktops,
                 focus: &self.focus_state,
+                audio_spectrum: &self.audio_spectrum,
             };
             let outcome = inst.surface.render_frame_deferred_commit(&[glass], |ctx, dip_w, dip_h| {
                 draw_dock_d2d(

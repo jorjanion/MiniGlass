@@ -41,6 +41,43 @@ use crate::{pt_in_rect, step_hover, SHADOW_PAD_DIP};
 pub(crate) struct DockExtraState<'a> {
     pub(crate) virtual_desktops: &'a VirtualDesktopSnapshot,
     pub(crate) focus: &'a FocusModeState,
+    pub(crate) audio_spectrum: &'a [f32; 16],
+}
+
+pub(crate) fn spectrum_has_signal(spectrum: &[f32; 16]) -> bool {
+    spectrum.iter().any(|&v| v > 0.02)
+}
+
+fn draw_mini_spectrum_bars(
+    ctx: &ID2D1DeviceContext,
+    rect: [f32; 4],
+    spectrum: &[f32; 16],
+    accent: [f32; 4],
+) {
+    const BARS: usize = 6;
+    let gap = 1.6;
+    let bar_w = ((rect[2] - gap * (BARS as f32 - 1.0)) / BARS as f32).clamp(1.6, 3.0);
+    let total_w = bar_w * BARS as f32 + gap * (BARS as f32 - 1.0);
+    let start_x = rect[0] + (rect[2] - total_w) * 0.5;
+    let max_h = rect[3].max(4.0);
+    for i in 0..BARS {
+        let lo = (i * 16) / BARS;
+        let hi = (((i + 1) * 16) / BARS).max(lo + 1).min(16);
+        let avg: f32 = spectrum[lo..hi].iter().copied().sum::<f32>() / (hi - lo) as f32;
+        let level = avg.clamp(0.0, 1.0);
+        let bh = (2.2 + level * (max_h - 2.2)).clamp(2.2, max_h);
+        let bx = start_x + i as f32 * (bar_w + gap);
+        let by = rect[1] + max_h - bh;
+        let alpha = 0.42 + 0.54 * level;
+        draw_glass_pill(
+            ctx,
+            [bx, by, bar_w, bh],
+            bar_w * 0.5,
+            [accent[0], accent[1], accent[2], alpha],
+            [0.0; 4],
+            0.0,
+        );
+    }
 }
 
 fn horizontal_media_width_dip(media: &MediaSnapshot, lyric: Option<&str>) -> f32 {
@@ -1418,7 +1455,11 @@ fn draw_widget_h(
                     media.is_playing,
                 );
                 let txt_x = art_r[0] + art_sz + 7.0;
-                let text_w = (r[2] - 78.0 - (txt_x - r[0])).max(76.0);
+                let show_spec = cfg.enable_audio_visualizer
+                    && media.is_playing
+                    && spectrum_has_signal(extra.audio_spectrum);
+                let spec_reserve = if show_spec { 24.0 } else { 0.0 };
+                let text_w = (r[2] - 78.0 - spec_reserve - (txt_x - r[0])).max(58.0);
                 let title = truncate_chars(&media.title, if lyric.is_some() { 22 } else { 16 });
                 let sub = lyric
                     .filter(|l| !l.trim().is_empty())
@@ -1460,6 +1501,15 @@ fn draw_widget_h(
                         500,
                         text_pri,
                         false,
+                    );
+                }
+                if show_spec {
+                    let spec_x = r[0] + r[2] - 75.0 - 23.0;
+                    draw_mini_spectrum_bars(
+                        ctx,
+                        [spec_x, center_y - 7.5, 20.0, 15.0],
+                        extra.audio_spectrum,
+                        accent,
                     );
                 }
                 r[0] + r[2] - 75.0
@@ -2522,6 +2572,17 @@ fn draw_widget_v(
                 },
                 if media.is_playing { accent } else { text_pri },
             );
+            if cfg.enable_audio_visualizer
+                && media.is_playing
+                && spectrum_has_signal(extra.audio_spectrum)
+            {
+                draw_mini_spectrum_bars(
+                    ctx,
+                    [play_r[0] + 6.0, play_r[1] + play_r[3] - 6.0, play_r[2] - 12.0, 5.0],
+                    extra.audio_spectrum,
+                    accent,
+                );
+            }
             if hp > 0.01 {
                 draw_glass_pill(
                     ctx,
