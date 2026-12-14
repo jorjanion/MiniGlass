@@ -64,6 +64,7 @@ pub struct ScreensaverController {
     last_cursor: Option<[i32; 2]>,
     manual_trigger: bool,
     last_block_at: Option<Instant>,
+    audio_spectrum: [f32; 16],
 }
 
 impl ScreensaverController {
@@ -76,7 +77,22 @@ impl ScreensaverController {
             last_cursor: None,
             manual_trigger: false,
             last_block_at: None,
+            audio_spectrum: [0.0; 16],
         }
+    }
+
+    pub fn set_audio_spectrum(&mut self, bands: &[f32; 16]) {
+        for (dst, &src) in self.audio_spectrum.iter_mut().zip(bands.iter()) {
+            *dst = if src.is_finite() {
+                src.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+        }
+    }
+
+    pub fn audio_spectrum(&self) -> &[f32; 16] {
+        &self.audio_spectrum
     }
 
     pub fn replace_device(&mut self, device: Arc<RenderDevice>) {
@@ -276,6 +292,12 @@ impl ScreensaverController {
         let date_str = format_oled_date(&st);
         let seconds_frac = (st.wSecond as f32 + st.wMilliseconds as f32 / 1000.0) / 60.0;
 
+        let effective_spectrum = if cfg.enable_audio_visualizer {
+            self.audio_spectrum
+        } else {
+            [0.0; 16]
+        };
+
         for ss in &mut self.surfaces {
             let sw = ss.surface.width as f32;
             let sh = ss.surface.height as f32;
@@ -310,6 +332,7 @@ impl ScreensaverController {
                     cfg,
                     accent,
                     media,
+                    &effective_spectrum,
                     orbit,
                     time_sec,
                     seconds_frac,
@@ -386,5 +409,23 @@ mod tests {
         let c = cap_oled_color([1.0, 0.8, 0.5], 0.4, 0.9);
         assert!(c[0] <= 0.401 && c[1] <= 0.321 && c[2] <= 0.201);
         assert!((c[3] - 0.9).abs() < 1e-4);
+    }
+
+    #[test]
+    fn audio_spectrum_setter_sanitizes_and_clamps_bands() {
+        let dev = RenderDevice::new().expect("render device");
+        let mut ctrl = ScreensaverController::new(dev);
+
+        let mut bands = [0.0f32; 16];
+        bands[0] = -1.0;
+        bands[4] = 0.72;
+        bands[8] = 2.5;
+        bands[15] = f32::INFINITY;
+        ctrl.set_audio_spectrum(&bands);
+
+        assert_eq!(ctrl.audio_spectrum()[0], 0.0);
+        assert!((ctrl.audio_spectrum()[4] - 0.72).abs() < 1e-5);
+        assert_eq!(ctrl.audio_spectrum()[8], 1.0);
+        assert_eq!(ctrl.audio_spectrum()[15], 0.0);
     }
 }

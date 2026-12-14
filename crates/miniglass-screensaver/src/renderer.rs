@@ -146,6 +146,7 @@ pub fn draw_screensaver_d2d(
     cfg: &MiniGlassConfig,
     accent: [f32; 4],
     media: &MediaSnapshot,
+    audio_spectrum: &[f32; 16],
     orbit: [f32; 2],
     time_sec: f32,
     seconds_frac: f32,
@@ -256,7 +257,7 @@ pub fn draw_screensaver_d2d(
         }
     }
 
-    // 3. Sleek floating Now Playing glass pill with gentle animated audio bars
+    // 3. Sleek floating Now Playing glass pill with gentle animated or live spectrum audio bars
     if has_media_pill(cfg, media) {
         let pill = now_playing_rect_dip(dip_w, dip_h, cfg, orbit);
         draw_now_playing_pill(
@@ -266,6 +267,7 @@ pub fn draw_screensaver_d2d(
             pill,
             accent,
             media,
+            audio_spectrum,
             bright,
             ui_alpha,
             time_sec,
@@ -710,6 +712,7 @@ fn draw_now_playing_pill(
     pill: [f32; 4],
     accent: [f32; 4],
     media: &MediaSnapshot,
+    audio_spectrum: &[f32; 16],
     bright: f32,
     alpha: f32,
     time_sec: f32,
@@ -740,37 +743,64 @@ fn draw_now_playing_pill(
         cap_oled_color([accent[0], accent[1], accent[2]], bright, 0.94 * alpha),
     );
 
-    // Gentle animated audio bars on the right side of the glass pill
-    let bars_w = 26.0;
+    // Live 16-band OLED-safe audio spectrum bars (or gentle 4-bar fallback when idle/silent)
+    let has_live_spectrum = media.is_playing && audio_spectrum.iter().any(|&v| v > 0.01);
+    let bars_w = if has_live_spectrum { 56.0 } else { 26.0 };
     let bars_x = pill[0] + pill[2] - bars_w - 14.0;
-    let bars_base_y = pill[1] + pill[3] * 0.5 + 7.0;
-    let bar_w = 2.6;
-    let bar_gap = 2.8;
-    for b in 0..4usize {
-        let fb = b as f32;
-        let h_norm = if media.is_playing {
-            0.28 + 0.72 * (0.5 + 0.5 * (time_sec * (3.2 + fb * 0.85) + fb * 1.4).sin())
-        } else {
-            0.22 + 0.08 * (fb % 2.0)
-        };
-        let bh = 3.5 + h_norm * 13.0;
-        let bx = bars_x + fb * (bar_w + bar_gap);
-        draw_glass_pill(
-            ctx,
-            [bx, bars_base_y - bh, bar_w, bh],
-            1.3,
-            cap_oled_color(
-                [
-                    0.35 + accent[0] * 0.65,
-                    0.45 + accent[1] * 0.55,
-                    0.55 + accent[2] * 0.45,
-                ],
-                bright,
-                (if media.is_playing { 0.86 } else { 0.42 }) * alpha,
-            ),
-            [0.0; 4],
-            0.0,
-        );
+    let bars_base_y = pill[1] + pill[3] * 0.5 + 8.0;
+
+    if has_live_spectrum {
+        let bar_w = 2.2;
+        let bar_gap = 1.35;
+        let max_h = 18.0;
+        for (i, &band) in audio_spectrum.iter().enumerate() {
+            let level = band.clamp(0.0, 1.0).powf(0.84);
+            let bh = (2.5 + level * (max_h - 2.5)).clamp(2.5, max_h);
+            let bx = bars_x + i as f32 * (bar_w + bar_gap);
+            let freq_t = i as f32 / 15.0;
+            let bar_rgb = [
+                (0.28 + accent[0] * 0.72 + 0.16 * freq_t).min(1.0),
+                (0.38 + accent[1] * 0.62 + 0.12 * freq_t).min(1.0),
+                (0.52 + accent[2] * 0.48 + 0.14 * freq_t).min(1.0),
+            ];
+            draw_glass_pill(
+                ctx,
+                [bx, bars_base_y - bh, bar_w, bh],
+                bar_w * 0.5,
+                cap_oled_color(bar_rgb, bright, (0.48 + 0.42 * level) * alpha),
+                [0.0; 4],
+                0.0,
+            );
+        }
+    } else {
+        let bar_w = 2.6;
+        let bar_gap = 2.8;
+        for b in 0..4usize {
+            let fb = b as f32;
+            let h_norm = if media.is_playing {
+                0.28 + 0.72 * (0.5 + 0.5 * (time_sec * (3.2 + fb * 0.85) + fb * 1.4).sin())
+            } else {
+                0.22 + 0.08 * (fb % 2.0)
+            };
+            let bh = 3.5 + h_norm * 13.0;
+            let bx = bars_x + fb * (bar_w + bar_gap);
+            draw_glass_pill(
+                ctx,
+                [bx, bars_base_y - bh, bar_w, bh],
+                1.3,
+                cap_oled_color(
+                    [
+                        0.35 + accent[0] * 0.65,
+                        0.45 + accent[1] * 0.55,
+                        0.55 + accent[2] * 0.45,
+                    ],
+                    bright,
+                    (if media.is_playing { 0.86 } else { 0.42 }) * alpha,
+                ),
+                [0.0; 4],
+                0.0,
+            );
+        }
     }
 
     let text_x = badge[0] + badge[2] + 12.0;
