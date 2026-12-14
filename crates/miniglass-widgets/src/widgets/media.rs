@@ -29,6 +29,7 @@ pub(super) fn draw_media_player_widget(
     tokens: &ThemeTokens,
     accent: [f32; 4],
     media: &MediaSnapshot,
+    audio_spectrum: &[f32; 16],
     seek_preview_sec: Option<f64>,
     album_bmp: Option<&ID2D1Bitmap1>,
     lang: Language,
@@ -39,6 +40,8 @@ pub(super) fn draw_media_player_widget(
     let text_sec = tokens.text_secondary;
     let soft_fill = surface_fill(tokens, 0.08);
     let is_tall = ih >= 164.0 && iw <= ih * 1.45;
+    let has_live_spectrum =
+        media.active && media.is_playing && audio_spectrum.iter().any(|&v| v > 0.01);
     let display_pos_sec = seek_preview_sec
         .unwrap_or_else(|| media.live_position_sec())
         .max(0.0);
@@ -73,6 +76,34 @@ pub(super) fn draw_media_player_widget(
             album_bmp,
             media.is_playing,
         );
+        if has_live_spectrum {
+            let spec_pill = [
+                art_r[0] + 6.0,
+                art_r[1] + art_sz - 22.0,
+                (art_sz - 12.0).max(24.0),
+                16.0,
+            ];
+            draw_glass_pill(
+                ctx,
+                spec_pill,
+                8.0,
+                [0.02, 0.03, 0.05, if tokens.oled_pure { 0.72 } else { 0.56 }],
+                hairline_color(tokens, 0.16),
+                0.6,
+            );
+            draw_audio_spectrum_bars(
+                ctx,
+                [
+                    spec_pill[0] + 5.0,
+                    spec_pill[1] + 2.5,
+                    (spec_pill[2] - 10.0).max(16.0),
+                    spec_pill[3] - 5.0,
+                ],
+                audio_spectrum,
+                accent,
+                tokens.oled_pure,
+            );
+        }
 
         let info_y = art_r[1] + art_sz + 12.0;
         draw_text_centered(
@@ -155,7 +186,13 @@ pub(super) fn draw_media_player_widget(
     let tx = ix + art_sz + 16.0;
     let tw = (ix + iw - tx).max(80.0);
 
-    let eq_w = if media.active && media.is_playing {
+    let eq_w = if has_live_spectrum {
+        if tw >= 150.0 {
+            58.0
+        } else {
+            38.0
+        }
+    } else if media.active && media.is_playing {
         20.0
     } else {
         0.0
@@ -171,7 +208,16 @@ pub(super) fn draw_media_player_widget(
         false,
         false,
     );
-    if media.active && media.is_playing {
+    if has_live_spectrum {
+        let bars_w = (eq_w - 6.0).max(28.0);
+        draw_audio_spectrum_bars(
+            ctx,
+            [tx + tw - bars_w, art_y + 4.0, bars_w, 14.0],
+            audio_spectrum,
+            accent,
+            tokens.oled_pure,
+        );
+    } else if media.active && media.is_playing {
         draw_equalizer_bars(ctx, [tx + tw - 14.0, art_y + 5.0, 14.0, 12.0], accent);
     }
     draw_text(
@@ -523,4 +569,42 @@ fn draw_album_artwork(
         },
     );
     draw_glass_pill(ctx, rect, radius, [0.0; 4], hairline_color(tokens, 0.20), 0.8);
+}
+
+fn draw_audio_spectrum_bars(
+    ctx: &ID2D1DeviceContext,
+    rect: [f32; 4],
+    bands: &[f32; 16],
+    accent: [f32; 4],
+    oled_pure: bool,
+) {
+    let [rx, ry, rw, rh] = rect;
+    if rw < 12.0 || rh < 4.0 {
+        return;
+    }
+    let bar_count: usize = if rw >= 48.0 { 16 } else { 8 };
+    let gap = if bar_count == 16 { 1.3 } else { 1.8 };
+    let bar_w = ((rw - gap * (bar_count as f32 - 1.0)) / bar_count as f32).max(1.4);
+    let step = 16 / bar_count;
+    let luma_scale = if oled_pure { 0.65 } else { 1.0 };
+
+    for i in 0..bar_count {
+        let mut level = 0.0f32;
+        for k in 0..step {
+            level += bands[i * step + k].clamp(0.0, 1.0);
+        }
+        level /= step as f32;
+        let shaped = level.powf(0.82).clamp(0.0, 1.0);
+        let bh = (2.0 + shaped * (rh - 2.0)).clamp(2.0, rh);
+        let bx = rx + i as f32 * (bar_w + gap);
+        let by = ry + (rh - bh);
+        let freq_t = i as f32 / (bar_count.saturating_sub(1).max(1) as f32);
+        let col = [
+            ((accent[0] * (1.0 - 0.22 * freq_t) + 0.22 * freq_t) * luma_scale).clamp(0.0, 1.0),
+            ((accent[1] * (1.0 - 0.12 * freq_t) + 0.18 * freq_t) * luma_scale).clamp(0.0, 1.0),
+            ((accent[2] * (1.0 - 0.05 * freq_t) + 0.20 * freq_t) * luma_scale).clamp(0.0, 1.0),
+            (accent[3] * (0.52 + 0.44 * shaped)).clamp(0.0, 1.0),
+        ];
+        draw_glass_pill(ctx, [bx, by, bar_w, bh], bar_w * 0.5, col, [0.0; 4], 0.0);
+    }
 }

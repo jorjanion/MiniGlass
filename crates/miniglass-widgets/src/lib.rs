@@ -77,8 +77,26 @@ pub struct WidgetsController {
     pub config_dirty: bool,
     last_edit_mode: bool,
     last_accent: [f32; 4],
+    audio_spectrum: [f32; 16],
+    focus_dimming: bool,
     pending_events: Vec<WidgetEvent>,
     cached_backdrops: Vec<(MonitorInfo, SharedBackdrop)>,
+}
+
+/// Returns the opacity multiplier applied to a widget during Focus Mode.
+/// Time-related primary widgets stay full opacity while secondary widgets dim smoothly.
+pub fn focus_opacity_multiplier(kind: WidgetKind, focus_dimming: bool) -> f32 {
+    if !focus_dimming {
+        return 1.0;
+    }
+    match kind {
+        WidgetKind::ClockCalendar | WidgetKind::AlarmStopwatch => 1.0,
+        WidgetKind::MediaPlayer
+        | WidgetKind::TodoNotes
+        | WidgetKind::Calculator
+        | WidgetKind::SystemMonitor
+        | WidgetKind::Battery => 0.42,
+    }
 }
 
 impl WidgetsController {
@@ -90,9 +108,38 @@ impl WidgetsController {
             config_dirty: false,
             last_edit_mode: false,
             last_accent: [0.42, 0.72, 1.0, 1.0],
+            audio_spectrum: [0.0; 16],
+            focus_dimming: false,
             pending_events: Vec::new(),
             cached_backdrops: Vec::new(),
         }
+    }
+
+    pub fn set_audio_spectrum(&mut self, bands: &[f32; 16]) {
+        for (dst, &src) in self.audio_spectrum.iter_mut().zip(bands.iter()) {
+            *dst = if src.is_finite() {
+                src.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+        }
+    }
+
+    pub fn audio_spectrum(&self) -> &[f32; 16] {
+        &self.audio_spectrum
+    }
+
+    pub fn set_focus_dimming(&mut self, active: bool) {
+        if self.focus_dimming != active {
+            self.focus_dimming = active;
+            for w in self.windows.values_mut() {
+                w.force_redraw = true;
+            }
+        }
+    }
+
+    pub fn focus_dimming(&self) -> bool {
+        self.focus_dimming
     }
 
     pub fn replace_device(&mut self, device: Arc<RenderDevice>) {
@@ -1202,18 +1249,39 @@ impl WidgetsController {
                 }
             }
 
-            let tokens = inst
+            let mut tokens = inst
                 .theme_override
                 .map(ThemeTokens::from_preset)
                 .unwrap_or_else(|| global_tokens.clone());
 
+            let focus_mul = focus_opacity_multiplier(inst.kind, self.focus_dimming);
+            let content_alpha_mul = if focus_mul < 0.99 {
+                0.45 + 0.55 * focus_mul
+            } else {
+                1.0
+            };
+            tokens.text_primary[3] *= content_alpha_mul;
+            tokens.text_secondary[3] *= content_alpha_mul;
+            let widget_accent = [
+                accent[0],
+                accent[1],
+                accent[2],
+                accent[3] * content_alpha_mul,
+            ];
+            let effective_spectrum = if cfg.enable_audio_visualizer {
+                self.audio_spectrum
+            } else {
+                [0.0; 16]
+            };
+
             let sw = win.surface.width as f32;
             let sh = win.surface.height as f32;
             let widget_opacity =
-                (cfg.glass.effective_widgets() * inst.opacity.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                (cfg.glass.effective_widgets() * inst.opacity.clamp(0.0, 1.0) * focus_mul)
+                    .clamp(0.0, 1.0);
             let glass = make_widget_glass_uniform(
                 &tokens,
-                accent,
+                widget_accent,
                 widget_opacity,
                 sw,
                 sh,
@@ -1275,6 +1343,7 @@ impl WidgetsController {
                 win.monitor.scale_factor.to_bits().hash(&mut h);
                 win.backdrop_version.hash(&mut h);
                 edit_mode.hash(&mut h);
+                focus_mul.to_bits().hash(&mut h);
                 std::mem::discriminant(&inst.kind).hash(&mut h);
                 match inst.kind {
                     WidgetKind::MediaPlayer => {
@@ -1290,6 +1359,15 @@ impl WidgetsController {
                             };
                             pos_q.hash(&mut h);
                             (media.duration_sec.round() as i64).hash(&mut h);
+                        }
+                        let spectrum_active = media.active
+                            && media.is_playing
+                            && effective_spectrum.iter().any(|&v| v > 0.01);
+                        spectrum_active.hash(&mut h);
+                        if spectrum_active {
+                            for b in effective_spectrum {
+                                ((b * 48.0).round() as u8).hash(&mut h);
+                            }
                         }
                     }
                     WidgetKind::ClockCalendar => {
@@ -1423,9 +1501,10 @@ impl WidgetsController {
                     inst.kind,
                     cfg,
                     &tokens,
-                    accent,
+                    widget_accent,
                     hw,
                     media,
+                    &effective_spectrum,
                     battery,
                     time_sec,
                     seek_preview,
@@ -1647,5 +1726,32 @@ mod tests {
             },
         ];
         assert_eq!(next_todo_id(&items), "t-5");
+    }
+
+    #[test]
+    fn audio_spectrum_sanitizes_and_focus_dimming_targets_secondary_widgets() {
+        let dev = RenderDevice::new().expect("render device");
+        let mut ctrl = WidgetsController::new(dev);
+
+        let mut bands = [0.0f32; 16];
+        bands[0] = -0.5;
+        bands[1] = 0.65;
+        bands[2] = 1.8;
+        bands[3] = f32::NAN;
+        ctrl.set_audio_spectrum(&bands);
+        assert_eq!(ctrl.audio_spectrum()[0], 0.0);
+        assert!((ctrl.audio_spectrum()[1] - 0.65).abs() < 1e-5);
+        assert_eq!(ctrl.audio_spectrum()[2], 1.0);
+        assert_eq!(ctrl.audio_spectrum()[3], 0.0);
+
+        assert!(!ctrl.focus_dimming());
+        assert_eq!(focus_opacity_multiplier(WidgetKind::MediaPlayer, false), 1.0);
+        ctrl.set_focus_dimming(true);
+        assert!(ctrl.focus_dimming());
+        assert_eq!(focus_opacity_multiplier(WidgetKind::ClockCalendar, true), 1.0);
+        assert_eq!(focus_opacity_multiplier(WidgetKind::AlarmStopwatch, true), 1.0);
+        assert!(focus_opacity_multiplier(WidgetKind::MediaPlayer, true) < 0.6);
+        assert!(focus_opacity_multiplier(WidgetKind::SystemMonitor, true) < 0.6);
+        assert!(focus_opacity_multiplier(WidgetKind::TodoNotes, true) < 0.6);
     }
 }
