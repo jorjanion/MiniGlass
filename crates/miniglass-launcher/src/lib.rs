@@ -7,6 +7,7 @@ pub mod emojis;
 pub mod file_search;
 pub mod frecency;
 pub mod launchpad;
+pub mod quick_actions;
 pub mod search;
 pub mod win_hook;
 
