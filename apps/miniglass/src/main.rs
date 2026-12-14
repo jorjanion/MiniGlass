@@ -6,6 +6,8 @@ mod desktop_menu;
 #[allow(dead_code)]
 mod onboarding;
 mod settings_ui;
+#[allow(dead_code)]
+mod tiling_overlay;
 mod tray;
 
 use anyhow::Result;
