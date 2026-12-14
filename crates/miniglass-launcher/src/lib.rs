@@ -2,6 +2,7 @@ pub mod apps_index;
 pub mod calculator;
 pub mod clipboard;
 pub mod converter;
+pub mod emojis;
 pub mod file_search;
 pub mod frecency;
 pub mod launchpad;
