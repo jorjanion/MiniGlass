@@ -1185,6 +1185,19 @@ fn run_app() -> Result<()> {
                 DesktopMenuOutcome::OpenSettings => {
                     let _ = settings.open(&monitors);
                 }
+                DesktopMenuOutcome::OpenColorPicker => {
+                    if let Err(err) = color_picker.open(&monitors) {
+                        tracing::warn!("Failed to open Color Picker from desktop menu: {err:#}");
+                    }
+                }
+                DesktopMenuOutcome::ToggleFocusMode => {
+                    focus_state.toggle_pause();
+                    last_focus_display_sig = focus_display_signature(&focus_state);
+                    dock.set_focus_state(focus_state.clone());
+                    widgets.set_focus_dimming(
+                        cfg.focus.dim_secondary_widgets && focus_state.is_focusing(),
+                    );
+                }
             }
             needs_redraw = true;
         }

@@ -87,6 +87,8 @@ pub enum DesktopMenuOutcome {
     PreviewScreensaver,
     SetTheme(ThemeId),
     OpenSettings,
+    OpenColorPicker,
+    ToggleFocusMode,
 }
 
 #[derive(Debug, Clone)]
@@ -1561,6 +1563,8 @@ const CMD_TOOL_SCREENSHOT: u32 = 5520;
 const CMD_TOOL_CLIPBOARD_HIST: u32 = 5521;
 const CMD_TOOL_TERMINAL: u32 = 5522;
 const CMD_TOOL_TASKMGR: u32 = 5523;
+const CMD_TOOL_COLOR_PICKER: u32 = 5524;
+const CMD_TOOL_FOCUS_MODE: u32 = 5525;
 
 const DESKTOP_WIDGET_KINDS: [WidgetKind; 7] = [
     WidgetKind::MediaPlayer,
@@ -1963,6 +1967,11 @@ fn build_app_window_menu_items(
     ];
 
     let tools_items = vec![
+        MenuItem::action(CMD_TOOL_COLOR_PICKER, tr(lang, "context_menu.color_picker"))
+            .with_icon(MenuIcon::Palette),
+        MenuItem::action(CMD_TOOL_FOCUS_MODE, tr(lang, "context_menu.focus_mode"))
+            .with_icon(MenuIcon::Sparkles),
+        MenuItem::separator(),
         MenuItem::action(CMD_TOOL_SCREENSHOT, "Screenshot (Snipping Tool)")
             .with_icon(MenuIcon::Sparkles)
             .with_shortcut("Win+Shift+S"),
@@ -2089,6 +2098,8 @@ fn show_app_window_menu(
         }
         CMD_NEXT_WALLPAPER => DesktopMenuOutcome::NextWallpaper,
         CMD_MINIGLASS_SETTINGS => DesktopMenuOutcome::OpenSettings,
+        CMD_TOOL_COLOR_PICKER => DesktopMenuOutcome::OpenColorPicker,
+        CMD_TOOL_FOCUS_MODE => DesktopMenuOutcome::ToggleFocusMode,
         CMD_CLASSIC_WINDOWS_MENU => {
             replay_native_right_click(anchor_px);
             DesktopMenuOutcome::HandledLocally
@@ -2100,17 +2111,12 @@ fn show_app_window_menu(
     }
 }
 
-fn show_desktop_empty_menu(
-    device: &Arc<RenderDevice>,
-    theme: &GlassMenuTheme,
+fn build_desktop_empty_menu_items(
     cfg: &MiniGlassConfig,
-    anchor_px: [i32; 2],
-) -> DesktopMenuOutcome {
+    icons_visible: bool,
+    has_clip: bool,
+) -> Vec<MenuItem> {
     let lang = cfg.language;
-    let (_, listview_opt) = find_desktop_defview_and_listview();
-    let icons_visible = listview_opt.is_some_and(|lv| unsafe { IsWindowVisible(lv).as_bool() });
-    let has_clip = clipboard_has_files();
-
     let new_items = vec![
         MenuItem::action(CMD_NEW_FOLDER, tr(lang, "context_menu.new_folder")).with_icon(MenuIcon::Folder),
         MenuItem::action(CMD_NEW_TEXT_DOC, "New Text Document").with_icon(MenuIcon::FileText),
@@ -2167,7 +2173,7 @@ fn show_desktop_empty_menu(
             .with_icon(MenuIcon::Sparkles),
     ];
 
-    let mut items = Vec::with_capacity(20);
+    let mut items = Vec::with_capacity(22);
     items.push(MenuItem::header("Desktop · MiniGlass"));
     items.push(MenuItem::separator());
     if cfg.context_menu.show_manage_section {
@@ -2199,6 +2205,14 @@ fn show_desktop_empty_menu(
     if cfg.context_menu.show_miniglass_section {
         items.push(MenuItem::separator());
         items.push(
+            MenuItem::action(CMD_TOOL_COLOR_PICKER, tr(lang, "context_menu.color_picker"))
+                .with_icon(MenuIcon::Palette),
+        );
+        items.push(
+            MenuItem::action(CMD_TOOL_FOCUS_MODE, tr(lang, "context_menu.focus_mode"))
+                .with_icon(MenuIcon::Sparkles),
+        );
+        items.push(
             MenuItem::submenu(tr(lang, "widgets.title"), customize_items)
                 .with_icon(MenuIcon::Widgets),
         );
@@ -2219,7 +2233,19 @@ fn show_desktop_empty_menu(
                 .with_shortcut("Shift+RClick"),
         );
     }
-    let items = cleanup_separators(items);
+    cleanup_separators(items)
+}
+
+fn show_desktop_empty_menu(
+    device: &Arc<RenderDevice>,
+    theme: &GlassMenuTheme,
+    cfg: &MiniGlassConfig,
+    anchor_px: [i32; 2],
+) -> DesktopMenuOutcome {
+    let (_, listview_opt) = find_desktop_defview_and_listview();
+    let icons_visible = listview_opt.is_some_and(|lv| unsafe { IsWindowVisible(lv).as_bool() });
+    let has_clip = clipboard_has_files();
+    let items = build_desktop_empty_menu_items(cfg, icons_visible, has_clip);
 
     let Some(cmd) = show_glass_context_menu(device, theme, &items, Some(anchor_px)) else {
         return DesktopMenuOutcome::None;
@@ -2351,6 +2377,8 @@ fn show_desktop_empty_menu(
             DesktopMenuOutcome::HandledLocally
         }
         CMD_MINIGLASS_SETTINGS => DesktopMenuOutcome::OpenSettings,
+        CMD_TOOL_COLOR_PICKER => DesktopMenuOutcome::OpenColorPicker,
+        CMD_TOOL_FOCUS_MODE => DesktopMenuOutcome::ToggleFocusMode,
         CMD_CLASSIC_WINDOWS_MENU => {
             replay_native_right_click(anchor_px);
             DesktopMenuOutcome::HandledLocally
@@ -2540,5 +2568,42 @@ mod tests {
             _ => false,
         });
         assert!(has_es_close);
+    }
+
+    #[test]
+    fn desktop_and_app_menus_include_color_picker_and_focus_mode() {
+        let cfg = MiniGlassConfig {
+            language: Language::Es,
+            ..Default::default()
+        };
+        let desktop_items = build_desktop_empty_menu_items(&cfg, true, false);
+        assert!(desktop_items.iter().any(|m| matches!(
+            m,
+            MenuItem::Action { id, label, .. }
+            if *id == CMD_TOOL_COLOR_PICKER && label == tr(Language::Es, "context_menu.color_picker")
+        )));
+        assert!(desktop_items.iter().any(|m| matches!(
+            m,
+            MenuItem::Action { id, label, .. }
+            if *id == CMD_TOOL_FOCUS_MODE && label == tr(Language::Es, "context_menu.focus_mode")
+        )));
+
+        let app_items = build_app_window_menu_items(&cfg, "Browser", false, false);
+        let has_tools_picker = app_items.iter().any(|m| match m {
+            MenuItem::Submenu { items, .. } => items.iter().any(|c| matches!(
+                c,
+                MenuItem::Action { id, .. } if *id == CMD_TOOL_COLOR_PICKER
+            )),
+            _ => false,
+        });
+        let has_tools_focus = app_items.iter().any(|m| match m {
+            MenuItem::Submenu { items, .. } => items.iter().any(|c| matches!(
+                c,
+                MenuItem::Action { id, .. } if *id == CMD_TOOL_FOCUS_MODE
+            )),
+            _ => false,
+        });
+        assert!(has_tools_picker);
+        assert!(has_tools_focus);
     }
 }
