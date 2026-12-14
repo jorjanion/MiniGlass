@@ -33,7 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_SETCURSOR,
 };
 
-use miniglass_core::config::{ContextMenuConfig, LauncherHotkeyMode, WallpaperPackMode};
+use miniglass_core::config::{ContextMenuConfig, DockStackConfig, LauncherHotkeyMode, WallpaperPackMode};
 use miniglass_core::diagnostics::{export_diagnostics_zip, DiagnosticsSnapshot};
 use miniglass_core::i18n::{tr, Language};
 use miniglass_core::{
@@ -69,7 +69,7 @@ use theme_editor::{ThemeEditorSlider, ThemeEditorState};
 use widgets_helpers::{
     browse_for_folder, draw_compact_btn, draw_search_bar, draw_search_dropdown, draw_tab_icon,
     make_settings_glass_uniform, pick_export_diagnostics_zip_path, pick_export_toml_path,
-    pick_import_toml_path, sidebar_version_label,
+    pick_import_toml_path, pick_video_file_path, sidebar_version_label,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -216,6 +216,7 @@ pub struct SettingsWindow {
     user_themes: Vec<ThemeTokens>,
     theme_editor: ThemeEditorState,
     diagnostics: DiagnosticsSnapshot,
+    open_onboarding_requested: bool,
     profiles: Vec<String>,
     editing_profile_name: bool,
     editing_profile_name_buf: String,
@@ -272,6 +273,7 @@ impl SettingsWindow {
             user_themes: Vec::new(),
             theme_editor: ThemeEditorState::default(),
             diagnostics: DiagnosticsSnapshot::capture(0.0, false, false, 0),
+            open_onboarding_requested: false,
             profiles: Vec::new(),
             editing_profile_name: false,
             editing_profile_name_buf: String::new(),
@@ -315,6 +317,11 @@ impl SettingsWindow {
                 self.dirty = true;
             }
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn take_open_onboarding_request(&mut self) -> bool {
+        std::mem::take(&mut self.open_onboarding_requested)
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -367,6 +374,23 @@ impl SettingsWindow {
         self.diagnostics.mouse_hook_active.hash(&mut hasher);
         self.diagnostics.device_lost_recoveries.hash(&mut hasher);
         cfg.live_refraction_enabled.hash(&mut hasher);
+        cfg.enable_audio_visualizer.hash(&mut hasher);
+        cfg.tiling.enabled.hash(&mut hasher);
+        std::mem::discriminant(&cfg.tiling.default_layout).hash(&mut hasher);
+        cfg.tiling.gap_px.hash(&mut hasher);
+        cfg.tiling.hold_shift_to_tile.hash(&mut hasher);
+        cfg.focus.work_minutes.hash(&mut hasher);
+        cfg.focus.short_break_minutes.hash(&mut hasher);
+        cfg.focus.long_break_minutes.hash(&mut hasher);
+        cfg.focus.dim_secondary_widgets.hash(&mut hasher);
+        cfg.dock.stacks.len().hash(&mut hasher);
+        for st in &cfg.dock.stacks {
+            st.id.hash(&mut hasher);
+            st.name.hash(&mut hasher);
+            st.folder_path.hash(&mut hasher);
+        }
+        std::mem::discriminant(&cfg.wallpaper.live_shader).hash(&mut hasher);
+        cfg.wallpaper.video_path.hash(&mut hasher);
         self.profiles.hash(&mut hasher);
         self.editing_profile_name.hash(&mut hasher);
         self.editing_profile_name_buf.hash(&mut hasher);
@@ -1551,6 +1575,9 @@ impl SettingsWindow {
                         cfg.wallpaper.enabled = def.wallpaper.enabled;
                         cfg.screensaver.enabled = def.screensaver.enabled;
                         cfg.battery.enabled = def.battery.enabled;
+                        cfg.enable_audio_visualizer = def.enable_audio_visualizer;
+                        cfg.tiling = def.tiling;
+                        cfg.focus = def.focus;
                         cfg.context_menu.desktop_enabled = def.context_menu.desktop_enabled;
                         cfg.automation.battery_saver_enabled = def.automation.battery_saver_enabled;
                         cfg.automation.battery_reduce_blur = def.automation.battery_reduce_blur;
@@ -1738,6 +1765,51 @@ impl SettingsWindow {
             }
             HitBtn::ToggleBatteryModule => {
                 cfg.battery.enabled = !cfg.battery.enabled;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::ToggleAudioVisualizer => {
+                cfg.enable_audio_visualizer = !cfg.enable_audio_visualizer;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::ToggleTilingEnabled => {
+                cfg.tiling.enabled = !cfg.tiling.enabled;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::SetTilingLayout(layout) => {
+                cfg.tiling.default_layout = layout;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::AdjustTilingGap(delta) => {
+                cfg.tiling.gap_px = (cfg.tiling.gap_px + delta).clamp(0, 32);
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::ToggleTilingShiftDrag => {
+                cfg.tiling.hold_shift_to_tile = !cfg.tiling.hold_shift_to_tile;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::AdjustFocusWorkMin(delta) => {
+                cfg.focus.work_minutes = (cfg.focus.work_minutes as i32 + delta).clamp(5, 90) as u32;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::AdjustFocusShortBreakMin(delta) => {
+                cfg.focus.short_break_minutes =
+                    (cfg.focus.short_break_minutes as i32 + delta).clamp(1, 30) as u32;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::AdjustFocusLongBreakMin(delta) => {
+                cfg.focus.long_break_minutes =
+                    (cfg.focus.long_break_minutes as i32 + delta).clamp(5, 60) as u32;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::ToggleFocusDimWidgets => {
+                cfg.focus.dim_secondary_widgets = !cfg.focus.dim_secondary_widgets;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::OpenOnboardingWizard => {
+                cfg.onboarding_completed = false;
+                self.open_onboarding_requested = true;
+                self.status_banner = tr(cfg.language, "onboarding.title").to_string();
+                self.dirty = true;
                 SettingsEvent::ConfigChanged
             }
             HitBtn::ToggleDesktopContextMenu => {
@@ -2129,7 +2201,13 @@ impl SettingsWindow {
                         .find(|w| w.id == widget_id)
                         .map(|w| w.visible)
                         .unwrap_or_else(|| {
-                            if kind == DockWidgetKind::Notifications {
+                            if matches!(
+                                kind,
+                                DockWidgetKind::Notifications
+                                    | DockWidgetKind::FolderStack
+                                    | DockWidgetKind::VirtualDesktops
+                                    | DockWidgetKind::FocusMode
+                            ) {
                                 false
                             } else {
                                 mcfg.legacy_flag_visible(kind)
@@ -2236,6 +2314,56 @@ impl SettingsWindow {
                 self.highlighted_dock_widget_id = Some(new_id);
                 self.status_banner = format!("Added custom dock button: {lbl}");
                 SettingsEvent::ConfigChanged
+            }
+            HitBtn::AddDockStack => {
+                let hwnd = self.surface.as_ref().map(|s| s.hwnd).unwrap_or_default();
+                let picked = browse_for_folder(hwnd);
+                let idx = cfg.dock.stacks.len() + 1;
+                let (name, folder_path) = if let Some(dir) = picked {
+                    let folder_name = std::path::Path::new(&dir)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Folder")
+                        .to_string();
+                    (folder_name, dir)
+                } else {
+                    ("Downloads".to_string(), String::new())
+                };
+                cfg.dock.stacks.push(DockStackConfig {
+                    id: format!("stack-{idx}"),
+                    name: name.clone(),
+                    folder_path,
+                    max_items: 12,
+                });
+                self.status_banner = format!("Added folder stack: {name}");
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::PickDockStackFolder(idx) => {
+                let hwnd = self.surface.as_ref().map(|s| s.hwnd).unwrap_or_default();
+                if let Some(dir) = browse_for_folder(hwnd) {
+                    if let Some(stack) = cfg.dock.stacks.get_mut(idx) {
+                        if let Some(folder_name) = std::path::Path::new(&dir)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .filter(|s| !s.is_empty())
+                        {
+                            stack.name = folder_name.to_string();
+                        }
+                        stack.folder_path = dir;
+                    }
+                    SettingsEvent::ConfigChanged
+                } else {
+                    SettingsEvent::None
+                }
+            }
+            HitBtn::RemoveDockStack(idx) => {
+                if idx < cfg.dock.stacks.len() {
+                    cfg.dock.stacks.remove(idx);
+                    SettingsEvent::ConfigChanged
+                } else {
+                    SettingsEvent::None
+                }
             }
             HitBtn::CycleHotkeyMode => {
                 cfg.launcher.hotkey_mode = match cfg.launcher.hotkey_mode {
@@ -2400,6 +2528,25 @@ impl SettingsWindow {
                 SettingsEvent::ConfigChanged
             }
             HitBtn::SyncOnlineWallpaperPack => SettingsEvent::SyncOnlineWallpaperPack,
+            HitBtn::SetWallpaperLiveShader(kind) => {
+                cfg.wallpaper.live_shader = kind;
+                cfg.wallpaper.enabled = true;
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::PickWallpaperVideo => {
+                let hwnd = self.surface.as_ref().map(|s| s.hwnd).unwrap_or_default();
+                if let Some(path) = pick_video_file_path(hwnd) {
+                    cfg.wallpaper.video_path = Some(path.to_string_lossy().into_owned());
+                    cfg.wallpaper.enabled = true;
+                    SettingsEvent::ConfigChanged
+                } else {
+                    SettingsEvent::None
+                }
+            }
+            HitBtn::ClearWallpaperVideo => {
+                cfg.wallpaper.video_path = None;
+                SettingsEvent::ConfigChanged
+            }
             HitBtn::SetScreensaverStyle(style) => {
                 cfg.screensaver.style = style;
                 SettingsEvent::ConfigChanged
@@ -3933,6 +4080,124 @@ mod tests {
                 0.016,
             )
             .expect("render with search dropdown");
+        win.close();
+    }
+
+    #[test]
+    fn v2_settings_controls_update_config_and_render_cleanly() {
+        let device = RenderDevice::new().expect("gpu render device");
+        let mut win = SettingsWindow::new(device);
+        let monitors = vec![MonitorInfo {
+            id: "DISPLAY1".into(),
+            is_primary: true,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            work_x: 0,
+            work_y: 0,
+            work_width: 1920,
+            work_height: 1032,
+            dpi_x: 96,
+            dpi_y: 96,
+            scale_factor: 1.0,
+            refresh_hz: 60,
+            is_portrait: false,
+            hmonitor_raw: 0,
+        }];
+        let mut cfg = MiniGlassConfig::default();
+        let tokens = ThemeTokens::from_preset(cfg.theme);
+
+        // Live refraction, audio visualizer, tiling, focus, live shader, welcome wizard
+        assert!(matches!(
+            win.apply_btn(HitBtn::ToggleLiveRefraction, &mut cfg, &monitors),
+            SettingsEvent::ConfigChanged
+        ));
+        assert!(cfg.live_refraction_enabled);
+
+        assert!(matches!(
+            win.apply_btn(HitBtn::ToggleAudioVisualizer, &mut cfg, &monitors),
+            SettingsEvent::ConfigChanged
+        ));
+        assert!(!cfg.enable_audio_visualizer);
+
+        assert!(matches!(
+            win.apply_btn(
+                HitBtn::SetTilingLayout(miniglass_core::tiling::TilingLayout::Thirds),
+                &mut cfg,
+                &monitors
+            ),
+            SettingsEvent::ConfigChanged
+        ));
+        assert_eq!(
+            cfg.tiling.default_layout,
+            miniglass_core::tiling::TilingLayout::Thirds
+        );
+
+        assert!(matches!(
+            win.apply_btn(HitBtn::AdjustTilingGap(4), &mut cfg, &monitors),
+            SettingsEvent::ConfigChanged
+        ));
+        assert_eq!(cfg.tiling.gap_px, 12);
+
+        assert!(matches!(
+            win.apply_btn(HitBtn::AdjustFocusWorkMin(5), &mut cfg, &monitors),
+            SettingsEvent::ConfigChanged
+        ));
+        assert_eq!(cfg.focus.work_minutes, 30);
+
+        assert!(matches!(
+            win.apply_btn(
+                HitBtn::SetWallpaperLiveShader(
+                    miniglass_core::config::LiveShaderKind::LiquidCaustics
+                ),
+                &mut cfg,
+                &monitors
+            ),
+            SettingsEvent::ConfigChanged
+        ));
+        assert_eq!(
+            cfg.wallpaper.live_shader,
+            miniglass_core::config::LiveShaderKind::LiquidCaustics
+        );
+
+        assert!(matches!(
+            win.apply_btn(HitBtn::OpenOnboardingWizard, &mut cfg, &monitors),
+            SettingsEvent::ConfigChanged
+        ));
+        assert!(!cfg.onboarding_completed);
+        assert!(win.take_open_onboarding_request());
+        assert!(!win.take_open_onboarding_request());
+
+        // Diagnostics setter + search catalog coverage
+        win.set_diagnostics(DiagnosticsSnapshot::capture(60.0, true, true, 1));
+        assert!(!filter_search_entries("diagnostics").is_empty());
+        assert!(!filter_search_entries("theme editor").is_empty());
+        assert!(!filter_search_entries("tiling").is_empty());
+        assert!(!filter_search_entries("live shader").is_empty());
+
+        for tab in [
+            SettingsTab::Modules,
+            SettingsTab::Themes,
+            SettingsTab::Dock,
+            SettingsTab::Launcher,
+            SettingsTab::WallpaperOled,
+            SettingsTab::Updates,
+        ] {
+            win.open_tab(tab, &monitors).expect("open tab");
+            let _ = win
+                .render(
+                    &cfg,
+                    &monitors,
+                    &BatterySnapshot::default(),
+                    &tokens,
+                    tokens.default_accent,
+                    0.0,
+                    0.016,
+                )
+                .expect("render tab");
+            assert!(!win.hits.is_empty());
+        }
         win.close();
     }
 }

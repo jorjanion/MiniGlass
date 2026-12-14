@@ -6,8 +6,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE,
 };
 
-use miniglass_core::config::{ScreensaverStyle, WallpaperPackMode};
+use miniglass_core::config::{LiveShaderKind, ScreensaverStyle, WallpaperPackMode};
 use miniglass_core::diagnostics::DiagnosticsSnapshot;
+use miniglass_core::tiling::TilingLayout;
 use miniglass_core::{
     AccentMode, BatterySnapshot, CustomDockButton, DockMonitorConfig, DockPosition,
     DockVisibilityMode, DockWidgetConfig, DockWidgetKind, Language, MiniGlassConfig, MonitorInfo,
@@ -63,6 +64,12 @@ pub const SETTINGS_SEARCH_CATALOG: &[SettingsSearchEntry] = &[
         title: "Battery Saver Automation",
         subtitle: "Reduce glass blur, pause wallpaper rotation, or override theme on battery",
         keywords: "battery saver automation laptop power blur wallpaper theme override",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Modules,
+        title: "Audio Visualizer, Window Tiling & Focus Mode",
+        subtitle: "WASAPI audio spectrum, tiling layouts (Halves/Thirds/Quadrants), Pomodoro timers, and welcome assistant",
+        keywords: "audio visualizer spectrum tiling layout halves thirds quadrants shift drag focus mode pomodoro welcome onboarding wizard",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Modules,
@@ -138,6 +145,12 @@ pub const SETTINGS_SEARCH_CATALOG: &[SettingsSearchEntry] = &[
         subtitle: "Configure zone, order, Notification Center, and custom dock shortcuts",
         keywords: "halobar widgets order zone notifications notification center custom shortcut pinned apps",
     },
+    SettingsSearchEntry {
+        tab: SettingsTab::Dock,
+        title: "Folder Stacks, Virtual Desktops & Focus Mode",
+        subtitle: "Manage dock folder stacks (Downloads), virtual desktop switcher, and focus pill",
+        keywords: "stacks folder downloads virtual desktops focus mode pomodoro dock widgets",
+    },
     // Launcher & Win Key
     SettingsSearchEntry {
         tab: SettingsTab::Launcher,
@@ -196,6 +209,12 @@ pub const SETTINGS_SEARCH_CATALOG: &[SettingsSearchEntry] = &[
         title: "Wallpaper Packs & Transitions",
         subtitle: "Theme packs, custom folder, rotation interval, shader transitions, veto",
         keywords: "wallpaper pack folder transition ripple interval rotation online sync veto",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::WallpaperOled,
+        title: "Live Shaders & Video Wallpaper",
+        subtitle: "Liquid Caustics, Aurora Drift, Weather Sky HLSL shaders and looping MP4/WebM videos",
+        keywords: "live shader hlsl liquid caustics aurora drift weather sky video mp4 webm wallpaper",
     },
     SettingsSearchEntry {
         tab: SettingsTab::WallpaperOled,
@@ -347,6 +366,16 @@ pub(super) enum HitBtn {
     ToggleWallpaper,
     ToggleScreensaver,
     ToggleBatteryModule,
+    ToggleAudioVisualizer,
+    ToggleTilingEnabled,
+    SetTilingLayout(TilingLayout),
+    AdjustTilingGap(i32),
+    ToggleTilingShiftDrag,
+    AdjustFocusWorkMin(i32),
+    AdjustFocusShortBreakMin(i32),
+    AdjustFocusLongBreakMin(i32),
+    ToggleFocusDimWidgets,
+    OpenOnboardingWizard,
     ToggleDesktopContextMenu,
     CycleContextMenuScope,
     ToggleContextMenuOpen,
@@ -413,6 +442,9 @@ pub(super) enum HitBtn {
     CycleDockWidgetZone { widget_id: String },
     RemoveCustomDockButton { id: String },
     AddCustomDockButton,
+    AddDockStack,
+    PickDockStackFolder(usize),
+    RemoveDockStack(usize),
     CycleHotkeyMode,
     ToggleCursorMonitor,
     CycleLaunchpadColumns,
@@ -441,6 +473,9 @@ pub(super) enum HitBtn {
     SetWallpaperTransitionDuration(u32),
     ToggleWallpaperOnlineSync,
     SyncOnlineWallpaperPack,
+    SetWallpaperLiveShader(LiveShaderKind),
+    PickWallpaperVideo,
+    ClearWallpaperVideo,
     SetScreensaverStyle(ScreensaverStyle),
     ToggleScreensaverShowDate,
     ToggleScreensaverSecondsArc,

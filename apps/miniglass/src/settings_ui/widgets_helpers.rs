@@ -688,6 +688,36 @@ pub(super) fn pick_export_diagnostics_zip_path(owner: HWND) -> Option<PathBuf> {
     }
 }
 
+pub(super) fn pick_video_file_path(owner: HWND) -> Option<PathBuf> {
+    unsafe {
+        let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let res = (|| -> Option<PathBuf> {
+            let dialog: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            let filter = [COMDLG_FILTERSPEC {
+                pszName: w!("Video Files (*.mp4, *.webm)"),
+                pszSpec: w!("*.mp4;*.webm"),
+            }];
+            let _ = dialog.SetFileTypes(&filter);
+            let _ = dialog.SetFileTypeIndex(1);
+            let _ = dialog.SetTitle(w!("Select Video Wallpaper"));
+            if let Ok(opts) = dialog.GetOptions() {
+                let _ = dialog.SetOptions(opts | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST);
+            }
+            dialog.Show(owner).ok()?;
+            let item: IShellItem = dialog.GetResult().ok()?;
+            let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let path = pwstr.to_string().ok().map(PathBuf::from);
+            CoTaskMemFree(Some(pwstr.0 as *const _));
+            path
+        })();
+        if com_ok {
+            CoUninitialize();
+        }
+        res
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_search_bar(
     ctx: &ID2D1DeviceContext,

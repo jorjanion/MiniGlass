@@ -1,4 +1,5 @@
 use miniglass_core::i18n::tr;
+use miniglass_core::tiling::TilingLayout;
 use miniglass_core::{resolve_language, Language};
 use miniglass_render::{draw_glass_pill, draw_hairline_h, draw_text, draw_text_centered, draw_toggle_switch_animated, surface_fill};
 use super::state::{
@@ -42,6 +43,8 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
         ("mod_wallpaper", tr(lang, "wallpaper.title"), cfg.wallpaper.enabled, HitBtn::ToggleWallpaper),
         ("mod_saver", tr(lang, "screensaver.title"), cfg.screensaver.enabled, HitBtn::ToggleScreensaver),
         ("mod_battery", tr(lang, "widgets.battery"), cfg.battery.enabled, HitBtn::ToggleBatteryModule),
+        ("mod_audio_vis", tr(lang, "modules.audio_visualizer"), cfg.enable_audio_visualizer, HitBtn::ToggleAudioVisualizer),
+        ("mod_tiling", tr(lang, "modules.tiling"), cfg.tiling.enabled, HitBtn::ToggleTilingEnabled),
         (
             "mod_context_menu",
             tr(lang, "context_menu.desktop_enabled"),
@@ -463,11 +466,241 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     push_clipped_hit(hits, btheme_r, HitBtn::CycleAutoBatteryTheme, vp.top, vp.bottom);
     cy += auto_row_h;
 
+    // Window Tiling section
+    cy += 16.0;
+    draw_section_label(ctx, dwrite, tr(lang, "tiling.title"), cx, cy, cw, sec);
+    cy += 22.0;
+
+    let layouts = TilingLayout::ALL;
+    let lay_w = (cw - 24.0) / 4.0;
+    for (i, lay) in layouts.into_iter().enumerate() {
+        let lr = [cx + i as f32 * (lay_w + 8.0), cy, lay_w, 30.0];
+        let lbl = match lay {
+            TilingLayout::Halves => tr(lang, "tiling.layout_halves"),
+            TilingLayout::Thirds => tr(lang, "tiling.layout_thirds"),
+            TilingLayout::Quadrants => tr(lang, "tiling.layout_quadrants"),
+            TilingLayout::VerticalSplit => tr(lang, "tiling.layout_vertical"),
+        };
+        draw_compact_btn(
+            ctx,
+            dwrite,
+            hits,
+            lr,
+            lbl,
+            HitBtn::SetTilingLayout(lay),
+            tokens,
+            accent,
+            cfg.tiling.default_layout == lay,
+            false,
+            cursor_dip,
+            vp.top,
+            vp.bottom,
+        );
+    }
+    cy += 38.0;
+
+    let tile_row_h = 42.0;
+    draw_glass_pill(ctx, [cx, cy, cw, tile_row_h * 2.0], 14.0, soft_group, card_border, 0.75);
+
+    let gap_r = [cx, cy, cw, tile_row_h];
+    draw_text(
+        ctx,
+        dwrite,
+        tr(lang, "tiling.gap"),
+        [gap_r[0] + 16.0, gap_r[1] + 12.0, cw - 170.0, 18.0],
+        12.8,
+        500,
+        pri,
+        false,
+        false,
+    );
+    draw_compact_btn(
+        ctx,
+        dwrite,
+        hits,
+        [cx + cw - 134.0, cy + 9.0, 28.0, 24.0],
+        "-",
+        HitBtn::AdjustTilingGap(-2),
+        tokens,
+        accent,
+        false,
+        cfg.tiling.gap_px <= 0,
+        cursor_dip,
+        vp.top,
+        vp.bottom,
+    );
+    draw_text_centered(
+        ctx,
+        dwrite,
+        &format!("{} px", cfg.tiling.gap_px),
+        [cx + cw - 102.0, cy + 9.0, 52.0, 24.0],
+        12.0,
+        600,
+        pri,
+    );
+    draw_compact_btn(
+        ctx,
+        dwrite,
+        hits,
+        [cx + cw - 46.0, cy + 9.0, 28.0, 24.0],
+        "+",
+        HitBtn::AdjustTilingGap(2),
+        tokens,
+        accent,
+        false,
+        cfg.tiling.gap_px >= 32,
+        cursor_dip,
+        vp.top,
+        vp.bottom,
+    );
+    draw_hairline_h(ctx, cx + 16.0, cy + tile_row_h, cw - 32.0, row_divider);
+    cy += tile_row_h;
+
+    let shift_r = [cx, cy, cw, tile_row_h];
+    draw_text(
+        ctx,
+        dwrite,
+        tr(lang, "tiling.hint"),
+        [shift_r[0] + 16.0, shift_r[1] + 12.0, cw - 92.0, 18.0],
+        12.4,
+        500,
+        pri,
+        false,
+        true,
+    );
+    let shift_prog = step_toggle(
+        toggle_anim,
+        "tiling_shift_drag",
+        cfg.tiling.hold_shift_to_tile,
+        dt,
+        any_anim,
+    );
+    draw_toggle_switch_animated(
+        ctx,
+        [shift_r[0] + cw - 58.0, shift_r[1] + 10.0, 42.0, 22.0],
+        shift_prog,
+        accent,
+        tokens,
+    );
+    push_clipped_hit(hits, shift_r, HitBtn::ToggleTilingShiftDrag, vp.top, vp.bottom);
+    cy += tile_row_h;
+
+    // Focus Mode / Pomodoro section
+    cy += 16.0;
+    draw_section_label(ctx, dwrite, tr(lang, "focus.title"), cx, cy, cw, sec);
+    cy += 22.0;
+    let focus_row_h = 40.0;
+    draw_glass_pill(ctx, [cx, cy, cw, focus_row_h * 4.0], 14.0, soft_group, card_border, 0.75);
+
+    let focus_steppers: [(&str, u32, HitBtn, HitBtn); 3] = [
+        (
+            tr(lang, "focus.work_minutes"),
+            cfg.focus.work_minutes,
+            HitBtn::AdjustFocusWorkMin(-5),
+            HitBtn::AdjustFocusWorkMin(5),
+        ),
+        (
+            tr(lang, "focus.short_break_minutes"),
+            cfg.focus.short_break_minutes,
+            HitBtn::AdjustFocusShortBreakMin(-1),
+            HitBtn::AdjustFocusShortBreakMin(1),
+        ),
+        (
+            tr(lang, "focus.long_break_minutes"),
+            cfg.focus.long_break_minutes,
+            HitBtn::AdjustFocusLongBreakMin(-5),
+            HitBtn::AdjustFocusLongBreakMin(5),
+        ),
+    ];
+    for (lbl, mins, minus_btn, plus_btn) in focus_steppers {
+        draw_text(
+            ctx,
+            dwrite,
+            lbl,
+            [cx + 16.0, cy + 11.0, cw - 170.0, 18.0],
+            12.6,
+            500,
+            pri,
+            false,
+            false,
+        );
+        draw_compact_btn(
+            ctx,
+            dwrite,
+            hits,
+            [cx + cw - 134.0, cy + 8.0, 28.0, 24.0],
+            "-",
+            minus_btn,
+            tokens,
+            accent,
+            false,
+            false,
+            cursor_dip,
+            vp.top,
+            vp.bottom,
+        );
+        draw_text_centered(
+            ctx,
+            dwrite,
+            &format!("{mins} min"),
+            [cx + cw - 102.0, cy + 8.0, 52.0, 24.0],
+            11.8,
+            600,
+            pri,
+        );
+        draw_compact_btn(
+            ctx,
+            dwrite,
+            hits,
+            [cx + cw - 46.0, cy + 8.0, 28.0, 24.0],
+            "+",
+            plus_btn,
+            tokens,
+            accent,
+            false,
+            false,
+            cursor_dip,
+            vp.top,
+            vp.bottom,
+        );
+        draw_hairline_h(ctx, cx + 16.0, cy + focus_row_h, cw - 32.0, row_divider);
+        cy += focus_row_h;
+    }
+
+    let dim_r = [cx, cy, cw, focus_row_h];
+    draw_text(
+        ctx,
+        dwrite,
+        tr(lang, "focus.dim_widgets"),
+        [dim_r[0] + 16.0, dim_r[1] + 11.0, cw - 92.0, 18.0],
+        12.6,
+        500,
+        pri,
+        false,
+        true,
+    );
+    let dim_prog = step_toggle(
+        toggle_anim,
+        "focus_dim_widgets",
+        cfg.focus.dim_secondary_widgets,
+        dt,
+        any_anim,
+    );
+    draw_toggle_switch_animated(
+        ctx,
+        [dim_r[0] + cw - 58.0, dim_r[1] + 9.0, 42.0, 22.0],
+        dim_prog,
+        accent,
+        tokens,
+    );
+    push_clipped_hit(hits, dim_r, HitBtn::ToggleFocusDimWidgets, vp.top, vp.bottom);
+    cy += focus_row_h;
+
     cy += 16.0;
     draw_section_label(ctx, dwrite, "Startup & Safety Recovery", cx, cy, cw, sec);
     cy += 22.0;
     let auto_r = [cx, cy, cw, 44.0];
-    draw_glass_pill(ctx, auto_r, 14.0, soft_group, card_border, 0.75);
+    draw_glass_pill(ctx, [cx, cy, cw, 88.0], 14.0, soft_group, card_border, 0.75);
     draw_text(
         ctx,
         dwrite,
@@ -487,8 +720,24 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
         accent,
         tokens,
     );
+    draw_hairline_h(ctx, cx + 16.0, cy + 44.0, cw - 32.0, row_divider);
     push_clipped_hit(hits, auto_r, HitBtn::ToggleAutostart, vp.top, vp.bottom);
-    cy += 56.0;
+
+    let wiz_r = [cx, cy + 44.0, cw, 44.0];
+    draw_text(
+        ctx,
+        dwrite,
+        tr(lang, "onboarding.title"),
+        [wiz_r[0] + 16.0, wiz_r[1] + 13.0, cw * 0.50, 20.0],
+        13.0,
+        500,
+        pri,
+        false,
+        false,
+    );
+    draw_value_pill(ctx, dwrite, wiz_r, tr(lang, "onboarding.reopen"), tokens, accent, true);
+    push_clipped_hit(hits, wiz_r, HitBtn::OpenOnboardingWizard, vp.top, vp.bottom);
+    cy += 100.0;
 
     let b1 = [cx, cy, (cw - 20.0) * 0.36, 38.0];
     let b2 = [cx + b1[2] + 10.0, cy, (cw - 20.0) * 0.42, 38.0];

@@ -236,5 +236,35 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     }
     cy += 118.0;
 
+    draw_section_label(ctx, dwrite, "Spotlight Quick Commands & Prefixes", cx, cy, cw, sec);
+    cy += 22.0;
+    let qc_r = [cx, cy, cw, 108.0];
+    draw_glass_pill(ctx, qc_r, 14.0, soft_group, card_border, 0.75);
+    draw_text(
+        ctx,
+        dwrite,
+        "Type these prefixes in Spotlight for emojis, browser bookmarks, timers, to-dos, audio switching, process kill, Color Picker, or Focus Mode:",
+        [qc_r[0] + 16.0, qc_r[1] + 12.0, cw - 32.0, 34.0],
+        11.8,
+        400,
+        sec,
+        false,
+        true,
+    );
+    let qcmds = ["e: emoji", "b: bookmark", "timer 5m", "todo ...", "audio:", "kill:", "color", "focus"];
+    let mut qx = qc_r[0] + 16.0;
+    let qy = qc_r[1] + 62.0;
+    for cap in qcmds {
+        let kw = cap.len() as f32 * 6.5 + 16.0;
+        if qx + kw > qc_r[0] + cw - 12.0 {
+            break;
+        }
+        let kr = [qx, qy, kw, 26.0];
+        draw_glass_pill(ctx, kr, 7.0, surface_fill(tokens, 0.08), card_border, 0.75);
+        draw_text_centered(ctx, dwrite, cap, kr, 10.6, 600, pri);
+        qx += kw + 7.0;
+    }
+    cy += 118.0;
+
     c.cy = cy;
 }

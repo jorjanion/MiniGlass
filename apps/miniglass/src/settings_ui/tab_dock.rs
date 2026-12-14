@@ -371,27 +371,31 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
         .into_iter()
         .filter(|w| !matches!(w.kind, DockWidgetKind::Launcher | DockWidgetKind::AppsStrip))
         .collect();
-    if !dock_widgets
-        .iter()
-        .any(|w| w.kind == DockWidgetKind::Notifications)
-    {
-        let insert_idx = dock_widgets
-            .iter()
-            .position(|w| w.kind == DockWidgetKind::TrayOverflow)
-            .unwrap_or(dock_widgets.len());
-        dock_widgets.insert(
-            insert_idx,
-            DockWidgetConfig {
-                id: DockWidgetKind::Notifications.default_id().into(),
-                kind: DockWidgetKind::Notifications,
-                zone: DockWidgetKind::Notifications.default_zone(),
-                visible: false,
-                label: String::new(),
-                command: String::new(),
-                args: String::new(),
-                icon_path: String::new(),
-            },
-        );
+    for opt_kind in [
+        DockWidgetKind::Notifications,
+        DockWidgetKind::FolderStack,
+        DockWidgetKind::VirtualDesktops,
+        DockWidgetKind::FocusMode,
+    ] {
+        if !dock_widgets.iter().any(|w| w.kind == opt_kind) {
+            let insert_idx = dock_widgets
+                .iter()
+                .position(|w| w.kind == DockWidgetKind::TrayOverflow)
+                .unwrap_or(dock_widgets.len());
+            dock_widgets.insert(
+                insert_idx,
+                DockWidgetConfig {
+                    id: opt_kind.default_id().into(),
+                    kind: opt_kind,
+                    zone: opt_kind.default_zone(),
+                    visible: false,
+                    label: String::new(),
+                    command: String::new(),
+                    args: String::new(),
+                    icon_path: String::new(),
+                },
+            );
+        }
     }
     let w_row_h = 38.0;
     if !dock_widgets.is_empty() {
@@ -649,6 +653,117 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
                 draw_hairline_h(ctx, cx + 16.0, cy + p_row_h, cw - 32.0, row_divider);
             }
             cy += p_row_h;
+        }
+        cy += 12.0;
+    }
+
+    // Folder Stacks section
+    cy += 8.0;
+    draw_section_label(
+        ctx,
+        dwrite,
+        &format!("{} ({})", tr(lang, "stacks.title"), cfg.dock.stacks.len()),
+        cx,
+        cy,
+        cw * 0.6,
+        sec,
+    );
+    draw_compact_btn(
+        ctx,
+        dwrite,
+        hits,
+        [cx + cw - 134.0, cy - 4.0, 134.0, 24.0],
+        &format!("+ {}", tr(lang, "stacks.add")),
+        HitBtn::AddDockStack,
+        tokens,
+        accent,
+        true,
+        false,
+        cursor_dip,
+        vp.top,
+        vp.bottom,
+    );
+    cy += 24.0;
+
+    if cfg.dock.stacks.is_empty() {
+        let empty_s = [cx, cy, cw, 40.0];
+        draw_glass_pill(ctx, empty_s, 12.0, soft_group, card_border, 0.75);
+        draw_text(
+            ctx,
+            dwrite,
+            "No custom folder stacks configured yet. Defaults to Downloads when Folder Stack is enabled.",
+            [empty_s[0] + 16.0, empty_s[1] + 11.0, cw - 32.0, 18.0],
+            11.8,
+            400,
+            sec,
+            false,
+            true,
+        );
+        cy += 50.0;
+    } else {
+        let s_row_h = 40.0;
+        let total_s = cfg.dock.stacks.len();
+        draw_glass_pill(
+            ctx,
+            [cx, cy, cw, total_s as f32 * s_row_h],
+            14.0,
+            soft_group,
+            card_border,
+            0.75,
+        );
+        for (si, st) in cfg.dock.stacks.iter().enumerate() {
+            let sr = [cx, cy, cw, s_row_h];
+            let path_disp = if st.folder_path.is_empty() {
+                "Downloads (Default)".to_string()
+            } else {
+                st.folder_path.clone()
+            };
+            let title = format!("{} - {}", st.name, path_disp);
+            draw_text(
+                ctx,
+                dwrite,
+                &title,
+                [sr[0] + 16.0, sr[1] + 11.0, cw - 160.0, 18.0],
+                12.2,
+                500,
+                pri,
+                false,
+                true,
+            );
+            draw_compact_btn(
+                ctx,
+                dwrite,
+                hits,
+                [sr[0] + cw - 134.0, sr[1] + 8.0, 62.0, 24.0],
+                tr(lang, "common.browse"),
+                HitBtn::PickDockStackFolder(si),
+                tokens,
+                accent,
+                false,
+                false,
+                cursor_dip,
+                vp.top,
+                vp.bottom,
+            );
+            draw_compact_btn(
+                ctx,
+                dwrite,
+                hits,
+                [sr[0] + cw - 66.0, sr[1] + 8.0, 54.0, 24.0],
+                tr(lang, "common.delete"),
+                HitBtn::RemoveDockStack(si),
+                tokens,
+                accent,
+                false,
+                false,
+                cursor_dip,
+                vp.top,
+                vp.bottom,
+            );
+            if si + 1 < total_s {
+                draw_hairline_h(ctx, cx + 16.0, cy + s_row_h, cw - 32.0, row_divider);
+            }
+            cy += s_row_h;
         }
         cy += 12.0;
     }

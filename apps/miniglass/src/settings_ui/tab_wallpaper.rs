@@ -1,4 +1,4 @@
-use miniglass_core::config::{ScreensaverStyle, WallpaperPackMode};
+use miniglass_core::config::{LiveShaderKind, ScreensaverStyle, WallpaperPackMode};
 use miniglass_core::i18n::tr;
 use miniglass_core::{ThemeId, WallpaperTransition};
 use miniglass_render::{draw_glass_pill, draw_hairline_h, draw_text, draw_toggle_switch_animated};
@@ -350,6 +350,107 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
         );
     }
     cy += 42.0;
+
+    // Live HLSL Shaders & Video Wallpaper section
+    draw_section_label(ctx, dwrite, tr(lang, "wallpaper.live_shader"), cx, cy, cw, sec);
+    cy += 22.0;
+    let shaders = LiveShaderKind::all();
+    let sh_w = (cw - 24.0) / 4.0;
+    for (i, kind) in shaders.into_iter().enumerate() {
+        let sr = [cx + i as f32 * (sh_w + 8.0), cy, sh_w, 30.0];
+        let lbl = match kind {
+            LiveShaderKind::None => tr(lang, "wallpaper.live_shader_none"),
+            LiveShaderKind::LiquidCaustics => tr(lang, "wallpaper.live_shader_caustics"),
+            LiveShaderKind::AuroraDrift => tr(lang, "wallpaper.live_shader_aurora"),
+            LiveShaderKind::WeatherSky => tr(lang, "wallpaper.live_shader_weather"),
+        };
+        draw_compact_btn(
+            ctx,
+            dwrite,
+            hits,
+            sr,
+            lbl,
+            HitBtn::SetWallpaperLiveShader(kind),
+            tokens,
+            accent,
+            cfg.wallpaper.live_shader == kind,
+            false,
+            cursor_dip,
+            vp.top,
+            vp.bottom,
+        );
+    }
+    cy += 40.0;
+
+    draw_section_label(ctx, dwrite, tr(lang, "wallpaper.video"), cx, cy, cw, sec);
+    cy += 22.0;
+    let vid_card = [cx, cy, cw, 62.0];
+    draw_glass_pill(ctx, vid_card, 14.0, soft_group, card_border, 0.75);
+    let vid_label = cfg
+        .wallpaper
+        .video_path
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|s| std::path::Path::new(s).file_name().and_then(|n| n.to_str()))
+        .unwrap_or_else(|| tr(lang, "wallpaper.video_path"));
+    draw_text(
+        ctx,
+        dwrite,
+        vid_label,
+        [vid_card[0] + 16.0, vid_card[1] + 10.0, cw - 190.0, 18.0],
+        12.8,
+        600,
+        pri,
+        false,
+        true,
+    );
+    draw_text(
+        ctx,
+        dwrite,
+        tr(lang, "wallpaper.video_hint"),
+        [vid_card[0] + 16.0, vid_card[1] + 32.0, cw - 190.0, 16.0],
+        10.6,
+        400,
+        sec,
+        false,
+        true,
+    );
+    let has_vid = cfg
+        .wallpaper
+        .video_path
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    draw_compact_btn(
+        ctx,
+        dwrite,
+        hits,
+        [vid_card[0] + cw - 166.0, vid_card[1] + 17.0, 82.0, 28.0],
+        tr(lang, "common.browse"),
+        HitBtn::PickWallpaperVideo,
+        tokens,
+        accent,
+        true,
+        false,
+        cursor_dip,
+        vp.top,
+        vp.bottom,
+    );
+    draw_compact_btn(
+        ctx,
+        dwrite,
+        hits,
+        [vid_card[0] + cw - 78.0, vid_card[1] + 17.0, 64.0, 28.0],
+        tr(lang, "common.reset"),
+        HitBtn::ClearWallpaperVideo,
+        tokens,
+        accent,
+        false,
+        !has_vid,
+        cursor_dip,
+        vp.top,
+        vp.bottom,
+    );
+    cy += 78.0;
 
     draw_section_label(ctx, dwrite, tr(lang, "screensaver.title"), cx, cy, cw, sec);
     cy += 22.0;
