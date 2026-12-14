@@ -266,6 +266,7 @@ pub struct LauncherController {
     max_scroll_y: f32,
     working_cfg: Option<LauncherConfig>,
     last_external_cfg: Option<LauncherConfig>,
+    last_language: miniglass_core::i18n::Language,
     drag_state: Option<DragTileState>,
     section_drag: Option<SectionDragState>,
     modal: Option<LaunchpadModal>,
@@ -321,6 +322,7 @@ impl LauncherController {
             max_scroll_y: 0.0,
             working_cfg: None,
             last_external_cfg: None,
+            last_language: miniglass_core::i18n::Language::Auto,
             drag_state: None,
             section_drag: None,
             modal: None,
@@ -666,6 +668,7 @@ impl LauncherController {
 
         self.last_external_cfg = Some(cfg.launcher.clone());
         self.working_cfg = Some(cfg.launcher.clone());
+        self.last_language = cfg.language;
         if cfg.launcher.enable_clipboard_history {
             self.sync_clipboard_persistence(&cfg.launcher);
             if let Some(current_clip) = read_clipboard_text() {
@@ -1706,6 +1709,7 @@ impl LauncherController {
             frecency: Some(&self.frecency),
             fx_rates: Some(self.fx_service.rates()),
             cfg: &lc,
+            lang: self.last_language,
             now_unix: now_unix_secs(),
         };
         self.results = build_spotlight_results_ext(&self.query, &ctx);
@@ -1832,6 +1836,12 @@ impl LauncherController {
         let caret_on = self.caret_is_on();
         self.last_caret_on = caret_on;
         let search_focused = self.search_focused;
+        if self.last_language != cfg.language {
+            self.last_language = cfg.language;
+            if !self.query.is_empty() {
+                self.refresh_results();
+            }
+        }
         let sections = self.sync_working_cfg(&cfg.launcher).resolved_sections();
 
         let Some(surf) = &mut self.surface else {

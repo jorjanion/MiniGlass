@@ -17,6 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, SW_SHOWNORMAL, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP,
 };
 
+use miniglass_core::i18n::{tr, Language};
 use miniglass_core::{
     extract_clean_hicon, DockPosition, DockStackConfig, MonitorInfo, ThemeTokens,
 };
@@ -124,8 +125,12 @@ pub fn scan_stack_folder(folder: &Path, max_items: usize) -> Vec<StackFileEntry>
 }
 
 pub fn format_file_size(bytes: u64, is_dir: bool) -> String {
+    format_file_size_localized(bytes, is_dir, Language::En)
+}
+
+pub fn format_file_size_localized(bytes: u64, is_dir: bool, lang: Language) -> String {
     if is_dir {
-        return "Folder".to_string();
+        return tr(lang, "stacks.folder").to_string();
     }
     const KB: f64 = 1024.0;
     const MB: f64 = KB * 1024.0;
@@ -522,6 +527,7 @@ impl DockStacksFlyout {
 
     pub fn render_flyout(
         &mut self,
+        lang: Language,
         tokens: &ThemeTokens,
         accent: [f32; 4],
         popup_opacity: f32,
@@ -625,7 +631,11 @@ impl DockStacksFlyout {
             draw_text_centered(
                 ctx,
                 &dwrite,
-                if grid_mode { "List" } else { "Grid" },
+                if grid_mode {
+                    tr(lang, "stacks.view_list")
+                } else {
+                    tr(lang, "stacks.view_grid")
+                },
                 mode_btn,
                 10.2,
                 600,
@@ -650,7 +660,15 @@ impl DockStacksFlyout {
                 [accent[0], accent[1], accent[2], 0.42],
                 0.75,
             );
-            draw_text_centered(ctx, &dwrite, "Open folder", open_btn, 10.2, 600, pri);
+            draw_text_centered(
+                ctx,
+                &dwrite,
+                tr(lang, "stacks.open_folder"),
+                open_btn,
+                10.2,
+                600,
+                pri,
+            );
             hits.push(StackHit {
                 rect: open_btn,
                 kind: StackHitKind::OpenFolder,
@@ -664,7 +682,12 @@ impl DockStacksFlyout {
             draw_text(
                 ctx,
                 &dwrite,
-                &format!("Recent items ({}) - right-click to reveal", entries.len()),
+                &format!(
+                    "{} ({}) - {}",
+                    tr(lang, "stacks.recent_files"),
+                    entries.len(),
+                    tr(lang, "stacks.right_click_reveal")
+                ),
                 [px + 12.0, card_y + 8.0, pw - 24.0, 15.0],
                 10.0,
                 600,
@@ -683,7 +706,7 @@ impl DockStacksFlyout {
                 draw_text_centered(
                     ctx,
                     &dwrite,
-                    "This folder is empty",
+                    tr(lang, "stacks.empty"),
                     [px + 12.0, content_y, pw - 24.0, content_h],
                     11.2,
                     500,
@@ -832,7 +855,7 @@ impl DockStacksFlyout {
                             );
                         }
                     }
-                    let size_lbl = format_file_size(entry.size_bytes, entry.is_dir);
+                    let size_lbl = format_file_size_localized(entry.size_bytes, entry.is_dir, lang);
                     let size_w = 56.0;
                     draw_text(
                         ctx,

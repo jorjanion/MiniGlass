@@ -1,4 +1,5 @@
 use miniglass_core::audio::AudioOutputDevice;
+use miniglass_core::i18n::{tr, Language};
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -254,6 +255,15 @@ pub fn search_audio_devices(
     devices: &[AudioOutputDevice],
     limit: usize,
 ) -> Vec<QuickActionMatch> {
+    search_audio_devices_localized(filter, devices, limit, Language::En)
+}
+
+pub fn search_audio_devices_localized(
+    filter: &str,
+    devices: &[AudioOutputDevice],
+    limit: usize,
+    lang: Language,
+) -> Vec<QuickActionMatch> {
     if limit == 0 {
         return Vec::new();
     }
@@ -285,9 +295,9 @@ pub fn search_audio_devices(
         .map(|(rank, (_, _, dev))| QuickActionMatch {
             title: dev.name.clone(),
             subtitle: if dev.is_default {
-                "Active default audio output".to_string()
+                tr(lang, "launcher.active_audio_output").to_string()
             } else {
-                "Switch default audio output".to_string()
+                tr(lang, "launcher.quick_switch_audio").to_string()
             },
             badge: "AUDIO",
             command: QuickCommand::SwitchAudioDevice(dev.id.clone()),
@@ -300,6 +310,15 @@ pub fn search_killable_processes(
     filter: &str,
     processes: &[RunningProcess],
     limit: usize,
+) -> Vec<QuickActionMatch> {
+    search_killable_processes_localized(filter, processes, limit, Language::En)
+}
+
+pub fn search_killable_processes_localized(
+    filter: &str,
+    processes: &[RunningProcess],
+    limit: usize,
+    lang: Language,
 ) -> Vec<QuickActionMatch> {
     if limit == 0 {
         return Vec::new();
@@ -335,7 +354,11 @@ pub fn search_killable_processes(
         .enumerate()
         .map(|(rank, (_, _, proc_item))| QuickActionMatch {
             title: proc_item.name.clone(),
-            subtitle: format!("Terminate process (PID {})", proc_item.pid),
+            subtitle: format!(
+                "{} (PID {})",
+                tr(lang, "launcher.quick_end_process"),
+                proc_item.pid
+            ),
             badge: "KILL",
             command: QuickCommand::KillProcess {
                 pid: proc_item.pid,
@@ -346,7 +369,7 @@ pub fn search_killable_processes(
         .collect()
 }
 
-fn parse_timer_action(query: &str) -> Option<QuickActionMatch> {
+fn parse_timer_action(query: &str, lang: Language) -> Option<QuickActionMatch> {
     let trimmed = query.trim();
     let lower = trimmed.to_ascii_lowercase();
     let rest = if let Some(r) = lower.strip_prefix("timer ") {
@@ -372,22 +395,23 @@ fn parse_timer_action(query: &str) -> Option<QuickActionMatch> {
         .to_string();
 
     let pretty = format_duration(secs);
+    let start_lbl = tr(lang, "launcher.start_timer");
     let title = if label == "Timer" {
-        format!("Start {pretty} timer")
+        format!("{start_lbl} ({pretty})")
     } else {
-        format!("Start {pretty} timer: {label}")
+        format!("{start_lbl} ({pretty}): {label}")
     };
 
     Some(QuickActionMatch {
         title,
-        subtitle: "Start countdown timer".to_string(),
+        subtitle: tr(lang, "launcher.start_countdown").to_string(),
         badge: "TIMER",
         command: QuickCommand::StartTimer { secs, label },
         score: 960,
     })
 }
 
-fn parse_todo_action(query: &str) -> Option<QuickActionMatch> {
+fn parse_todo_action(query: &str, lang: Language) -> Option<QuickActionMatch> {
     let trimmed = query.trim();
     let lower = trimmed.to_ascii_lowercase();
     let rest = if let Some(r) = lower.strip_prefix("todo ") {
@@ -403,18 +427,28 @@ fn parse_todo_action(query: &str) -> Option<QuickActionMatch> {
     }
 
     Some(QuickActionMatch {
-        title: format!("Add task: {text}"),
-        subtitle: "Append item to Todo widget".to_string(),
+        title: format!("{}: {text}", tr(lang, "launcher.add_task")),
+        subtitle: tr(lang, "launcher.add_todo_hint").to_string(),
         badge: "TODO",
         command: QuickCommand::AddTodo(text.to_string()),
         score: 960,
     })
 }
 
+#[cfg(test)]
 pub fn parse_quick_action_results(
     query: &str,
     audio_devices: &[AudioOutputDevice],
     processes: &[RunningProcess],
+) -> Vec<QuickActionMatch> {
+    parse_quick_action_results_localized(query, audio_devices, processes, Language::En)
+}
+
+pub fn parse_quick_action_results_localized(
+    query: &str,
+    audio_devices: &[AudioOutputDevice],
+    processes: &[RunningProcess],
+    lang: Language,
 ) -> Vec<QuickActionMatch> {
     let q = query.trim();
     if q.is_empty() {
@@ -422,20 +456,20 @@ pub fn parse_quick_action_results(
     }
 
     if let Some(filter) = parse_audio_query(q) {
-        return search_audio_devices(filter, audio_devices, 7);
+        return search_audio_devices_localized(filter, audio_devices, 7, lang);
     }
 
     if let Some(filter) = parse_kill_query(q) {
-        return search_killable_processes(filter, processes, 7);
+        return search_killable_processes_localized(filter, processes, 7, lang);
     }
 
     let mut matches = Vec::new();
 
-    if let Some(timer_match) = parse_timer_action(q) {
+    if let Some(timer_match) = parse_timer_action(q, lang) {
         matches.push(timer_match);
     }
 
-    if let Some(todo_match) = parse_todo_action(q) {
+    if let Some(todo_match) = parse_todo_action(q, lang) {
         matches.push(todo_match);
     }
 
@@ -448,8 +482,8 @@ pub fn parse_quick_action_results(
         .max()
     {
         matches.push(QuickActionMatch {
-            title: "Color Picker".to_string(),
-            subtitle: "Sample any pixel on screen (#HEX / RGB)".to_string(),
+            title: tr(lang, "color_picker.title").to_string(),
+            subtitle: tr(lang, "launcher.color_picker_hint").to_string(),
             badge: "TOOL",
             command: QuickCommand::OpenColorPicker,
             score: 540 + best,
@@ -469,8 +503,8 @@ pub fn parse_quick_action_results(
         .max()
     {
         matches.push(QuickActionMatch {
-            title: "Toggle Focus Mode (Pomodoro)".to_string(),
-            subtitle: "Start or pause Pomodoro focus session".to_string(),
+            title: format!("{} (Pomodoro)", tr(lang, "focus.title")),
+            subtitle: tr(lang, "launcher.focus_mode_hint").to_string(),
             badge: "TOOL",
             command: QuickCommand::ToggleFocusMode,
             score: 540 + best,

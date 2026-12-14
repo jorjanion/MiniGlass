@@ -193,9 +193,9 @@ pub(crate) fn draw_spotlight_search_bar(
         });
 
         let count_label = if result_count == 1 {
-            "1 match".to_string()
+            tr(lang, "launcher.match_singular").to_string()
         } else {
-            format!("{result_count} matches")
+            format!("{result_count} {}", tr(lang, "launcher.match_plural"))
         };
         draw_text_right_vcentered(
             ctx,

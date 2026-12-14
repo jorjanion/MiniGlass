@@ -1,3 +1,4 @@
+use miniglass_core::i18n::tr;
 use miniglass_core::{AudioAppSession, AudioOutputDevice};
 use miniglass_render::{
     draw_glass_pill, draw_hairline_h, draw_speaker_icon, draw_text, draw_text_centered,
@@ -29,11 +30,16 @@ pub(super) fn draw_volume_popup(
     devices: &[AudioOutputDevice],
     app_sessions: &[AudioAppSession],
 ) {
-    let mute_lbl = if input.audio.muted { "Unmute" } else { "Mute" };
+    let lang = input.cfg.language;
+    let mute_lbl = if input.audio.muted {
+        tr(lang, "audio.unmute")
+    } else {
+        tr(lang, "audio.mute")
+    };
     let (px, py, pw, ph) = draw_popup_header(
         s,
         input.tokens,
-        "Audio & Output",
+        tr(lang, "audio.title"),
         Some((mute_lbl, PopupHitKind::ToggleMute)),
     );
     let pri = input.tokens.text_primary;
@@ -56,9 +62,9 @@ pub(super) fn draw_volume_popup(
         s.ctx,
         s.dwrite,
         if input.audio.muted {
-            "Muted"
+            tr(lang, "audio.muted")
         } else {
-            "Master Volume"
+            tr(lang, "audio.master_volume")
         },
         [px + 40.0, py + 12.0, 140.0, 18.0],
         12.0,
@@ -135,7 +141,7 @@ pub(super) fn draw_volume_popup(
     draw_text(
         s.ctx,
         s.dwrite,
-        &format!("App Volume Mixer ({})", app_sessions.len()),
+        &format!("{} ({})", tr(lang, "audio.app_volume"), app_sessions.len()),
         [px + 12.0, mixer_y + 8.0, pw - 24.0, 15.0],
         10.4,
         600,
@@ -155,7 +161,7 @@ pub(super) fn draw_volume_popup(
         draw_text_centered(
             s.ctx,
             s.dwrite,
-            "No active audio apps",
+            tr(lang, "audio.no_apps"),
             [px + 12.0, mixer_list_y, pw - 24.0, mixer_list_h],
             10.8,
             500,
@@ -224,10 +230,15 @@ pub(super) fn draw_volume_popup(
 
             // App name and percentage
             let pct_w = 34.0;
+            let sess_display = if sess.pid == 0 && sess.name == "System Sounds" {
+                tr(lang, "audio.system_sounds")
+            } else {
+                sess.name.as_str()
+            };
             draw_text(
                 s.ctx,
                 s.dwrite,
-                &sess.name,
+                sess_display,
                 [rr[0] + 20.0, rr[1] + 4.0, (rr[2] - 20.0 - pct_w - 34.0).max(40.0), 16.0],
                 10.8,
                 if sess.is_active { 600 } else { 500 },
@@ -298,7 +309,7 @@ pub(super) fn draw_volume_popup(
     draw_text(
         s.ctx,
         s.dwrite,
-        &format!("Output Devices ({})", devices.len()),
+        &format!("{} ({})", tr(lang, "audio.output_devices"), devices.len()),
         [px + 12.0, dev_y + 8.0, pw - 24.0, 15.0],
         10.4,
         600,
@@ -318,7 +329,7 @@ pub(super) fn draw_volume_popup(
         draw_text_centered(
             s.ctx,
             s.dwrite,
-            "No active output devices",
+            tr(lang, "audio.no_output_devices"),
             [px + 12.0, list_y, pw - 24.0, list_h],
             11.0,
             500,

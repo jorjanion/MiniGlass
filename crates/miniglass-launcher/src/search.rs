@@ -2,6 +2,7 @@ use std::path::Path;
 
 use miniglass_core::audio::AudioOutputDevice;
 use miniglass_core::config::LauncherConfig;
+use miniglass_core::i18n::{tr, Language};
 
 use crate::apps_index::IndexedApp;
 use crate::bookmarks::{parse_bookmark_query, search_bookmarks_slice, BookmarkEntry};
@@ -12,7 +13,8 @@ use crate::emojis::{parse_emoji_query, search_emojis};
 use crate::file_search::FileMatch;
 use crate::frecency::{app_frecency_key, cmd_frecency_key, now_unix_secs, FrecencyStore};
 use crate::quick_actions::{
-    parse_audio_query, parse_kill_query, parse_quick_action_results, QuickCommand, RunningProcess,
+    parse_audio_query, parse_kill_query, parse_quick_action_results_localized, QuickCommand,
+    RunningProcess,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +59,7 @@ pub struct SpotlightSearchContext<'a> {
     pub frecency: Option<&'a FrecencyStore>,
     pub fx_rates: Option<&'a FxRates>,
     pub cfg: &'a LauncherConfig,
+    pub lang: Language,
     pub now_unix: u64,
 }
 
@@ -95,6 +98,7 @@ pub fn build_spotlight_results(query: &str, apps: &[IndexedApp]) -> Vec<SearchRe
         frecency: None,
         fx_rates: None,
         cfg: &default_cfg,
+        lang: Language::En,
         now_unix: now_unix_secs(),
     };
     build_spotlight_results_ext(query, &ctx)
@@ -116,7 +120,7 @@ pub fn build_spotlight_results_ext(
             .enumerate()
             .map(|(rank, entry)| SearchResult {
                 title: format!("{}  {}", entry.glyph, entry.name),
-                subtitle: format!("{} · Copy emoji to clipboard", entry.category),
+                subtitle: format!("{} · {}", entry.category, tr(ctx.lang, "launcher.copy_emoji")),
                 badge: "EMOJI".into(),
                 kind: SearchResultKind::Emoji {
                     glyph: entry.glyph.to_string(),
@@ -154,7 +158,7 @@ pub fn build_spotlight_results_ext(
 
     // Dedicated audio output switcher (`audio:`) and process terminator (`kill:`)
     if parse_audio_query(q).is_some() || parse_kill_query(q).is_some() {
-        return parse_quick_action_results(q, ctx.audio_devices, ctx.processes)
+        return parse_quick_action_results_localized(q, ctx.audio_devices, ctx.processes, ctx.lang)
             .into_iter()
             .take(7)
             .map(|m| SearchResult {
@@ -177,7 +181,10 @@ pub fn build_spotlight_results_ext(
                     let age = format_relative_time(item.copied_unix, ctx.now_unix);
                     results.push(SearchResult {
                         title: item.preview.clone(),
-                        subtitle: format!("Copied {age} · Copy to clipboard"),
+                        subtitle: format!(
+                            "{} ({age})",
+                            tr(ctx.lang, "launcher.copied_to_clipboard")
+                        ),
                         badge: "CLIP".into(),
                         kind: SearchResultKind::ClipboardEntry {
                             index,
@@ -228,7 +235,7 @@ pub fn build_spotlight_results_ext(
         let formatted = format_calc_result(val);
         results.push(SearchResult {
             title: format!("= {formatted}"),
-            subtitle: "Copy result to clipboard".into(),
+            subtitle: tr(ctx.lang, "launcher.copy_result").into(),
             badge: "CALC".into(),
             kind: SearchResultKind::Calculator { value: formatted },
             score: 1000,
@@ -259,8 +266,8 @@ pub fn build_spotlight_results_ext(
     // 3. Direct web query with `? `
     if let Some(web_q) = q.strip_prefix('?').map(str::trim).filter(|s| !s.is_empty()) {
         results.push(SearchResult {
-            title: format!("Search web for \"{web_q}\""),
-            subtitle: "Search in default browser".into(),
+            title: format!("{}: \"{web_q}\"", tr(ctx.lang, "launcher.web_search")),
+            subtitle: tr(ctx.lang, "launcher.open_in_browser").into(),
             badge: "WEB".into(),
             kind: SearchResultKind::WebSearch {
                 query: web_q.to_string(),
@@ -270,7 +277,7 @@ pub fn build_spotlight_results_ext(
     }
 
     // 3b. Inline Quick Actions (timer, todo, color picker, focus/pomodoro)
-    for m in parse_quick_action_results(q, ctx.audio_devices, ctx.processes) {
+    for m in parse_quick_action_results_localized(q, ctx.audio_devices, ctx.processes, ctx.lang) {
         results.push(SearchResult {
             title: m.title,
             subtitle: m.subtitle,
@@ -308,7 +315,7 @@ pub fn build_spotlight_results_ext(
                     .unwrap_or("Open window");
                 results.push(SearchResult {
                     title: win.title.clone(),
-                    subtitle: format!("Switch to window · {exe_label}"),
+                    subtitle: format!("{} · {exe_label}", tr(ctx.lang, "launcher.switch_to_window")),
                     badge: "WIN".into(),
                     kind: SearchResultKind::OpenWindow {
                         hwnd_raw: win.hwnd_raw,
@@ -648,8 +655,8 @@ pub fn build_spotlight_results_ext(
     // Always offer Web Search at the end if not already explicit `?`
     if !q.starts_with('?') {
         results.push(SearchResult {
-            title: format!("Search web for \"{q}\""),
-            subtitle: "Search in default browser".into(),
+            title: format!("{}: \"{q}\"", tr(ctx.lang, "launcher.web_search")),
+            subtitle: tr(ctx.lang, "launcher.open_in_browser").into(),
             badge: "WEB".into(),
             kind: SearchResultKind::WebSearch {
                 query: q.to_string(),
@@ -784,6 +791,7 @@ mod tests {
             frecency: Some(&frecency),
             fx_rates: None,
             cfg: &cfg,
+            lang: Language::En,
             now_unix: now,
         };
 
@@ -861,6 +869,7 @@ mod tests {
             frecency: None,
             fx_rates: None,
             cfg: &cfg,
+            lang: Language::En,
             now_unix: 1_700_000_000,
         };
 

@@ -1,5 +1,6 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use miniglass_core::i18n::{tr, Language};
 use miniglass_render::{
     draw_glass_pill, draw_hairline_h, draw_text, draw_text_centered, hairline_color, surface_fill,
 };
@@ -8,19 +9,28 @@ use crate::render_dock_widgets::draw_bell_icon;
 
 use super::{draw_popup_header, pt_in, PopupDrawState, PopupHit, PopupHitKind, PopupRenderContext};
 
+#[cfg(test)]
 pub(super) fn format_relative_time(timestamp_unix: i64, now_unix: i64) -> String {
+    format_relative_time_localized(timestamp_unix, now_unix, Language::En)
+}
+
+pub(super) fn format_relative_time_localized(
+    timestamp_unix: i64,
+    now_unix: i64,
+    lang: Language,
+) -> String {
     if timestamp_unix <= 0 || now_unix <= 0 {
         return String::new();
     }
     let diff = (now_unix - timestamp_unix).max(0);
     if diff < 60 {
-        "Just now".to_string()
+        tr(lang, "notifications.just_now").to_string()
     } else if diff < 3600 {
-        format!("{}m ago", diff / 60)
+        format!("{}m", diff / 60)
     } else if diff < 86_400 {
-        format!("{}h ago", diff / 3600)
+        format!("{}h", diff / 3600)
     } else {
-        format!("{}d ago", diff / 86_400)
+        format!("{}d", diff / 86_400)
     }
 }
 
@@ -35,13 +45,18 @@ pub(crate) fn format_unread_badge(count: usize) -> Option<String> {
 }
 
 pub(super) fn draw_notifications_popup(s: &mut PopupDrawState<'_>, input: &PopupRenderContext<'_>) {
+    let lang = input.cfg.language;
     let snap = input.notifications;
     let right_btn = if snap.access_available && !snap.items.is_empty() {
-        Some(("Clear all", PopupHitKind::ClearAllNotifications))
+        Some((
+            tr(lang, "notifications.clear_all"),
+            PopupHitKind::ClearAllNotifications,
+        ))
     } else {
         Some(("Win+N", PopupHitKind::OpenNativeNotifications))
     };
-    let (px, py, pw, ph) = draw_popup_header(s, input.tokens, "Notifications", right_btn);
+    let (px, py, pw, ph) =
+        draw_popup_header(s, input.tokens, tr(lang, "notifications.title"), right_btn);
     let pri = input.tokens.text_primary;
     let sec = input.tokens.text_secondary;
     let soft = surface_fill(input.tokens, 0.08);
@@ -61,7 +76,7 @@ pub(super) fn draw_notifications_popup(s: &mut PopupDrawState<'_>, input: &Popup
         draw_text_centered(
             s.ctx,
             s.dwrite,
-            "Notification history unavailable",
+            tr(lang, "notifications.unavailable"),
             [px + 16.0, py + 72.0, pw - 32.0, 22.0],
             12.4,
             600,
@@ -70,18 +85,9 @@ pub(super) fn draw_notifications_popup(s: &mut PopupDrawState<'_>, input: &Popup
         draw_text_centered(
             s.ctx,
             s.dwrite,
-            "Windows restricts direct notification reading when running without MSIX package identity or listener permission.",
-            [px + 18.0, py + 100.0, pw - 36.0, 66.0],
+            tr(lang, "notifications.access_denied"),
+            [px + 18.0, py + 104.0, pw - 36.0, 96.0],
             10.6,
-            400,
-            sec,
-        );
-        draw_text_centered(
-            s.ctx,
-            s.dwrite,
-            "Use the button below to open the native Windows Notification Center directly.",
-            [px + 18.0, py + 170.0, pw - 36.0, 40.0],
-            10.2,
             400,
             sec,
         );
@@ -96,7 +102,7 @@ pub(super) fn draw_notifications_popup(s: &mut PopupDrawState<'_>, input: &Popup
         draw_text_centered(
             s.ctx,
             s.dwrite,
-            "No recent notifications",
+            tr(lang, "notifications.empty"),
             [px + 16.0, icon_r[1] + 40.0, pw - 32.0, 22.0],
             12.0,
             600,
@@ -105,7 +111,7 @@ pub(super) fn draw_notifications_popup(s: &mut PopupDrawState<'_>, input: &Popup
         draw_text_centered(
             s.ctx,
             s.dwrite,
-            "You are all caught up.",
+            tr(lang, "notifications.all_caught_up"),
             [px + 16.0, icon_r[1] + 64.0, pw - 32.0, 20.0],
             10.6,
             400,
@@ -118,9 +124,15 @@ pub(super) fn draw_notifications_popup(s: &mut PopupDrawState<'_>, input: &Popup
         draw_glass_pill(s.ctx, [px, py, pw, list_card_h], 14.0, soft, line, 0.8);
 
         let header_str = if snap.unread_count > 0 {
-            format!("Recent ({}, {} unread)", snap.items.len(), snap.unread_count)
+            format!(
+                "{} ({}, {} {})",
+                tr(lang, "notifications.recent"),
+                snap.items.len(),
+                snap.unread_count,
+                tr(lang, "notifications.unread")
+            )
         } else {
-            format!("Recent ({})", snap.items.len())
+            format!("{} ({})", tr(lang, "notifications.recent"), snap.items.len())
         };
         draw_text(
             s.ctx,
@@ -185,7 +197,7 @@ pub(super) fn draw_notifications_popup(s: &mut PopupDrawState<'_>, input: &Popup
             } else {
                 item.app_name.as_str()
             };
-            let rel_time = format_relative_time(item.timestamp_unix, now_unix);
+            let rel_time = format_relative_time_localized(item.timestamp_unix, now_unix, lang);
             let time_w = if rel_time.is_empty() { 0.0 } else { 56.0 };
             draw_text(
                 s.ctx,
@@ -268,7 +280,7 @@ pub(super) fn draw_notifications_popup(s: &mut PopupDrawState<'_>, input: &Popup
     draw_text_centered(
         s.ctx,
         s.dwrite,
-        "Open Windows Notifications (Win+N)",
+        &format!("{} (Win+N)", tr(lang, "notifications.open_center")),
         footer_btn,
         11.0,
         600,
@@ -287,9 +299,10 @@ mod tests {
     #[test]
     fn formats_relative_time_buckets() {
         assert_eq!(format_relative_time(1000, 1020), "Just now");
-        assert_eq!(format_relative_time(1000, 1300), "5m ago");
-        assert_eq!(format_relative_time(1000, 8200), "2h ago");
-        assert_eq!(format_relative_time(1000, 200_000), "2d ago");
+        assert_eq!(format_relative_time_localized(1000, 1020, Language::Es), "Ahora");
+        assert_eq!(format_relative_time(1000, 1300), "5m");
+        assert_eq!(format_relative_time(1000, 8200), "2h");
+        assert_eq!(format_relative_time(1000, 200_000), "2d");
         assert_eq!(format_relative_time(0, 1000), "");
     }
 

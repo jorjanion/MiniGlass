@@ -13,7 +13,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
 };
 
-use miniglass_core::i18n::{month_short_name, truncate_chars, Language};
+use miniglass_core::i18n::{month_short_name, tr, truncate_chars, Language};
 use miniglass_core::{
     AudioStatus, BatterySnapshot, ConnectivitySnapshot, DockMonitorConfig, DockPosition,
     DockWidgetConfig, DockWidgetKind, DockZone, FocusModeState, FocusPhase, HardwareSnapshot,
@@ -655,7 +655,7 @@ fn draw_widget_h(
                 0.0,
             );
             let label = if phase == FocusPhase::Idle {
-                "Focus".to_string()
+                tr(cfg.language, "focus.work").to_string()
             } else {
                 focus.format_remaining()
             };
@@ -1764,7 +1764,7 @@ fn draw_widget_v(
             draw_text_centered(
                 ctx,
                 dwrite,
-                "DESK",
+                tr(cfg.language, "virtual_desktops.short"),
                 [btn[0], btn[1] + 3.0, btn[2], 12.0],
                 7.6,
                 700,
@@ -1824,7 +1824,7 @@ fn draw_widget_v(
                 0.7,
             );
             let lbl = if phase == FocusPhase::Idle {
-                "Focus".to_string()
+                tr(cfg.language, "focus.work").to_string()
             } else {
                 focus.format_remaining()
             };
@@ -1838,7 +1838,15 @@ fn draw_widget_v(
                 [0.0; 4],
                 0.0,
             );
-            draw_text_centered(ctx, dwrite, "Reset", reset_btn, 7.8, 600, text_sec);
+            draw_text_centered(
+                ctx,
+                dwrite,
+                tr(cfg.language, "focus.reset"),
+                reset_btn,
+                7.8,
+                600,
+                text_sec,
+            );
 
             hits.push(DockHitZone {
                 rect: top_btn,

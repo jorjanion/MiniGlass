@@ -2671,9 +2671,14 @@ impl DockController {
                     .render_flyout(tokens, accent, popup_opacity, time_sec, dt)?;
         }
         if self.stacks_flyout.is_visible() {
-            any_animating |=
-                self.stacks_flyout
-                    .render_flyout(tokens, accent, popup_opacity, time_sec, dt)?;
+            any_animating |= self.stacks_flyout.render_flyout(
+                cfg.language,
+                tokens,
+                accent,
+                popup_opacity,
+                time_sec,
+                dt,
+            )?;
         }
         if self.widget_popup.is_visible() {
             any_animating |= self.widget_popup.render_popup(&PopupRenderContext {
