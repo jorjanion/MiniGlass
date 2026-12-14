@@ -3,6 +3,7 @@ mod battery;
 mod clock;
 mod connectivity;
 mod media;
+mod notifications;
 mod power;
 mod telemetry;
 mod weather;
@@ -30,8 +31,8 @@ use miniglass_core::{
     set_default_audio_output_device, set_master_volume, toggle_master_mute, AudioAppSession,
     AudioOutputDevice, AudioStatus, BatterySnapshot, ConnectivitySnapshot, DockConfig, DockPosition,
     HardwareSnapshot, LyricsState, MediaAction, MediaSnapshot, MiniGlassConfig, MonitorInfo,
-    PowerAction, PowerPerformanceMode, SystemBatteryStatus, ThemeTokens, WeatherSnapshot,
-    WorldClockEntry,
+    NotificationsSnapshot, PowerAction, PowerPerformanceMode, SystemBatteryStatus, ThemeTokens,
+    WeatherSnapshot, WorldClockEntry,
 };
 use miniglass_render::surface::make_glass_uniforms_from_theme;
 use miniglass_render::{
@@ -56,6 +57,8 @@ pub(crate) use clock::{
 };
 use connectivity::draw_connectivity_popup;
 use media::draw_media_popup;
+use notifications::draw_notifications_popup;
+pub(crate) use notifications::format_unread_badge;
 use power::draw_power_popup;
 use telemetry::draw_system_popup;
 use weather::draw_weather_popup;
@@ -72,6 +75,7 @@ pub enum WidgetPopupKind {
     Battery,
     SystemBattery,
     Connectivity,
+    Notifications,
     Power,
 }
 
@@ -86,6 +90,7 @@ impl WidgetPopupKind {
             Self::Battery => (352.0, 416.0),
             Self::SystemBattery => (328.0, 366.0),
             Self::Connectivity => (348.0, 476.0),
+            Self::Notifications => (348.0, 412.0),
             Self::Power => (256.0, 326.0),
         }
     }
@@ -100,6 +105,7 @@ impl WidgetPopupKind {
             Self::Battery => "MiniGlass Peripheral Batteries",
             Self::SystemBattery => "MiniGlass Laptop Battery",
             Self::Connectivity => "MiniGlass Network & Bluetooth",
+            Self::Notifications => "MiniGlass Notifications",
             Self::Power => "MiniGlass Power & Session",
         }
     }
@@ -129,6 +135,9 @@ pub enum PopupOutcome {
     ToggleBluetooth(bool),
     OpenWindowsNetworkSettings,
     OpenWindowsBluetoothSettings,
+    DismissNotification(u32),
+    ClearAllNotifications,
+    OpenNativeNotifications,
     PowerAction(PowerAction),
 }
 
@@ -169,6 +178,9 @@ pub(super) enum PopupHitKind {
     ToggleBluetooth(bool),
     OpenWindowsNetworkSettings,
     OpenWindowsBluetoothSettings,
+    DismissNotification(u32),
+    ClearAllNotifications,
+    OpenNativeNotifications,
     PowerAction(PowerAction),
     CancelPowerConfirm,
 }
@@ -273,6 +285,7 @@ pub(crate) struct PopupRenderContext<'a> {
     pub battery: &'a BatterySnapshot,
     pub system_battery: &'a SystemBatteryStatus,
     pub connectivity: &'a ConnectivitySnapshot,
+    pub notifications: &'a NotificationsSnapshot,
     pub audio: AudioStatus,
     pub time_sec: f32,
     pub dt: f32,
@@ -816,6 +829,12 @@ impl DockWidgetPopup {
                 self.close_popup();
                 PopupOutcome::OpenWindowsBluetoothSettings
             }
+            PopupHitKind::DismissNotification(id) => PopupOutcome::DismissNotification(id),
+            PopupHitKind::ClearAllNotifications => PopupOutcome::ClearAllNotifications,
+            PopupHitKind::OpenNativeNotifications => {
+                self.close_popup();
+                PopupOutcome::OpenNativeNotifications
+            }
             PopupHitKind::PowerAction(action) => {
                 if action.needs_confirmation() && self.pending_power_confirm != Some(action) {
                     self.pending_power_confirm = Some(action);
@@ -1018,6 +1037,9 @@ impl DockWidgetPopup {
                         connectivity_tab,
                         copied_ip_active.as_deref(),
                     );
+                }
+                WidgetPopupKind::Notifications => {
+                    draw_notifications_popup(&mut body, input);
                 }
                 WidgetPopupKind::Power => {
                     draw_power_popup(&mut body, input, pending_power_confirm);

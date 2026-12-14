@@ -29,6 +29,7 @@ use miniglass_render::{
 
 use crate::events::{DockHitZone, HitAction, PinnedDragState};
 use crate::render_strip::{draw_app_icon, draw_apps_strip, draw_status_dot};
+use crate::widget_popups::format_unread_badge;
 use crate::widgets_render::{
     battery_widget_has_content, draw_battery_pill_h, draw_battery_pill_v, draw_rounded_album_art,
     draw_tray_chevron_icon, draw_weather_pill_h, draw_weather_pill_v, resolve_battery_dock_layout,
@@ -296,7 +297,7 @@ fn draw_text_vcenter(
     }
 }
 
-fn draw_bell_icon(
+pub(crate) fn draw_bell_icon(
     ctx: &ID2D1DeviceContext,
     d2d_factory: &ID2D1Factory1,
     rect: [f32; 4],
@@ -468,6 +469,17 @@ fn draw_widget_h(
         | DockWidgetKind::VirtualDesktops
         | DockWidgetKind::FocusMode => {}
         DockWidgetKind::Notifications => {
+            let open = hover_weights
+                .get("_notif_popup_open")
+                .copied()
+                .unwrap_or(0.0)
+                > 0.5;
+            let unread = hover_weights
+                .get("_notif_unread_count")
+                .copied()
+                .unwrap_or(0.0)
+                .round()
+                .max(0.0) as usize;
             let h = step_hover(
                 hover_weights,
                 &format!("notif:{}", w.id),
@@ -475,20 +487,26 @@ fn draw_widget_h(
                 dt,
                 any_animating,
             );
-            if h > 0.01 {
+            let bg_mix = if open { 1.0 } else { h };
+            if bg_mix > 0.01 {
                 draw_glass_pill(
                     ctx,
                     r,
                     10.0,
-                    [hover_bg[0], hover_bg[1], hover_bg[2], hover_bg[3] * h],
-                    [accent[0], accent[1], accent[2], 0.24 * h],
+                    [hover_bg[0], hover_bg[1], hover_bg[2], hover_bg[3] * bg_mix],
+                    [
+                        accent[0],
+                        accent[1],
+                        accent[2],
+                        if open { 0.36 } else { 0.24 * h },
+                    ],
                     0.7,
                 );
             }
             let bell_col = [
-                text_sec[0] + (text_pri[0] - text_sec[0]) * (0.50 + 0.50 * h),
-                text_sec[1] + (text_pri[1] - text_sec[1]) * (0.50 + 0.50 * h),
-                text_sec[2] + (text_pri[2] - text_sec[2]) * (0.50 + 0.50 * h),
+                text_sec[0] + (text_pri[0] - text_sec[0]) * (0.50 + 0.50 * bg_mix),
+                text_sec[1] + (text_pri[1] - text_sec[1]) * (0.50 + 0.50 * bg_mix),
+                text_sec[2] + (text_pri[2] - text_sec[2]) * (0.50 + 0.50 * bg_mix),
                 0.94,
             ];
             draw_bell_icon(
@@ -497,6 +515,39 @@ fn draw_widget_h(
                 [r[0] + (r[2] - 20.0) * 0.5, center_y - 10.0, 20.0, 20.0],
                 bell_col,
             );
+            if let Some(badge) = format_unread_badge(unread) {
+                let bw = if badge.len() >= 3 {
+                    20.0
+                } else if badge.len() == 2 {
+                    16.0
+                } else {
+                    13.0
+                };
+                let bh = 12.5;
+                let badge_rect = [r[0] + r[2] - bw - 1.0, r[1] + 1.5, bw, bh];
+                draw_glass_pill(
+                    ctx,
+                    badge_rect,
+                    bh * 0.5,
+                    [0.95, 0.28, 0.34, 0.96],
+                    [1.0, 1.0, 1.0, 0.28],
+                    0.6,
+                );
+                draw_text_centered(
+                    ctx,
+                    dwrite,
+                    &badge,
+                    [
+                        badge_rect[0],
+                        badge_rect[1] - 0.5,
+                        badge_rect[2],
+                        badge_rect[3],
+                    ],
+                    8.0,
+                    700,
+                    [1.0, 1.0, 1.0, 0.98],
+                );
+            }
             hits.push(DockHitZone {
                 rect: r,
                 kind: HitAction::Notifications {
@@ -1369,6 +1420,17 @@ fn draw_widget_v(
         | DockWidgetKind::VirtualDesktops
         | DockWidgetKind::FocusMode => {}
         DockWidgetKind::Notifications => {
+            let open = hover_weights
+                .get("_notif_popup_open")
+                .copied()
+                .unwrap_or(0.0)
+                > 0.5;
+            let unread = hover_weights
+                .get("_notif_unread_count")
+                .copied()
+                .unwrap_or(0.0)
+                .round()
+                .max(0.0) as usize;
             let btn = [center_x - 16.0, top, 32.0, 32.0];
             let h = step_hover(
                 hover_weights,
@@ -1377,20 +1439,26 @@ fn draw_widget_v(
                 dt,
                 any_animating,
             );
-            if h > 0.01 {
+            let bg_mix = if open { 1.0 } else { h };
+            if bg_mix > 0.01 {
                 draw_glass_pill(
                     ctx,
                     btn,
                     10.0,
-                    [hover_bg[0], hover_bg[1], hover_bg[2], hover_bg[3] * h],
-                    [accent[0], accent[1], accent[2], 0.24 * h],
+                    [hover_bg[0], hover_bg[1], hover_bg[2], hover_bg[3] * bg_mix],
+                    [
+                        accent[0],
+                        accent[1],
+                        accent[2],
+                        if open { 0.36 } else { 0.24 * h },
+                    ],
                     0.7,
                 );
             }
             let bell_col = [
-                text_sec[0] + (text_pri[0] - text_sec[0]) * (0.50 + 0.50 * h),
-                text_sec[1] + (text_pri[1] - text_sec[1]) * (0.50 + 0.50 * h),
-                text_sec[2] + (text_pri[2] - text_sec[2]) * (0.50 + 0.50 * h),
+                text_sec[0] + (text_pri[0] - text_sec[0]) * (0.50 + 0.50 * bg_mix),
+                text_sec[1] + (text_pri[1] - text_sec[1]) * (0.50 + 0.50 * bg_mix),
+                text_sec[2] + (text_pri[2] - text_sec[2]) * (0.50 + 0.50 * bg_mix),
                 0.94,
             ];
             draw_bell_icon(
@@ -1399,6 +1467,39 @@ fn draw_widget_v(
                 [center_x - 10.0, top + 6.0, 20.0, 20.0],
                 bell_col,
             );
+            if let Some(badge) = format_unread_badge(unread) {
+                let bw = if badge.len() >= 3 {
+                    20.0
+                } else if badge.len() == 2 {
+                    16.0
+                } else {
+                    13.0
+                };
+                let bh = 12.5;
+                let badge_rect = [btn[0] + btn[2] - bw - 1.0, btn[1] + 1.5, bw, bh];
+                draw_glass_pill(
+                    ctx,
+                    badge_rect,
+                    bh * 0.5,
+                    [0.95, 0.28, 0.34, 0.96],
+                    [1.0, 1.0, 1.0, 0.28],
+                    0.6,
+                );
+                draw_text_centered(
+                    ctx,
+                    dwrite,
+                    &badge,
+                    [
+                        badge_rect[0],
+                        badge_rect[1] - 0.5,
+                        badge_rect[2],
+                        badge_rect[3],
+                    ],
+                    8.0,
+                    700,
+                    [1.0, 1.0, 1.0, 0.98],
+                );
+            }
             hits.push(DockHitZone {
                 rect: btn,
                 kind: HitAction::Notifications {

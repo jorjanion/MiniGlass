@@ -38,13 +38,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use miniglass_core::i18n::Language;
 use miniglass_core::{
     adjust_master_volume, appbar_edge_for_position, current_work_area_for_monitor,
-    get_master_volume, query_system_battery_status, remove_all_reserved_appbars,
-    restore_all_work_areas, send_media_action, set_power_performance_mode,
-    sync_reserved_appbars_async, AppBarReservation, AudioStatus, BatterySnapshot,
-    ConnectivitySnapshot, DockConfig, DockMonitorConfig, DockPosition, DockVisibilityMode,
-    DockWidgetConfig, DockWidgetKind, FullscreenReport, HardwareSnapshot, LyricsService,
-    LyricsState, MediaAction, MediaSnapshot, MiniGlassConfig, MonitorInfo, SystemBatteryStatus,
-    ThemeId, ThemeTokens, WeatherService, WeatherSnapshot,
+    get_master_volume, open_native_notification_center, query_system_battery_status,
+    remove_all_reserved_appbars, restore_all_work_areas, send_media_action,
+    set_power_performance_mode, sync_reserved_appbars_async, AppBarReservation, AudioStatus,
+    BatterySnapshot, ConnectivitySnapshot, DockConfig, DockMonitorConfig, DockPosition,
+    DockVisibilityMode, DockWidgetConfig, DockWidgetKind, FullscreenReport, HardwareSnapshot,
+    LyricsService, LyricsState, MediaAction, MediaSnapshot, MiniGlassConfig, MonitorInfo,
+    NotificationsSnapshot, SystemBatteryStatus, ThemeId, ThemeTokens, WeatherService,
+    WeatherSnapshot,
 };
 #[cfg(test)]
 use miniglass_core::DockZone;
@@ -357,6 +358,13 @@ fn extract_hdrop_files_and_point(hdrop: HDROP) -> ([i32; 2], Vec<String>) {
     ([pt.x, pt.y], files)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationAction {
+    Dismiss(u32),
+    ClearAll,
+    MarkAllRead,
+}
+
 pub struct DockController {
     device: Arc<RenderDevice>,
     instances: Vec<DockMonitorInstance>,
@@ -379,6 +387,8 @@ pub struct DockController {
     window_preview: WindowPreviewPopup,
     last_weather: WeatherSnapshot,
     last_lyrics: LyricsState,
+    notifications_snapshot: NotificationsSnapshot,
+    pending_notification_actions: Vec<NotificationAction>,
     last_system_battery: SystemBatteryStatus,
     last_system_battery_poll: Instant,
     cached_dock_cfg: DockConfig,
@@ -422,6 +432,8 @@ impl DockController {
             window_preview: WindowPreviewPopup::default(),
             last_weather: WeatherSnapshot::default(),
             last_lyrics: LyricsState::default(),
+            notifications_snapshot: NotificationsSnapshot::default(),
+            pending_notification_actions: Vec::new(),
             last_system_battery: query_system_battery_status(),
             last_system_battery_poll: Instant::now(),
             cached_dock_cfg: DockConfig::default(),
@@ -494,6 +506,22 @@ impl DockController {
     /// Drains queued `DockEvent`s generated asynchronously (for example, dropped `.exe`/`.lnk` pins).
     pub fn take_pending_events(&mut self) -> Vec<DockEvent> {
         std::mem::take(&mut self.pending_events)
+    }
+
+    /// Updates the notification snapshot shown in the Liquid Glass Notifications flyout and
+    /// reflected in the dock bell unread badge.
+    pub fn set_notifications_snapshot(&mut self, snapshot: NotificationsSnapshot) {
+        if self.notifications_snapshot != snapshot {
+            self.notifications_snapshot = snapshot;
+            for inst in &mut self.instances {
+                inst.force_redraw = true;
+            }
+        }
+    }
+
+    /// Drains user-triggered notification actions (dismiss, clear-all, mark-all-read).
+    pub fn take_notification_actions(&mut self) -> Vec<NotificationAction> {
+        std::mem::take(&mut self.pending_notification_actions)
     }
 
     /// Handles a `WM_DROPFILES` message routed to a dock surface (`hdrop_raw` = `wParam`).
@@ -1561,6 +1589,30 @@ impl DockController {
                 PopupOutcome::OpenWindowsBluetoothSettings => {
                     out.push(DockEvent::OpenWindowsBluetoothSettings);
                 }
+                PopupOutcome::DismissNotification(id) => {
+                    self.notifications_snapshot.items.retain(|i| i.id != id);
+                    self.notifications_snapshot.unread_count = self
+                        .notifications_snapshot
+                        .unread_count
+                        .min(self.notifications_snapshot.items.len());
+                    self.pending_notification_actions
+                        .push(NotificationAction::Dismiss(id));
+                    for inst in &mut self.instances {
+                        inst.force_redraw = true;
+                    }
+                }
+                PopupOutcome::ClearAllNotifications => {
+                    self.notifications_snapshot.items.clear();
+                    self.notifications_snapshot.unread_count = 0;
+                    self.pending_notification_actions
+                        .push(NotificationAction::ClearAll);
+                    for inst in &mut self.instances {
+                        inst.force_redraw = true;
+                    }
+                }
+                PopupOutcome::OpenNativeNotifications => {
+                    let _ = open_native_notification_center();
+                }
                 PopupOutcome::PowerAction(action) => {
                     out.push(DockEvent::PowerAction(action));
                 }
@@ -1574,7 +1626,6 @@ impl DockController {
         let popup_kind_active = self.widget_popup.open_kind();
         let mut dismiss_active_popup = false;
         let mut close_window_preview = false;
-        let mut trigger_notifications = false;
         let mut toggle_flyout_req: Option<(MonitorInfo, DockPosition, DockRect, f32, f32)> = None;
         let mut toggle_tray_flyout_req: Option<(MonitorInfo, DockPosition, DockRect, f32, f32)> =
             None;
@@ -1643,6 +1694,9 @@ impl DockController {
                         }
                         Some(HitAction::Clock { .. }) => {
                             popup_kind_active == Some(WidgetPopupKind::Clock)
+                        }
+                        Some(HitAction::Notifications { .. }) => {
+                            popup_kind_active == Some(WidgetPopupKind::Notifications)
                         }
                         _ => false,
                     };
@@ -1872,9 +1926,16 @@ impl DockController {
                             }
                         }
                         HitAction::Notifications { .. } => {
-                            dismiss_active_popup = true;
-                            close_window_preview = true;
-                            trigger_notifications = true;
+                            if let Some(rect) = inst.last_rect {
+                                toggle_widget_popup_req = Some((
+                                    WidgetPopupKind::Notifications,
+                                    inst.monitor.clone(),
+                                    inst.cached_mcfg.position,
+                                    rect,
+                                    h.rect[0] + h.rect[2] * 0.5,
+                                    h.rect[1] + h.rect[3] * 0.5,
+                                ));
+                            }
                         }
                         HitAction::VolumeMute { .. } => {
                             if let Some(rect) = inst.last_rect {
@@ -2198,9 +2259,6 @@ impl DockController {
         if dismiss_active_popup {
             self.close_all_popups();
         }
-        if trigger_notifications {
-            trigger_windows_notification_center();
-        }
         if let Some((mon, pos, dock_rect, cx, cy)) = toggle_flyout_req {
             self.window_preview.close_immediately();
             self.tray_flyout.close_immediately();
@@ -2242,6 +2300,15 @@ impl DockController {
             if kind == WidgetPopupKind::SystemBattery {
                 self.last_system_battery = query_system_battery_status();
                 self.last_system_battery_poll = Instant::now();
+            } else if kind == WidgetPopupKind::Notifications
+                && self.widget_popup.open_kind() != Some(WidgetPopupKind::Notifications)
+            {
+                self.notifications_snapshot.unread_count = 0;
+                self.pending_notification_actions
+                    .push(NotificationAction::MarkAllRead);
+                for inst in &mut self.instances {
+                    inst.force_redraw = true;
+                }
             }
             self.timers.close_immediately();
             self.tray_flyout.close_immediately();
@@ -2363,6 +2430,7 @@ impl DockController {
                 battery,
                 system_battery: &self.last_system_battery,
                 connectivity,
+                notifications: &self.notifications_snapshot,
                 audio,
                 time_sec,
                 dt,
@@ -2817,6 +2885,7 @@ impl DockController {
                 }
                 tray_open.hash(&mut h);
                 popup_active_here.hash(&mut h);
+                self.notifications_snapshot.unread_count.hash(&mut h);
                 h.finish()
             };
 
@@ -2858,6 +2927,16 @@ impl DockController {
             hover_weights.insert(
                 "_power_popup_open".into(),
                 if power_open { 1.0 } else { 0.0 },
+            );
+            let notif_open = self.widget_popup.open_kind() == Some(WidgetPopupKind::Notifications)
+                && self.widget_popup.active_monitor_id() == Some(inst.monitor.id.as_str());
+            hover_weights.insert(
+                "_notif_popup_open".into(),
+                if notif_open { 1.0 } else { 0.0 },
+            );
+            hover_weights.insert(
+                "_notif_unread_count".into(),
+                self.notifications_snapshot.unread_count as f32,
             );
             let last_pinned_slots = &mut inst.last_pinned_slots;
             last_pinned_slots.clear();
