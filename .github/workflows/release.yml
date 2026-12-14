@@ -40,6 +40,46 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked --bin miniglass
 
+      - name: Verify static CRT (no vcruntime140.dll)
+        shell: pwsh
+        run: |
+          $forbidden = @('vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll')
+          $imports = python -c "
+          import struct, pathlib
+          data = pathlib.Path('target/release/miniglass.exe').read_bytes()
+          pe_off = struct.unpack_from('<I', data, 0x3C)[0]
+          num_sec = struct.unpack_from('<H', data, pe_off + 6)[0]
+          opt_size = struct.unpack_from('<H', data, pe_off + 20)[0]
+          magic = struct.unpack_from('<H', data, pe_off + 24)[0]
+          imp_rva = struct.unpack_from('<I', data, pe_off + 24 + (120 if magic == 0x20b else 104))[0]
+          sec_off = pe_off + 24 + opt_size
+          secs = []
+          for i in range(num_sec):
+              o = sec_off + i * 40
+              vsize, va, rsize, ra = struct.unpack_from('<IIII', data, o + 8)
+              secs.append((va, max(vsize, rsize), ra))
+          def rva2off(rva):
+              for va, sz, ra in secs:
+                  if va <= rva < va + sz:
+                      return ra + (rva - va)
+              return None
+          off = rva2off(imp_rva)
+          while True:
+              orig_first, ts, fwd, name_rva, first = struct.unpack_from('<IIIII', data, off)
+              if name_rva == 0:
+                  break
+              noff = rva2off(name_rva)
+              end = data.index(b'\x00', noff)
+              print(data[noff:end].decode('ascii').lower())
+              off += 20
+          "
+          $found = $imports | Where-Object { $forbidden -contains $_ }
+          if ($found) {
+            Write-Error "Forbidden dynamic CRT DLLs found in PE imports: $($found -join ', ')"
+            exit 1
+          }
+          Write-Host "Static CRT verified: no dynamic vcruntime/msvcp imports."
+
       - name: Install WiX v5
         run: |
           dotnet tool install --global wix --version 5.0.2
