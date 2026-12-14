@@ -442,6 +442,13 @@ pub fn set_app_session_volume(pid_or_id: &str, volume_percent: f32) -> bool {
     })
 }
 
+/// Clears the thread-local WASAPI endpoint COM cache so it is released before `ExitProcess`.
+pub fn clear_audio_endpoint_cache() {
+    CACHED_AUDIO_ENDPOINT.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+}
+
 /// Mutes or unmutes every session matching `pid_or_id` (see [`set_app_session_volume`]).
 pub fn set_app_session_mute(pid_or_id: &str, muted: bool) -> bool {
     for_each_matching_session(pid_or_id, |vol| unsafe {
@@ -476,5 +483,13 @@ mod tests {
             assert!(!d.id.is_empty());
             assert!(!d.name.is_empty());
         }
+    }
+
+    #[test]
+    fn clear_audio_endpoint_cache_resets_slot_cleanly() {
+        clear_audio_endpoint_cache();
+        CACHED_AUDIO_ENDPOINT.with(|slot| {
+            assert!(slot.borrow().is_none());
+        });
     }
 }

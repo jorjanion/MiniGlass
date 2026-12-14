@@ -26,10 +26,10 @@ pub mod virtual_desktops;
 pub mod weather;
 
 pub use audio::{
-    adjust_master_volume, get_master_volume, is_system_audio_playing, list_audio_app_sessions,
-    list_audio_output_devices, set_app_session_mute, set_app_session_volume,
-    set_default_audio_output_device, set_master_volume, toggle_master_mute, AudioAppSession,
-    AudioOutputDevice, AudioStatus,
+    adjust_master_volume, clear_audio_endpoint_cache, get_master_volume, is_system_audio_playing,
+    list_audio_app_sessions, list_audio_output_devices, set_app_session_mute,
+    set_app_session_volume, set_default_audio_output_device, set_master_volume, toggle_master_mute,
+    AudioAppSession, AudioOutputDevice, AudioStatus,
 };
 pub use audio_spectrum::{
     compute_bands, smooth_bands, AudioSpectrumService, SpectrumBands, SPECTRUM_BANDS,

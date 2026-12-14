@@ -173,6 +173,8 @@ fn main() {
         let msg = format!("MiniGlass failed to start:\n\n{err:#}");
         tracing::error!("{msg}");
         show_fatal_error(&msg);
+        miniglass_render::clear_d2d_resource_caches();
+        miniglass_core::clear_audio_endpoint_cache();
         std::process::exit(1);
     }
 }
@@ -2180,6 +2182,8 @@ fn run_app() -> Result<()> {
     remove_all_reserved_appbars();
     restore_native_taskbar();
     let _ = cfg.save(&cfg_path);
+    miniglass_render::clear_d2d_resource_caches();
+    miniglass_core::clear_audio_endpoint_cache();
     Ok(())
 }
 
