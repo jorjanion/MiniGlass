@@ -1,8 +1,14 @@
 use std::process::Command;
+use std::sync::Mutex;
 use windows::core::{GUID, PCWSTR};
 use windows::Win32::Foundation::{LocalFree, HLOCAL};
+use windows::Win32::Graphics::Gdi::{
+    ChangeDisplaySettingsExW, EnumDisplaySettingsW, CDS_UPDATEREGISTRY, DEVMODEW,
+    DISP_CHANGE_SUCCESSFUL, DM_DISPLAYFREQUENCY, ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_MODE,
+};
 use windows::Win32::System::Power::{
-    GetSystemPowerStatus, PowerGetActiveScheme, PowerSetActiveScheme, SetSuspendState,
+    GetSystemPowerStatus, PowerGetActiveScheme, PowerReadACValueIndex, PowerReadDCValueIndex,
+    PowerSetActiveScheme, PowerWriteACValueIndex, PowerWriteDCValueIndex, SetSuspendState,
     SYSTEM_POWER_STATUS,
 };
 use windows::Win32::System::RemoteDesktop::{
@@ -23,6 +29,13 @@ const OVERLAY_BEST_PERFORMANCE: GUID = GUID::from_u128(0xded574b5_45a0_4f42_8737
 const SCHEME_POWER_SAVER: GUID = GUID::from_u128(0xa1841308_3541_4fab_bc81_f71556f20b4a);
 const SCHEME_BALANCED: GUID = GUID::from_u128(0x381b4222_f694_41f0_9685_ff5bb260df2e);
 const SCHEME_HIGH_PERFORMANCE: GUID = GUID::from_u128(0x8c5e7fda_e8bf_4a96_9a85_a6e23a8c635c);
+
+// Display brightness power setting GUIDs (SUB_VIDEO / VIDEONORMALLEVEL)
+const GUID_VIDEO_SUBGROUP: GUID = GUID::from_u128(0x7516b95f_f776_4464_8c53_06167f40cc99);
+const GUID_VIDEO_BRIGHTNESS: GUID = GUID::from_u128(0xaded5e82_b909_4619_9949_f5d71dac0bcb);
+
+static SAVED_REFRESH_HZ: Mutex<Option<u32>> = Mutex::new(None);
+static SAVED_BRIGHTNESS: Mutex<Option<u8>> = Mutex::new(None);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum PowerPerformanceMode {
@@ -51,9 +64,9 @@ impl PowerPerformanceMode {
 
     pub fn subtitle(self) -> &'static str {
         match self {
-            Self::BestPowerEfficiency => "Extend battery life & reduce background draw",
-            Self::Balanced => "Automatic performance and energy balance",
-            Self::BestPerformance => "Maximum responsiveness & boost clocks",
+            Self::BestPowerEfficiency => "Power overlay, 60 Hz & lower brightness",
+            Self::Balanced => "Balanced power, default Hz & brightness",
+            Self::BestPerformance => "Max boost clocks, peak Hz & high brightness",
         }
     }
 
@@ -83,6 +96,8 @@ pub struct SystemBatteryStatus {
     pub battery_saver: bool,
     pub remaining_secs: Option<u32>,
     pub power_mode: PowerPerformanceMode,
+    pub display_hz: Option<u32>,
+    pub brightness_percent: Option<u8>,
 }
 
 fn parse_system_power_status(
@@ -118,6 +133,8 @@ fn parse_system_power_status(
         battery_saver,
         remaining_secs,
         power_mode,
+        display_hz: None,
+        brightness_percent: None,
     }
 }
 
@@ -165,19 +182,259 @@ pub fn query_power_performance_mode() -> PowerPerformanceMode {
     query_classic_power_mode().unwrap_or(PowerPerformanceMode::Balanced)
 }
 
-pub fn set_power_performance_mode(mode: PowerPerformanceMode) -> bool {
+pub fn query_primary_display_refresh_hz() -> Option<u32> {
+    let mut dm = DEVMODEW {
+        dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    let ok = unsafe { EnumDisplaySettingsW(None, ENUM_CURRENT_SETTINGS, &mut dm) }.as_bool();
+    if ok && dm.dmDisplayFrequency > 1 {
+        Some(dm.dmDisplayFrequency)
+    } else {
+        None
+    }
+}
+
+pub fn query_primary_display_supported_hz() -> Vec<u32> {
+    let mut cur = DEVMODEW {
+        dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    if !unsafe { EnumDisplaySettingsW(None, ENUM_CURRENT_SETTINGS, &mut cur) }.as_bool() {
+        return Vec::new();
+    }
+    let mut freqs = Vec::new();
+    let mut mode_num = 0u32;
+    loop {
+        let mut dm = DEVMODEW {
+            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        if !unsafe {
+            EnumDisplaySettingsW(None, ENUM_DISPLAY_SETTINGS_MODE(mode_num), &mut dm)
+        }
+        .as_bool()
+        {
+            break;
+        }
+        if dm.dmPelsWidth == cur.dmPelsWidth
+            && dm.dmPelsHeight == cur.dmPelsHeight
+            && dm.dmBitsPerPel == cur.dmBitsPerPel
+            && dm.dmDisplayFrequency >= 40
+        {
+            freqs.push(dm.dmDisplayFrequency);
+        }
+        mode_num += 1;
+    }
+    freqs.sort_unstable();
+    freqs.dedup();
+    freqs
+}
+
+pub fn set_primary_display_refresh_hz(target_hz: u32) -> bool {
+    let mut dm = DEVMODEW {
+        dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    if !unsafe { EnumDisplaySettingsW(None, ENUM_CURRENT_SETTINGS, &mut dm) }.as_bool() {
+        return false;
+    }
+    if dm.dmDisplayFrequency == target_hz {
+        return true;
+    }
+    dm.dmDisplayFrequency = target_hz;
+    dm.dmFields = DM_DISPLAYFREQUENCY;
+    let res = unsafe { ChangeDisplaySettingsExW(None, Some(&dm), None, CDS_UPDATEREGISTRY, None) };
+    res == DISP_CHANGE_SUCCESSFUL
+}
+
+fn choose_target_refresh_hz(
+    mode: PowerPerformanceMode,
+    current_hz: u32,
+    supported: &[u32],
+    saved_hz: Option<u32>,
+) -> Option<u32> {
+    if supported.len() < 2 {
+        return None;
+    }
+    match mode {
+        PowerPerformanceMode::BestPowerEfficiency => {
+            let target = supported
+                .iter()
+                .copied()
+                .find(|&hz| hz >= 60)
+                .unwrap_or(supported[0]);
+            (target < current_hz).then_some(target)
+        }
+        PowerPerformanceMode::Balanced => {
+            let target = saved_hz
+                .filter(|h| supported.contains(h))
+                .or_else(|| supported.last().copied())?;
+            (target != current_hz).then_some(target)
+        }
+        PowerPerformanceMode::BestPerformance => {
+            let target = supported.last().copied()?;
+            (target != current_hz).then_some(target)
+        }
+    }
+}
+
+fn is_ac_online_now() -> bool {
+    let mut raw = SYSTEM_POWER_STATUS::default();
+    unsafe { GetSystemPowerStatus(&mut raw) }.is_ok() && raw.ACLineStatus == 1
+}
+
+pub fn query_display_brightness() -> Option<u8> {
     unsafe {
+        let mut active_ptr: *mut GUID = std::ptr::null_mut();
+        if PowerGetActiveScheme(None, &mut active_ptr).0 != 0 || active_ptr.is_null() {
+            return None;
+        }
+        let scheme = *active_ptr;
+        let _ = LocalFree(HLOCAL(active_ptr as *mut _));
+
+        let mut val = 0u32;
+        let rc = if is_ac_online_now() {
+            PowerReadACValueIndex(
+                None,
+                Some(&scheme),
+                Some(&GUID_VIDEO_SUBGROUP),
+                Some(&GUID_VIDEO_BRIGHTNESS),
+                &mut val,
+            )
+            .0
+        } else {
+            PowerReadDCValueIndex(
+                None,
+                Some(&scheme),
+                Some(&GUID_VIDEO_SUBGROUP),
+                Some(&GUID_VIDEO_BRIGHTNESS),
+                &mut val,
+            )
+        };
+        if rc == 0 {
+            Some(val.min(100) as u8)
+        } else {
+            None
+        }
+    }
+}
+
+pub fn set_display_brightness(percent: u8) -> bool {
+    let clamped = u32::from(percent.min(100));
+    unsafe {
+        let mut active_ptr: *mut GUID = std::ptr::null_mut();
+        if PowerGetActiveScheme(None, &mut active_ptr).0 != 0 || active_ptr.is_null() {
+            return false;
+        }
+        let scheme = *active_ptr;
+        let _ = LocalFree(HLOCAL(active_ptr as *mut _));
+
+        let rc = if is_ac_online_now() {
+            PowerWriteACValueIndex(
+                None,
+                &scheme,
+                Some(&GUID_VIDEO_SUBGROUP),
+                Some(&GUID_VIDEO_BRIGHTNESS),
+                clamped,
+            )
+            .0
+        } else {
+            PowerWriteDCValueIndex(
+                None,
+                &scheme,
+                Some(&GUID_VIDEO_SUBGROUP),
+                Some(&GUID_VIDEO_BRIGHTNESS),
+                clamped,
+            )
+        };
+        if rc != 0 {
+            return false;
+        }
+        PowerSetActiveScheme(None, Some(&scheme)).0 == 0
+    }
+}
+
+fn choose_target_brightness(
+    mode: PowerPerformanceMode,
+    current: u8,
+    saved: Option<u8>,
+) -> Option<u8> {
+    match mode {
+        PowerPerformanceMode::BestPowerEfficiency => (current > 45).then_some(40),
+        PowerPerformanceMode::Balanced => {
+            if let Some(s) = saved {
+                (s != current).then_some(s)
+            } else if current <= 45 {
+                Some(70)
+            } else {
+                None
+            }
+        }
+        PowerPerformanceMode::BestPerformance => {
+            let target = saved.unwrap_or(current).max(85);
+            (target > current).then_some(target)
+        }
+    }
+}
+
+pub fn set_power_performance_mode(mode: PowerPerformanceMode) -> bool {
+    let overlay_ok = unsafe {
+        let mut ok = false;
         if let Ok(lib) = libloading::Library::new("powrprof.dll") {
             type SetOverlayFn = unsafe extern "system" fn(GUID) -> u32;
             if let Ok(func) = lib.get::<SetOverlayFn>(b"PowerSetActiveOverlayScheme\0") {
-                if func(mode.overlay_guid()) == 0 {
-                    return true;
-                }
+                ok = func(mode.overlay_guid()) == 0;
             }
         }
-        let scheme = mode.classic_scheme_guid();
-        PowerSetActiveScheme(None, Some(&scheme)).0 == 0
+        if !ok {
+            let scheme = mode.classic_scheme_guid();
+            ok = PowerSetActiveScheme(None, Some(&scheme)).0 == 0;
+        }
+        ok
+    };
+
+    let mut hz_ok = false;
+    if let Some(current_hz) = query_primary_display_refresh_hz() {
+        let supported = query_primary_display_supported_hz();
+        let saved = *SAVED_REFRESH_HZ.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(target_hz) = choose_target_refresh_hz(mode, current_hz, &supported, saved) {
+            if mode == PowerPerformanceMode::BestPowerEfficiency && saved.is_none() {
+                *SAVED_REFRESH_HZ.lock().unwrap_or_else(|e| e.into_inner()) = Some(current_hz);
+            }
+            hz_ok = set_primary_display_refresh_hz(target_hz);
+            if mode != PowerPerformanceMode::BestPowerEfficiency && hz_ok {
+                *SAVED_REFRESH_HZ.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        } else if mode != PowerPerformanceMode::BestPowerEfficiency {
+            *SAVED_REFRESH_HZ.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
     }
+
+    let mut brightness_ok = false;
+    let mut raw = SYSTEM_POWER_STATUS::default();
+    let has_battery = unsafe { GetSystemPowerStatus(&mut raw) }.is_ok()
+        && (raw.BatteryFlag & 128) == 0
+        && raw.BatteryFlag != 255;
+    if has_battery {
+        if let Some(current_bright) = query_display_brightness() {
+            let saved = *SAVED_BRIGHTNESS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(target_bright) = choose_target_brightness(mode, current_bright, saved) {
+                if mode == PowerPerformanceMode::BestPowerEfficiency && saved.is_none() {
+                    *SAVED_BRIGHTNESS.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(current_bright);
+                }
+                brightness_ok = set_display_brightness(target_bright);
+                if mode != PowerPerformanceMode::BestPowerEfficiency && brightness_ok {
+                    *SAVED_BRIGHTNESS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                }
+            } else if mode != PowerPerformanceMode::BestPowerEfficiency {
+                *SAVED_BRIGHTNESS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+    }
+
+    overlay_ok || hz_ok || brightness_ok
 }
 
 pub fn query_system_battery_status() -> SystemBatteryStatus {
@@ -191,7 +448,12 @@ pub fn query_system_battery_status() -> SystemBatteryStatus {
             ..Default::default()
         };
     }
-    parse_system_power_status(&raw, mode)
+    let mut status = parse_system_power_status(&raw, mode);
+    if status.has_battery {
+        status.display_hz = query_primary_display_refresh_hz();
+        status.brightness_percent = query_display_brightness();
+    }
+    status
 }
 
 pub fn open_windows_power_settings() {
@@ -411,5 +673,58 @@ mod tests {
             assert!(!mode.label().is_empty());
             assert!(!mode.subtitle().is_empty());
         }
+    }
+
+    #[test]
+    fn choose_target_refresh_hz_steps_down_and_restores() {
+        let supported = [60, 144];
+        assert_eq!(
+            choose_target_refresh_hz(PowerPerformanceMode::BestPowerEfficiency, 144, &supported, None),
+            Some(60)
+        );
+        assert_eq!(
+            choose_target_refresh_hz(PowerPerformanceMode::BestPowerEfficiency, 60, &supported, None),
+            None
+        );
+        assert_eq!(
+            choose_target_refresh_hz(PowerPerformanceMode::Balanced, 60, &supported, Some(144)),
+            Some(144)
+        );
+        assert_eq!(
+            choose_target_refresh_hz(PowerPerformanceMode::BestPerformance, 60, &supported, None),
+            Some(144)
+        );
+        assert_eq!(
+            choose_target_refresh_hz(PowerPerformanceMode::BestPowerEfficiency, 60, &[60], None),
+            None
+        );
+    }
+
+    #[test]
+    fn choose_target_brightness_adjusts_and_restores() {
+        assert_eq!(
+            choose_target_brightness(PowerPerformanceMode::BestPowerEfficiency, 75, None),
+            Some(40)
+        );
+        assert_eq!(
+            choose_target_brightness(PowerPerformanceMode::BestPowerEfficiency, 35, None),
+            None
+        );
+        assert_eq!(
+            choose_target_brightness(PowerPerformanceMode::Balanced, 40, Some(75)),
+            Some(75)
+        );
+        assert_eq!(
+            choose_target_brightness(PowerPerformanceMode::Balanced, 40, None),
+            Some(70)
+        );
+        assert_eq!(
+            choose_target_brightness(PowerPerformanceMode::BestPerformance, 40, Some(75)),
+            Some(85)
+        );
+        assert_eq!(
+            choose_target_brightness(PowerPerformanceMode::BestPerformance, 95, None),
+            None
+        );
     }
 }

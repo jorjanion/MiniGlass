@@ -3677,6 +3677,7 @@ mod tests {
             battery_saver: false,
             remaining_secs: None,
             power_mode: miniglass_core::PowerPerformanceMode::Balanced,
+            ..Default::default()
         };
 
         let (tokens, policy) = resolve_target_tokens_with_loader(

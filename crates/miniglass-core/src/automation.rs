@@ -213,6 +213,7 @@ mod tests {
             battery_saver: false,
             remaining_secs: None,
             power_mode: PowerPerformanceMode::Balanced,
+            ..Default::default()
         };
         assert!(!evaluate_battery_policy(&cfg, desktop).active);
 
@@ -224,6 +225,7 @@ mod tests {
             battery_saver: false,
             remaining_secs: None,
             power_mode: PowerPerformanceMode::Balanced,
+            ..Default::default()
         };
         assert!(!evaluate_battery_policy(&cfg, laptop_ac).active);
 
@@ -235,6 +237,7 @@ mod tests {
             battery_saver: false,
             remaining_secs: Some(7200),
             power_mode: PowerPerformanceMode::BestPowerEfficiency,
+            ..Default::default()
         };
         let eff = evaluate_battery_policy(&cfg, laptop_battery);
         assert!(eff.active);

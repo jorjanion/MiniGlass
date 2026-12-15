@@ -504,13 +504,32 @@ pub(super) fn draw_system_battery_popup(s: &mut PopupDrawState<'_>, input: &Popu
         s.ctx,
         s.dwrite,
         "POWER MODE",
-        [px + 2.0, cur_y, pw - 4.0, 14.0],
+        [px + 2.0, cur_y, pw - 114.0, 14.0],
         9.2,
         600,
         sec,
         false,
         false,
     );
+    let display_meta = match (batt.display_hz, batt.brightness_percent) {
+        (Some(hz), Some(br)) => Some(format!("{hz} Hz · {br}%")),
+        (Some(hz), None) => Some(format!("{hz} Hz")),
+        (None, Some(br)) => Some(format!("{br}%")),
+        (None, None) => None,
+    };
+    if let Some(meta) = display_meta {
+        draw_text(
+            s.ctx,
+            s.dwrite,
+            &meta,
+            [px + pw - 110.0, cur_y, 108.0, 14.0],
+            9.2,
+            500,
+            sec,
+            true,
+            false,
+        );
+    }
     cur_y += 18.0;
 
     let mode_h = 44.0;
