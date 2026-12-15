@@ -2,7 +2,7 @@ use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE;
 
 use miniglass_core::i18n::tr;
-use miniglass_core::{format_estimated_time, PowerPerformanceMode};
+use miniglass_core::{format_estimated_seconds, format_estimated_time, PowerPerformanceMode};
 use miniglass_render::{
     battery_status_color, draw_battery_meter, draw_battery_sparkline, draw_charging_bolt_icon,
     draw_glass_pill, draw_peripheral_icon, draw_progress_bar, draw_text, draw_text_centered,
@@ -474,7 +474,7 @@ pub(super) fn draw_system_battery_popup(s: &mut PopupDrawState<'_>, input: &Popu
     } else if batt.ac_online {
         "Plugged in · Not charging".to_string()
     } else if let Some(secs) = batt.remaining_secs {
-        format!("{} remaining", format_estimated_time(secs))
+        format!("{} remaining", format_estimated_seconds(secs))
     } else {
         "Discharging · Estimating time...".to_string()
     };

@@ -39,7 +39,8 @@ pub use automation::{
     resolve_effective_theme_with_battery, BatteryAutomationEffect,
 };
 pub use battery::{
-    format_estimated_time, BatteryPoint, BatterySnapshot, BatterySource, DeviceBattery, DeviceType,
+    format_estimated_seconds, format_estimated_time, BatteryPoint, BatterySnapshot, BatterySource,
+    DeviceBattery, DeviceType,
 };
 pub use config::{
     default_dock_widgets, AccentMode, AutomationConfig, BatteryConfig, BatteryDeviceConfig,

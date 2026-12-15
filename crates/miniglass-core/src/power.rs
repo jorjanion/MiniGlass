@@ -101,7 +101,11 @@ fn parse_system_power_status(
     let ac_online = raw.ACLineStatus == 1;
     let is_charging = (raw.BatteryFlag & 8) != 0;
     let battery_saver = raw.SystemStatusFlag != 0;
-    let remaining_secs = if raw.BatteryLifeTime != u32::MAX && !ac_online {
+    let remaining_secs = if raw.BatteryLifeTime != u32::MAX
+        && raw.BatteryLifeTime > 0
+        && raw.BatteryLifeTime <= 72 * 3600
+        && !ac_online
+    {
         Some(raw.BatteryLifeTime)
     } else {
         None

@@ -19,6 +19,15 @@ pub fn format_estimated_time(minutes: u32) -> String {
     }
 }
 
+pub fn format_estimated_seconds(secs: u32) -> String {
+    let minutes = if secs == 0 {
+        0
+    } else {
+        ((u64::from(secs) + 30) / 60).max(1) as u32
+    };
+    format_estimated_time(minutes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -57,5 +66,13 @@ mod tests {
         assert_eq!(format_estimated_time(45), "~45m");
         assert_eq!(format_estimated_time(90), "~1h 30m");
         assert_eq!(format_estimated_time(0), "~0m");
+    }
+
+    #[test]
+    fn format_estimated_seconds_converts_seconds_accurately() {
+        assert_eq!(format_estimated_seconds(0), "~0m");
+        assert_eq!(format_estimated_seconds(30), "~1m");
+        assert_eq!(format_estimated_seconds(5400), "~1h 30m");
+        assert_eq!(format_estimated_seconds(5760), "~1h 36m");
     }
 }
