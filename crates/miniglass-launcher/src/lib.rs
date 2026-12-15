@@ -23,8 +23,9 @@ pub use search::OpenWindowEntry;
 
 use anyhow::Result;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::core::Interface;
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -244,7 +245,10 @@ pub struct LauncherController {
     query: String,
     selected_idx: usize,
     apps: Vec<IndexedApp>,
+    apps_tx: mpsc::Sender<Vec<IndexedApp>>,
     apps_rx: mpsc::Receiver<Vec<IndexedApp>>,
+    app_index_in_flight: Arc<AtomicBool>,
+    last_apps_index_refresh: Instant,
     open_windows: Vec<OpenWindowEntry>,
     frecency: FrecencyStore,
     clipboard: ClipboardHistory,
@@ -279,11 +283,15 @@ pub struct LauncherController {
 impl LauncherController {
     pub fn new(device: Arc<RenderDevice>) -> Self {
         let (apps_tx, apps_rx) = mpsc::channel::<Vec<IndexedApp>>();
+        let app_index_in_flight = Arc::new(AtomicBool::new(true));
+        let tx_init = apps_tx.clone();
+        let in_flight_init = Arc::clone(&app_index_in_flight);
         let _ = std::thread::Builder::new()
             .name("miniglass-app-index".to_string())
             .spawn(move || {
                 let apps = index_installed_apps();
-                let _ = apps_tx.send(apps);
+                let _ = tx_init.send(apps);
+                in_flight_init.store(false, Ordering::Release);
             });
         Self {
             device,
@@ -300,7 +308,10 @@ impl LauncherController {
             query: String::new(),
             selected_idx: 0,
             apps: Vec::new(),
+            apps_tx,
             apps_rx,
+            app_index_in_flight,
+            last_apps_index_refresh: Instant::now(),
             open_windows: Vec::new(),
             frecency: FrecencyStore::load_default(),
             clipboard: ClipboardHistory::default(),
@@ -404,6 +415,33 @@ impl LauncherController {
             self.refresh_results();
         }
         updated
+    }
+
+    fn trigger_apps_reindex_if_stale(&mut self, min_interval: Duration) {
+        if self.last_apps_index_refresh.elapsed() < min_interval {
+            return;
+        }
+        if self
+            .app_index_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        self.last_apps_index_refresh = Instant::now();
+        let tx = self.apps_tx.clone();
+        let in_flight = Arc::clone(&self.app_index_in_flight);
+        if std::thread::Builder::new()
+            .name("miniglass-app-index".to_string())
+            .spawn(move || {
+                let apps = index_installed_apps();
+                let _ = tx.send(apps);
+                in_flight.store(false, Ordering::Release);
+            })
+            .is_err()
+        {
+            self.app_index_in_flight.store(false, Ordering::Release);
+        }
     }
 
     pub fn is_open(&self) -> bool {
@@ -649,6 +687,7 @@ impl LauncherController {
             return Ok(());
         }
         self.poll_apps_index();
+        self.trigger_apps_reindex_if_stale(Duration::from_secs(10));
         let monitors = enumerate_monitors();
         let monitor = if let Some(id) = target_monitor_id {
             monitors.iter().find(|m| m.id == id).cloned()
