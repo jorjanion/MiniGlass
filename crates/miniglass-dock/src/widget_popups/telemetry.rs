@@ -35,13 +35,15 @@ pub(super) fn draw_system_popup(s: &mut PopupDrawState<'_>, input: &PopupRenderC
         ),
         (
             "GPU",
-            hw.gpu_temp_c
-                .map(|t| format!("{t}°C"))
-                .or_else(|| hw.gpu_percent.map(|g| format!("{g:.0}%")))
+            hw.gpu_percent
+                .map(|g| format!("{g:.0}%"))
+                .or_else(|| hw.gpu_name.as_ref().map(|_| "OFF".to_string()))
+                .or_else(|| hw.gpu_temp_c.map(|t| format!("{t}°C")))
                 .unwrap_or_else(|| "--".into()),
-            match (hw.gpu_percent, hw.gpu_vram_used_gb, hw.gpu_vram_total_gb) {
-                (Some(g), Some(u), Some(tot)) => format!("{g:.0}% · {u:.1}/{tot:.0} GB"),
-                (Some(g), _, _) => format!("Load {g:.0}%"),
+            match (hw.gpu_temp_c, hw.gpu_vram_used_gb, hw.gpu_vram_total_gb) {
+                (Some(t), Some(u), Some(tot)) => format!("{t}°C · {u:.1}/{tot:.0} GB"),
+                (Some(t), _, _) => format!("{t}°C"),
+                (None, Some(u), Some(tot)) => format!("{u:.1}/{tot:.0} GB VRAM"),
                 _ => hw.gpu_name.clone().unwrap_or_else(|| "Unavailable".into()),
             },
             (hw.gpu_percent.unwrap_or(0.0) / 100.0).clamp(0.0, 1.0),

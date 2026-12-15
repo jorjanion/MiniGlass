@@ -1339,16 +1339,19 @@ fn draw_widget_h(
         DockWidgetKind::HardwareStats => {
             let font_sz = 10.5;
             let cpu_val = format!("{:.0}%", hw.cpu_percent);
-            let (dot_col, lbl2, val2) = match (hw.gpu_percent, hw.gpu_temp_c) {
-                (_, Some(t)) => {
-                    let c = if t >= 78 {
+            let (dot_col, lbl2, val2) = match (hw.gpu_percent, hw.gpu_name.as_ref()) {
+                (Some(pct), _) => {
+                    let c = if pct >= 80.0 {
                         [0.98, 0.45, 0.42, 0.95]
-                    } else {
+                    } else if pct >= 1.0 {
                         [0.35, 0.88, 0.65, 0.95]
+                    } else {
+                        [0.55, 0.62, 0.72, 0.85]
                     };
-                    (c, "GPU", format!("{t}°"))
+                    (c, "GPU", format!("{pct:.0}%"))
                 }
-                _ => (
+                (None, Some(_)) => ([0.55, 0.62, 0.72, 0.85], "GPU", "OFF".to_string()),
+                (None, None) => (
                     [0.52, 0.80, 0.98, 0.92],
                     "RAM",
                     format!("{:.0}%", hw.ram_percent),
@@ -2494,16 +2497,19 @@ fn draw_widget_v(
                 text_pri,
                 true,
             );
-            let (lbl2, val2, col2) = match hw.gpu_temp_c {
-                Some(t) => {
-                    let c = if t >= 78 {
+            let (lbl2, val2, col2) = match (hw.gpu_percent, hw.gpu_name.as_ref()) {
+                (Some(pct), _) => {
+                    let c = if pct >= 80.0 {
                         [0.98, 0.45, 0.42, 0.95]
-                    } else {
+                    } else if pct >= 1.0 {
                         [0.35, 0.88, 0.65, 0.95]
+                    } else {
+                        [0.55, 0.62, 0.72, 0.85]
                     };
-                    ("GPU", format!("{t}°"), c)
+                    ("GPU", format!("{pct:.0}%"), c)
                 }
-                None => (
+                (None, Some(_)) => ("GPU", "OFF".to_string(), [0.55, 0.62, 0.72, 0.85]),
+                (None, None) => (
                     "RAM",
                     format!("{:.0}%", hw.ram_percent),
                     [0.52, 0.80, 0.98, 0.92],
