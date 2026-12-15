@@ -2,6 +2,18 @@
 
 All notable changes to MiniGlass are documented in this file.
 
+## [1.0.2] - 2026-12-15
+
+### Added
+- Power modes in the System Battery popup now adjust laptop display refresh rate (Hz) and screen brightness alongside the Windows power overlay, displaying the active Hz and brightness in real time.
+- Dock Hardware Stats widget and System Monitor popup now display GPU utilization percentage (with idle/active/high color indicators and `OFF` state when inactive) instead of temperature.
+
+### Fixed
+- Fixed system battery remaining time estimation showing inflated durations by converting `BatteryLifeTime` seconds to minutes before formatting and filtering invalid sentinel values.
+- Fixed the Launcher not detecting newly installed applications without restarting MiniGlass by re-indexing installed apps in the background when opened.
+- Fixed UAC prompts (`consent.exe`) and background/modal windows failing to activate from the `WS_EX_NOACTIVATE` dock, and automatically bring flashing UAC prompts to the foreground.
+- Fixed the silent MSI auto-updater to relaunch the installed MiniGlass executable after upgrading.
+
 ## [1.0.1] - 2026-12-14
 
 ### Fixed
