@@ -1003,6 +1003,9 @@ fn run_app() -> Result<()> {
                 }
                 HostEvent::WindowFlashing(hwnd_raw) => {
                     dock.mark_window_flashing(hwnd_raw, true);
+                    if miniglass_dock::is_uac_prompt_window(hwnd_raw) {
+                        miniglass_dock::focus_window_restore(hwnd_raw);
+                    }
                     needs_redraw = true;
                 }
                 HostEvent::ThemeSettingChanged => {

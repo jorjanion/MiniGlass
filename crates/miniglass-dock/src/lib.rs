@@ -16,7 +16,10 @@ pub use window_preview::{
     compute_preview_layout, fit_thumbnail_rect_px, point_in_hover_bridge, PreviewCardLayout,
     PreviewPopupLayout, WindowPreviewPopup,
 };
-pub use windows_enum::{extract_title_progress, trigger_windows_notification_center};
+pub use windows_enum::{
+    extract_title_progress, focus_window_restore, is_uac_prompt_window,
+    trigger_windows_notification_center,
+};
 
 use anyhow::Result;
 use std::collections::hash_map::DefaultHasher;

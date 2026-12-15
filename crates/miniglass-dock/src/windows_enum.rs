@@ -11,18 +11,20 @@ use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
-    VK_LWIN, VK_N,
+    IsWindowEnabled, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VK_LWIN, VK_N,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GetClassNameW, GetForegroundWindow, GetWindow,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW, SetForegroundWindow,
-    ShowWindow, GWL_EXSTYLE, GW_OWNER, SW_MINIMIZE, SW_RESTORE, WM_CLOSE, WS_EX_APPWINDOW,
-    WS_EX_TOOLWINDOW,
+    AllowSetForegroundWindow, BringWindowToTop, EnumChildWindows, EnumWindows, GetClassNameW,
+    GetForegroundWindow, GetLastActivePopup, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, PostMessageW, SetForegroundWindow, ShowWindow, ShowWindowAsync,
+    SwitchToThisWindow, ASFW_ANY, GWL_EXSTYLE, GW_OWNER, SW_MINIMIZE, SW_RESTORE, WM_CLOSE,
+    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 
 #[derive(Debug, Clone)]
@@ -412,16 +414,116 @@ pub fn close_window(hwnd_raw: isize) {
     }
 }
 
+fn is_uac_prompt_metadata(exe_path: &str, class_name: &str, title: &str) -> bool {
+    let exe_lower = exe_path.trim().to_ascii_lowercase();
+    if exe_lower == "consent.exe" || exe_lower.ends_with("\\consent.exe") {
+        return true;
+    }
+    if class_name.to_ascii_lowercase().contains("credential dialog") {
+        return true;
+    }
+    let title_lower = title.trim().to_ascii_lowercase();
+    matches!(
+        title_lower.as_str(),
+        "user account control"
+            | "control de cuentas de usuario"
+            | "benutzerkontensteuerung"
+            | "contrôle de compte d'utilisateur"
+            | "controle de conta de usuário"
+            | "controllo dell'account utente"
+    )
+}
+
+pub fn is_uac_prompt_window(hwnd_raw: isize) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    unsafe {
+        let hwnd = HWND(hwnd_raw as *mut _);
+        if !IsWindow(hwnd).as_bool() {
+            return false;
+        }
+        let mut class_buf = [0u16; 128];
+        let clen = GetClassNameW(hwnd, &mut class_buf) as usize;
+        let class_name = String::from_utf16_lossy(&class_buf[..clen]);
+
+        let tlen = GetWindowTextLengthW(hwnd);
+        let title = if tlen > 0 {
+            let mut tbuf = vec![0u16; (tlen + 1) as usize];
+            let got = GetWindowTextW(hwnd, &mut tbuf) as usize;
+            String::from_utf16_lossy(&tbuf[..got])
+        } else {
+            String::new()
+        };
+
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let exe = query_pid_exe(pid).unwrap_or_default();
+
+        is_uac_prompt_metadata(&exe, &class_name, &title)
+    }
+}
+
 pub fn focus_window_restore(hwnd_raw: isize) {
     if hwnd_raw == 0 {
         return;
     }
     unsafe {
         let hwnd = HWND(hwnd_raw as *mut _);
-        if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
+        if !IsWindow(hwnd).as_bool() {
+            return;
         }
-        let _ = SetForegroundWindow(hwnd);
+        let popup = GetLastActivePopup(hwnd);
+        let target = if !popup.0.is_null()
+            && popup != hwnd
+            && IsWindowVisible(popup).as_bool()
+            && IsWindowEnabled(popup).as_bool()
+        {
+            popup
+        } else {
+            hwnd
+        };
+
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let mut target_pid = 0u32;
+        let target_tid = GetWindowThreadProcessId(target, Some(&mut target_pid));
+        if target_pid != 0 {
+            let _ = AllowSetForegroundWindow(target_pid);
+        }
+
+        if IsIconic(target).as_bool() {
+            let _ = ShowWindowAsync(target, SW_RESTORE);
+            let _ = ShowWindow(target, SW_RESTORE);
+        }
+
+        SwitchToThisWindow(target, true);
+
+        if GetForegroundWindow() != target {
+            let cur_tid = GetCurrentThreadId();
+            let fg_hwnd = GetForegroundWindow();
+            let fg_tid = if !fg_hwnd.0.is_null() {
+                GetWindowThreadProcessId(fg_hwnd, None)
+            } else {
+                0
+            };
+
+            let attached_fg =
+                fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+            let attached_target = target_tid != 0
+                && target_tid != cur_tid
+                && target_tid != fg_tid
+                && AttachThreadInput(cur_tid, target_tid, true).as_bool();
+
+            let _ = BringWindowToTop(target);
+            let _ = SetForegroundWindow(target);
+
+            if attached_target {
+                let _ = AttachThreadInput(cur_tid, target_tid, false);
+            }
+            if attached_fg {
+                let _ = AttachThreadInput(cur_tid, fg_tid, false);
+            }
+        }
     }
 }
 
@@ -429,16 +531,20 @@ pub fn activate_or_toggle_window(hwnd_raw: isize) {
     if hwnd_raw == 0 {
         return;
     }
+    if is_uac_prompt_window(hwnd_raw) {
+        focus_window_restore(hwnd_raw);
+        return;
+    }
     unsafe {
         let hwnd = HWND(hwnd_raw as *mut _);
+        if !IsWindow(hwnd).as_bool() {
+            return;
+        }
         let fg = GetForegroundWindow();
         if fg == hwnd && !IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            let _ = ShowWindowAsync(hwnd, SW_MINIMIZE);
         } else {
-            if IsIconic(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-            }
-            let _ = SetForegroundWindow(hwnd);
+            focus_window_restore(hwnd_raw);
         }
     }
 }
@@ -808,6 +914,40 @@ mod tests {
             &whatsapp,
             r"C:\Windows\System32\notepad.exe",
             None
+        ));
+    }
+
+    #[test]
+    fn detects_uac_prompt_by_exe_class_or_localized_title() {
+        assert!(is_uac_prompt_metadata(
+            r"C:\Windows\System32\consent.exe",
+            "Credential Dialog Xaml Host",
+            "User Account Control"
+        ));
+        assert!(is_uac_prompt_metadata(
+            "",
+            "Credential Dialog Xaml Host",
+            ""
+        ));
+        assert!(is_uac_prompt_metadata(
+            "",
+            "SomeClass",
+            "Control de cuentas de usuario"
+        ));
+        assert!(is_uac_prompt_metadata(
+            "",
+            "SomeClass",
+            "User Account Control"
+        ));
+        assert!(!is_uac_prompt_metadata(
+            r"C:\Windows\System32\notepad.exe",
+            "Notepad",
+            "Untitled - Notepad"
+        ));
+        assert!(!is_uac_prompt_metadata(
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            "Chrome_WidgetWin_1",
+            "New Tab"
         ));
     }
 }
