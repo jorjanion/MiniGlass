@@ -1761,8 +1761,8 @@ impl BatteryConfig {
 #[serde(rename_all = "snake_case")]
 pub enum ContextMenuScope {
     DesktopOnly,
-    DesktopAndExplorer,
     #[default]
+    DesktopAndExplorer,
     SystemWide,
 }
 
@@ -1803,7 +1803,7 @@ impl Default for ContextMenuConfig {
     fn default() -> Self {
         Self {
             desktop_enabled: true,
-            scope: ContextMenuScope::SystemWide,
+            scope: ContextMenuScope::DesktopAndExplorer,
             show_open_section: true,
             show_clipboard_section: true,
             show_archive_section: true,

@@ -113,7 +113,7 @@ enum ContextTarget {
 }
 
 static HOOK_ENABLED: AtomicBool = AtomicBool::new(false);
-static HOOK_SCOPE: AtomicU8 = AtomicU8::new(2);
+static HOOK_SCOPE: AtomicU8 = AtomicU8::new(1);
 static CURRENT_PID: AtomicU32 = AtomicU32::new(0);
 static CAPTURED_DOWN: AtomicBool = AtomicBool::new(false);
 static CAPTURED_AT_MS: AtomicU64 = AtomicU64::new(0);
