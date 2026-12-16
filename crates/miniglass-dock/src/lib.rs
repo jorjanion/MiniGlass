@@ -81,10 +81,10 @@ use crate::tray_flyout::DockTrayFlyout;
 use crate::widget_popups::{DockWidgetPopup, PopupOutcome, PopupRenderContext, WidgetPopupKind};
 use crate::window_preview::{PreviewHoverTarget, PreviewMouseOutcome, PreviewWindowEntry};
 use crate::windows_enum::{
-    activate_or_toggle_window, app_matches_window, close_window, enumerate_open_window_rects,
+    activate_or_toggle_window, app_matches_window, close_window, enumerate_open_window_states,
     enumerate_running_windows, launch_app, launch_app_with_files, open_files_with_shell,
     resolve_dropped_app_to_pinned, windows_for_pinned_app, windows_for_running_window,
-    RunningWindow,
+    OpenWindowRect, RunningWindow,
 };
 
 pub(crate) const SHADOW_PAD_DIP: f32 = 10.0;
@@ -179,6 +179,32 @@ fn is_adaptive_compact_active(
         && matches!(mcfg.visibility, DockVisibilityMode::ReserveWorkArea)
         && mcfg.adaptive_compact_bar
         && has_open_window
+}
+
+fn window_triggers_compact_bar_on_monitor(win: OpenWindowRect, mon: &MonitorInfo) -> bool {
+    let [wl, wt, wr, wb] = win.rect;
+    let ml = mon.x;
+    let mt = mon.y;
+    let mr = mon.x + mon.width;
+    let mb = mon.y + mon.height;
+    let iw = (wr.min(mr) - wl.max(ml)).max(0);
+    let ih = (wb.min(mb) - wt.max(mt)).max(0);
+    if iw == 0 || ih == 0 {
+        return false;
+    }
+
+    let cx = wl + (wr - wl) / 2;
+    let cy = wt + (wb - wt) / 2;
+    let center_in_mon = mon.contains_point(cx, cy);
+    let covers_majority =
+        (iw as i64) * 2 >= mon.width as i64 && (ih as i64) * 2 >= mon.height as i64;
+    if !center_in_mon && !covers_majority {
+        return false;
+    }
+
+    win.is_maximized
+        || ((iw as i64) * 100 >= (mon.width as i64) * 92
+            && (ih as i64) * 100 >= (mon.height as i64) * 85)
 }
 
 fn surface_thick_dip(is_vertical: bool) -> f32 {
@@ -1532,7 +1558,7 @@ impl DockController {
             self.monitors_with_open_windows.clear();
             return false;
         }
-        let open_rects = enumerate_open_window_rects();
+        let open_states = enumerate_open_window_states();
         let mut next_overlap = HashSet::new();
         let mut next_open_windows = HashSet::new();
         for inst in &self.instances {
@@ -1550,22 +1576,17 @@ impl DockController {
                     0.0,
                 );
                 let zone = dock_overlap_zone_px(&inst.monitor, &mcfg, base_rect);
-                if open_rects.iter().any(|&wr| rects_intersect(zone, wr)) {
+                if open_states.iter().any(|w| rects_intersect(zone, w.rect)) {
                     next_overlap.insert(inst.monitor.hmonitor_raw);
                 }
             }
             if matches!(mcfg.visibility, DockVisibilityMode::ReserveWorkArea)
                 && mcfg.adaptive_compact_bar
+                && open_states
+                    .iter()
+                    .any(|&w| window_triggers_compact_bar_on_monitor(w, &inst.monitor))
             {
-                let mon_rect = [
-                    inst.monitor.x,
-                    inst.monitor.y,
-                    inst.monitor.x + inst.monitor.width,
-                    inst.monitor.y + inst.monitor.height,
-                ];
-                if open_rects.iter().any(|&wr| rects_intersect(mon_rect, wr)) {
-                    next_open_windows.insert(inst.monitor.hmonitor_raw);
-                }
+                next_open_windows.insert(inst.monitor.hmonitor_raw);
             }
         }
         let changed = next_overlap != self.monitors_with_dock_overlap
@@ -4584,5 +4605,42 @@ mod tests {
         let mid = lerp_dock_rect(island, compact, 0.5);
         assert!(mid.width > island.width && mid.width < compact.width);
         assert!(mid.y > island.y && mid.y < compact.y);
+    }
+
+    #[test]
+    fn compact_bar_triggers_only_for_maximized_or_fullscreen_windows() {
+        let mon = sample_monitor(); // 2560x1440 at (0, 0)
+        let mut mon2 = sample_monitor();
+        mon2.id = "DISPLAY2".into();
+        mon2.x = 2560;
+
+        // Small centered installer dialog must NOT trigger.
+        let small_dialog = OpenWindowRect {
+            rect: [900, 500, 1660, 850],
+            is_maximized: false,
+        };
+        assert!(!window_triggers_compact_bar_on_monitor(small_dialog, &mon));
+
+        // Large non-maximized floating window (~70% screen) must NOT trigger.
+        let floating_window = OpenWindowRect {
+            rect: [200, 100, 2000, 1100],
+            is_maximized: false,
+        };
+        assert!(!window_triggers_compact_bar_on_monitor(floating_window, &mon));
+
+        // Maximized window on mon DOES trigger mon, and border spill onto mon2 does NOT trigger mon2.
+        let maximized = OpenWindowRect {
+            rect: [-8, -8, 2568, 1404],
+            is_maximized: true,
+        };
+        assert!(window_triggers_compact_bar_on_monitor(maximized, &mon));
+        assert!(!window_triggers_compact_bar_on_monitor(maximized, &mon2));
+
+        // Borderless fullscreen / full-work-area window without WS_MAXIMIZE DOES trigger.
+        let borderless_full = OpenWindowRect {
+            rect: [0, 0, 2560, 1396],
+            is_maximized: false,
+        };
+        assert!(window_triggers_compact_bar_on_monitor(borderless_full, &mon));
     }
 }

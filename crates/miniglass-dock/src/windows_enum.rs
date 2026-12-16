@@ -22,7 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, EnumChildWindows, EnumWindows, GetClassNameW,
     GetForegroundWindow, GetLastActivePopup, GetWindow, GetWindowLongPtrW, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, PostMessageW, SetForegroundWindow, ShowWindow, ShowWindowAsync,
+    IsWindowVisible, IsZoomed, PostMessageW, SetForegroundWindow, ShowWindow, ShowWindowAsync,
     SwitchToThisWindow, ASFW_ANY, GWL_EXSTYLE, GW_OWNER, SW_MINIMIZE, SW_RESTORE, WM_CLOSE,
     WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
@@ -87,19 +87,34 @@ pub fn enumerate_running_windows() -> Vec<RunningWindow> {
     state.list
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenWindowRect {
+    pub rect: [i32; 4],
+    pub is_maximized: bool,
+}
+
 /// Returns visible screen bounding rectangles (`[left, top, right, bottom]` in px)
-/// for all currently visible, non-minimized desktop application windows.
-pub fn enumerate_open_window_rects() -> Vec<[i32; 4]> {
+/// and maximized state for all currently visible, non-minimized desktop application windows.
+pub fn enumerate_open_window_states() -> Vec<OpenWindowRect> {
     let mut rects = Vec::new();
-    let ptr = &mut rects as *mut Vec<[i32; 4]> as isize;
+    let ptr = &mut rects as *mut Vec<OpenWindowRect> as isize;
     unsafe {
         let _ = EnumWindows(Some(open_window_rect_enum_proc), LPARAM(ptr));
     }
     rects
 }
 
+/// Returns visible screen bounding rectangles (`[left, top, right, bottom]` in px)
+/// for all currently visible, non-minimized desktop application windows.
+pub fn enumerate_open_window_rects() -> Vec<[i32; 4]> {
+    enumerate_open_window_states()
+        .into_iter()
+        .map(|w| w.rect)
+        .collect()
+}
+
 unsafe extern "system" fn open_window_rect_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    let rects = &mut *(lparam.0 as *mut Vec<[i32; 4]>);
+    let rects = &mut *(lparam.0 as *mut Vec<OpenWindowRect>);
     if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
         return BOOL(1);
     }
@@ -162,7 +177,10 @@ unsafe extern "system" fn open_window_rect_enum_proc(hwnd: HWND, lparam: LPARAM)
         return BOOL(1);
     }
 
-    rects.push([rect.left, rect.top, rect.right, rect.bottom]);
+    rects.push(OpenWindowRect {
+        rect: [rect.left, rect.top, rect.right, rect.bottom],
+        is_maximized: IsZoomed(hwnd).as_bool(),
+    });
     BOOL(1)
 }
 
