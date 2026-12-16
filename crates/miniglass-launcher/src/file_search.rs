@@ -1,13 +1,23 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
+#[cfg(windows)]
+use windows::core::GUID;
+#[cfg(windows)]
+use windows::Win32::System::Com::CoTaskMemFree;
+#[cfg(windows)]
+use windows::Win32::UI::Shell::{
+    FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_LocalAppData,
+    FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Profile, FOLDERID_RoamingAppData,
+    FOLDERID_Videos, SHGetKnownFolderPath, KF_FLAG_DEFAULT,
+};
 
 pub const DEFAULT_MAX_DEPTH: usize = 4;
 pub const DEFAULT_BUDGET_MS: u64 = 200;
@@ -160,23 +170,253 @@ pub fn find_everything_cli() -> Option<PathBuf> {
     None
 }
 
-pub fn user_search_roots() -> Vec<PathBuf> {
-    let Some(profile) = std::env::var_os("USERPROFILE") else {
-        return Vec::new();
+#[derive(Debug, Clone)]
+pub struct KnownFolderEntry {
+    pub display_name: &'static str,
+    pub aliases: &'static [&'static str],
+    pub path: PathBuf,
+}
+
+fn normalize_for_match(s: &str) -> String {
+    s.trim()
+        .to_lowercase()
+        .chars()
+        .map(|c| match c {
+            'á' | 'à' | 'â' | 'ä' | 'ã' => 'a',
+            'é' | 'è' | 'ê' | 'ë' => 'e',
+            'í' | 'ì' | 'î' | 'ï' => 'i',
+            'ó' | 'ò' | 'ô' | 'ö' | 'õ' => 'o',
+            'ú' | 'ù' | 'û' | 'ü' => 'u',
+            'ñ' => 'n',
+            'ç' => 'c',
+            _ => c,
+        })
+        .collect()
+}
+
+#[cfg(windows)]
+fn resolve_known_folder(rfid: &GUID) -> Option<PathBuf> {
+    unsafe {
+        let raw = SHGetKnownFolderPath(rfid, KF_FLAG_DEFAULT, None).ok()?;
+        let path_str = raw.to_string().ok();
+        CoTaskMemFree(Some(raw.0.cast()));
+        path_str.map(PathBuf::from).filter(|p| p.is_dir())
+    }
+}
+
+fn build_known_folders() -> Vec<KnownFolderEntry> {
+    let profile_fallback = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    let fallback_sub = |sub: &str| -> Option<PathBuf> {
+        profile_fallback
+            .as_ref()
+            .map(|p| p.join(sub))
+            .filter(|p| p.is_dir())
     };
-    let base = PathBuf::from(profile);
-    [
-        "Desktop",
-        "Documents",
-        "Downloads",
-        "Pictures",
-        "Music",
-        "Videos",
-    ]
-    .into_iter()
-    .map(|folder| base.join(folder))
-    .filter(|p| p.is_dir())
-    .collect()
+
+    #[cfg(windows)]
+    let resolve = |rfid: &GUID, sub: Option<&str>| -> Option<PathBuf> {
+        resolve_known_folder(rfid).or_else(|| sub.and_then(fallback_sub))
+    };
+
+    #[cfg(not(windows))]
+    let resolve = |sub: Option<&str>| -> Option<PathBuf> { sub.and_then(fallback_sub) };
+
+    let mut entries = Vec::new();
+    let mut push_if_some =
+        |display_name: &'static str, aliases: &'static [&'static str], path: Option<PathBuf>| {
+            if let Some(p) = path.filter(|p| p.is_dir()) {
+                entries.push(KnownFolderEntry {
+                    display_name,
+                    aliases,
+                    path: p,
+                });
+            }
+        };
+
+    #[cfg(windows)]
+    {
+        push_if_some(
+            "Downloads",
+            &["downloads", "descargas", "telechargements"],
+            resolve(&FOLDERID_Downloads, Some("Downloads")),
+        );
+        push_if_some(
+            "Desktop",
+            &["desktop", "escritorio", "bureau"],
+            resolve(&FOLDERID_Desktop, Some("Desktop")),
+        );
+        push_if_some(
+            "Documents",
+            &["documents", "documentos", "mis documentos"],
+            resolve(&FOLDERID_Documents, Some("Documents")),
+        );
+        push_if_some(
+            "Pictures",
+            &["pictures", "imagenes", "fotos", "photos"],
+            resolve(&FOLDERID_Pictures, Some("Pictures")),
+        );
+        push_if_some(
+            "Music",
+            &["music", "musica"],
+            resolve(&FOLDERID_Music, Some("Music")),
+        );
+        push_if_some(
+            "Videos",
+            &["videos"],
+            resolve(&FOLDERID_Videos, Some("Videos")),
+        );
+        push_if_some(
+            "Home",
+            &["home", "usuario", "perfil", "user"],
+            resolve(&FOLDERID_Profile, None).or_else(|| profile_fallback.clone()),
+        );
+        push_if_some(
+            "AppData",
+            &["appdata", "%appdata%"],
+            resolve(&FOLDERID_RoamingAppData, None),
+        );
+        push_if_some(
+            "LocalAppData",
+            &["localappdata", "%localappdata%"],
+            resolve(&FOLDERID_LocalAppData, None),
+        );
+    }
+
+    #[cfg(not(windows))]
+    {
+        push_if_some(
+            "Downloads",
+            &["downloads", "descargas", "telechargements"],
+            resolve(Some("Downloads")),
+        );
+        push_if_some(
+            "Desktop",
+            &["desktop", "escritorio", "bureau"],
+            resolve(Some("Desktop")),
+        );
+        push_if_some(
+            "Documents",
+            &["documents", "documentos", "mis documentos"],
+            resolve(Some("Documents")),
+        );
+        push_if_some(
+            "Pictures",
+            &["pictures", "imagenes", "fotos", "photos"],
+            resolve(Some("Pictures")),
+        );
+        push_if_some("Music", &["music", "musica"], resolve(Some("Music")));
+        push_if_some("Videos", &["videos"], resolve(Some("Videos")));
+        push_if_some(
+            "Home",
+            &["home", "usuario", "perfil", "user"],
+            profile_fallback,
+        );
+    }
+
+    entries
+}
+
+pub fn known_folders() -> &'static [KnownFolderEntry] {
+    static CACHE: OnceLock<Vec<KnownFolderEntry>> = OnceLock::new();
+    CACHE.get_or_init(build_known_folders)
+}
+
+pub fn match_known_folders_in(entries: &[KnownFolderEntry], query: &str) -> Vec<(i32, FileMatch)> {
+    let needle = normalize_for_match(query);
+    if needle.is_empty() {
+        return Vec::new();
+    }
+
+    let mut matched = Vec::new();
+    for entry in entries {
+        let base_name = entry
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+            .unwrap_or(entry.display_name);
+        let base_norm = normalize_for_match(base_name);
+
+        let mut best_score: Option<i32> = None;
+        for candidate in entry
+            .aliases
+            .iter()
+            .copied()
+            .chain(std::iter::once(base_norm.as_str()))
+        {
+            let cand_norm = normalize_for_match(candidate);
+            let score = if cand_norm == needle {
+                Some(100)
+            } else if cand_norm.starts_with(&needle) {
+                Some(75)
+            } else if needle.chars().count() >= 2 && cand_norm.contains(&needle) {
+                Some(45)
+            } else {
+                None
+            };
+            if let Some(s) = score {
+                best_score = Some(best_score.map_or(s, |prev| prev.max(s)));
+            }
+        }
+
+        if let Some(score) = best_score {
+            matched.push((
+                score,
+                FileMatch {
+                    name: base_name.to_string(),
+                    path: entry.path.to_string_lossy().into_owned(),
+                    is_dir: true,
+                },
+            ));
+        }
+    }
+
+    matched.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.name.len().cmp(&b.1.name.len()))
+            .then_with(|| a.1.name.cmp(&b.1.name))
+    });
+    matched
+}
+
+pub fn match_known_folders(query: &str) -> Vec<FileMatch> {
+    match_known_folders_in(known_folders(), query)
+        .into_iter()
+        .map(|(_, fm)| fm)
+        .collect()
+}
+
+pub fn user_search_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in known_folders() {
+        if matches!(entry.display_name, "AppData" | "LocalAppData") {
+            continue;
+        }
+        let key = entry.path.to_string_lossy().to_lowercase();
+        if seen.insert(key) {
+            roots.push(entry.path.clone());
+        }
+    }
+    if roots.is_empty() {
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            let base = PathBuf::from(profile);
+            for folder in [
+                "Desktop",
+                "Documents",
+                "Downloads",
+                "Pictures",
+                "Music",
+                "Videos",
+            ] {
+                let p = base.join(folder);
+                if p.is_dir() && seen.insert(p.to_string_lossy().to_lowercase()) {
+                    roots.push(p);
+                }
+            }
+        }
+    }
+    roots
 }
 
 pub fn search_files_sync(query: &str, is_cancelled: impl Fn() -> bool) -> Vec<FileMatch> {
@@ -238,6 +478,18 @@ fn run_everything_cli(es_path: &Path, query: &str, max_results: usize) -> Option
     Some(out)
 }
 
+const SKIP_DIR_NAMES: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    "appdata",
+    "$recycle.bin",
+    ".cache",
+    "venv",
+    ".venv",
+    "__pycache__",
+];
+
 pub fn search_native_in_roots(
     roots: &[PathBuf],
     query: &str,
@@ -246,20 +498,36 @@ pub fn search_native_in_roots(
     max_results: usize,
     is_cancelled: impl Fn() -> bool,
 ) -> Vec<FileMatch> {
-    let needle = query.trim().to_lowercase();
+    let needle = normalize_for_match(query);
     if needle.is_empty() || max_results == 0 {
         return Vec::new();
     }
 
     let deadline = Instant::now() + budget;
     let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
+    let mut matches = Vec::new();
+    let mut seen_paths = HashSet::new();
+
     for root in roots {
-        if root.is_dir() {
-            queue.push_back((root.clone(), 0));
+        if !root.is_dir() {
+            continue;
         }
+        let root_key = root.to_string_lossy().to_lowercase();
+        if !seen_paths.insert(root_key.clone()) {
+            continue;
+        }
+        if let Some(name_str) = root.file_name().and_then(|n| n.to_str()) {
+            if normalize_for_match(name_str).contains(&needle) {
+                matches.push(FileMatch {
+                    name: name_str.to_string(),
+                    path: root.to_string_lossy().into_owned(),
+                    is_dir: true,
+                });
+            }
+        }
+        queue.push_back((root.clone(), 0));
     }
 
-    let mut matches = Vec::new();
     let mut visited_entries: usize = 0;
 
     while let Some((dir, depth)) = queue.pop_front() {
@@ -285,14 +553,23 @@ pub fn search_native_in_roots(
                 continue;
             };
             let is_dir = ft.is_dir();
-            if name_str.to_lowercase().contains(&needle) {
-                matches.push(FileMatch {
-                    name: name_str.to_string(),
-                    path: path.to_string_lossy().into_owned(),
-                    is_dir,
-                });
-                if matches.len() >= max_results {
-                    break;
+            if is_dir {
+                let lower_name = name_str.to_lowercase();
+                if SKIP_DIR_NAMES.contains(&lower_name.as_str()) {
+                    continue;
+                }
+            }
+            if normalize_for_match(name_str).contains(&needle) {
+                let path_str = path.to_string_lossy().into_owned();
+                if seen_paths.insert(path_str.to_lowercase()) {
+                    matches.push(FileMatch {
+                        name: name_str.to_string(),
+                        path: path_str,
+                        is_dir,
+                    });
+                    if matches.len() >= max_results {
+                        break;
+                    }
                 }
             }
             if is_dir && !ft.is_symlink() && depth + 1 < max_depth {
@@ -302,10 +579,11 @@ pub fn search_native_in_roots(
     }
 
     matches.sort_by(|a, b| {
-        let a_pref = a.name.to_lowercase().starts_with(&needle);
-        let b_pref = b.name.to_lowercase().starts_with(&needle);
+        let a_pref = normalize_for_match(&a.name).starts_with(&needle);
+        let b_pref = normalize_for_match(&b.name).starts_with(&needle);
         b_pref
             .cmp(&a_pref)
+            .then_with(|| b.is_dir.cmp(&a.is_dir))
             .then_with(|| a.name.len().cmp(&b.name.len()))
             .then_with(|| a.name.cmp(&b.name))
     });
@@ -388,5 +666,63 @@ mod tests {
         assert!(svc.current_query().is_empty());
         assert!(svc.results().is_empty());
         assert!(svc.current_query_id() > id1);
+    }
+
+    #[test]
+    fn known_folder_matching_supports_spanish_aliases_and_diacritics() {
+        let entries = vec![
+            KnownFolderEntry {
+                display_name: "Downloads",
+                aliases: &["downloads", "descargas", "telechargements"],
+                path: PathBuf::from(r"C:\Users\Test\Downloads"),
+            },
+            KnownFolderEntry {
+                display_name: "Pictures",
+                aliases: &["pictures", "imagenes", "fotos"],
+                path: PathBuf::from(r"C:\Users\Test\Pictures"),
+            },
+        ];
+
+        let res_es = match_known_folders_in(&entries, "descargas");
+        assert_eq!(res_es.len(), 1);
+        assert_eq!(res_es[0].0, 100);
+        assert_eq!(res_es[0].1.name, "Downloads");
+
+        let res_diacritic = match_known_folders_in(&entries, "imágenes");
+        assert_eq!(res_diacritic.len(), 1);
+        assert_eq!(res_diacritic[0].1.name, "Pictures");
+
+        let res_prefix = match_known_folders_in(&entries, "down");
+        assert_eq!(res_prefix.len(), 1);
+        assert_eq!(res_prefix[0].0, 75);
+    }
+
+    #[test]
+    fn native_walk_matches_root_name_and_skips_noisy_dirs() {
+        let root = std::env::temp_dir().join(format!(
+            "miniglass_root_skip_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let target_root = root.join("DescargasPrueba");
+        fs::create_dir_all(target_root.join(".git")).expect("git dir");
+        fs::create_dir_all(target_root.join("node_modules")).expect("nm dir");
+        fs::write(target_root.join(".git/descargas_secret.txt"), "x").expect("write");
+        fs::write(target_root.join("node_modules/descargas_pkg.json"), "y").expect("write");
+
+        let found = search_native_in_roots(
+            std::slice::from_ref(&target_root),
+            "descargas",
+            4,
+            Duration::from_millis(500),
+            12,
+            || false,
+        );
+        let names: Vec<&str> = found.iter().map(|m| m.name.as_str()).collect();
+        assert!(names.contains(&"DescargasPrueba"));
+        assert!(!names.contains(&"descargas_secret.txt"));
+        assert!(!names.contains(&"descargas_pkg.json"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

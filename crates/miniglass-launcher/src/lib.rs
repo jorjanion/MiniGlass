@@ -58,6 +58,7 @@ use crate::apps_index::{index_installed_apps, AppIconCache, IndexedApp};
 use crate::bookmarks::{parse_bookmark_query, BookmarkCache};
 use crate::clipboard::ClipboardHistory;
 use crate::converter::FxRatesService;
+use crate::emojis::parse_emoji_query;
 use crate::file_search::FileSearchService;
 use crate::frecency::{app_frecency_key, cmd_frecency_key, now_unix_secs, FrecencyStore};
 use crate::quick_actions::{
@@ -1711,7 +1712,18 @@ impl LauncherController {
                     self.file_search.cancel();
                 }
             } else {
-                self.file_search.cancel();
+                let trimmed = self.query.trim();
+                let is_dedicated_mode = trimmed.starts_with('?')
+                    || parse_emoji_query(trimmed).is_some()
+                    || parse_bookmark_query(trimmed).is_some()
+                    || parse_audio_query(trimmed).is_some()
+                    || parse_kill_query(trimmed).is_some()
+                    || (lc.enable_clipboard_history && parse_clipboard_query(trimmed).is_some());
+                if !is_dedicated_mode && trimmed.chars().count() >= 2 {
+                    self.file_search.request_search(trimmed);
+                } else {
+                    self.file_search.cancel();
+                }
             }
         } else {
             self.file_search.cancel();

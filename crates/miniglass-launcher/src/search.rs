@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::Path;
 
 use miniglass_core::audio::AudioOutputDevice;
@@ -10,7 +11,9 @@ use crate::calculator::{evaluate_expression, format_calc_result};
 use crate::clipboard::{format_relative_time, ClipboardHistory};
 use crate::converter::{convert_query, FxRates};
 use crate::emojis::{parse_emoji_query, search_emojis};
-use crate::file_search::FileMatch;
+use crate::file_search::{
+    known_folders, match_known_folders, match_known_folders_in, FileMatch,
+};
 use crate::frecency::{app_frecency_key, cmd_frecency_key, now_unix_secs, FrecencyStore};
 use crate::quick_actions::{
     parse_audio_query, parse_kill_query, parse_quick_action_results_localized, QuickCommand,
@@ -205,24 +208,24 @@ pub fn build_spotlight_results_ext(
                 return Vec::new();
             }
             let mut results = Vec::new();
-            for (rank, entry) in ctx.file_matches.iter().take(7).enumerate() {
-                let badge = if entry.is_dir { "DIR" } else { "FILE" };
-                let subtitle = Path::new(&entry.path)
-                    .parent()
-                    .and_then(|p| p.to_str())
-                    .filter(|p| !p.is_empty())
-                    .unwrap_or(&entry.path)
-                    .to_string();
-                results.push(SearchResult {
-                    title: entry.name.clone(),
-                    subtitle,
-                    badge: badge.into(),
-                    kind: SearchResultKind::FileEntry {
-                        path: entry.path.clone(),
-                        is_dir: entry.is_dir,
-                    },
-                    score: 900 - rank as i32,
-                });
+            let mut seen_paths = HashSet::new();
+            for entry in match_known_folders(file_q) {
+                if results.len() >= 7 {
+                    break;
+                }
+                if seen_paths.insert(entry.path.to_lowercase()) {
+                    let rank = results.len() as i32;
+                    results.push(file_match_to_result(&entry, 910 - rank));
+                }
+            }
+            for entry in ctx.file_matches {
+                if results.len() >= 7 {
+                    break;
+                }
+                if seen_paths.insert(entry.path.to_lowercase()) {
+                    let rank = results.len() as i32;
+                    results.push(file_match_to_result(entry, 900 - rank));
+                }
             }
             return results;
         }
@@ -649,6 +652,29 @@ pub fn build_spotlight_results_ext(
         }
     }
 
+    // 7. Inline Known Folders & File Search
+    if ctx.cfg.enable_file_search {
+        let mut seen_paths = HashSet::new();
+        for (match_score, entry) in match_known_folders_in(known_folders(), q) {
+            if seen_paths.insert(entry.path.to_lowercase()) {
+                results.push(file_match_to_result(&entry, 340 + match_score));
+            }
+        }
+        let mut inline_file_count = 0usize;
+        for entry in ctx.file_matches {
+            if inline_file_count >= 4 {
+                break;
+            }
+            if !seen_paths.insert(entry.path.to_lowercase()) {
+                continue;
+            }
+            let match_score = fuzzy_match_score(&ql, &entry.name.to_lowercase()).unwrap_or(40);
+            let dir_bonus = if entry.is_dir { 25 } else { 0 };
+            results.push(file_match_to_result(entry, 220 + match_score + dir_bonus));
+            inline_file_count += 1;
+        }
+    }
+
     results.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.title.cmp(&b.title)));
     results.truncate(7);
 
@@ -666,6 +692,26 @@ pub fn build_spotlight_results_ext(
     }
 
     results
+}
+
+fn file_match_to_result(entry: &FileMatch, score: i32) -> SearchResult {
+    let badge = if entry.is_dir { "DIR" } else { "FILE" };
+    let subtitle = Path::new(&entry.path)
+        .parent()
+        .and_then(|p| p.to_str())
+        .filter(|p| !p.is_empty())
+        .unwrap_or(&entry.path)
+        .to_string();
+    SearchResult {
+        title: entry.name.clone(),
+        subtitle,
+        badge: badge.into(),
+        kind: SearchResultKind::FileEntry {
+            path: entry.path.clone(),
+            is_dir: entry.is_dir,
+        },
+        score,
+    }
 }
 
 fn fuzzy_match_score(query: &str, candidate: &str) -> Option<i32> {
@@ -969,5 +1015,62 @@ mod tests {
                 res.first().map(|r| &r.kind)
             );
         }
+    }
+
+    #[test]
+    fn spotlight_includes_files_and_folders_inline_without_prefix() {
+        let apps = vec![IndexedApp {
+            name: "Discord".into(),
+            exec_path: "discord.exe".into(),
+            category: "App".into(),
+        }];
+        let file_matches = vec![
+            FileMatch {
+                name: "Projects".into(),
+                path: r"C:\Users\Test\Documents\Projects".into(),
+                is_dir: true,
+            },
+            FileMatch {
+                name: "projects_notes.txt".into(),
+                path: r"C:\Users\Test\Documents\projects_notes.txt".into(),
+                is_dir: false,
+            },
+        ];
+        let cfg = LauncherConfig {
+            enable_file_search: true,
+            ..Default::default()
+        };
+        let ctx = SpotlightSearchContext {
+            apps: &apps,
+            open_windows: &[],
+            file_matches: &file_matches,
+            bookmarks: &[],
+            audio_devices: &[],
+            processes: &[],
+            clipboard: None,
+            frecency: None,
+            fx_rates: None,
+            cfg: &cfg,
+            lang: Language::Es,
+            now_unix: 1000,
+        };
+
+        let res = build_spotlight_results_ext("projects", &ctx);
+        assert!(res.iter().any(|r| matches!(
+            &r.kind,
+            SearchResultKind::FileEntry { path, is_dir: true }
+                if path.ends_with("Projects")
+        )));
+        assert!(res.iter().any(|r| matches!(
+            &r.kind,
+            SearchResultKind::FileEntry { path, is_dir: false }
+                if path.ends_with("projects_notes.txt")
+        )));
+
+        let app_res = build_spotlight_results_ext("discord", &ctx);
+        assert!(matches!(
+            app_res.first().map(|r| &r.kind),
+            Some(SearchResultKind::App { exec_path }) if exec_path == "discord.exe"
+        ));
     }
 }
