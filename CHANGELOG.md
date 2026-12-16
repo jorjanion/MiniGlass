@@ -2,6 +2,17 @@
 
 All notable changes to MiniGlass are documented in this file.
 
+## [1.0.3] - 2026-12-16
+
+### Added
+- Inline Spotlight search now finds files, folders, and localized Windows Known Folders (such as Downloads/Descargas, Desktop/Escritorio, Documents/Documentos, Pictures, Music, and Videos) directly without needing the `f:` prefix.
+- Adaptive Compact Bar mode for `ReserveWorkArea` dock visibility, smoothly morphing in real time (via WinEvent hooks) between the floating Liquid Glass island on the desktop and a compact full-width edge-to-edge taskbar whenever a window is maximized or fullscreen on that monitor.
+- Conditional animated visibility rows in Dock settings (showing the overlap auto-hide toggle only in `AutoHide` mode and the adaptive compact bar toggle only in `ReserveWorkArea` mode), localized across all 10 supported languages.
+
+### Fixed
+- Restricted Dock auto-hide reveal triggers to the dock's actual visual span and a tight screen-edge threshold so buttons near screen corners no longer trigger the dock accidentally.
+- Changed the default custom context menu scope to `DesktopAndExplorer` so third-party applications keep their native right-click menus by default.
+
 ## [1.0.2] - 2026-12-15
 
 ### Added
