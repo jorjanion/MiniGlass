@@ -1092,7 +1092,7 @@ impl DockController {
                 pos_y_spring: SpringValue::with_params(rect.y as f32, 300.0, 32.0),
                 width_spring: SpringValue::with_params(rect.width as f32, 300.0, 32.0),
                 height_spring: SpringValue::with_params(rect.height as f32, 300.0, 32.0),
-                compact_morph_spring: SpringValue::with_params(0.0, 260.0, 30.0),
+                compact_morph_spring: SpringValue::with_params(0.0, 360.0, 34.0),
                 leave_started_at: None,
                 revealed_by_cursor: false,
                 cursor_local: None,

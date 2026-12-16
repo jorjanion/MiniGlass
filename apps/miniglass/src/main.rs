@@ -9,6 +9,7 @@ mod tray;
 
 use anyhow::Result;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use windows::core::{w, PCWSTR};
@@ -26,6 +27,7 @@ use windows::Win32::System::StationsAndDesktops::{
 use windows::Win32::System::Threading::{
     CreateMutexW, GetCurrentThreadId, OpenProcess, TerminateProcess, PROCESS_TERMINATE,
 };
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_NOREPEAT, MOD_WIN, VK_DOWN,
     VK_LEFT, VK_RIGHT, VK_UP,
@@ -35,13 +37,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, MessageBoxW, MsgWaitForMultipleObjects,
     PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterShellHookWindow,
     RegisterWindowMessageW, SetWindowLongPtrW, SystemParametersInfoW, TranslateMessage,
-    CREATESTRUCTW, GWLP_USERDATA, MB_ICONERROR, MB_OK, MSG, PM_NOREMOVE, PM_REMOVE, QS_ALLINPUT,
-    SPI_GETDESKWALLPAPER, SPI_SETDESKWALLPAPER, SPI_SETWORKAREA,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR,
-    WM_CLIPBOARDUPDATE, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_DROPFILES, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETTINGCHANGE, WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW,
+    CREATESTRUCTW, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MINIMIZEEND, GWLP_USERDATA, MB_ICONERROR, MB_OK, MSG, OBJID_WINDOW, PM_NOREMOVE,
+    PM_REMOVE, QS_ALLINPUT, SPI_GETDESKWALLPAPER, SPI_SETDESKWALLPAPER, SPI_SETWORKAREA,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_CONTEXTMENU,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_HOTKEY, WM_KEYDOWN,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
+    WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_THEMECHANGED, WM_TIMER,
+    WNDCLASSEXW,
 };
 
 use miniglass_battery::{build_hardware_diagnostics_report, BatteryEngine};
@@ -121,6 +125,73 @@ struct HostState {
     tx: mpsc::Sender<HostEvent>,
     wm_taskbar_created: u32,
     wm_shell_hook: u32,
+}
+
+static WIN_GEOMETRY_DIRTY: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "system" fn win_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    _hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _event_thread: u32,
+    _event_time: u32,
+) {
+    if event == EVENT_OBJECT_LOCATIONCHANGE && (id_object != OBJID_WINDOW.0 || id_child != 0) {
+        return;
+    }
+    WIN_GEOMETRY_DIRTY.store(true, Ordering::Release);
+}
+
+struct WinEventHookGuard {
+    system_hook: HWINEVENTHOOK,
+    location_hook: HWINEVENTHOOK,
+}
+
+impl WinEventHookGuard {
+    fn install() -> Self {
+        let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+        let system_hook = unsafe {
+            SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_MINIMIZEEND,
+                None,
+                Some(win_event_proc),
+                0,
+                0,
+                flags,
+            )
+        };
+        let location_hook = unsafe {
+            SetWinEventHook(
+                EVENT_OBJECT_LOCATIONCHANGE,
+                EVENT_OBJECT_LOCATIONCHANGE,
+                None,
+                Some(win_event_proc),
+                0,
+                0,
+                flags,
+            )
+        };
+        Self {
+            system_hook,
+            location_hook,
+        }
+    }
+}
+
+impl Drop for WinEventHookGuard {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.system_hook.0.is_null() {
+                let _ = UnhookWinEvent(self.system_hook);
+            }
+            if !self.location_hook.0.is_null() {
+                let _ = UnhookWinEvent(self.location_hook);
+            }
+        }
+    }
 }
 
 fn current_desktop_name() -> String {
@@ -373,6 +444,7 @@ fn run_app() -> Result<()> {
 
     dock.refresh_running_windows();
     dock.refresh_desktop_window_presence(&cfg);
+    let _win_event_hook = WinEventHookGuard::install();
 
     if let Ok(exe_path) = std::env::current_exe() {
         let exe_str = exe_path.to_string_lossy().into_owned();
@@ -1440,6 +1512,12 @@ fn run_app() -> Result<()> {
         let fg_changed = fg_hwnd != last_fg_hwnd;
         if fg_changed {
             last_fg_hwnd = fg_hwnd;
+        }
+        if WIN_GEOMETRY_DIRTY.swap(false, Ordering::AcqRel)
+            && dock.needs_desktop_window_poll(&cfg)
+            && dock.refresh_desktop_window_presence(&cfg)
+        {
+            needs_redraw = true;
         }
 
         // 2-second low-overhead telemetry, audio, tray, wallpaper sync, and clock checks
