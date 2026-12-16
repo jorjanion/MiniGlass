@@ -51,6 +51,8 @@
   "dock.visibility_always_on_top": "Поверх всех окон",
   "dock.visibility_reserve": "Резервировать рабочую область",
   "dock.visibility_auto_hide": "Скрывать автоматически",
+  "dock.auto_hide_on_overlap": "Скрывать только при перекрытии / полном экране",
+  "dock.adaptive_compact_bar": "Адаптивная компактная панель",
   "dock.icon_size": "Размер значков",
   "dock.magnification": "Увеличение при наведении",
   "dock.clock_24h": "24-часовой формат",

@@ -51,6 +51,8 @@
   "dock.visibility_always_on_top": "항상 위",
   "dock.visibility_reserve": "작업 영역 예약",
   "dock.visibility_auto_hide": "자동 숨기기",
+  "dock.auto_hide_on_overlap": "창 겹침/전체 화면에서만 자동 숨김",
+  "dock.adaptive_compact_bar": "적응형 컴팩트 바",
   "dock.icon_size": "아이콘 크기",
   "dock.magnification": "마우스 오버 확대",
   "dock.clock_24h": "24시간제",

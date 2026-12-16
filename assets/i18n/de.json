@@ -51,6 +51,8 @@
   "dock.visibility_always_on_top": "Immer im Vordergrund",
   "dock.visibility_reserve": "Arbeitsbereich reservieren",
   "dock.visibility_auto_hide": "Automatisch ausblenden",
+  "dock.auto_hide_on_overlap": "Nur bei Überlappung / Vollbild ausblenden",
+  "dock.adaptive_compact_bar": "Adaptive Kompaktleiste",
   "dock.icon_size": "Symbolgröße",
   "dock.magnification": "Vergrößerung bei Hover",
   "dock.clock_24h": "24-Stunden-Uhr",

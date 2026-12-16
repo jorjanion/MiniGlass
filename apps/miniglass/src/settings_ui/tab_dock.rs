@@ -309,14 +309,14 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     let conditional_rows = [
         (
             autohide_row_p,
-            "Auto-Hide Only on Overlap / Fullscreen",
+            tr(lang, "dock.auto_hide_on_overlap"),
             "dock_autohide_desktop",
             show_on_desktop,
             HitBtn::ToggleDockAutoHideDesktop,
         ),
         (
             compact_row_p,
-            "Adaptive Compact Bar (Reserve Space)",
+            tr(lang, "dock.adaptive_compact_bar"),
             "dock_adaptive_compact",
             adaptive_compact,
             HitBtn::ToggleDockAdaptiveCompactBar,

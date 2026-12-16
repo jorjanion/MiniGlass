@@ -51,6 +51,8 @@
   "dock.visibility_always_on_top": "Sempre in primo piano",
   "dock.visibility_reserve": "Riserva area di lavoro",
   "dock.visibility_auto_hide": "Nascondi automaticamente",
+  "dock.auto_hide_on_overlap": "Nascondi solo in sovrapposizione / schermo intero",
+  "dock.adaptive_compact_bar": "Barra compatta adattiva",
   "dock.icon_size": "Dimensione icone",
   "dock.magnification": "Ingrandimento al passaggio",
   "dock.clock_24h": "Orologio 24 ore",

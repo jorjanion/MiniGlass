@@ -51,6 +51,8 @@
   "dock.visibility_always_on_top": "常に最前面",
   "dock.visibility_reserve": "作業領域を確保",
   "dock.visibility_auto_hide": "自動的に隠す",
+  "dock.auto_hide_on_overlap": "重なり・全画面時のみ自動非表示",
+  "dock.adaptive_compact_bar": "アダプティブコンパクトバー",
   "dock.icon_size": "アイコンサイズ",
   "dock.magnification": "ホバー拡大",
   "dock.clock_24h": "24時間表示",

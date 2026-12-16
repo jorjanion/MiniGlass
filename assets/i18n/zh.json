@@ -51,6 +51,8 @@
   "dock.visibility_always_on_top": "始终置顶",
   "dock.visibility_reserve": "预留工作区",
   "dock.visibility_auto_hide": "自动隐藏",
+  "dock.auto_hide_on_overlap": "仅在窗口重叠或全屏时自动隐藏",
+  "dock.adaptive_compact_bar": "自适应紧凑栏",
   "dock.icon_size": "图标大小",
   "dock.magnification": "悬停放大",
   "dock.clock_24h": "24 小时制",
