@@ -457,6 +457,7 @@ impl SettingsWindow {
             std::mem::discriminant(&m.position).hash(h);
             std::mem::discriminant(&m.visibility).hash(h);
             m.auto_hide_show_on_desktop.hash(h);
+            m.adaptive_compact_bar.hash(h);
             m.widgets.len().hash(h);
             for w in &m.widgets {
                 w.id.hash(h);
@@ -2105,6 +2106,32 @@ impl SettingsWindow {
                     cfg.dock.default_monitor.auto_hide_show_on_desktop = next;
                     for v in cfg.dock.per_monitor.values_mut() {
                         v.auto_hide_show_on_desktop = next;
+                    }
+                }
+                SettingsEvent::ConfigChanged
+            }
+            HitBtn::ToggleDockAdaptiveCompactBar => {
+                if let Some(idx) = self.selected_monitor {
+                    if let Some(m) = monitors.get(idx) {
+                        let entry = cfg
+                            .dock
+                            .per_monitor
+                            .entry(m.id.clone())
+                            .or_insert_with(|| cfg.dock.default_monitor.clone());
+                        entry.adaptive_compact_bar = !entry.adaptive_compact_bar;
+                    }
+                } else {
+                    let all_on = if monitors.is_empty() {
+                        cfg.dock.default_monitor.adaptive_compact_bar
+                    } else {
+                        monitors
+                            .iter()
+                            .all(|m| cfg.dock.config_for_monitor(&m.id).adaptive_compact_bar)
+                    };
+                    let next = !all_on;
+                    cfg.dock.default_monitor.adaptive_compact_bar = next;
+                    for v in cfg.dock.per_monitor.values_mut() {
+                        v.adaptive_compact_bar = next;
                     }
                 }
                 SettingsEvent::ConfigChanged

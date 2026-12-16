@@ -181,7 +181,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     draw_section_label(ctx, dwrite, &target_title, cx, cy, cw, sec);
     cy += 22.0;
 
-    let (dock_on, pos_opt, vis_opt, show_on_desktop, enable_lbl) = if let Some(idx) = sel_mon {
+    let (dock_on, pos_opt, vis_opt, show_on_desktop, adaptive_compact, enable_lbl) = if let Some(idx) = sel_mon {
         if let Some(m) = monitors.get(idx) {
             let mc = cfg.dock.config_for_monitor(&m.id);
             (
@@ -189,6 +189,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
                 Some(mc.position),
                 Some(mc.visibility),
                 mc.auto_hide_show_on_desktop,
+                mc.adaptive_compact_bar,
                 format!("Dock Enabled on {}", m.id),
             )
         } else {
@@ -197,6 +198,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
                 Some(cfg.dock.default_monitor.position),
                 Some(cfg.dock.default_monitor.visibility),
                 cfg.dock.default_monitor.auto_hide_show_on_desktop,
+                cfg.dock.default_monitor.adaptive_compact_bar,
                 "Dock Enabled".into(),
             )
         }
@@ -215,11 +217,19 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
                 .iter()
                 .all(|m| cfg.dock.config_for_monitor(&m.id).auto_hide_show_on_desktop)
         };
+        let all_compact_on = if monitors.is_empty() {
+            cfg.dock.default_monitor.adaptive_compact_bar
+        } else {
+            monitors
+                .iter()
+                .all(|m| cfg.dock.config_for_monitor(&m.id).adaptive_compact_bar)
+        };
         (
             all_on,
             consensus_position(cfg, monitors),
             consensus_visibility(cfg, monitors),
             all_desktop_on,
+            all_compact_on,
             "Dock Enabled (All Monitors)".into(),
         )
     };
@@ -239,7 +249,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     };
 
     let row_h = 40.0;
-    draw_glass_pill(ctx, [cx, cy, cw, row_h * 13.0], 14.0, soft_group, card_border, 0.75);
+    draw_glass_pill(ctx, [cx, cy, cw, row_h * 14.0], 14.0, soft_group, card_border, 0.75);
 
     let r1 = [cx, cy, cw, row_h];
     draw_text(ctx, dwrite, &enable_lbl, [r1[0] + 16.0, r1[1] + 11.0, cw - 92.0, 20.0], 13.0, 500, pri, false, false);
@@ -269,6 +279,14 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     draw_toggle_switch_animated(ctx, [r3b[0] + cw - 58.0, r3b[1] + 9.0, 42.0, 22.0], desk_prog, accent, tokens);
     draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
     push_clipped_hit(hits, r3b, HitBtn::ToggleDockAutoHideDesktop, vp.top, vp.bottom);
+    cy += row_h;
+
+    let r3c = [cx, cy, cw, row_h];
+    draw_text(ctx, dwrite, "Adaptive Compact Bar (Reserve Space)", [r3c[0] + 16.0, r3c[1] + 11.0, cw - 92.0, 20.0], 13.0, 500, pri, false, false);
+    let compact_prog = step_toggle(toggle_anim, "dock_adaptive_compact", adaptive_compact, dt, any_anim);
+    draw_toggle_switch_animated(ctx, [r3c[0] + cw - 58.0, r3c[1] + 9.0, 42.0, 22.0], compact_prog, accent, tokens);
+    draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
+    push_clipped_hit(hits, r3c, HitBtn::ToggleDockAdaptiveCompactBar, vp.top, vp.bottom);
     cy += row_h;
 
     let r4 = [cx, cy, cw, row_h];

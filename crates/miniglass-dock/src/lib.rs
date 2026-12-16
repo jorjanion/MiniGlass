@@ -90,6 +90,8 @@ use crate::windows_enum::{
 pub(crate) const SHADOW_PAD_DIP: f32 = 10.0;
 const CAPSULE_THICK_DIP_H: f32 = 52.0;
 const CAPSULE_THICK_DIP_V: f32 = 54.0;
+const COMPACT_BAR_THICK_DIP_H: f32 = 44.0;
+const COMPACT_BAR_THICK_DIP_V: f32 = 46.0;
 const AUTO_HIDE_LEAVE_DELAY_MS: u64 = 260;
 const DRAG_THRESHOLD_DIP: f32 = 6.0;
 
@@ -99,6 +101,84 @@ fn capsule_thick_dip(is_vertical: bool) -> f32 {
     } else {
         CAPSULE_THICK_DIP_H
     }
+}
+
+fn compact_capsule_thick_dip(is_vertical: bool) -> f32 {
+    if is_vertical {
+        COMPACT_BAR_THICK_DIP_V
+    } else {
+        COMPACT_BAR_THICK_DIP_H
+    }
+}
+
+fn work_area_cfg_and_thick(mcfg: &DockMonitorConfig, is_vertical: bool) -> (DockMonitorConfig, f32) {
+    if mcfg.adaptive_compact_bar && matches!(mcfg.visibility, DockVisibilityMode::ReserveWorkArea) {
+        let mut compact_cfg = mcfg.clone();
+        compact_cfg.edge_margin = 0;
+        (compact_cfg, compact_capsule_thick_dip(is_vertical))
+    } else {
+        (mcfg.clone(), capsule_thick_dip(is_vertical))
+    }
+}
+
+fn compute_compact_bar_rect(
+    monitor: &MonitorInfo,
+    mcfg: &DockMonitorConfig,
+    hide_progress: f32,
+) -> DockRect {
+    let scale = mcfg.scale.clamp(0.65, 1.8) * monitor.scale_factor;
+    let is_vertical = matches!(mcfg.position, DockPosition::Left | DockPosition::Right);
+    let thick_px = (compact_capsule_thick_dip(is_vertical) * scale).round() as i32;
+    let slide_px = ((thick_px + 8) as f32 * hide_progress.clamp(0.0, 1.0)).round() as i32;
+
+    match mcfg.position {
+        DockPosition::Bottom => DockRect {
+            x: monitor.x,
+            y: monitor.y + monitor.height - thick_px + slide_px,
+            width: monitor.width,
+            height: thick_px,
+        },
+        DockPosition::Top => DockRect {
+            x: monitor.x,
+            y: monitor.y - slide_px,
+            width: monitor.width,
+            height: thick_px,
+        },
+        DockPosition::Left => DockRect {
+            x: monitor.x - slide_px,
+            y: monitor.y,
+            width: thick_px,
+            height: monitor.height,
+        },
+        DockPosition::Right => DockRect {
+            x: monitor.x + monitor.width - thick_px + slide_px,
+            y: monitor.y,
+            width: thick_px,
+            height: monitor.height,
+        },
+    }
+}
+
+fn lerp_dock_rect(a: DockRect, b: DockRect, t: f32) -> DockRect {
+    let k = t.clamp(0.0, 1.0);
+    let lerp = |u: i32, v: i32| -> i32 { (u as f32 + (v - u) as f32 * k).round() as i32 };
+    DockRect {
+        x: lerp(a.x, b.x),
+        y: lerp(a.y, b.y),
+        width: lerp(a.width, b.width).max(32),
+        height: lerp(a.height, b.height).max(32),
+    }
+}
+
+fn is_adaptive_compact_active(
+    mcfg: &DockMonitorConfig,
+    mon_fullscreen: bool,
+    has_open_window: bool,
+) -> bool {
+    !mon_fullscreen
+        && matches!(mcfg.visibility, DockVisibilityMode::ReserveWorkArea)
+        && mcfg.adaptive_compact_bar
+        && has_open_window
 }
 
 fn surface_thick_dip(is_vertical: bool) -> f32 {
@@ -170,6 +250,7 @@ struct DockMonitorInstance {
     pos_y_spring: SpringValue,
     width_spring: SpringValue,
     height_spring: SpringValue,
+    compact_morph_spring: SpringValue,
     leave_started_at: Option<Instant>,
     revealed_by_cursor: bool,
     cursor_local: Option<[f32; 2]>,
@@ -230,11 +311,8 @@ fn compute_desired_work_area(
         && mcfg.enabled
         && matches!(mcfg.visibility, DockVisibilityMode::ReserveWorkArea)
     {
-        Some(compute_reserved_work_area(
-            monitor,
-            mcfg,
-            capsule_thick_dip(is_vertical),
-        ))
+        let (wa_cfg, wa_thick) = work_area_cfg_and_thick(mcfg, is_vertical);
+        Some(compute_reserved_work_area(monitor, &wa_cfg, wa_thick))
     } else if cfg.taskbar.hide_native {
         Some(windows::Win32::Foundation::RECT {
             left: monitor.x,
@@ -406,6 +484,7 @@ pub struct DockController {
     queued_surface_drops: Arc<Mutex<Vec<QueuedFileDrop>>>,
     consumed_hdrops: Arc<Mutex<HashSet<isize>>>,
     monitors_with_dock_overlap: HashSet<isize>,
+    monitors_with_open_windows: HashSet<isize>,
     audio: AudioStatus,
     last_work_area_applied_at: HashMap<String, (Instant, [i32; 4])>,
     last_reservations: Vec<AppBarReservation>,
@@ -458,6 +537,7 @@ impl DockController {
             queued_surface_drops: Arc::new(Mutex::new(Vec::new())),
             consumed_hdrops: Arc::new(Mutex::new(HashSet::new())),
             monitors_with_dock_overlap: HashSet::new(),
+            monitors_with_open_windows: HashSet::new(),
             audio: get_master_volume(),
             last_work_area_applied_at: HashMap::new(),
             last_reservations: Vec::new(),
@@ -783,9 +863,9 @@ impl DockController {
             if is_reserved {
                 any_reserved_now = true;
                 let is_vertical = matches!(mcfg.position, DockPosition::Left | DockPosition::Right);
-                let thick = capsule_thick_dip(is_vertical);
-                let reserve_px = compute_dock_reserve_px(m, &mcfg, thick);
-                let work_rect = compute_reserved_work_area(m, &mcfg, thick);
+                let (wa_cfg, thick) = work_area_cfg_and_thick(&mcfg, is_vertical);
+                let reserve_px = compute_dock_reserve_px(m, &wa_cfg, thick);
+                let work_rect = compute_reserved_work_area(m, &wa_cfg, thick);
                 reservations.push(AppBarReservation {
                     monitor_id: m.id.clone(),
                     edge: appbar_edge_for_position(mcfg.position),
@@ -986,6 +1066,7 @@ impl DockController {
                 pos_y_spring: SpringValue::with_params(rect.y as f32, 300.0, 32.0),
                 width_spring: SpringValue::with_params(rect.width as f32, 300.0, 32.0),
                 height_spring: SpringValue::with_params(rect.height as f32, 300.0, 32.0),
+                compact_morph_spring: SpringValue::with_params(0.0, 260.0, 30.0),
                 leave_started_at: None,
                 revealed_by_cursor: false,
                 cursor_local: None,
@@ -1433,48 +1514,65 @@ impl DockController {
         cfg.dock.enabled
             && self.instances.iter().any(|inst| {
                 let mcfg = cfg.dock.config_for_monitor(&inst.monitor.id);
-                matches!(mcfg.visibility, DockVisibilityMode::AutoHide)
-                    && mcfg.auto_hide_show_on_desktop
+                (matches!(mcfg.visibility, DockVisibilityMode::AutoHide)
+                    && mcfg.auto_hide_show_on_desktop)
+                    || (matches!(mcfg.visibility, DockVisibilityMode::ReserveWorkArea)
+                        && mcfg.adaptive_compact_bar)
             })
     }
 
     pub fn refresh_desktop_window_presence(&mut self, cfg: &MiniGlassConfig) -> bool {
         if !self.needs_desktop_window_poll(cfg) {
-            if self.monitors_with_dock_overlap.is_empty() {
+            if self.monitors_with_dock_overlap.is_empty()
+                && self.monitors_with_open_windows.is_empty()
+            {
                 return false;
             }
             self.monitors_with_dock_overlap.clear();
+            self.monitors_with_open_windows.clear();
             return false;
         }
         let open_rects = enumerate_open_window_rects();
-        let mut next = HashSet::new();
+        let mut next_overlap = HashSet::new();
+        let mut next_open_windows = HashSet::new();
         for inst in &self.instances {
             let mcfg = cfg.dock.config_for_monitor(&inst.monitor.id);
-            if !matches!(mcfg.visibility, DockVisibilityMode::AutoHide)
-                || !mcfg.auto_hide_show_on_desktop
+            if matches!(mcfg.visibility, DockVisibilityMode::AutoHide)
+                && mcfg.auto_hide_show_on_desktop
             {
-                continue;
+                let scfg = surface_cfg(&mcfg);
+                let is_vertical = matches!(mcfg.position, DockPosition::Left | DockPosition::Right);
+                let base_rect = compute_dock_rect(
+                    &inst.monitor,
+                    &scfg,
+                    inst.last_length_dip,
+                    surface_thick_dip(is_vertical),
+                    0.0,
+                );
+                let zone = dock_overlap_zone_px(&inst.monitor, &mcfg, base_rect);
+                if open_rects.iter().any(|&wr| rects_intersect(zone, wr)) {
+                    next_overlap.insert(inst.monitor.hmonitor_raw);
+                }
             }
-            let scfg = surface_cfg(&mcfg);
-            let is_vertical = matches!(mcfg.position, DockPosition::Left | DockPosition::Right);
-            let base_rect = compute_dock_rect(
-                &inst.monitor,
-                &scfg,
-                inst.last_length_dip,
-                surface_thick_dip(is_vertical),
-                0.0,
-            );
-            let zone = dock_overlap_zone_px(&inst.monitor, &mcfg, base_rect);
-            if open_rects.iter().any(|&wr| rects_intersect(zone, wr)) {
-                next.insert(inst.monitor.hmonitor_raw);
+            if matches!(mcfg.visibility, DockVisibilityMode::ReserveWorkArea)
+                && mcfg.adaptive_compact_bar
+            {
+                let mon_rect = [
+                    inst.monitor.x,
+                    inst.monitor.y,
+                    inst.monitor.x + inst.monitor.width,
+                    inst.monitor.y + inst.monitor.height,
+                ];
+                if open_rects.iter().any(|&wr| rects_intersect(mon_rect, wr)) {
+                    next_open_windows.insert(inst.monitor.hmonitor_raw);
+                }
             }
         }
-        if next != self.monitors_with_dock_overlap {
-            self.monitors_with_dock_overlap = next;
-            true
-        } else {
-            false
-        }
+        let changed = next_overlap != self.monitors_with_dock_overlap
+            || next_open_windows != self.monitors_with_open_windows;
+        self.monitors_with_dock_overlap = next_overlap;
+        self.monitors_with_open_windows = next_open_windows;
+        changed
     }
 
     pub fn poll_cursor_state_changed(
@@ -2749,14 +2847,38 @@ impl DockController {
             let is_vertical = matches!(mcfg.position, DockPosition::Left | DockPosition::Right);
             let surf_thick = surface_thick_dip(is_vertical);
 
-            let base_rect = compute_dock_rect(
+            let mon_fullscreen = fullscreen.is_fullscreen_on_monitor(inst.monitor.hmonitor_raw);
+            let has_open_window = self
+                .monitors_with_open_windows
+                .contains(&inst.monitor.hmonitor_raw);
+            let compact_target =
+                if is_adaptive_compact_active(&mcfg, mon_fullscreen, has_open_window) {
+                    1.0
+                } else {
+                    0.0
+                };
+            inst.compact_morph_spring.set_target(compact_target);
+            let morph_animating = inst.compact_morph_spring.step_with_epsilon(dt, 0.002, 0.01);
+            if morph_animating {
+                any_animating = true;
+            }
+            let morph = inst.compact_morph_spring.value.clamp(0.0, 1.0);
+
+            let island_base_rect = compute_dock_rect(
                 &inst.monitor,
                 &scfg,
                 inst.last_length_dip,
                 surf_thick,
                 0.0,
             );
-            let mon_fullscreen = fullscreen.is_fullscreen_on_monitor(inst.monitor.hmonitor_raw);
+            let compact_base_rect = compute_compact_bar_rect(&inst.monitor, &mcfg, 0.0);
+            let base_rect = if morph <= 0.0005 {
+                island_base_rect
+            } else if morph >= 0.9995 {
+                compact_base_rect
+            } else {
+                lerp_dock_rect(island_base_rect, compact_base_rect, morph)
+            };
             let popup_pinned = !mon_fullscreen && popup_mon.as_deref() == Some(inst.monitor.id.as_str());
             let desktop_pinned = is_desktop_auto_hide_pinned(
                 &mcfg,
@@ -2881,25 +3003,43 @@ impl DockController {
             );
             inst.last_length_dip = len_dip;
 
-            let target_rect = compute_dock_rect(
+            let island_rect = compute_dock_rect(
                 &inst.monitor,
                 &scfg,
                 len_dip,
                 surf_thick,
                 inst.hide_spring.value,
             );
-            inst.pos_x_spring.set_target(target_rect.x as f32);
-            inst.pos_y_spring.set_target(target_rect.y as f32);
-            inst.width_spring.set_target(target_rect.width as f32);
-            inst.height_spring.set_target(target_rect.height as f32);
+            let compact_rect =
+                compute_compact_bar_rect(&inst.monitor, &mcfg, inst.hide_spring.value);
+            let target_rect = if morph <= 0.0005 {
+                island_rect
+            } else if morph >= 0.9995 {
+                compact_rect
+            } else {
+                lerp_dock_rect(island_rect, compact_rect, morph)
+            };
 
             let mut bounds_animating = false;
-            bounds_animating |= inst.pos_x_spring.step_with_epsilon(dt, 0.35, 1.5);
-            bounds_animating |= inst.pos_y_spring.step_with_epsilon(dt, 0.35, 1.5);
-            bounds_animating |= inst.width_spring.step_with_epsilon(dt, 0.35, 1.5);
-            bounds_animating |= inst.height_spring.step_with_epsilon(dt, 0.35, 1.5);
-            if bounds_animating {
-                any_animating = true;
+            if morph_animating {
+                inst.pos_x_spring.snap(target_rect.x as f32);
+                inst.pos_y_spring.snap(target_rect.y as f32);
+                inst.width_spring.snap(target_rect.width as f32);
+                inst.height_spring.snap(target_rect.height as f32);
+                bounds_animating = true;
+            } else {
+                inst.pos_x_spring.set_target(target_rect.x as f32);
+                inst.pos_y_spring.set_target(target_rect.y as f32);
+                inst.width_spring.set_target(target_rect.width as f32);
+                inst.height_spring.set_target(target_rect.height as f32);
+
+                bounds_animating |= inst.pos_x_spring.step_with_epsilon(dt, 0.35, 1.5);
+                bounds_animating |= inst.pos_y_spring.step_with_epsilon(dt, 0.35, 1.5);
+                bounds_animating |= inst.width_spring.step_with_epsilon(dt, 0.35, 1.5);
+                bounds_animating |= inst.height_spring.step_with_epsilon(dt, 0.35, 1.5);
+                if bounds_animating {
+                    any_animating = true;
+                }
             }
 
             let rect = DockRect {
@@ -3014,6 +3154,7 @@ impl DockController {
                 time_sec,
                 inst.hover_spring.value,
                 inst.cursor_local,
+                morph,
             );
             let backdrop_vis = (1.0 - inst.app_overlap_blend).clamp(0.0, 1.0);
             glass.blur_mix *= backdrop_vis;
@@ -3055,6 +3196,7 @@ impl DockController {
                 inst.pos_y_spring.value.to_bits().hash(&mut h);
                 inst.width_spring.value.to_bits().hash(&mut h);
                 inst.height_spring.value.to_bits().hash(&mut h);
+                morph.to_bits().hash(&mut h);
                 inst.app_overlap_blend.to_bits().hash(&mut h);
                 inst.backdrop_version.hash(&mut h);
                 cfg.dock.icon_size.to_bits().hash(&mut h);
@@ -3186,6 +3328,7 @@ impl DockController {
             if !inst.force_redraw
                 && !inst.was_internal_animating
                 && !bounds_animating
+                && !morph_animating
                 && drag_ref.is_none()
                 && render_hash == inst.last_render_hash
             {
@@ -3278,6 +3421,7 @@ impl DockController {
                     dip_h,
                     mcfg.position,
                     &mcfg,
+                    morph,
                     &effective_widgets,
                     cfg,
                     tokens,
@@ -3463,11 +3607,14 @@ fn make_dock_glass_uniform(
     time_sec: f32,
     hover: f32,
     cursor_local: Option<[f32; 2]>,
+    compact_morph: f32,
 ) -> GlassUniforms {
-    let pad_px = SHADOW_PAD_DIP * scale_factor;
+    let m = compact_morph.clamp(0.0, 1.0);
+    let pad_px = SHADOW_PAD_DIP * (1.0 - m) * scale_factor;
     let cap_w_px = (sw - pad_px * 2.0).max(20.0);
     let cap_h_px = (sh - pad_px * 2.0).max(20.0);
-    let cap_radius_px = (cap_w_px.min(cap_h_px) * 0.5).min(tokens.corner_radius * scale_factor);
+    let base_radius_px = (cap_w_px.min(cap_h_px) * 0.5).min(tokens.corner_radius * scale_factor);
+    let cap_radius_px = base_radius_px * (1.0 - m);
     let cursor_px = cursor_local
         .map(|[x, y]| [x * scale_factor, y * scale_factor])
         .unwrap_or([sw * 0.5, sh * 0.5]);
@@ -4385,5 +4532,57 @@ mod tests {
             .effective_widgets(&cfg.dock.custom_buttons)
             .iter()
             .any(|ew| ew.kind == DockWidgetKind::Notifications && ew.visible));
+    }
+
+    #[test]
+    fn adaptive_compact_bar_work_area_and_morph_geometry_work() {
+        let mon = sample_monitor();
+        let mut cfg = MiniGlassConfig::default();
+        cfg.dock.default_monitor.visibility = DockVisibilityMode::ReserveWorkArea;
+        cfg.dock.default_monitor.adaptive_compact_bar = true;
+
+        assert!(is_adaptive_compact_active(
+            &cfg.dock.default_monitor,
+            false,
+            true
+        ));
+        assert!(!is_adaptive_compact_active(
+            &cfg.dock.default_monitor,
+            false,
+            false
+        ));
+        assert!(!is_adaptive_compact_active(
+            &cfg.dock.default_monitor,
+            true,
+            true
+        ));
+
+        let compact_wa = compute_desired_work_area(&mon, &cfg, &cfg.dock.default_monitor)
+            .expect("compact work area");
+        assert_eq!(compact_wa.bottom, mon.y + mon.height - 44);
+
+        cfg.dock.default_monitor.adaptive_compact_bar = false;
+        assert!(!is_adaptive_compact_active(
+            &cfg.dock.default_monitor,
+            false,
+            true
+        ));
+        let island_wa = compute_desired_work_area(&mon, &cfg, &cfg.dock.default_monitor)
+            .expect("island work area");
+        assert_eq!(island_wa.bottom, mon.y + mon.height - 76);
+
+        let scfg = surface_cfg(&cfg.dock.default_monitor);
+        let island = compute_dock_rect(&mon, &scfg, 760.0, surface_thick_dip(false), 0.0);
+        let compact = compute_compact_bar_rect(&mon, &cfg.dock.default_monitor, 0.0);
+        assert_eq!(compact.x, mon.x);
+        assert_eq!(compact.width, mon.width);
+        assert_eq!(compact.height, 44);
+        assert_eq!(compact.y, mon.y + mon.height - 44);
+
+        assert_eq!(lerp_dock_rect(island, compact, 0.0), island);
+        assert_eq!(lerp_dock_rect(island, compact, 1.0), compact);
+        let mid = lerp_dock_rect(island, compact, 0.5);
+        assert!(mid.width > island.width && mid.width < compact.width);
+        assert!(mid.y > island.y && mid.y < compact.y);
     }
 }

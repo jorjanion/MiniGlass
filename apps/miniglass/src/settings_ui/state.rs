@@ -425,6 +425,7 @@ pub(super) enum HitBtn {
     CycleDockPos,
     CycleDockVisibility,
     ToggleDockAutoHideDesktop,
+    ToggleDockAdaptiveCompactBar,
     ToggleMonitorDock,
     ToggleDockClock24h,
     ToggleDockClockSeconds,

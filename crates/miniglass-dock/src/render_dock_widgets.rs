@@ -2697,6 +2697,7 @@ pub(crate) fn draw_dock_d2d(
     dip_h: f32,
     position: DockPosition,
     mcfg: &DockMonitorConfig,
+    compact_morph: f32,
     widgets: &[DockWidgetConfig],
     cfg: &MiniGlassConfig,
     tokens: &ThemeTokens,
@@ -2732,7 +2733,7 @@ pub(crate) fn draw_dock_d2d(
     any_animating: &mut bool,
 ) {
     let is_vertical = matches!(position, DockPosition::Left | DockPosition::Right);
-    let pad = SHADOW_PAD_DIP;
+    let pad = SHADOW_PAD_DIP * (1.0 - compact_morph.clamp(0.0, 1.0));
     let cap_x = pad;
     let cap_y = pad;
     let cap_w = (dip_w - pad * 2.0).max(20.0);
