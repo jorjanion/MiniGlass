@@ -1,6 +1,8 @@
 use miniglass_core::i18n::tr;
 use miniglass_core::{DockPosition, DockVisibilityMode, DockWidgetConfig, DockWidgetKind, DockZone};
 use miniglass_render::{draw_glass_pill, draw_hairline_h, draw_text, draw_text_centered, draw_toggle_switch_animated, draw_widget_icon, surface_fill};
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE;
 use super::state::{active_dock_monitor_cfg, consensus_position, consensus_visibility, pt_in, step_toggle, HitBtn, TabDrawCtx};
 use super::widgets_helpers::{draw_compact_btn, draw_monitor_icon, draw_section_label, draw_value_pill, push_clipped_hit};
 
@@ -249,7 +251,38 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     };
 
     let row_h = 40.0;
-    draw_glass_pill(ctx, [cx, cy, cw, row_h * 14.0], 14.0, soft_group, card_border, 0.75);
+    let show_autohide_row = matches!(vis_opt, Some(DockVisibilityMode::AutoHide))
+        || (vis_opt.is_none()
+            && monitors.iter().any(|m| {
+                matches!(
+                    cfg.dock.config_for_monitor(&m.id).visibility,
+                    DockVisibilityMode::AutoHide
+                )
+            }));
+    let show_compact_row = matches!(vis_opt, Some(DockVisibilityMode::ReserveWorkArea))
+        || (vis_opt.is_none()
+            && monitors.iter().any(|m| {
+                matches!(
+                    cfg.dock.config_for_monitor(&m.id).visibility,
+                    DockVisibilityMode::ReserveWorkArea
+                )
+            }));
+    let autohide_row_p = step_toggle(
+        toggle_anim,
+        "dock_vis_row_autohide",
+        show_autohide_row,
+        dt,
+        any_anim,
+    );
+    let compact_row_p = step_toggle(
+        toggle_anim,
+        "dock_vis_row_compact",
+        show_compact_row,
+        dt,
+        any_anim,
+    );
+    let card_h = row_h * (12.0 + autohide_row_p + compact_row_p);
+    draw_glass_pill(ctx, [cx, cy, cw, card_h], 14.0, soft_group, card_border, 0.75);
 
     let r1 = [cx, cy, cw, row_h];
     draw_text(ctx, dwrite, &enable_lbl, [r1[0] + 16.0, r1[1] + 11.0, cw - 92.0, 20.0], 13.0, 500, pri, false, false);
@@ -273,21 +306,72 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
     push_clipped_hit(hits, r3, HitBtn::CycleDockVisibility, vp.top, vp.bottom);
     cy += row_h;
 
-    let r3b = [cx, cy, cw, row_h];
-    draw_text(ctx, dwrite, "Auto-Hide Only on Overlap / Fullscreen", [r3b[0] + 16.0, r3b[1] + 11.0, cw - 92.0, 20.0], 13.0, 500, pri, false, false);
-    let desk_prog = step_toggle(toggle_anim, "dock_autohide_desktop", show_on_desktop, dt, any_anim);
-    draw_toggle_switch_animated(ctx, [r3b[0] + cw - 58.0, r3b[1] + 9.0, 42.0, 22.0], desk_prog, accent, tokens);
-    draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
-    push_clipped_hit(hits, r3b, HitBtn::ToggleDockAutoHideDesktop, vp.top, vp.bottom);
-    cy += row_h;
-
-    let r3c = [cx, cy, cw, row_h];
-    draw_text(ctx, dwrite, "Adaptive Compact Bar (Reserve Space)", [r3c[0] + 16.0, r3c[1] + 11.0, cw - 92.0, 20.0], 13.0, 500, pri, false, false);
-    let compact_prog = step_toggle(toggle_anim, "dock_adaptive_compact", adaptive_compact, dt, any_anim);
-    draw_toggle_switch_animated(ctx, [r3c[0] + cw - 58.0, r3c[1] + 9.0, 42.0, 22.0], compact_prog, accent, tokens);
-    draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
-    push_clipped_hit(hits, r3c, HitBtn::ToggleDockAdaptiveCompactBar, vp.top, vp.bottom);
-    cy += row_h;
+    let conditional_rows = [
+        (
+            autohide_row_p,
+            "Auto-Hide Only on Overlap / Fullscreen",
+            "dock_autohide_desktop",
+            show_on_desktop,
+            HitBtn::ToggleDockAutoHideDesktop,
+        ),
+        (
+            compact_row_p,
+            "Adaptive Compact Bar (Reserve Space)",
+            "dock_adaptive_compact",
+            adaptive_compact,
+            HitBtn::ToggleDockAdaptiveCompactBar,
+        ),
+    ];
+    for (p, label, anim_key, is_on, hit_btn) in conditional_rows {
+        if p > 0.01 {
+            let cur_h = row_h * p;
+            let slide_y = cy - (1.0 - p) * (row_h * 0.35);
+            let pri_a = [pri[0], pri[1], pri[2], pri[3] * p];
+            let acc_a = [accent[0], accent[1], accent[2], accent[3] * p];
+            let div_a = [
+                row_divider[0],
+                row_divider[1],
+                row_divider[2],
+                row_divider[3] * p,
+            ];
+            let clip_rect = D2D_RECT_F {
+                left: cx,
+                top: cy,
+                right: cx + cw,
+                bottom: cy + cur_h,
+            };
+            unsafe {
+                ctx.PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            }
+            draw_text(
+                ctx,
+                dwrite,
+                label,
+                [cx + 16.0, slide_y + 11.0, cw - 92.0, 20.0],
+                13.0,
+                500,
+                pri_a,
+                false,
+                false,
+            );
+            let prog = step_toggle(toggle_anim, anim_key, is_on, dt, any_anim);
+            draw_toggle_switch_animated(
+                ctx,
+                [cx + cw - 58.0, slide_y + 9.0, 42.0, 22.0],
+                prog,
+                acc_a,
+                tokens,
+            );
+            draw_hairline_h(ctx, cx + 16.0, cy + cur_h, cw - 32.0, div_a);
+            unsafe {
+                ctx.PopAxisAlignedClip();
+            }
+            if p > 0.7 {
+                push_clipped_hit(hits, [cx, cy, cw, cur_h], hit_btn, vp.top, vp.bottom);
+            }
+            cy += cur_h;
+        }
+    }
 
     let r4 = [cx, cy, cw, row_h];
     draw_text(ctx, dwrite, tr(lang, "dock.clock_24h"), [r4[0] + 16.0, r4[1] + 11.0, cw - 92.0, 20.0], 13.0, 500, pri, false, false);
