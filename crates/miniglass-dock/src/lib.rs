@@ -283,20 +283,38 @@ fn compute_should_hide(
     if fullscreen_active {
         return true;
     }
+    let pad = (SHADOW_PAD_DIP * monitor.scale_factor.max(0.5)).round() as i32;
+    let span_left = base_rect.x + pad;
+    let span_right = (base_rect.x + base_rect.width - pad).max(span_left + 1);
+    let span_top = base_rect.y + pad;
+    let span_bottom = (base_rect.y + base_rect.height - pad).max(span_top + 1);
+
     let near_edge = cursor_screen.is_some_and(|[cx, cy]| {
         if !monitor.contains_point(cx, cy) {
             return false;
         }
-        let thresh = (20.0 * monitor.scale_factor.max(1.0)).round() as i32;
+        let thresh = (4.0 * monitor.scale_factor.max(1.0)).round().max(3.0) as i32;
         match mcfg.position {
-            DockPosition::Bottom => cy >= monitor.y + monitor.height - thresh,
-            DockPosition::Top => cy <= monitor.y + thresh,
-            DockPosition::Left => cx <= monitor.x + thresh,
-            DockPosition::Right => cx >= monitor.x + monitor.width - thresh,
+            DockPosition::Bottom => {
+                cy >= monitor.y + monitor.height - thresh && cx >= span_left && cx < span_right
+            }
+            DockPosition::Top => {
+                cy <= monitor.y + thresh && cx >= span_left && cx < span_right
+            }
+            DockPosition::Left => {
+                cx <= monitor.x + thresh && cy >= span_top && cy < span_bottom
+            }
+            DockPosition::Right => {
+                cx >= monitor.x + monitor.width - thresh && cy >= span_top && cy < span_bottom
+            }
         }
     });
     let inside_revealed_dock = !currently_hidden
-        && cursor_screen.is_some_and(|[cx, cy]| point_in_dock_rect(cx, cy, base_rect));
+        && cursor_screen.is_some_and(|[cx, cy]| {
+            let [ol, ot, or, ob] = dock_overlap_zone_px(monitor, mcfg, base_rect);
+            point_in_dock_rect(cx, cy, base_rect)
+                || (cx >= ol && cx < or && cy >= ot && cy < ob)
+        });
     !near_edge && !inside_revealed_dock
 }
 
@@ -3598,14 +3616,42 @@ mod tests {
             false,
             true
         ));
+        // Bottom-left and bottom-right corners outside the centered dock span must NOT reveal.
+        assert!(compute_should_hide(
+            &mon,
+            &cfg,
+            base_rect,
+            Some([100, 1439]),
+            false,
+            true
+        ));
+        assert!(compute_should_hide(
+            &mon,
+            &cfg,
+            base_rect,
+            Some([2460, 1439]),
+            false,
+            true
+        ));
+        // Inside horizontal span, 15px from bottom edge must NOT reveal when hidden.
+        assert!(compute_should_hide(
+            &mon,
+            &cfg,
+            base_rect,
+            Some([1280, 1425]),
+            false,
+            true
+        ));
+        // Inside horizontal span, within 4px of bottom edge DOES reveal.
         assert!(!compute_should_hide(
             &mon,
             &cfg,
             base_rect,
-            Some([1280, 1435]),
+            Some([1280, 1438]),
             false,
             true
         ));
+        // Once revealed, cursor inside dock or in the edge_margin gap stays revealed.
         assert!(!compute_should_hide(
             &mon,
             &cfg,
@@ -3614,11 +3660,28 @@ mod tests {
             false,
             false
         ));
-        assert!(compute_should_hide(
+        assert!(!compute_should_hide(
             &mon,
             &cfg,
             base_rect,
             Some([1280, 1435]),
+            false,
+            false
+        ));
+        // Once revealed, moving to bottom-left outside the dock span hides it.
+        assert!(compute_should_hide(
+            &mon,
+            &cfg,
+            base_rect,
+            Some([100, 1439]),
+            false,
+            false
+        ));
+        assert!(compute_should_hide(
+            &mon,
+            &cfg,
+            base_rect,
+            Some([1280, 1438]),
             true,
             false
         ));
@@ -3626,7 +3689,7 @@ mod tests {
             &mon,
             &cfg,
             base_rect,
-            Some([-100, 1435]),
+            Some([-100, 1438]),
             false,
             false
         ));
@@ -3641,11 +3704,21 @@ mod tests {
 
         cfg.position = DockPosition::Left;
         let left_rect = compute_dock_rect(&mon, &cfg, 500.0, 66.0, 0.0);
+        // Top-left corner outside vertical dock span must NOT reveal.
+        assert!(compute_should_hide(
+            &mon,
+            &cfg,
+            left_rect,
+            Some([2, 50]),
+            false,
+            true
+        ));
+        // Inside vertical dock span at left edge DOES reveal.
         assert!(!compute_should_hide(
             &mon,
             &cfg,
             left_rect,
-            Some([4, 700]),
+            Some([2, 720]),
             false,
             true
         ));
@@ -3653,7 +3726,7 @@ mod tests {
             &mon,
             &cfg,
             left_rect,
-            Some([400, 700]),
+            Some([400, 720]),
             false,
             false
         ));
@@ -3704,7 +3777,7 @@ mod tests {
             &no_fs
         ));
 
-        assert!(dock.poll_cursor_state_changed(&cfg, Some([1280, 1435]), &no_fs));
+        assert!(dock.poll_cursor_state_changed(&cfg, Some([1280, 1438]), &no_fs));
         let _ = dock
             .update_and_render(
                 &cfg,
@@ -3716,7 +3789,7 @@ mod tests {
                 &ConnectivitySnapshot::default(),
                 0.016,
                 0.2,
-                Some([1280, 1435]),
+                Some([1280, 1438]),
                 &no_fs,
             )
             .expect("reveal");
