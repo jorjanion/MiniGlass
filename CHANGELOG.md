@@ -9,6 +9,7 @@ All notable changes to MiniGlass are documented in this file.
 - Fixed default audio output device tracking and automatic unmute when raising volume from a muted state.
 - Fixed overlapping header buttons in the Battery popup when using longer localized labels.
 - Fixed display power-off and wake flickering as well as work-area reserve/unreserve oscillation in multi-monitor setups by debouncing display topology transitions, enforcing strict active-monitor checks in AppBar sentinels, re-applying native taskbar `ABS_AUTOHIDE` state on wake, and backing off repeated work-area reapplications.
+- Fixed native tray right-click menus failing or briefly flashing the Windows overflow tray for apps with dynamic tooltips or delayed XAML layout.
 
 ### CI / Build
 - Added an automated `batterydock-core` sync workflow with auto-merge after workspace checks pass.
