@@ -2,6 +2,17 @@
 
 All notable changes to MiniGlass are documented in this file.
 
+## [1.0.4] - 2026-12-17
+
+### Fixed
+- Fixed Bluetooth headsets with quantized battery reporting (such as JBL) incorrectly entering `Zzz` sleep mode while active (via `batterydock-core` update).
+- Fixed default audio output device tracking and automatic unmute when raising volume from a muted state.
+- Fixed overlapping header buttons in the Battery popup when using longer localized labels.
+- Fixed display power-off and wake flickering as well as work-area reserve/unreserve oscillation in multi-monitor setups by debouncing display topology transitions, enforcing strict active-monitor checks in AppBar sentinels, re-applying native taskbar `ABS_AUTOHIDE` state on wake, and backing off repeated work-area reapplications.
+
+### CI / Build
+- Added an automated `batterydock-core` sync workflow with auto-merge after workspace checks pass.
+
 ## [1.0.3] - 2026-12-16
 
 ### Added
