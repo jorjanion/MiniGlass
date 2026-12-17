@@ -1,0 +1,143 @@
+name: Sync BatteryDock Core
+
+on:
+  repository_dispatch:
+    types:
+      - batterydock-core-updated
+  workflow_dispatch:
+    inputs:
+      rev:
+        description: "Optional BatteryDock commit SHA (defaults to latest main)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: sync-batterydock-core
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve target BatteryDock commit
+        id: resolve
+        env:
+          PAYLOAD_SHA: ${{ github.event.client_payload.sha }}
+          INPUT_REV: ${{ github.event.inputs.rev }}
+        run: |
+          $rawRef = if (-not [string]::IsNullOrWhiteSpace($env:PAYLOAD_SHA)) {
+            $env:PAYLOAD_SHA.Trim()
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_REV)) {
+            $env:INPUT_REV.Trim()
+          } else {
+            "main"
+          }
+
+          if ($rawRef -ne "main" -and $rawRef -notmatch '^[0-9a-fA-F]{7,40}$') {
+            throw "Invalid BatteryDock ref: $rawRef"
+          }
+
+          $headers = @{
+            "User-Agent" = "MiniGlass-Sync"
+            "Accept"     = "application/vnd.github+json"
+          }
+          $commit = Invoke-RestMethod -Uri "https://api.github.com/repos/jorjanion/BatteryDock/commits/$rawRef" -Headers $headers
+          $targetSha = $commit.sha.Trim().ToLowerInvariant()
+          if ($targetSha -notmatch '^[0-9a-f]{40}$') {
+            throw "Unexpected commit SHA returned from GitHub API: $targetSha"
+          }
+          $shortSha = $targetSha.Substring(0, 7)
+          $subject = ($commit.commit.message -split "`r?`n", 2)[0].Trim()
+
+          $cargoToml = [System.IO.File]::ReadAllText("$PWD/Cargo.toml")
+          $match = [regex]::Match($cargoToml, 'batterydock-core\s*=\s*\{[^}]*rev\s*=\s*"([0-9a-fA-F]+)"')
+          if (-not $match.Success) {
+            throw "Could not find batterydock-core rev in Cargo.toml"
+          }
+          $currentSha = $match.Groups[1].Value.Trim().ToLowerInvariant()
+          $changed = ($currentSha -ne $targetSha).ToString().ToLowerInvariant()
+
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "target_sha=$targetSha"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "short_sha=$shortSha"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "current_sha=$currentSha"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "commit_subject=$subject"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "changed=$changed"
+
+      - name: Update batterydock-core rev in Cargo.toml
+        if: steps.resolve.outputs.changed == 'true'
+        env:
+          TARGET_SHA: ${{ steps.resolve.outputs.target_sha }}
+        run: |
+          $path = "$PWD/Cargo.toml"
+          $content = [System.IO.File]::ReadAllText($path)
+          $updated = [regex]::Replace(
+            $content,
+            '(batterydock-core\s*=\s*\{[^}]*rev\s*=\s*")[0-9a-fA-F]+(")',
+            { param($m) $m.Groups[1].Value + $env:TARGET_SHA + $m.Groups[2].Value },
+            1
+          )
+          if ($updated -eq $content) {
+            throw "Cargo.toml was not modified"
+          }
+          [System.IO.File]::WriteAllText($path, $updated, [System.Text.UTF8Encoding]::new($false))
+
+      - name: Setup Rust toolchain
+        if: steps.resolve.outputs.changed == 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        if: steps.resolve.outputs.changed == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.toml', 'crates/**/Cargo.toml', 'apps/**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Update Cargo.lock for batterydock-core
+        if: steps.resolve.outputs.changed == 'true'
+        run: cargo update -p batterydock-core
+
+      - name: Check workspace
+        if: steps.resolve.outputs.changed == 'true'
+        run: cargo check --workspace
+
+      - name: Run workspace tests
+        if: steps.resolve.outputs.changed == 'true'
+        run: cargo test --workspace
+
+      - name: Run Clippy
+        if: steps.resolve.outputs.changed == 'true'
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Create Pull Request
+        if: steps.resolve.outputs.changed == 'true'
+        uses: peter-evans/create-pull-request@v7
+        with:
+          branch: chore/sync-batterydock-core
+          delete-branch: true
+          commit-message: "chore(deps): update batterydock-core to ${{ steps.resolve.outputs.short_sha }}"
+          title: "chore(deps): update batterydock-core to ${{ steps.resolve.outputs.short_sha }}"
+          body: |
+            Updates `batterydock-core` from `${{ steps.resolve.outputs.current_sha }}` to [`${{ steps.resolve.outputs.short_sha }}`](https://github.com/jorjanion/BatteryDock/commit/${{ steps.resolve.outputs.target_sha }}).
+
+            Latest BatteryDock commit: `${{ steps.resolve.outputs.commit_subject }}`
+
+            Verified with `cargo check --workspace`, `cargo test --workspace`, and `cargo clippy --workspace --all-targets -- -D warnings`.
