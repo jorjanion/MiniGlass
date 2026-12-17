@@ -29,7 +29,8 @@ pub struct AudioOutputDevice {
 use std::cell::RefCell;
 
 struct CachedEndpointAudio {
-    _enumerator: IMMDeviceEnumerator,
+    enumerator: IMMDeviceEnumerator,
+    device_id: String,
     volume: IAudioEndpointVolume,
     meter: Option<IAudioMeterInformation>,
 }
@@ -38,19 +39,69 @@ thread_local! {
     static CACHED_AUDIO_ENDPOINT: RefCell<Option<CachedEndpointAudio>> = const { RefCell::new(None) };
 }
 
+fn endpoint_id_changed(cached_id: &str, current_id: &str) -> bool {
+    !current_id.is_empty() && !current_id.eq_ignore_ascii_case(cached_id)
+}
+
 fn acquire_endpoint_volume() -> Option<CachedEndpointAudio> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
         let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+        let device_id = device
+            .GetId()
+            .ok()
+            .map(|p| pwstr_to_string_and_free(p))
+            .unwrap_or_default();
         let volume: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None).ok()?;
         let meter: Option<IAudioMeterInformation> = device.Activate(CLSCTX_ALL, None).ok();
         Some(CachedEndpointAudio {
-            _enumerator: enumerator,
+            enumerator,
+            device_id,
             volume,
             meter,
         })
+    }
+}
+
+fn refresh_if_default_endpoint_changed(slot: &RefCell<Option<CachedEndpointAudio>>) {
+    let needs_acquire = {
+        let mut borrow = slot.borrow_mut();
+        if let Some(cached) = borrow.as_mut() {
+            let current_dev = unsafe { cached.enumerator.GetDefaultAudioEndpoint(eRender, eConsole) };
+            match current_dev {
+                Ok(device) => {
+                    let current_id = unsafe { device.GetId().ok() }
+                        .map(|p| unsafe { pwstr_to_string_and_free(p) })
+                        .unwrap_or_default();
+                    if endpoint_id_changed(&cached.device_id, &current_id) {
+                        if let Ok(volume) = unsafe { device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) } {
+                            let meter: Option<IAudioMeterInformation> =
+                                unsafe { device.Activate(CLSCTX_ALL, None).ok() };
+                            cached.device_id = current_id;
+                            cached.volume = volume;
+                            cached.meter = meter;
+                            false
+                        } else {
+                            *borrow = None;
+                            true
+                        }
+                    } else {
+                        false
+                    }
+                }
+                Err(_) => {
+                    *borrow = None;
+                    true
+                }
+            }
+        } else {
+            true
+        }
+    };
+    if needs_acquire {
+        *slot.borrow_mut() = acquire_endpoint_volume();
     }
 }
 
@@ -58,9 +109,7 @@ fn acquire_endpoint_volume() -> Option<CachedEndpointAudio> {
 /// on the default Windows render endpoint.
 pub fn is_system_audio_playing() -> bool {
     CACHED_AUDIO_ENDPOINT.with(|slot| {
-        if slot.borrow().is_none() {
-            *slot.borrow_mut() = acquire_endpoint_volume();
-        }
+        refresh_if_default_endpoint_changed(slot);
         if let Some(cached) = slot.borrow().as_ref() {
             if let Some(meter) = &cached.meter {
                 if let Ok(peak) = unsafe { meter.GetPeakValue() } {
@@ -83,9 +132,7 @@ fn with_endpoint_volume<T, F: Fn(&IAudioEndpointVolume) -> anyhow::Result<T>>(
     f: F,
 ) -> Option<T> {
     CACHED_AUDIO_ENDPOINT.with(|slot| {
-        if slot.borrow().is_none() {
-            *slot.borrow_mut() = acquire_endpoint_volume();
-        }
+        refresh_if_default_endpoint_changed(slot);
         if let Some(cached) = slot.borrow().as_ref() {
             if let Ok(val) = f(&cached.volume) {
                 return Some(val);
@@ -116,7 +163,10 @@ pub fn adjust_master_volume(delta_percent: f32) -> AudioStatus {
         let cur = vol.GetMasterVolumeLevelScalar()?;
         let next = (cur + delta_percent / 100.0).clamp(0.0, 1.0);
         vol.SetMasterVolumeLevelScalar(next, std::ptr::null())?;
-        let muted = vol.GetMute()?.as_bool();
+        let mut muted = vol.GetMute()?.as_bool();
+        if delta_percent > 0.0 && next > 0.0 && muted && vol.SetMute(false, std::ptr::null()).is_ok() {
+            muted = false;
+        }
         Ok(AudioStatus {
             volume_percent: next * 100.0,
             muted,
@@ -129,7 +179,10 @@ pub fn set_master_volume(percent: f32) -> AudioStatus {
     with_endpoint_volume(|vol| unsafe {
         let target = (percent / 100.0).clamp(0.0, 1.0);
         vol.SetMasterVolumeLevelScalar(target, std::ptr::null())?;
-        let muted = vol.GetMute()?.as_bool();
+        let mut muted = vol.GetMute()?.as_bool();
+        if target > 0.0 && muted && vol.SetMute(false, std::ptr::null()).is_ok() {
+            muted = false;
+        }
         Ok(AudioStatus {
             volume_percent: target * 100.0,
             muted,
@@ -263,6 +316,9 @@ pub fn set_default_audio_output_device(device_id: &str) -> bool {
             }
         }
         let _ = release_fn(raw_ptr);
+        if ok {
+            clear_audio_endpoint_cache();
+        }
         ok
     }
 }
@@ -491,5 +547,18 @@ mod tests {
         CACHED_AUDIO_ENDPOINT.with(|slot| {
             assert!(slot.borrow().is_none());
         });
+    }
+
+    #[test]
+    fn endpoint_id_changed_detects_device_switch_case_insensitively() {
+        assert!(!endpoint_id_changed(
+            "{0.0.0.00000000}.{abc-123}",
+            "{0.0.0.00000000}.{ABC-123}"
+        ));
+        assert!(endpoint_id_changed(
+            "{0.0.0.00000000}.{speakers}",
+            "{0.0.0.00000000}.{bluetooth-jbl}"
+        ));
+        assert!(!endpoint_id_changed("{0.0.0.00000000}.{speakers}", ""));
     }
 }
