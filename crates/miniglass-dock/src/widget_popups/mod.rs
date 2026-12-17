@@ -1107,22 +1107,54 @@ pub(super) fn pt_in(x: f32, y: f32, r: [f32; 4]) -> bool {
     x >= r[0] && x <= r[0] + r[2] && y >= r[1] && y <= r[1] + r[3]
 }
 
-pub(super) fn draw_popup_header(
+pub(super) fn header_button_width(label: &str) -> f32 {
+    ((label.chars().count() as f32) * 6.8 + 18.0).clamp(58.0, 128.0)
+}
+
+pub(super) fn layout_header_buttons(
+    px: f32,
+    py: f32,
+    pw: f32,
+    labels: &[&str],
+) -> (f32, Vec<[f32; 4]>) {
+    if labels.is_empty() {
+        return (pw, Vec::new());
+    }
+    let gap = 6.0;
+    let widths: Vec<f32> = labels.iter().map(|lbl| header_button_width(lbl)).collect();
+    let total_btns_w: f32 =
+        widths.iter().sum::<f32>() + gap * (widths.len().saturating_sub(1) as f32);
+    let title_w = (pw - total_btns_w - 10.0).max(40.0);
+
+    let mut rects = vec![[0.0; 4]; labels.len()];
+    let mut right = px + pw;
+    for (idx, w) in widths.into_iter().enumerate().rev() {
+        right -= w;
+        rects[idx] = [right, py - 1.0, w, 22.0];
+        right -= gap;
+    }
+    (title_w, rects)
+}
+
+pub(super) fn draw_popup_header_actions(
     s: &mut PopupDrawState<'_>,
     tokens: &ThemeTokens,
     title: &str,
-    right_btn: Option<(&str, PopupHitKind)>,
+    actions: &[(&str, PopupHitKind)],
 ) -> (f32, f32, f32, f32) {
     let px = POPUP_PAD_DIP + 14.0;
     let py = POPUP_PAD_DIP + 12.0;
     let pw = (s.dip_w - (POPUP_PAD_DIP + 14.0) * 2.0).max(120.0);
     let ph = (s.dip_h - (POPUP_PAD_DIP + 12.0) * 2.0).max(120.0);
 
+    let labels: Vec<&str> = actions.iter().map(|(lbl, _)| *lbl).collect();
+    let (title_w, btn_rects) = layout_header_buttons(px, py, pw, &labels);
+
     draw_text(
         s.ctx,
         s.dwrite,
         title,
-        [px, py, pw - 96.0, 20.0],
+        [px, py, title_w, 20.0],
         13.2,
         600,
         tokens.text_primary,
@@ -1130,9 +1162,7 @@ pub(super) fn draw_popup_header(
         true,
     );
 
-    if let Some((lbl, hit_kind)) = right_btn {
-        let btn_w = ((lbl.len() as f32) * 6.8 + 18.0).clamp(58.0, 128.0);
-        let btn = [px + pw - btn_w, py - 1.0, btn_w, 22.0];
+    for ((lbl, hit_kind), btn) in actions.iter().zip(btn_rects) {
         let hov = s.cursor.is_some_and(|[cx, cy]| pt_in(cx, cy, btn));
         draw_glass_pill(
             s.ctx,
@@ -1145,11 +1175,23 @@ pub(super) fn draw_popup_header(
         draw_text_centered(s.ctx, s.dwrite, lbl, btn, 10.4, 600, tokens.text_primary);
         s.hits.push(PopupHit {
             rect: btn,
-            kind: hit_kind,
+            kind: hit_kind.clone(),
         });
     }
 
     (px, py + 26.0, pw, ph - 26.0)
+}
+
+pub(super) fn draw_popup_header(
+    s: &mut PopupDrawState<'_>,
+    tokens: &ThemeTokens,
+    title: &str,
+    right_btn: Option<(&str, PopupHitKind)>,
+) -> (f32, f32, f32, f32) {
+    match right_btn {
+        Some((lbl, hit_kind)) => draw_popup_header_actions(s, tokens, title, &[(lbl, hit_kind)]),
+        None => draw_popup_header_actions(s, tokens, title, &[]),
+    }
 }
 
 #[cfg(test)]
@@ -1241,5 +1283,24 @@ mod tests {
 
         popup.closed_at = Some(Instant::now() - Duration::from_millis(320));
         assert!(!popup.should_suppress_reopen(WidgetPopupKind::Volume, "DISPLAY1"));
+    }
+
+    #[test]
+    fn header_buttons_layout_without_overlap_for_long_localized_labels() {
+        let px = 22.0;
+        let py = 20.0;
+        let pw = 300.0;
+
+        for pair in [["Settings", "Actualizar"], ["Ajustes", "Actualizar"]] {
+            let (title_w, rects) = layout_header_buttons(px, py, pw, &pair);
+            assert_eq!(rects.len(), 2);
+            let left_btn = rects[0];
+            let right_btn = rects[1];
+
+            assert!(left_btn[0] >= px + title_w + 10.0 - 0.01);
+            assert!(left_btn[0] + left_btn[2] + 6.0 <= right_btn[0] + 0.01);
+            assert!((right_btn[0] + right_btn[2] - (px + pw)).abs() < 0.01);
+            assert!(left_btn[0] >= px);
+        }
     }
 }

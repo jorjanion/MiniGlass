@@ -9,37 +9,27 @@ use miniglass_render::{
     hairline_color, surface_fill,
 };
 
-use super::{draw_popup_header, pt_in, PopupDrawState, PopupHit, PopupHitKind, PopupRenderContext};
+use super::{
+    draw_popup_header, draw_popup_header_actions, pt_in, PopupDrawState, PopupHit, PopupHitKind,
+    PopupRenderContext,
+};
 
 pub(super) fn draw_battery_popup(s: &mut PopupDrawState<'_>, input: &PopupRenderContext<'_>) {
     let lang = input.cfg.language;
-    let (px, py, pw, ph) = draw_popup_header(
+    let (px, py, pw, ph) = draw_popup_header_actions(
         s,
         input.tokens,
         tr(lang, "widgets.battery"),
-        Some((tr(lang, "common.refresh"), PopupHitKind::RefreshBattery)),
+        &[
+            ("Settings", PopupHitKind::OpenBatterySettings),
+            (tr(lang, "common.refresh"), PopupHitKind::RefreshBattery),
+        ],
     );
     let pri = input.tokens.text_primary;
     let sec = input.tokens.text_secondary;
     let soft = surface_fill(input.tokens, 0.08);
     let line = hairline_color(input.tokens, 0.16);
     let accent = input.accent;
-
-    let settings_btn = [px + pw - 134.0, py - 27.0, 66.0, 22.0];
-    let set_hov = s.cursor.is_some_and(|[cx, cy]| pt_in(cx, cy, settings_btn));
-    draw_glass_pill(
-        s.ctx,
-        settings_btn,
-        8.0,
-        surface_fill(input.tokens, if set_hov { 0.14 } else { 0.07 }),
-        line,
-        0.75,
-    );
-    draw_text_centered(s.ctx, s.dwrite, "Settings", settings_btn, 10.0, 600, pri);
-    s.hits.push(PopupHit {
-        rect: settings_btn,
-        kind: PopupHitKind::OpenBatterySettings,
-    });
 
     let visible = input
         .cfg
