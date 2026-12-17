@@ -128,6 +128,7 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Create Pull Request
+        id: cpr
         if: steps.resolve.outputs.changed == 'true'
         uses: peter-evans/create-pull-request@v7
         with:
@@ -141,3 +142,10 @@ jobs:
             Latest BatteryDock commit: `${{ steps.resolve.outputs.commit_subject }}`
 
             Verified with `cargo check --workspace`, `cargo test --workspace`, and `cargo clippy --workspace --all-targets -- -D warnings`.
+
+      - name: Auto-merge Pull Request
+        if: steps.resolve.outputs.changed == 'true' && steps.cpr.outputs.pull-request-number != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ steps.cpr.outputs.pull-request-number }}
+        run: gh pr merge "$env:PR_NUMBER" --squash --delete-branch
