@@ -24,7 +24,7 @@ use windows::Win32::UI::Accessibility::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
     MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-    MOUSEINPUT, VK_APPS, VK_ESCAPE,
+    MOUSEINPUT, VK_APPS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, FindWindowW, GetWindowLongW, GetWindowRect,
@@ -323,6 +323,41 @@ fn is_tray_notify_button(name: &str, auto_id: &str, class_name: &str) -> bool {
     true
 }
 
+fn split_tray_base_prefix(s: &str) -> &str {
+    for sep in [" - ", " \u{2013} ", " | ", ":", "("] {
+        if let Some((head, _)) = s.split_once(sep) {
+            let trimmed = head.trim();
+            if !trimmed.is_empty() {
+                return trimmed;
+            }
+        }
+    }
+    s.trim()
+}
+
+fn significant_tray_tokens(s: &str) -> Vec<String> {
+    s.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|tok| {
+            tok.len() >= 4
+                && !matches!(
+                    *tok,
+                    "windows"
+                        | "system"
+                        | "tray"
+                        | "icon"
+                        | "menu"
+                        | "update"
+                        | "status"
+                        | "running"
+                        | "connected"
+                        | "disconnected"
+                )
+        })
+        .map(str::to_string)
+        .collect()
+}
+
 fn tray_element_matches_app(el_name: &str, app: &SystemTrayApp) -> bool {
     let el_trimmed = el_name.trim();
     if el_trimmed.is_empty() {
@@ -344,12 +379,25 @@ fn tray_element_matches_app(el_name: &str, app: &SystemTrayApp) -> bool {
     }
 
     let app_name = app.name.trim().to_ascii_lowercase();
-    if !app_name.is_empty()
-        && (el_lower == app_name
+    if !app_name.is_empty() {
+        if el_lower == app_name
             || el_first_line == app_name
-            || (app_name.len() >= 3 && el_lower.contains(&app_name)))
-    {
-        return true;
+            || (app_name.len() >= 3 && el_lower.contains(&app_name))
+            || (el_first_line.len() >= 3 && app_name.contains(&el_first_line))
+        {
+            return true;
+        }
+
+        let el_prefix = split_tray_base_prefix(&el_first_line);
+        let app_prefix = split_tray_base_prefix(&app_name);
+        if el_prefix.len() >= 3
+            && app_prefix.len() >= 3
+            && (el_prefix == app_prefix
+                || el_prefix.contains(app_prefix)
+                || app_prefix.contains(el_prefix))
+        {
+            return true;
+        }
     }
 
     let stem = Path::new(&app.exe_path)
@@ -358,7 +406,20 @@ fn tray_element_matches_app(el_name: &str, app: &SystemTrayApp) -> bool {
         .map(str::trim)
         .unwrap_or("")
         .to_ascii_lowercase();
-    stem.len() >= 3 && el_lower.contains(&stem)
+    if stem.len() >= 3 && el_lower.contains(&stem) {
+        return true;
+    }
+
+    let el_tokens = significant_tray_tokens(&el_lower);
+    if el_tokens.is_empty() {
+        return false;
+    }
+    let app_tokens = significant_tray_tokens(&app_name);
+    if el_tokens.iter().any(|t| app_tokens.contains(t)) {
+        return true;
+    }
+    let stem_tokens = significant_tray_tokens(&stem);
+    el_tokens.iter().any(|t| stem_tokens.contains(t))
 }
 
 unsafe fn push_bridge_and_host(
@@ -665,9 +726,13 @@ unsafe fn find_matching_uia_in_containers(
     ui: &IUIAutomation,
     containers: &[(HWND, HWND, bool)],
     app: &SystemTrayApp,
+    require_visible_rect: bool,
 ) -> Option<(IUIAutomationElement, HWND)> {
     let cond = ui.CreateTrueCondition().ok()?;
     for &(search_hwnd, host_hwnd, _) in containers {
+        if require_visible_rect && !IsWindowVisible(host_hwnd).as_bool() {
+            continue;
+        }
         let Ok(root) = ui.ElementFromHandle(search_hwnd) else {
             continue;
         };
@@ -686,6 +751,10 @@ unsafe fn find_matching_uia_in_containers(
                 .CurrentName()
                 .map(|b| b.to_string())
                 .unwrap_or_default();
+            let help_text = el
+                .CurrentHelpText()
+                .map(|b| b.to_string())
+                .unwrap_or_default();
             let auto_id = el
                 .CurrentAutomationId()
                 .map(|b| b.to_string())
@@ -694,11 +763,23 @@ unsafe fn find_matching_uia_in_containers(
                 .CurrentClassName()
                 .map(|b| b.to_string())
                 .unwrap_or_default();
-            if is_tray_notify_button(&el_name, &auto_id, &class_name)
-                && tray_element_matches_app(&el_name, app)
-            {
-                return Some((el, host_hwnd));
+            let matched = (is_tray_notify_button(&el_name, &auto_id, &class_name)
+                && tray_element_matches_app(&el_name, app))
+                || (!help_text.trim().is_empty()
+                    && is_tray_notify_button(&help_text, &auto_id, &class_name)
+                    && tray_element_matches_app(&help_text, app));
+            if !matched {
+                continue;
             }
+            if require_visible_rect {
+                let Ok(rect) = el.CurrentBoundingRectangle() else {
+                    continue;
+                };
+                if rect.right <= rect.left || rect.bottom <= rect.top {
+                    continue;
+                }
+            }
+            return Some((el, host_hwnd));
         }
     }
     None
@@ -733,32 +814,35 @@ unsafe fn send_mouse_click_at(x: i32, y: i32, right_button: bool) -> bool {
     if SetCursorPos(x, y).is_err() {
         return false;
     }
+    std::thread::sleep(std::time::Duration::from_millis(25));
     let (down_flag, up_flag) = if right_button {
         (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP)
     } else {
         (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
     };
-    let inputs = [
-        INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 {
-                mi: MOUSEINPUT {
-                    dwFlags: down_flag,
-                    ..Default::default()
-                },
+    let down = [INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dwFlags: down_flag,
+                ..Default::default()
             },
         },
-        INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 {
-                mi: MOUSEINPUT {
-                    dwFlags: up_flag,
-                    ..Default::default()
-                },
+    }];
+    if SendInput(&down, std::mem::size_of::<INPUT>() as i32) != 1 {
+        return false;
+    }
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    let up = [INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dwFlags: up_flag,
+                ..Default::default()
             },
         },
-    ];
-    SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) == 2
+    }];
+    SendInput(&up, std::mem::size_of::<INPUT>() as i32) == 1
 }
 
 unsafe fn send_context_menu_key() {
@@ -768,12 +852,15 @@ unsafe fn send_context_menu_key() {
 unsafe fn find_tray_uia_element_for_app(
     app: &SystemTrayApp,
     allow_open_overflow: bool,
+    require_visible_rect: bool,
 ) -> Option<(IUIAutomationElement, HWND, bool)> {
     let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     let ui: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_ALL).ok()?;
 
     let existing = collect_tray_container_hwnds(true);
-    if let Some((el, host)) = find_matching_uia_in_containers(&ui, &existing, app) {
+    if let Some((el, host)) =
+        find_matching_uia_in_containers(&ui, &existing, app, require_visible_rect)
+    {
         return Some((el, host, false));
     }
 
@@ -785,15 +872,16 @@ unsafe fn find_tray_uia_element_for_app(
         return None;
     }
 
-    for _ in 0..14 {
+    for _ in 0..24 {
         std::thread::sleep(std::time::Duration::from_millis(25));
         let ov_containers = collect_tray_container_hwnds(false);
-        if let Some((el, host)) = find_matching_uia_in_containers(&ui, &ov_containers, app) {
+        if let Some((el, host)) =
+            find_matching_uia_in_containers(&ui, &ov_containers, app, require_visible_rect)
+        {
             return Some((el, host, true));
         }
     }
 
-    send_key_tap(VK_ESCAPE.0);
     None
 }
 
@@ -868,7 +956,7 @@ pub fn invoke_tray_app_action(app: &SystemTrayApp, action: TrayInvokeAction) -> 
             }
             TrayInvokeAction::NativeLeftClick => {
                 if let Some((el, host_hwnd, opened_overflow)) =
-                    find_tray_uia_element_for_app(app, true)
+                    find_tray_uia_element_for_app(app, true, false)
                 {
                     if let Ok(inv) =
                         el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
@@ -910,7 +998,7 @@ pub fn invoke_tray_app_action(app: &SystemTrayApp, action: TrayInvokeAction) -> 
             }
             TrayInvokeAction::NativeRightClick => {
                 if let Some((el, host_hwnd, opened_overflow)) =
-                    find_tray_uia_element_for_app(app, true)
+                    find_tray_uia_element_for_app(app, true, true)
                 {
                     if let Ok(rect) = el.CurrentBoundingRectangle() {
                         if rect.right > rect.left
@@ -918,7 +1006,7 @@ pub fn invoke_tray_app_action(app: &SystemTrayApp, action: TrayInvokeAction) -> 
                             && IsWindowVisible(host_hwnd).as_bool()
                         {
                             if opened_overflow {
-                                std::thread::sleep(std::time::Duration::from_millis(30));
+                                std::thread::sleep(std::time::Duration::from_millis(60));
                             }
                             let cx = (rect.left + rect.right) / 2;
                             let cy = (rect.top + rect.bottom) / 2;
@@ -1090,5 +1178,30 @@ mod tests {
         assert!(tray_element_matches_app("Discord\nConnected", &app));
         assert!(tray_element_matches_app("Discord - Voice", &app));
         assert!(!tray_element_matches_app("Steam", &app));
+    }
+
+    #[test]
+    fn tray_element_matches_dynamic_tooltips_and_tokens() {
+        let onedrive = SystemTrayApp {
+            id: "tray-2".into(),
+            name: "OneDrive - Personal".into(),
+            exe_path: r"C:\Users\jorge\AppData\Local\Microsoft\OneDrive\OneDrive.exe".into(),
+            pid: 2222,
+            uia_name: None,
+            is_overflow: true,
+        };
+        assert!(tray_element_matches_app("OneDrive - Actualizado", &onedrive));
+        assert!(tray_element_matches_app("Microsoft OneDrive", &onedrive));
+
+        let logi = SystemTrayApp {
+            id: "tray-3".into(),
+            name: "Logitech G HUB".into(),
+            exe_path: r"C:\Program Files\LGHUB\lghub_system_tray.exe".into(),
+            pid: 3333,
+            uia_name: None,
+            is_overflow: true,
+        };
+        assert!(tray_element_matches_app("LGHUB", &logi));
+        assert!(!tray_element_matches_app("NVIDIA Settings", &logi));
     }
 }

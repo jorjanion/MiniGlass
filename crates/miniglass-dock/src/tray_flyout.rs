@@ -386,20 +386,12 @@ impl DockTrayFlyout {
                         }
                     }
                     Some(TrayAppMenuChoice::NativeContextMenu) => {
-                        if invoke_tray_app_action(&app, TrayInvokeAction::NativeRightClick) {
-                            self.close_flyout();
-                        } else {
-                            force_foreground(hwnd);
-                            self.deactivated_flag.store(false, Ordering::Release);
-                        }
+                        self.close_flyout();
+                        let _ = invoke_tray_app_action(&app, TrayInvokeAction::NativeRightClick);
                     }
                     Some(TrayAppMenuChoice::NativeAction) => {
-                        if invoke_tray_app_action(&app, TrayInvokeAction::NativeLeftClick) {
-                            self.close_flyout();
-                        } else {
-                            force_foreground(hwnd);
-                            self.deactivated_flag.store(false, Ordering::Release);
-                        }
+                        self.close_flyout();
+                        let _ = invoke_tray_app_action(&app, TrayInvokeAction::NativeLeftClick);
                     }
                     Some(TrayAppMenuChoice::CloseApp) => {
                         let _ = close_tray_app(&app);
