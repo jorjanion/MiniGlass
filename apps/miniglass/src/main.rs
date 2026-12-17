@@ -507,6 +507,7 @@ fn run_app() -> Result<()> {
     let mut last_alarm_badge: Option<String> = None;
     let mut audio_playing = false;
     let mut pending_backdrop_refreshes: Vec<Instant> = Vec::new();
+    let mut pending_display_change: Option<Instant> = None;
     let mut last_native_wp_sig = native_wallpaper_signature();
     let mut last_backdrop_cfg_key = (
         cfg.wallpaper.enabled,
@@ -1036,25 +1037,15 @@ fn run_app() -> Result<()> {
                     needs_redraw = true;
                 }
                 HostEvent::DisplayChanged => {
-                    monitors = enumerate_monitors();
-                    if dock.sync_monitors(&cfg, &monitors).unwrap_or(false) {
-                        monitors = enumerate_monitors();
-                    }
-                    let _ = widgets.sync_widgets(&cfg, &monitors);
-                    let _ = wallpaper.sync_monitors(&cfg, &monitors);
-                    if let Some(dup) = &mut desktop_dup {
-                        dup.rebuild(now);
-                    }
-                    if cfg.taskbar.hide_native {
-                        enforce_native_taskbars_hidden();
-                    }
-                    schedule_backdrop_refresh(&mut pending_backdrop_refreshes, Instant::now(), false);
+                    pending_display_change = Some(Instant::now() + Duration::from_millis(300));
                     needs_redraw = true;
                 }
                 HostEvent::WorkAreaChanged => {
-                    monitors = enumerate_monitors();
-                    if dock.reconcile_work_areas(&cfg, &monitors) {
-                        needs_redraw = true;
+                    if pending_display_change.is_none() {
+                        monitors = enumerate_monitors();
+                        if dock.reconcile_work_areas(&cfg, &monitors) {
+                            needs_redraw = true;
+                        }
                     }
                     if cfg.taskbar.hide_native {
                         enforce_native_taskbars_hidden();
@@ -1507,6 +1498,28 @@ fn run_app() -> Result<()> {
             needs_redraw = true;
         }
 
+        if pending_display_change.is_some_and(|due| now >= due) {
+            pending_display_change = None;
+            let next_monitors = enumerate_monitors();
+            if !next_monitors.is_empty() {
+                monitors = next_monitors;
+                dock.reset_work_area_backoff();
+                if cfg.taskbar.hide_native {
+                    hide_native_taskbar();
+                }
+                if dock.sync_monitors(&cfg, &monitors).unwrap_or(false) {
+                    monitors = enumerate_monitors();
+                }
+                let _ = widgets.sync_widgets(&cfg, &monitors);
+                let _ = wallpaper.sync_monitors(&cfg, &monitors);
+                if let Some(dup) = &mut desktop_dup {
+                    dup.rebuild(now);
+                }
+                schedule_backdrop_refresh(&mut pending_backdrop_refreshes, now, false);
+                needs_redraw = true;
+            }
+        }
+
         // Foreground window transition triggers immediate running-app & taskbar checks
         let fg_hwnd = unsafe { GetForegroundWindow().0 as isize };
         let fg_changed = fg_hwnd != last_fg_hwnd;
@@ -1535,9 +1548,27 @@ fn run_app() -> Result<()> {
             if cfg.taskbar.hide_native {
                 enforce_native_taskbars_hidden();
             }
-            if dock.reconcile_work_areas(&cfg, &monitors) {
-                monitors = enumerate_monitors();
-                needs_redraw = true;
+            if pending_display_change.is_none() {
+                let live_monitors = enumerate_monitors();
+                let topology_changed = live_monitors.len() != monitors.len()
+                    || live_monitors.iter().zip(monitors.iter()).any(|(a, b)| {
+                        a.id != b.id
+                            || a.x != b.x
+                            || a.y != b.y
+                            || a.width != b.width
+                            || a.height != b.height
+                    });
+                if topology_changed {
+                    pending_display_change = Some(now + Duration::from_millis(300));
+                } else {
+                    if !live_monitors.is_empty() {
+                        monitors = live_monitors;
+                    }
+                    if dock.reconcile_work_areas(&cfg, &monitors) {
+                        monitors = enumerate_monitors();
+                        needs_redraw = true;
+                    }
+                }
             }
             let tel_rev = telemetry.revision();
             if tel_rev != last_telemetry_rev {
@@ -2226,6 +2257,13 @@ fn run_app() -> Result<()> {
             }
             if let Some(&next_t) = pending_backdrop_refreshes.first() {
                 let rem = next_t
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .clamp(1, u128::from(wait_ms)) as u32;
+                wait_ms = wait_ms.min(rem);
+            }
+            if let Some(due) = pending_display_change {
+                let rem = due
                     .saturating_duration_since(Instant::now())
                     .as_millis()
                     .clamp(1, u128::from(wait_ms)) as u32;
@@ -3304,6 +3342,10 @@ unsafe extern "system" fn host_wnd_proc(
         }
         if msg == WM_POWERBROADCAST {
             let _ = st.tx.send(HostEvent::PowerStatusChanged);
+            // PBT_APMRESUMESUSPEND (0x0007) / PBT_APMRESUMEAUTOMATIC (0x0012)
+            if matches!(wparam.0, 0x0007 | 0x0012) {
+                let _ = st.tx.send(HostEvent::DisplayChanged);
+            }
         }
         if msg == WM_HOTKEY {
             let dir = match wparam.0 as i32 {

@@ -3,11 +3,11 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{mpsc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromRect, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    GetMonitorInfoW, MonitorFromRect, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONULL,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
@@ -127,6 +127,7 @@ struct AppBarSentinelEntry {
     hwnd_raw: isize,
     reservation: AppBarReservation,
     last_rc: Option<RECT>,
+    last_positioned_at: Option<Instant>,
 }
 
 struct AppBarThreadState {
@@ -159,9 +160,30 @@ fn rects_equal(a: RECT, b: RECT) -> bool {
     a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom
 }
 
+fn rect_contained_in(inner: RECT, outer: RECT) -> bool {
+    inner.left >= outer.left
+        && inner.top >= outer.top
+        && inner.right <= outer.right
+        && inner.bottom <= outer.bottom
+}
+
+fn active_monitor_matches_rect(monitor_rect: RECT) -> bool {
+    unsafe {
+        let hmon = MonitorFromRect(&monitor_rect, MONITOR_DEFAULTTONULL);
+        if hmon.is_invalid() {
+            return false;
+        }
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        GetMonitorInfoW(hmon, &mut mi).as_bool() && rects_equal(mi.rcMonitor, monitor_rect)
+    }
+}
+
 fn current_work_area_for_target(target: RECT) -> Option<RECT> {
     unsafe {
-        let hmon = MonitorFromRect(&target, MONITOR_DEFAULTTONEAREST);
+        let hmon = MonitorFromRect(&target, MONITOR_DEFAULTTONULL);
         if hmon.is_invalid() {
             return None;
         }
@@ -169,7 +191,7 @@ fn current_work_area_for_target(target: RECT) -> Option<RECT> {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() && rect_contained_in(target, mi.rcMonitor) {
             Some(mi.rcWork)
         } else {
             None
@@ -182,9 +204,7 @@ fn filter_changed_work_areas(rects: &[RECT]) -> Vec<RECT> {
         .iter()
         .copied()
         .filter(|target| {
-            current_work_area_for_target(*target)
-                .map(|cur| !rects_equal(cur, *target))
-                .unwrap_or(true)
+            current_work_area_for_target(*target).is_some_and(|cur| !rects_equal(cur, *target))
         })
         .collect()
 }
@@ -294,6 +314,9 @@ fn unregister_appbar_hwnd(hwnd: HWND) {
 }
 
 fn register_and_position_appbar(entry: &mut AppBarSentinelEntry) {
+    if !active_monitor_matches_rect(entry.reservation.monitor_rect) {
+        return;
+    }
     let hwnd = HWND(entry.hwnd_raw as *mut std::ffi::c_void);
     let desired_edge_rc = compute_appbar_edge_rect(
         entry.reservation.monitor_rect,
@@ -334,6 +357,7 @@ fn register_and_position_appbar(entry: &mut AppBarSentinelEntry) {
         );
     }
     entry.last_rc = Some(abd.rc);
+    entry.last_positioned_at = Some(Instant::now());
 }
 
 fn create_appbar_sentinel_window(monitor_id: &str, state_ptr: isize) -> Option<HWND> {
@@ -427,14 +451,14 @@ fn sync_appbar_entries(
                 hwnd_raw: raw,
                 reservation: res.clone(),
                 last_rc: None,
+                last_positioned_at: None,
             };
             register_and_position_appbar(&mut entry);
             state.sentinels.insert(res.monitor_id.clone(), entry);
         }
 
         if current_work_area_for_target(res.work_rect)
-            .map(|cur| !rects_equal(cur, res.work_rect))
-            .unwrap_or(true)
+            .is_some_and(|cur| !rects_equal(cur, res.work_rect))
         {
             unverified_work_rects.push(res.work_rect);
         }
@@ -529,16 +553,18 @@ unsafe extern "system" fn appbar_sentinel_wnd_proc(
                 .values_mut()
                 .find(|e| e.hwnd_raw == hwnd_raw)
             {
+                if entry
+                    .last_positioned_at
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(500))
+                {
+                    return LRESULT(0);
+                }
+                if !active_monitor_matches_rect(entry.reservation.monitor_rect) {
+                    return LRESULT(0);
+                }
                 let res_work = entry.reservation.work_rect;
-                let desired = compute_appbar_edge_rect(
-                    entry.reservation.monitor_rect,
-                    entry.reservation.edge,
-                    entry.reservation.reserve_px,
-                );
                 let drifted = current_work_area_for_target(res_work)
-                    .map(|cur| !rects_equal(cur, res_work))
-                    .unwrap_or(true)
-                    || entry.last_rc.is_none_or(|last| !rects_equal(last, desired));
+                    .is_some_and(|cur| !rects_equal(cur, res_work));
                 if drifted {
                     register_and_position_appbar(entry);
                 }
@@ -836,7 +862,13 @@ pub fn hide_native_taskbar() {
 /// while keeping it 0%-alpha cloaked so `SPI_SETWORKAREA` transitions never flash pixels.
 pub fn enforce_native_taskbars_hidden() {
     let hwnds = find_all_taskbars();
-    for (hwnd, _) in hwnds {
+    for (hwnd, is_primary) in hwnds {
+        if is_primary {
+            let cur_state = get_appbar_state(hwnd);
+            if (cur_state & ABS_AUTOHIDE) == 0 {
+                set_appbar_state(hwnd, cur_state | ABS_AUTOHIDE);
+            }
+        }
         unsafe {
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             let has_layered = (ex & WS_EX_LAYERED.0 as isize) != 0;
@@ -1065,5 +1097,30 @@ mod tests {
                 bottom: 1920,
             }
         );
+    }
+
+    #[test]
+    fn rect_contained_in_checks_monitor_bounds() {
+        let mon = RECT {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1440,
+        };
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1368,
+        };
+        let other_mon = RECT {
+            left: 2560,
+            top: 0,
+            right: 5120,
+            bottom: 1368,
+        };
+        assert!(rect_contained_in(work, mon));
+        assert!(rect_contained_in(mon, mon));
+        assert!(!rect_contained_in(other_mon, mon));
     }
 }

@@ -512,7 +512,7 @@ pub struct DockController {
     monitors_with_dock_overlap: HashSet<isize>,
     monitors_with_open_windows: HashSet<isize>,
     audio: AudioStatus,
-    last_work_area_applied_at: HashMap<String, (Instant, [i32; 4])>,
+    last_work_area_applied_at: HashMap<String, (Instant, [i32; 4], u8)>,
     last_reservations: Vec<AppBarReservation>,
     any_work_reserved: bool,
     pub active_alarm_label: Option<String>,
@@ -863,6 +863,10 @@ impl DockController {
         changed
     }
 
+    pub fn reset_work_area_backoff(&mut self) {
+        self.last_work_area_applied_at.clear();
+    }
+
     fn collect_work_area_updates(
         &mut self,
         cfg: &MiniGlassConfig,
@@ -874,6 +878,8 @@ impl DockController {
         bool,
     ) {
         const REAPPLY_COOLDOWN: Duration = Duration::from_millis(1200);
+        const MAX_CONSECUTIVE_REAPPLIES: u8 = 3;
+        const BACKOFF_COOLDOWN: Duration = Duration::from_secs(30);
         self.last_work_area_applied_at
             .retain(|id, _| monitors.iter().any(|m| &m.id == id));
 
@@ -910,24 +916,33 @@ impl DockController {
                 let desired_arr = rect_to_arr(desired);
                 let current_arr = rect_to_arr(current_work_area_for_monitor(m));
                 if current_arr != desired_arr {
-                    let should_apply = match self.last_work_area_applied_at.get(&m.id) {
-                        Some((last_at, last_rect)) => {
-                            *last_rect != desired_arr
-                                || now.saturating_duration_since(*last_at) >= REAPPLY_COOLDOWN
+                    let next_attempts = match self.last_work_area_applied_at.get(&m.id) {
+                        Some((last_at, last_rect, attempts)) => {
+                            if *last_rect != desired_arr {
+                                Some(1)
+                            } else {
+                                let elapsed = now.saturating_duration_since(*last_at);
+                                if *attempts < MAX_CONSECUTIVE_REAPPLIES {
+                                    (elapsed >= REAPPLY_COOLDOWN)
+                                        .then_some(attempts.saturating_add(1))
+                                } else {
+                                    (elapsed >= BACKOFF_COOLDOWN).then_some(*attempts)
+                                }
+                            }
                         }
-                        None => true,
+                        None => Some(1),
                     };
-                    if should_apply {
+                    if let Some(attempts) = next_attempts {
                         any_changed = true;
                         if !is_reserved {
                             fallback_rects.push(desired);
                         }
                         self.last_work_area_applied_at
-                            .insert(m.id.clone(), (now, desired_arr));
+                            .insert(m.id.clone(), (now, desired_arr, attempts));
                     }
                 } else {
                     self.last_work_area_applied_at
-                        .insert(m.id.clone(), (now, desired_arr));
+                        .insert(m.id.clone(), (now, desired_arr, 0));
                 }
             } else {
                 self.last_work_area_applied_at.remove(&m.id);
@@ -3756,6 +3771,42 @@ mod tests {
         assert!(changed4);
         assert_eq!(res4.len(), 1);
         assert!(res4[0].work_rect.top > 0);
+        dock.any_work_reserved = false;
+    }
+
+    #[test]
+    fn collect_work_area_updates_backs_off_after_repeated_os_reverts() {
+        let mut mon = sample_monitor();
+        mon.work_width = mon.width;
+        mon.work_height = mon.height;
+
+        let mut cfg = MiniGlassConfig::default();
+        cfg.dock.enabled = true;
+        cfg.dock.default_monitor.enabled = true;
+        cfg.dock.default_monitor.visibility = DockVisibilityMode::ReserveWorkArea;
+
+        let device = RenderDevice::new().expect("d3d device");
+        let mut dock = DockController::new(device);
+
+        let t0 = Instant::now();
+        // Attempt 1..3 succeed at 1.3s intervals
+        assert!(dock.collect_work_area_updates(&cfg, &[mon.clone()], t0).2);
+        assert!(dock
+            .collect_work_area_updates(&cfg, &[mon.clone()], t0 + Duration::from_millis(1300))
+            .2);
+        assert!(dock
+            .collect_work_area_updates(&cfg, &[mon.clone()], t0 + Duration::from_millis(2600))
+            .2);
+
+        // Attempt 4 at +1.3s is suppressed by 30s backoff
+        assert!(!dock
+            .collect_work_area_updates(&cfg, &[mon.clone()], t0 + Duration::from_millis(3900))
+            .2);
+
+        // After 30s backoff elapses, it retries once
+        assert!(dock
+            .collect_work_area_updates(&cfg, &[mon], t0 + Duration::from_secs(33))
+            .2);
         dock.any_work_reserved = false;
     }
 
