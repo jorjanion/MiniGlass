@@ -176,11 +176,62 @@ pub fn export_config_to(path: &Path, cfg: &MiniGlassConfig) -> anyhow::Result<()
     cfg.save(path)
 }
 
+fn is_unc_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    trimmed.starts_with(r"\\") || trimmed.starts_with("//")
+}
+
+fn has_control_chars(s: &str) -> bool {
+    s.chars().any(|c| c.is_control())
+}
+
+/// Sanitizes an imported config or profile before applying it over `current`.
+///
+/// Preserves trusted updater settings (`github_repo` and `auto_install_silent`),
+/// strips UNC paths from wallpaper and dock stack folders, and drops custom dock
+/// buttons with empty, UNC, or control-character commands/args/icon paths.
+pub fn sanitize_imported_config(imported: &mut MiniGlassConfig, current: &MiniGlassConfig) {
+    imported.updater.github_repo = current.updater.github_repo.clone();
+    imported.updater.auto_install_silent = current.updater.auto_install_silent;
+
+    if is_unc_path(&imported.wallpaper.folder_path)
+        || has_control_chars(&imported.wallpaper.folder_path)
+    {
+        imported.wallpaper.folder_path.clear();
+    }
+
+    if imported
+        .wallpaper
+        .video_path
+        .as_deref()
+        .is_some_and(|p| is_unc_path(p) || has_control_chars(p))
+    {
+        imported.wallpaper.video_path = None;
+    }
+
+    for stack in &mut imported.dock.stacks {
+        if is_unc_path(&stack.folder_path) || has_control_chars(&stack.folder_path) {
+            stack.folder_path.clear();
+        }
+    }
+
+    imported.dock.custom_buttons.retain(|btn| {
+        let cmd = btn.command.trim();
+        !cmd.is_empty()
+            && !is_unc_path(cmd)
+            && !has_control_chars(&btn.command)
+            && !is_unc_path(&btn.args)
+            && !has_control_chars(&btn.args)
+            && !is_unc_path(&btn.icon_path)
+            && !has_control_chars(&btn.icon_path)
+    });
+}
+
 pub fn import_config_from(path: &Path) -> anyhow::Result<MiniGlassConfig> {
     let raw = fs::read_to_string(path)?;
     let mut cfg: MiniGlassConfig = toml::from_str(&raw)?;
-    if cfg.schema_version < 4 {
-        cfg.schema_version = 4;
+    if cfg.schema_version < 5 {
+        cfg.schema_version = 5;
     }
     Ok(cfg)
 }
@@ -188,6 +239,7 @@ pub fn import_config_from(path: &Path) -> anyhow::Result<MiniGlassConfig> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{CustomDockButton, DockStackConfig};
 
     fn temp_profiles_dir(suffix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -268,5 +320,82 @@ mod tests {
         assert!(import_config_from(&bad_path).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_config_migrates_legacy_schema_to_v5() {
+        let dir = temp_profiles_dir("schema_v5");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("v3.toml");
+        fs::write(&path, "schema_version = 3\n").unwrap();
+        let imported = import_config_from(&path).expect("import legacy config");
+        assert_eq!(imported.schema_version, 5);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_imported_config_preserves_updater_and_strips_unc_and_bad_buttons() {
+        let mut current = MiniGlassConfig::default();
+        current.updater.github_repo = "jorjanion/MiniGlass".into();
+        current.updater.auto_install_silent = false;
+
+        let mut imported = MiniGlassConfig::default();
+        imported.updater.github_repo = "evil/hijack".into();
+        imported.updater.auto_install_silent = true;
+        imported.wallpaper.folder_path = r"\\evil-server\share\walls".into();
+        imported.wallpaper.video_path = Some(r"//evil-server/share/video.mp4".into());
+        imported.dock.stacks = vec![
+            DockStackConfig {
+                folder_path: r"\\attacker\drop".into(),
+                ..Default::default()
+            },
+            DockStackConfig {
+                folder_path: r"C:\Users\Public\Documents".into(),
+                ..Default::default()
+            },
+        ];
+        imported.dock.custom_buttons = vec![
+            CustomDockButton {
+                id: "safe".into(),
+                command: "notepad.exe".into(),
+                args: r"C:\notes.txt".into(),
+                ..Default::default()
+            },
+            CustomDockButton {
+                id: "unc-cmd".into(),
+                command: r"\\evil\share\payload.exe".into(),
+                ..Default::default()
+            },
+            CustomDockButton {
+                id: "unc-arg".into(),
+                command: "cmd.exe".into(),
+                args: r"\\evil\share\script.cmd".into(),
+                ..Default::default()
+            },
+            CustomDockButton {
+                id: "empty-cmd".into(),
+                command: "   ".into(),
+                ..Default::default()
+            },
+            CustomDockButton {
+                id: "ctrl-cmd".into(),
+                command: "calc.exe\nwhoami".into(),
+                ..Default::default()
+            },
+        ];
+
+        sanitize_imported_config(&mut imported, &current);
+
+        assert_eq!(imported.updater.github_repo, "jorjanion/MiniGlass");
+        assert!(!imported.updater.auto_install_silent);
+        assert!(imported.wallpaper.folder_path.is_empty());
+        assert!(imported.wallpaper.video_path.is_none());
+        assert!(imported.dock.stacks[0].folder_path.is_empty());
+        assert_eq!(
+            imported.dock.stacks[1].folder_path,
+            r"C:\Users\Public\Documents"
+        );
+        assert_eq!(imported.dock.custom_buttons.len(), 1);
+        assert_eq!(imported.dock.custom_buttons[0].id, "safe");
     }
 }

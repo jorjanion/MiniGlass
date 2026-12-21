@@ -34,8 +34,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use miniglass_core::config::{ContextMenuConfig, DockStackConfig, LauncherHotkeyMode, WallpaperPackMode};
-use miniglass_core::diagnostics::{export_diagnostics_zip, DiagnosticsSnapshot};
+use miniglass_core::diagnostics::{export_diagnostics_zip_from_dir, DiagnosticsSnapshot};
 use miniglass_core::i18n::{tr, Language};
+use miniglass_core::profiles::sanitize_imported_config;
 use miniglass_core::{
     autostart::{is_autostart_enabled, set_autostart},
     cursor_monitor, delete_profile, ensure_default_profiles, export_config_to,
@@ -1641,6 +1642,7 @@ impl SettingsWindow {
             }
             HitBtn::LoadProfile(slug) => match load_profile(&slug) {
                 Ok(mut loaded) => {
+                    sanitize_imported_config(&mut loaded, cfg);
                     loaded.active_profile = Some(slug.clone());
                     *cfg = loaded;
                     self.status_banner =
@@ -1706,7 +1708,8 @@ impl SettingsWindow {
                 let hwnd = self.surface.as_ref().map(|s| s.hwnd).unwrap_or_default();
                 if let Some(path) = pick_import_toml_path(hwnd) {
                     match import_config_from(&path) {
-                        Ok(imported) => {
+                        Ok(mut imported) => {
+                            sanitize_imported_config(&mut imported, cfg);
                             *cfg = imported;
                             self.refresh_profiles_and_themes();
                             self.status_banner =
@@ -2631,7 +2634,12 @@ impl SettingsWindow {
             HitBtn::ExportDiagnosticsZip => {
                 let hwnd = self.surface.as_ref().map(|s| s.hwnd).unwrap_or_default();
                 if let Some(path) = pick_export_diagnostics_zip_path(hwnd) {
-                    match export_diagnostics_zip(&path, cfg) {
+                    match export_diagnostics_zip_from_dir(
+                        &path,
+                        cfg,
+                        &MiniGlassConfig::config_dir(),
+                        Some(&self.diagnostics),
+                    ) {
                         Ok(()) => {
                             self.status_banner = format!(
                                 "{}: {}",
