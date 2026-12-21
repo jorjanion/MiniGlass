@@ -95,16 +95,6 @@ pub enum LauncherAction {
     SystemCommand(String),
     LaunchWidget(String),
     ConfigUpdated(LauncherConfig),
-    EditTileRequest {
-        section_id: String,
-        tile_id: String,
-    },
-    AddTileRequest {
-        section_id: String,
-    },
-    RenameSectionRequest {
-        section_id: String,
-    },
 }
 
 pub(crate) struct HitRect {

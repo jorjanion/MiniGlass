@@ -1,9 +1,8 @@
-use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession, GlobalSystemMediaTransportControlsSessionManager,
@@ -140,7 +139,7 @@ enum SmtcCmd {
     Seek(f64),
 }
 
-static START_INSTANT: Lazy<Instant> = Lazy::new(Instant::now);
+static START_INSTANT: LazyLock<Instant> = LazyLock::new(Instant::now);
 static SMTC_REVISION: AtomicU64 = AtomicU64::new(0);
 
 fn now_ms() -> u64 {
@@ -155,7 +154,7 @@ struct SmtcWorker {
     cmd_tx: mpsc::SyncSender<SmtcCmd>,
 }
 
-static SMTC_WORKER: Lazy<SmtcWorker> = Lazy::new(SmtcWorker::spawn);
+static SMTC_WORKER: LazyLock<SmtcWorker> = LazyLock::new(SmtcWorker::spawn);
 
 impl SmtcWorker {
     fn spawn() -> Self {

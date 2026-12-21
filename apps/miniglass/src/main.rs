@@ -3580,21 +3580,6 @@ fn handle_launcher_action(
             cfg.launcher = new_cfg;
             let _ = cfg.save(cfg_path);
         }
-        LauncherAction::EditTileRequest {
-            section_id: _,
-            tile_id,
-        } => {
-            settings.status_banner = format!("Edit Launchpad tile {tile_id} directly in Launchpad");
-            let _ = settings.open_tab(SettingsTab::Launcher, monitors);
-        }
-        LauncherAction::AddTileRequest { section_id } => {
-            settings.status_banner = format!("Add Launchpad tile to {section_id} directly in Launchpad");
-            let _ = settings.open_tab(SettingsTab::Launcher, monitors);
-        }
-        LauncherAction::RenameSectionRequest { section_id } => {
-            settings.status_banner = format!("Manage Launchpad section {section_id} directly in Launchpad");
-            let _ = settings.open_tab(SettingsTab::Launcher, monitors);
-        }
         LauncherAction::LaunchWidget(action) => {
             cfg.widgets.enabled = true;
             let kind = match action.as_str() {

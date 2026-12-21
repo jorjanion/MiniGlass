@@ -54,12 +54,10 @@ use miniglass_render::{
 };
 use miniglass_widgets::{centered_widget_origin_dip, next_unique_widget_id};
 
-#[allow(unused_imports)]
-pub use state::{filter_search_entries, SettingsSearchEntry};
-
 use state::{
     active_dock_monitor_cfg, clamp_settings_size_dip, compute_resized_rect, consensus_position,
-    consensus_visibility, cursor_resource_for_code, format_profile_display_name,
+    consensus_visibility, cursor_resource_for_code, filter_search_entries,
+    format_profile_display_name,
     format_wallpaper_label, hit_test_resize_edge, is_builtin_profile, mutate_dock_monitor_cfg,
     next_dock_position, next_dock_visibility, next_optional_theme_id, next_theme_id, pt_in,
     sync_custom_buttons_into_monitor, wrap_hour, GlassSliderKind, HitBtn, HitZone, ResizeEdge,
@@ -310,7 +308,6 @@ impl SettingsWindow {
         self.last_render_sig = 0;
     }
 
-    #[allow(dead_code)]
     pub fn set_diagnostics(&mut self, snapshot: DiagnosticsSnapshot) {
         if self.diagnostics != snapshot {
             self.diagnostics = snapshot;
@@ -320,7 +317,6 @@ impl SettingsWindow {
         }
     }
 
-    #[allow(dead_code)]
     pub fn take_open_onboarding_request(&mut self) -> bool {
         std::mem::take(&mut self.open_onboarding_requested)
     }
@@ -818,22 +814,22 @@ impl SettingsWindow {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn current_tab(&self) -> SettingsTab {
         self.tab
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn search_query(&self) -> &str {
         &self.search_query
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn is_search_focused(&self) -> bool {
         self.search_focused
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn search_selected(&self) -> usize {
         self.search_selected
     }
@@ -902,10 +898,15 @@ impl SettingsWindow {
         self.search_focused = false;
         self.search_query.clear();
         self.search_selected = 0;
-        if self.dragging || self.resizing.is_some() || self.active_slider.is_some() {
+        if self.dragging
+            || self.resizing.is_some()
+            || self.active_slider.is_some()
+            || self.active_theme_slider.is_some()
+        {
             self.dragging = false;
             self.resizing = None;
             self.active_slider = None;
+            self.active_theme_slider = None;
             unsafe {
                 let _ = ReleaseCapture();
             }
@@ -2354,23 +2355,20 @@ impl SettingsWindow {
             }
             HitBtn::AddDockStack => {
                 let hwnd = self.surface.as_ref().map(|s| s.hwnd).unwrap_or_default();
-                let picked = browse_for_folder(hwnd);
-                let idx = cfg.dock.stacks.len() + 1;
-                let (name, folder_path) = if let Some(dir) = picked {
-                    let folder_name = std::path::Path::new(&dir)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("Folder")
-                        .to_string();
-                    (folder_name, dir)
-                } else {
-                    ("Downloads".to_string(), String::new())
+                let Some(dir) = browse_for_folder(hwnd) else {
+                    return SettingsEvent::None;
                 };
+                let idx = cfg.dock.stacks.len() + 1;
+                let name = std::path::Path::new(&dir)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Folder")
+                    .to_string();
                 cfg.dock.stacks.push(DockStackConfig {
                     id: format!("stack-{idx}"),
                     name: name.clone(),
-                    folder_path,
+                    folder_path: dir,
                     max_items: 12,
                 });
                 self.status_banner = format!("{}: {name}", tr(cfg.language, "stacks.add"));
@@ -2527,11 +2525,12 @@ impl SettingsWindow {
             }
             HitBtn::PickWallpaperFolder => {
                 let hwnd = self.surface.as_ref().map(|s| s.hwnd).unwrap_or_default();
-                if let Some(folder) = browse_for_folder(hwnd) {
-                    cfg.wallpaper.folder_path = folder;
-                    cfg.wallpaper.pack_mode = WallpaperPackMode::CustomFolder;
-                    cfg.wallpaper.enabled = true;
-                }
+                let Some(folder) = browse_for_folder(hwnd) else {
+                    return SettingsEvent::None;
+                };
+                cfg.wallpaper.folder_path = folder;
+                cfg.wallpaper.pack_mode = WallpaperPackMode::CustomFolder;
+                cfg.wallpaper.enabled = true;
                 SettingsEvent::ConfigChanged
             }
             HitBtn::PrevWallpaper => SettingsEvent::PrevWallpaper,
@@ -3223,15 +3222,15 @@ fn draw_settings_d2d(
 
     let tab_title = tab.localized_title(lang);
     let tab_sub = match tab {
-        SettingsTab::Modules => tr(lang, "settings.language_desc"),
+        SettingsTab::Modules => tr(lang, "settings.subtitle"),
         SettingsTab::Themes => tr(lang, "automation.subtitle"),
-        SettingsTab::Dock => tr(lang, "settings.hide_taskbar_desc"),
-        SettingsTab::Launcher => tr(lang, "launcher.search_placeholder"),
-        SettingsTab::Widgets => tr(lang, "widgets.title"),
+        SettingsTab::Dock => tr(lang, "dock.modules"),
+        SettingsTab::Launcher => tr(lang, "launcher.quick_commands_title"),
+        SettingsTab::Widgets => tr(lang, "widgets.edit_mode"),
         SettingsTab::ContextMenu => tr(lang, "context_menu.desktop_enabled"),
-        SettingsTab::Battery => tr(lang, "widgets.battery"),
-        SettingsTab::WallpaperOled => tr(lang, "wallpaper.title"),
-        SettingsTab::Updates => tr(lang, "settings.subtitle"),
+        SettingsTab::Battery => tr(lang, "automation.battery_saver"),
+        SettingsTab::WallpaperOled => tr(lang, "screensaver.title"),
+        SettingsTab::Updates => tr(lang, "diagnostics.title"),
     };
     draw_text(ctx, dwrite, tab_title, [cx, header_y, cw - 104.0, 24.0], 18.0, 600, pri, false, false);
     draw_text(ctx, dwrite, tab_sub, [cx, header_y + 23.0, cw - 104.0, 17.0], 11.4, 400, sec, false, true);

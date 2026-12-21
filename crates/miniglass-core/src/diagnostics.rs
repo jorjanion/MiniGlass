@@ -149,7 +149,6 @@ pub fn anonymize_config(cfg: &MiniGlassConfig) -> MiniGlassConfig {
         })
         .collect();
     out.battery.device_configs = redacted_devices;
-    out.external_telemetry_url = None;
     out.wallpaper.folder_path.clear();
     out.wallpaper.video_path = None;
     out.wallpaper.excluded_wallpapers.clear();
