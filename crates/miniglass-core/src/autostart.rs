@@ -1,6 +1,10 @@
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Security::{
@@ -16,6 +20,21 @@ const RUN_SUBKEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 const VALUE_NAME: PCWSTR = w!("MiniGlass");
 const TASK_NAME: &str = "MiniGlassAutostart";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+static TASK_XML_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn sanitize_exe_path(exe_path: &str) -> anyhow::Result<String> {
+    let mut s = exe_path.trim();
+    while s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        s = &s[1..s.len() - 1];
+    }
+    if s.is_empty() {
+        anyhow::bail!("exe_path must not be empty");
+    }
+    if s.contains(['"', '\0', '\r', '\n']) {
+        anyhow::bail!("exe_path contains invalid characters");
+    }
+    Ok(s.to_string())
+}
 
 fn xml_escape(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 8);
@@ -44,16 +63,20 @@ fn current_user_id_from_token() -> Option<String> {
             if needed == 0 {
                 return None;
             }
-            let mut buf = vec![0u8; needed as usize];
+            let mut buf = vec![0u64; (needed as usize).div_ceil(std::mem::size_of::<u64>())];
+            let buf_bytes = (buf.len() * std::mem::size_of::<u64>()) as u32;
             GetTokenInformation(
                 token,
                 TokenUser,
                 Some(buf.as_mut_ptr() as *mut _),
-                needed,
+                buf_bytes,
                 &mut needed,
             )
             .ok()?;
-            let token_user = &*(buf.as_ptr() as *const TOKEN_USER);
+            if (needed as usize) < std::mem::size_of::<TOKEN_USER>() {
+                return None;
+            }
+            let token_user = std::ptr::read_unaligned(buf.as_ptr() as *const TOKEN_USER);
             let sid = token_user.User.Sid;
 
             let mut name_len = 0u32;
@@ -113,14 +136,18 @@ pub fn current_user_id() -> Option<String> {
 }
 
 pub fn build_task_xml_for_user(exe_path: &str, user_id: &str) -> String {
-    let command_str = if exe_path.contains(' ') && !exe_path.starts_with('"') {
-        format!("\"{exe_path}\"")
+    let mut clean_exe = exe_path.trim();
+    while clean_exe.len() >= 2 && clean_exe.starts_with('"') && clean_exe.ends_with('"') {
+        clean_exe = &clean_exe[1..clean_exe.len() - 1];
+    }
+    let command_str = if clean_exe.contains(' ') {
+        format!("\"{clean_exe}\"")
     } else {
-        exe_path.to_string()
+        clean_exe.to_string()
     };
     let escaped_exe = xml_escape(&command_str);
     let escaped_user = xml_escape(user_id);
-    let working_dir = Path::new(exe_path)
+    let working_dir = Path::new(clean_exe)
         .parent()
         .map(|p| p.to_string_lossy().into_owned())
         .filter(|s| !s.is_empty())
@@ -186,7 +213,7 @@ fn encode_utf16le_with_bom(text: &str) -> Vec<u8> {
 }
 
 fn is_task_autostart_enabled() -> bool {
-    Command::new("schtasks.exe")
+    Command::new(crate::win32_safe::system32_exe("schtasks.exe"))
         .args(["/Query", "/TN", TASK_NAME])
         .creation_flags(CREATE_NO_WINDOW)
         .stdout(Stdio::null())
@@ -223,7 +250,8 @@ fn set_registry_autostart(enabled: bool, exe_path: &str) -> anyhow::Result<()> {
                 None,
             )
             .ok()?;
-            let quoted = format!("\"{}\"", exe_path);
+            let clean_exe = sanitize_exe_path(exe_path)?;
+            let quoted = format!("\"{clean_exe}\"");
             let mut wide: Vec<u16> = quoted.encode_utf16().collect();
             wide.push(0);
             let byte_slice =
@@ -243,18 +271,49 @@ fn set_registry_autostart(enabled: bool, exe_path: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn write_unique_task_xml(bytes: &[u8]) -> anyhow::Result<std::path::PathBuf> {
+    let dir = crate::config::MiniGlassConfig::config_dir();
+    fs::create_dir_all(&dir)?;
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    for _ in 0..16 {
+        let seq = TASK_XML_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!("miniglass_task_{pid}_{nanos:x}_{seq}.xml"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut f) => {
+                if let Err(err) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+                    drop(f);
+                    let _ = fs::remove_file(&candidate);
+                    return Err(err.into());
+                }
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    anyhow::bail!("could not create unique temporary task XML file")
+}
+
 fn create_scheduled_autostart_task(exe_path: &str) -> anyhow::Result<()> {
+    let clean_exe = sanitize_exe_path(exe_path)?;
     let user_id = current_user_id()
         .ok_or_else(|| anyhow::anyhow!("Could not determine current Windows user ID"))?;
-    let xml = build_task_xml_for_user(exe_path, &user_id);
-    let tmp_xml = std::env::temp_dir().join(format!("miniglass_task_{}.xml", std::process::id()));
-    std::fs::write(&tmp_xml, encode_utf16le_with_bom(&xml))?;
-    let output = Command::new("schtasks.exe")
+    let xml = build_task_xml_for_user(&clean_exe, &user_id);
+    let tmp_xml = write_unique_task_xml(&encode_utf16le_with_bom(&xml))?;
+    let output = Command::new(crate::win32_safe::system32_exe("schtasks.exe"))
         .args(["/Create", "/F", "/TN", TASK_NAME, "/XML"])
         .arg(&tmp_xml)
         .creation_flags(CREATE_NO_WINDOW)
         .output();
-    let _ = std::fs::remove_file(&tmp_xml);
+    let _ = fs::remove_file(&tmp_xml);
     match output {
         Ok(out) if out.status.success() => Ok(()),
         Ok(out) => {
@@ -272,7 +331,7 @@ fn create_scheduled_autostart_task(exe_path: &str) -> anyhow::Result<()> {
 }
 
 fn delete_scheduled_autostart_task() {
-    let _ = Command::new("schtasks.exe")
+    let _ = Command::new(crate::win32_safe::system32_exe("schtasks.exe"))
         .args(["/Delete", "/F", "/TN", TASK_NAME])
         .creation_flags(CREATE_NO_WINDOW)
         .stdout(Stdio::null())
@@ -337,5 +396,17 @@ mod tests {
     fn current_user_id_resolves_non_empty() {
         let user_id = current_user_id();
         assert!(user_id.as_deref().is_some_and(|s| !s.is_empty()));
+    }
+
+    #[test]
+    fn sanitize_exe_path_strips_outer_quotes_and_rejects_bad_chars() {
+        assert_eq!(
+            sanitize_exe_path(r#"  "C:\Program Files\MiniGlass\miniglass.exe"  "#).unwrap(),
+            r"C:\Program Files\MiniGlass\miniglass.exe"
+        );
+        assert!(sanitize_exe_path("").is_err());
+        assert!(sanitize_exe_path(r#"C:\bad"path\app.exe"#).is_err());
+        assert!(sanitize_exe_path("C:\\bad\0path\\app.exe").is_err());
+        assert!(sanitize_exe_path("C:\\bad\r\npath\\app.exe").is_err());
     }
 }

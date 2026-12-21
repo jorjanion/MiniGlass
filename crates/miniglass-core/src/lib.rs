@@ -24,6 +24,7 @@ pub mod tiling;
 pub mod tray_apps;
 pub mod virtual_desktops;
 pub mod weather;
+pub mod win32_safe;
 
 pub use audio::{
     adjust_master_volume, clear_audio_endpoint_cache, get_master_volume, is_system_audio_playing,
@@ -127,4 +128,8 @@ pub use virtual_desktops::{
 };
 pub use weather::{
     DailyForecast, HourlyForecast, WeatherCondition, WeatherService, WeatherSnapshot,
+};
+pub use win32_safe::{
+    atomic_write_file, copy_text_to_clipboard, load_system32_library, read_clipboard_text_safe,
+    system32_exe, windows_exe, ComGuard,
 };

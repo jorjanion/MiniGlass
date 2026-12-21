@@ -9,8 +9,9 @@ use windows::Win32::Storage::FileSystem::{
     GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDriveStringsW, GetVolumeInformationW,
 };
 use windows::Win32::System::Performance::{
-    PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterValue,
-    PdhOpenQueryW, PDH_FMT_COUNTERVALUE, PDH_FMT_DOUBLE,
+    PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
+    PdhGetFormattedCounterValue, PdhOpenQueryW, PDH_FMT_COUNTERVALUE, PDH_FMT_COUNTERVALUE_ITEM_W,
+    PDH_FMT_DOUBLE,
 };
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
@@ -154,9 +155,7 @@ unsafe impl Send for NvmlBridge {}
 impl NvmlBridge {
     fn try_load() -> Option<Self> {
         unsafe {
-            let lib = Library::new("nvml.dll")
-                .or_else(|_| Library::new(r"C:\Windows\System32\nvml.dll"))
-                .ok()?;
+            let lib = crate::win32_safe::load_system32_library("nvml.dll")?;
 
             let init: libloading::Symbol<unsafe extern "C" fn() -> NvmlReturn> =
                 lib.get(b"nvmlInit_v2\0").ok()?;
@@ -199,6 +198,8 @@ impl NvmlBridge {
             {
                 let mut buf = [0i8; 96];
                 if get_name(device, buf.as_mut_ptr(), buf.len() as u32) == NVML_SUCCESS {
+                    let last = buf.len() - 1;
+                    buf[last] = 0;
                     let cstr = std::ffi::CStr::from_ptr(buf.as_ptr());
                     Some(cstr.to_string_lossy().into_owned())
                 } else {
@@ -331,7 +332,7 @@ impl TelemetryInner {
                     snap.cpu_percent = read_pdh_double(self.cpu_counter).clamp(0.0, 100.0) as f32;
                     snap.disk_percent = read_pdh_double(self.disk_counter).clamp(0.0, 100.0) as f32;
                     snap.net_kb_per_sec =
-                        (read_pdh_double(self.net_counter).max(0.0) / 1024.0) as f32;
+                        (read_pdh_double_sum(self.net_counter).max(0.0) / 1024.0) as f32;
                 } else {
                     self.warmed_up = true;
                 }
@@ -481,6 +482,52 @@ unsafe fn read_pdh_double(counter: isize) -> f64 {
     } else {
         0.0
     }
+}
+
+unsafe fn read_pdh_double_sum(counter: isize) -> f64 {
+    if counter == 0 {
+        return 0.0;
+    }
+    const PDH_MORE_DATA: u32 = 0x8000_07D2;
+    let mut buf_size = 0u32;
+    let mut item_count = 0u32;
+    let status = PdhGetFormattedCounterArrayW(
+        counter,
+        PDH_FMT_DOUBLE,
+        &mut buf_size,
+        &mut item_count,
+        None,
+    );
+    if status != PDH_MORE_DATA || buf_size == 0 {
+        return read_pdh_double(counter);
+    }
+    let u64_len = (buf_size as usize).div_ceil(std::mem::size_of::<u64>());
+    let mut buf = vec![0u64; u64_len];
+    let mut actual_size = (buf.len() * std::mem::size_of::<u64>()) as u32;
+    let status = PdhGetFormattedCounterArrayW(
+        counter,
+        PDH_FMT_DOUBLE,
+        &mut actual_size,
+        &mut item_count,
+        Some(buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W),
+    );
+    if status != 0 || item_count == 0 {
+        return 0.0;
+    }
+    let items = std::slice::from_raw_parts(
+        buf.as_ptr() as *const PDH_FMT_COUNTERVALUE_ITEM_W,
+        item_count as usize,
+    );
+    let mut sum = 0.0f64;
+    for item in items {
+        if item.FmtValue.CStatus <= 1 {
+            let v = item.FmtValue.Anonymous.doubleValue;
+            if v.is_finite() && v > 0.0 {
+                sum += v;
+            }
+        }
+    }
+    sum
 }
 
 impl Drop for TelemetryCollector {

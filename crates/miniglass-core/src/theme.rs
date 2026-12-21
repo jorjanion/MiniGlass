@@ -18,6 +18,9 @@ impl Rgba {
 
     pub fn from_hex(hex: &str) -> Option<Self> {
         let s = hex.trim().trim_start_matches('#');
+        if !s.is_ascii() {
+            return None;
+        }
         match s.len() {
             6 => {
                 let r = u8::from_str_radix(&s[0..2], 16).ok()? as f32 / 255.0;
@@ -384,40 +387,7 @@ pub fn save_user_theme_json_in(dir: &Path, tokens: &ThemeTokens) -> anyhow::Resu
     };
     let path = dir.join(format!("{slug}.json"));
     let json = serde_json::to_string_pretty(tokens)?;
-    let tmp = path.with_extension("json.tmp");
-    {
-        use std::io::Write;
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(json.as_bytes())?;
-        f.sync_all()?;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        use windows::core::PCWSTR;
-        use windows::Win32::Storage::FileSystem::{
-            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-        };
-        let src: Vec<u16> = tmp.as_os_str().encode_wide().chain(Some(0)).collect();
-        let dst: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-        if let Err(err) = unsafe {
-            MoveFileExW(
-                PCWSTR(src.as_ptr()),
-                PCWSTR(dst.as_ptr()),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        } {
-            let _ = fs::remove_file(&tmp);
-            return Err(anyhow::anyhow!(
-                "atomic theme save to {} failed: {err}",
-                path.display()
-            ));
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        fs::rename(&tmp, &path)?;
-    }
+    crate::win32_safe::atomic_write_file(&path, json.as_bytes())?;
     Ok(path)
 }
 
@@ -651,5 +621,20 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rgba_from_hex_rejects_non_ascii_without_panicking() {
+        // 6-byte and 8-byte UTF-8 strings that would panic if sliced as ASCII.
+        assert_eq!("ééé".len(), 6);
+        assert_eq!("éééé".len(), 8);
+        assert_eq!(Rgba::from_hex("ééé"), None);
+        assert_eq!(Rgba::from_hex("#ééé"), None);
+        assert_eq!(Rgba::from_hex("éééé"), None);
+        assert_eq!(Rgba::from_hex("#éééé"), None);
+        assert_eq!(Rgba::from_hex("€€"), None);
+        assert_eq!(Rgba::from_hex("#€€"), None);
+        assert!(Rgba::from_hex("#FF8800").is_some());
+        assert!(Rgba::from_hex("#FF8800CC").is_some());
     }
 }

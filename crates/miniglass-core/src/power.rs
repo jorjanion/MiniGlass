@@ -1,11 +1,13 @@
+use std::os::windows::process::CommandExt;
 use std::process::Command;
-use std::sync::Mutex;
-use windows::core::{GUID, PCWSTR};
+use std::sync::{Mutex, OnceLock};
+use windows::core::{s, w, GUID, PCWSTR};
 use windows::Win32::Foundation::{LocalFree, HLOCAL};
 use windows::Win32::Graphics::Gdi::{
     ChangeDisplaySettingsExW, EnumDisplaySettingsW, CDS_UPDATEREGISTRY, DEVMODEW,
     DISP_CHANGE_SUCCESSFUL, DM_DISPLAYFREQUENCY, ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_MODE,
 };
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Power::{
     GetSystemPowerStatus, PowerGetActiveScheme, PowerReadACValueIndex, PowerReadDCValueIndex,
     PowerSetActiveScheme, PowerWriteACValueIndex, PowerWriteDCValueIndex, SetSuspendState,
@@ -156,26 +158,44 @@ fn query_classic_power_mode() -> Option<PowerPerformanceMode> {
     }
 }
 
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+type GetOverlayFn = unsafe extern "system" fn(*mut GUID) -> u32;
+type SetOverlayFn = unsafe extern "system" fn(GUID) -> u32;
+
+fn get_effective_overlay_fn() -> Option<GetOverlayFn> {
+    static FN: OnceLock<Option<usize>> = OnceLock::new();
+    let addr = (*FN.get_or_init(|| unsafe {
+        let hmod = GetModuleHandleW(w!("powrprof.dll")).ok()?;
+        GetProcAddress(hmod, s!("PowerGetEffectiveOverlayScheme")).map(|p| p as usize)
+    }))?;
+    Some(unsafe { std::mem::transmute::<usize, GetOverlayFn>(addr) })
+}
+
+fn set_active_overlay_fn() -> Option<SetOverlayFn> {
+    static FN: OnceLock<Option<usize>> = OnceLock::new();
+    let addr = (*FN.get_or_init(|| unsafe {
+        let hmod = GetModuleHandleW(w!("powrprof.dll")).ok()?;
+        GetProcAddress(hmod, s!("PowerSetActiveOverlayScheme")).map(|p| p as usize)
+    }))?;
+    Some(unsafe { std::mem::transmute::<usize, SetOverlayFn>(addr) })
+}
+
 pub fn query_power_performance_mode() -> PowerPerformanceMode {
-    unsafe {
-        if let Ok(lib) = libloading::Library::new("powrprof.dll") {
-            type GetOverlayFn = unsafe extern "system" fn(*mut GUID) -> u32;
-            if let Ok(func) = lib.get::<GetOverlayFn>(b"PowerGetEffectiveOverlayScheme\0") {
-                let mut guid = GUID::zeroed();
-                if func(&mut guid) == 0 {
-                    if guid == OVERLAY_BEST_POWER_EFFICIENCY {
-                        return PowerPerformanceMode::BestPowerEfficiency;
-                    }
-                    if guid == OVERLAY_BEST_PERFORMANCE {
-                        return PowerPerformanceMode::BestPerformance;
-                    }
-                    if guid == SCHEME_POWER_SAVER {
-                        return PowerPerformanceMode::BestPowerEfficiency;
-                    }
-                    if guid == SCHEME_HIGH_PERFORMANCE {
-                        return PowerPerformanceMode::BestPerformance;
-                    }
-                }
+    if let Some(func) = get_effective_overlay_fn() {
+        let mut guid = GUID::zeroed();
+        if unsafe { func(&mut guid) } == 0 {
+            if guid == OVERLAY_BEST_POWER_EFFICIENCY {
+                return PowerPerformanceMode::BestPowerEfficiency;
+            }
+            if guid == OVERLAY_BEST_PERFORMANCE {
+                return PowerPerformanceMode::BestPerformance;
+            }
+            if guid == SCHEME_POWER_SAVER {
+                return PowerPerformanceMode::BestPowerEfficiency;
+            }
+            if guid == SCHEME_HIGH_PERFORMANCE {
+                return PowerPerformanceMode::BestPerformance;
             }
         }
     }
@@ -379,17 +399,14 @@ fn choose_target_brightness(
 }
 
 pub fn set_power_performance_mode(mode: PowerPerformanceMode) -> bool {
-    let overlay_ok = unsafe {
+    let overlay_ok = {
         let mut ok = false;
-        if let Ok(lib) = libloading::Library::new("powrprof.dll") {
-            type SetOverlayFn = unsafe extern "system" fn(GUID) -> u32;
-            if let Ok(func) = lib.get::<SetOverlayFn>(b"PowerSetActiveOverlayScheme\0") {
-                ok = func(mode.overlay_guid()) == 0;
-            }
+        if let Some(func) = set_active_overlay_fn() {
+            ok = unsafe { func(mode.overlay_guid()) } == 0;
         }
         if !ok {
             let scheme = mode.classic_scheme_guid();
-            ok = PowerSetActiveScheme(None, Some(&scheme)).0 == 0;
+            ok = unsafe { PowerSetActiveScheme(None, Some(&scheme)) }.0 == 0;
         }
         ok
     };
@@ -559,8 +576,9 @@ pub fn execute_power_action(action: PowerAction) {
     match action {
         PowerAction::Lock => {
             if unsafe { LockWorkStation() }.is_err() {
-                let _ = Command::new("rundll32.exe")
+                let _ = Command::new(crate::win32_safe::system32_exe("rundll32.exe"))
                     .args(["user32.dll,LockWorkStation"])
+                    .creation_flags(CREATE_NO_WINDOW)
                     .spawn();
             }
         }
@@ -570,7 +588,10 @@ pub fn execute_power_action(action: PowerAction) {
             }
             .is_ok();
             if !ok {
-                let ts_ok = Command::new("tsdiscon.exe").spawn().is_ok();
+                let ts_ok = Command::new(crate::win32_safe::system32_exe("tsdiscon.exe"))
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn()
+                    .is_ok();
                 if !ts_ok {
                     let _ = unsafe { LockWorkStation() };
                 }
@@ -579,24 +600,31 @@ pub fn execute_power_action(action: PowerAction) {
         PowerAction::SignOut => {
             crate::taskbar::restore_native_taskbar();
             if unsafe { ExitWindowsEx(EWX_LOGOFF, SHTDN_REASON_MAJOR_OTHER) }.is_err() {
-                let _ = Command::new("shutdown.exe").args(["/l"]).spawn();
+                let _ = Command::new(crate::win32_safe::system32_exe("shutdown.exe"))
+                    .args(["/l"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn();
             }
         }
         PowerAction::Sleep => {
             let ok = unsafe { SetSuspendState(false, false, false) }.as_bool();
             if !ok {
-                let _ = Command::new("rundll32.exe")
-                    .args(["powrprof.dll,SetSuspendState", "0,1,0"])
-                    .spawn();
+                tracing::warn!("SetSuspendState(hibernate=false) returned FALSE");
             }
         }
         PowerAction::Restart => {
             crate::taskbar::restore_native_taskbar();
-            let _ = Command::new("shutdown.exe").args(["/r", "/t", "0"]).spawn();
+            let _ = Command::new(crate::win32_safe::system32_exe("shutdown.exe"))
+                .args(["/r", "/t", "0"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn();
         }
         PowerAction::ShutDown => {
             crate::taskbar::restore_native_taskbar();
-            let _ = Command::new("shutdown.exe").args(["/s", "/t", "0"]).spawn();
+            let _ = Command::new(crate::win32_safe::system32_exe("shutdown.exe"))
+                .args(["/s", "/t", "0"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn();
         }
     }
 }

@@ -1992,6 +1992,13 @@ impl Default for MiniGlassConfig {
 
 impl MiniGlassConfig {
     pub fn config_dir() -> PathBuf {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                if dir.join("portable.flag").is_file() {
+                    return dir.join("data");
+                }
+            }
+        }
         if let Ok(appdata) = std::env::var("APPDATA") {
             PathBuf::from(appdata).join("MiniGlass")
         } else {
@@ -2066,7 +2073,7 @@ impl MiniGlassConfig {
                 }
                 cfg
             }
-            Err(_) => {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 let mut cfg = Self::default();
                 let imported = crate::pinned_apps::import_windows_pinned_taskbar_apps();
                 if !imported.is_empty() {
@@ -2075,52 +2082,19 @@ impl MiniGlassConfig {
                 let _ = cfg.save(path);
                 cfg
             }
+            Err(err) => {
+                tracing::error!(
+                    "Failed to read config at {}: {err}; returning defaults without overwriting file",
+                    path.display()
+                );
+                Self::default()
+            }
         }
     }
 
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
-        }
         let serialized = toml::to_string_pretty(self)?;
-        let tmp = path.with_extension("toml.tmp");
-        {
-            use std::io::Write;
-            let mut file = fs::File::create(&tmp)?;
-            file.write_all(serialized.as_bytes())?;
-            file.sync_all()?;
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::ffi::OsStrExt;
-            use windows::core::PCWSTR;
-            use windows::Win32::Storage::FileSystem::{
-                MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-            };
-            let src: Vec<u16> = tmp.as_os_str().encode_wide().chain(Some(0)).collect();
-            let dst: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-            if let Err(err) = unsafe {
-                MoveFileExW(
-                    PCWSTR(src.as_ptr()),
-                    PCWSTR(dst.as_ptr()),
-                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-                )
-            } {
-                let _ = fs::remove_file(&tmp);
-                return Err(anyhow::anyhow!(
-                    "atomic MoveFileExW from {} to {} failed: {err}",
-                    tmp.display(),
-                    path.display()
-                ));
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            fs::rename(&tmp, path)?;
-        }
-        Ok(())
+        crate::win32_safe::atomic_write_file(path, serialized.as_bytes())
     }
 
     /// Restores every module to native Windows-friendly defaults (does not touch user todos/notes unless requested).
@@ -2320,6 +2294,35 @@ mod tests {
         assert!(bak_path.exists(), "expected backup at {}", bak_path.display());
         let bak_contents = fs::read_to_string(&bak_path).expect("read backup");
         assert_eq!(bak_contents, corrupt);
+        assert_eq!(
+            fs::read_to_string(&path).expect("read original corrupt file"),
+            corrupt,
+            "corrupt config file must be preserved"
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn read_error_does_not_overwrite_existing_config_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "miniglass_read_err_cfg_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("config.toml");
+        // Invalid UTF-8 bytes cause ErrorKind::InvalidData (non-NotFound IO error).
+        let raw_bytes = [0xFFu8, 0xFE, 0x80, 0x81, 0xFF];
+        fs::write(&path, raw_bytes).expect("write non-utf8 config");
+
+        let loaded = MiniGlassConfig::load_or_default(&path);
+        assert_eq!(loaded, MiniGlassConfig::default());
+        assert_eq!(
+            fs::read(&path).expect("read file after load"),
+            raw_bytes,
+            "existing file must not be overwritten on read error"
+        );
 
         let _ = fs::remove_dir_all(dir);
     }

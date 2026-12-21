@@ -6,10 +6,7 @@ use windows::Win32::Graphics::Gdi::{
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
 };
 use windows::Win32::Storage::FileSystem::SearchPathW;
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
-    STGM_READ,
-};
+use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
@@ -118,12 +115,12 @@ pub fn parse_icon_location(spec: &str) -> (&str, i32) {
 pub fn extract_aumid_from_exec_path(exec_path: &str) -> Option<&str> {
     let trimmed = exec_path.trim().trim_matches('"');
     let prefix = "shell:appsfolder\\";
-    if trimmed.len() > prefix.len()
-        && trimmed[..prefix.len()].eq_ignore_ascii_case(prefix)
-    {
-        let rest = trimmed[prefix.len()..].trim();
-        if !rest.is_empty() {
-            return Some(rest);
+    if let Some(head) = trimmed.get(..prefix.len()) {
+        if head.eq_ignore_ascii_case(prefix) {
+            let rest = trimmed.get(prefix.len()..)?.trim();
+            if !rest.is_empty() {
+                return Some(rest);
+            }
         }
     }
     None
@@ -179,7 +176,14 @@ pub fn hbitmap_to_bgra(hbm: HBITMAP) -> Option<IconBitmapData> {
         }
         let w = bmp.bmWidth as u32;
         let h = bmp.bmHeight as u32;
+        if w > 1024 || h > 1024 {
+            return None;
+        }
+        let buf_len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
         let hdc = CreateCompatibleDC(None);
+        if hdc.is_invalid() {
+            return None;
+        }
         let old = SelectObject(hdc, hbm);
         let mut bi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -193,7 +197,7 @@ pub fn hbitmap_to_bgra(hbm: HBITMAP) -> Option<IconBitmapData> {
             },
             ..Default::default()
         };
-        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        let mut bgra = vec![0u8; buf_len];
         let lines = GetDIBits(
             hdc,
             hbm,
@@ -235,7 +239,7 @@ pub fn extract_store_app_icon_bgra(aumid: &str, size_px: u32) -> Option<IconBitm
         .collect();
     let sz = size_px.clamp(16, 256) as i32;
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _com = crate::win32_safe::ComGuard::apartment();
         let factory: IShellItemImageFactory =
             SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None).ok()?;
         let hbm = factory
@@ -250,7 +254,7 @@ pub fn extract_store_app_icon_bgra(aumid: &str, size_px: u32) -> Option<IconBitm
 
 pub fn resolve_shortcut_lnk(lnk_path: &Path) -> Option<ResolvedShortcut> {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _com = crate::win32_safe::ComGuard::apartment();
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
         let persist: IPersistFile = link.cast().ok()?;
         let path_w: Vec<u16> = lnk_path
@@ -555,7 +559,8 @@ pub fn hicon_to_bgra(hicon: HICON) -> Option<IconBitmapData> {
         if GetIconInfo(hicon, &mut ii).is_err() {
             return None;
         }
-        let hbm = if !ii.hbmColor.is_invalid() {
+        let is_mono = ii.hbmColor.is_invalid();
+        let hbm = if !is_mono {
             ii.hbmColor
         } else {
             ii.hbmMask
@@ -566,10 +571,21 @@ pub fn hicon_to_bgra(hicon: HICON) -> Option<IconBitmapData> {
             std::mem::size_of::<BITMAP>() as i32,
             Some(&mut bmp as *mut BITMAP as *mut _),
         );
-        let result = if got > 0 && bmp.bmWidth > 0 && bmp.bmHeight > 0 {
+        let result = (|| -> Option<IconBitmapData> {
+            if got <= 0 || bmp.bmWidth <= 0 || bmp.bmHeight <= 0 {
+                return None;
+            }
             let w = bmp.bmWidth as u32;
-            let h = bmp.bmHeight as u32;
+            let raw_h = bmp.bmHeight as u32;
+            let h = if is_mono && raw_h >= 2 { raw_h / 2 } else { raw_h };
+            if w == 0 || h == 0 || w > 1024 || h > 1024 {
+                return None;
+            }
+            let buf_len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
             let hdc = CreateCompatibleDC(None);
+            if hdc.is_invalid() {
+                return None;
+            }
             let old = SelectObject(hdc, hbm);
             let mut bi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
@@ -583,7 +599,7 @@ pub fn hicon_to_bgra(hicon: HICON) -> Option<IconBitmapData> {
                 },
                 ..Default::default()
             };
-            let mut bgra = vec![0u8; (w * h * 4) as usize];
+            let mut bgra = vec![0u8; buf_len];
             let lines = GetDIBits(
                 hdc,
                 hbm,
@@ -599,7 +615,7 @@ pub fn hicon_to_bgra(hicon: HICON) -> Option<IconBitmapData> {
                 let has_alpha = bgra.as_chunks::<4>().0.iter().any(|px| px[3] != 0);
                 if !has_alpha && !ii.hbmMask.is_invalid() {
                     let old_m = SelectObject(hdc, ii.hbmMask);
-                    let mut mask_bgra = vec![0u8; (w * h * 4) as usize];
+                    let mut mask_bgra = vec![0u8; buf_len];
                     let m_lines = GetDIBits(
                         hdc,
                         ii.hbmMask,
@@ -635,9 +651,7 @@ pub fn hicon_to_bgra(hicon: HICON) -> Option<IconBitmapData> {
                 let _ = DeleteDC(hdc);
                 None
             }
-        } else {
-            None
-        };
+        })();
         if !ii.hbmColor.is_invalid() {
             let _ = DeleteObject(ii.hbmColor);
         }
@@ -712,6 +726,10 @@ mod tests {
             Some("MyApp!Id")
         );
         assert_eq!(extract_aumid_from_exec_path(r"C:\Windows\explorer.exe"), None);
+        // Non-ASCII strings whose byte length crosses the 17-byte prefix boundary mid-codepoint.
+        assert_eq!(extract_aumid_from_exec_path("ééééééééé"), None);
+        assert_eq!(extract_aumid_from_exec_path("日本語のパス\\app.exe"), None);
+        assert_eq!(extract_aumid_from_exec_path("aééééééééé"), None);
         assert_eq!(query_process_aumid(std::process::id()), None);
     }
 }
