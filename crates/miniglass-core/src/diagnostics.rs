@@ -106,48 +106,213 @@ pub fn anonymize_config(cfg: &MiniGlassConfig) -> MiniGlassConfig {
     for clock in &mut out.dock.world_clocks {
         clock.city = "<redacted>".to_string();
     }
+    for btn in &mut out.dock.custom_buttons {
+        btn.label.clear();
+        btn.command.clear();
+        btn.args.clear();
+        btn.icon_path.clear();
+    }
+    for app in &mut out.dock.pinned_apps {
+        app.exec_path = "<redacted>".to_string();
+        app.args.clear();
+        app.icon_path.clear();
+    }
+    for alarm in &mut out.dock.alarms {
+        alarm.label = "<redacted>".to_string();
+    }
+    for stack in &mut out.dock.stacks {
+        stack.name = "<redacted>".to_string();
+        stack.folder_path.clear();
+    }
+    for tile in &mut out.launcher.tiles {
+        tile.label = "<redacted>".to_string();
+        tile.action = "<redacted>".to_string();
+        tile.icon_path = None;
+        tile.subtitle = None;
+    }
+    for sec in &mut out.launcher.sections {
+        sec.title = "<redacted>".to_string();
+        for tile in &mut sec.tiles {
+            tile.label = "<redacted>".to_string();
+            tile.action = "<redacted>".to_string();
+            tile.icon_path = None;
+            tile.subtitle = None;
+        }
+    }
+    out.launcher.web_search_template.clear();
+    let redacted_devices = std::mem::take(&mut out.battery.device_configs)
+        .into_values()
+        .enumerate()
+        .map(|(idx, mut dev)| {
+            dev.custom_name = None;
+            (format!("device-{idx}"), dev)
+        })
+        .collect();
+    out.battery.device_configs = redacted_devices;
     out.external_telemetry_url = None;
     out.wallpaper.folder_path.clear();
     out.wallpaper.video_path = None;
+    out.wallpaper.excluded_wallpapers.clear();
+    out.updater.github_repo.clear();
     out
 }
 
-/// Replaces `Users\<name>` (and `Users/<name>`) with `Users\<user>`, ignoring case.
-///
-/// Handles both raw paths and TOML-escaped ones (`Users\\name`).
-pub fn redact_username(text: &str, username: &str) -> String {
-    let username = username.trim();
-    if username.len() < 2 {
+fn is_ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '-' || c == '.'
+}
+
+fn match_prefix_ci(text: &str, needle_lower: &str) -> Option<usize> {
+    let mut t_chars = text.char_indices();
+    let mut n_chars = needle_lower.chars().peekable();
+    n_chars.peek()?;
+    let mut end_byte = 0usize;
+    while let Some(nc) = n_chars.peek().copied() {
+        let (bi, tc) = t_chars.next()?;
+        let tc_low = tc.to_lowercase();
+        let mut matched_any = false;
+        for lc in tc_low {
+            if n_chars.next()? != lc {
+                return None;
+            }
+            matched_any = true;
+        }
+        if !matched_any {
+            return None;
+        }
+        end_byte = bi + tc.len_utf8();
+        let _ = nc;
+    }
+    Some(end_byte)
+}
+
+fn redact_single_identifier(text: &str, needle: &str, replacement: &str) -> String {
+    let needle = needle.trim();
+    if needle.len() < 2 {
         return text.to_string();
     }
-    let lower_text = text.to_ascii_lowercase();
-    let lower_name = username.to_ascii_lowercase();
+    let lower_name = needle.to_lowercase();
     let mut out = String::with_capacity(text.len());
     let mut idx = 0;
     while idx < text.len() {
-        let rest = &lower_text[idx..];
+        let rest = &text[idx..];
         let mut matched = 0;
-        if let Some(after) = rest.strip_prefix("users") {
+
+        // Match Users\<name>, Users/<name>, Users\\<name>
+        if let Some(users_len) = match_prefix_ci(rest, "users") {
+            let after = &rest[users_len..];
             for sep in ["\\\\", "\\", "/"] {
                 if let Some(tail) = after.strip_prefix(sep) {
-                    if tail.starts_with(&lower_name) {
-                        matched = "users".len() + sep.len() + lower_name.len();
-                        out.push_str(&text[idx..idx + "users".len() + sep.len()]);
-                        out.push_str("<user>");
+                    if let Some(name_len) = match_prefix_ci(tail, &lower_name) {
+                        matched = users_len + sep.len() + name_len;
+                        out.push_str(&rest[..users_len + sep.len()]);
+                        out.push_str(replacement);
                         break;
                     }
                 }
             }
         }
+
+        // Match DOMAIN\<name> or DOMAIN\\<name>
+        if matched == 0 && is_ident_char(rest.chars().next().unwrap_or(' ')) {
+            let dom_end = rest
+                .char_indices()
+                .find(|&(_, c)| !is_ident_char(c))
+                .map(|(i, _)| i)
+                .unwrap_or(rest.len());
+            if dom_end > 0 && dom_end < rest.len() {
+                let after_dom = &rest[dom_end..];
+                for sep in ["\\\\", "\\"] {
+                    if let Some(tail) = after_dom.strip_prefix(sep) {
+                        if let Some(name_len) = match_prefix_ci(tail, &lower_name) {
+                            let after_name = &tail[name_len..];
+                            let boundary = after_name
+                                .chars()
+                                .next()
+                                .is_none_or(|c| !is_ident_char(c));
+                            if boundary {
+                                matched = dom_end + sep.len() + name_len;
+                                out.push_str("<domain>");
+                                out.push_str(sep);
+                                out.push_str(replacement);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if matched > 0 {
             idx += matched;
         } else {
-            let ch = text[idx..].chars().next().unwrap_or(' ');
+            let ch = rest.chars().next().unwrap_or(' ');
             out.push(ch);
             idx += ch.len_utf8();
         }
     }
     out
+}
+
+fn redact_literal_ci(text: &str, needle: &str, replacement: &str) -> String {
+    let needle = needle.trim();
+    if needle.len() < 2 {
+        return text.to_string();
+    }
+    let lower_needle = needle.to_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut idx = 0;
+    while idx < text.len() {
+        let rest = &text[idx..];
+        if let Some(len) = match_prefix_ci(rest, &lower_needle) {
+            out.push_str(replacement);
+            idx += len;
+        } else {
+            let ch = rest.chars().next().unwrap_or(' ');
+            out.push(ch);
+            idx += ch.len_utf8();
+        }
+    }
+    out
+}
+
+/// Replaces `Users\<name>` (and `Users/<name>`), `DOMAIN\<name>`, and `%USERPROFILE%` leaf
+/// / `%COMPUTERNAME%` occurrences with safe placeholders, ignoring case including Unicode.
+///
+/// Handles both raw paths and TOML-escaped ones (`Users\\name`).
+pub fn redact_username(text: &str, username: &str) -> String {
+    let mut out = redact_single_identifier(text, username, "<user>");
+    if let Some(profile_leaf) = userprofile_leaf() {
+        if !profile_leaf.is_empty() && profile_leaf.to_lowercase() != username.trim().to_lowercase()
+        {
+            out = redact_single_identifier(&out, &profile_leaf, "<user>");
+        }
+    }
+    out
+}
+
+fn redact_pii(text: &str, username: &str, profile_leaf: Option<&str>, computer: &str) -> String {
+    let mut out = redact_single_identifier(text, username, "<user>");
+    if let Some(leaf) = profile_leaf {
+        if !leaf.is_empty() && leaf.to_lowercase() != username.trim().to_lowercase() {
+            out = redact_single_identifier(&out, leaf, "<user>");
+        }
+    }
+    if !computer.trim().is_empty() {
+        out = redact_literal_ci(&out, computer, "<host>");
+    }
+    out
+}
+
+fn userprofile_leaf() -> Option<String> {
+    let profile = std::env::var("USERPROFILE").ok()?;
+    Path::new(&profile)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::to_string)
+}
+
+fn current_computername() -> String {
+    std::env::var("COMPUTERNAME").unwrap_or_default()
 }
 
 fn read_log_tail(path: &Path) -> Option<Vec<u8>> {
@@ -178,6 +343,8 @@ pub fn export_diagnostics_zip_from_dir(
         }
     }
     let username = current_username();
+    let profile_leaf = userprofile_leaf();
+    let computer = current_computername();
     let file = File::create(dest_path)?;
     let mut zip = ZipWriter::new(file);
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
@@ -185,14 +352,24 @@ pub fn export_diagnostics_zip_from_dir(
     for name in ["miniglass.log", "miniglass.prev.log", "miniglass-crash.log"] {
         let path: PathBuf = log_dir.join(name);
         if let Some(bytes) = read_log_tail(&path) {
-            let text = redact_username(&String::from_utf8_lossy(&bytes), &username);
+            let text = redact_pii(
+                &String::from_utf8_lossy(&bytes),
+                &username,
+                profile_leaf.as_deref(),
+                &computer,
+            );
             zip.start_file(name, options)?;
             zip.write_all(text.as_bytes())?;
         }
     }
 
     let anon = anonymize_config(cfg);
-    let toml_text = redact_username(&toml::to_string_pretty(&anon)?, &username);
+    let toml_text = redact_pii(
+        &toml::to_string_pretty(&anon)?,
+        &username,
+        profile_leaf.as_deref(),
+        &computer,
+    );
     zip.start_file("config.toml", options)?;
     zip.write_all(toml_text.as_bytes())?;
 
@@ -249,11 +426,114 @@ mod tests {
     }
 
     #[test]
-    fn redacts_username_in_raw_and_escaped_paths() {
+    fn anonymize_redacts_extended_sensitive_config_fields() {
+        use crate::config::{
+            BatteryDeviceConfig, CustomDockButton, DockAlarmItem, DockStackConfig,
+            LaunchpadSection, LaunchpadTile, PinnedApp,
+        };
+
+        let mut cfg = MiniGlassConfig::default();
+        cfg.dock.custom_buttons.push(CustomDockButton {
+            id: "btn-1".into(),
+            label: "SecretBtn".into(),
+            command: r"C:\Tools\secret.exe".into(),
+            args: "--token=xyz123".into(),
+            icon_path: r"C:\Icons\secret.ico".into(),
+            ..Default::default()
+        });
+        cfg.dock.pinned_apps.push(PinnedApp {
+            id: "pin-1".into(),
+            name: "PrivateApp".into(),
+            exec_path: r"C:\Users\Alice\private.exe".into(),
+            args: "--api-key=abc".into(),
+            icon_path: r"C:\Users\Alice\icon.png".into(),
+        });
+        cfg.dock.alarms.push(DockAlarmItem {
+            id: "al-1".into(),
+            label: "Doctor appointment".into(),
+            hour: 10,
+            minute: 30,
+            enabled: true,
+        });
+        cfg.dock.stacks.push(DockStackConfig {
+            id: "st-1".into(),
+            name: "Tax Docs".into(),
+            folder_path: r"C:\Users\Alice\Taxes".into(),
+            max_items: 10,
+        });
+        cfg.launcher.tiles.push(LaunchpadTile {
+            id: "t-secret".into(),
+            label: "Intranet".into(),
+            action: "https://internal.corp/secret".into(),
+            icon_path: Some(r"C:\secret.png".into()),
+            subtitle: Some("VPN only".into()),
+            ..Default::default()
+        });
+        cfg.launcher.sections.push(LaunchpadSection {
+            id: "s-secret".into(),
+            title: "Work Links".into(),
+            tiles: vec![LaunchpadTile {
+                id: "ts-1".into(),
+                label: "Admin Panel".into(),
+                action: "https://admin.corp".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        cfg.launcher.web_search_template = "https://corp-search.local/?q={query}".into();
+        cfg.battery.device_configs.insert(
+            "AA:BB:CC:DD:EE:FF".into(),
+            BatteryDeviceConfig {
+                custom_name: Some("Jorge AirPods".into()),
+                ..Default::default()
+            },
+        );
+        cfg.wallpaper
+            .excluded_wallpapers
+            .push(r"C:\Pictures\family.jpg".into());
+        cfg.updater.github_repo = "private-org/secret-repo".into();
+
+        let anon = anonymize_config(&cfg);
+        let text = toml::to_string_pretty(&anon).unwrap();
+        for forbidden in [
+            "SecretBtn",
+            "secret.exe",
+            "xyz123",
+            "secret.ico",
+            "private.exe",
+            "api-key",
+            "Doctor appointment",
+            "Tax Docs",
+            "Taxes",
+            "internal.corp",
+            "VPN only",
+            "Work Links",
+            "Admin Panel",
+            "corp-search.local",
+            "AA:BB:CC:DD:EE:FF",
+            "Jorge AirPods",
+            "family.jpg",
+            "private-org/secret-repo",
+        ] {
+            assert!(!text.contains(forbidden), "leaked sensitive value: {forbidden}");
+        }
+    }
+
+    #[test]
+    fn redacts_username_in_raw_escaped_domain_and_profile_leaf() {
         let raw = redact_username(r"C:\Users\Jorge\AppData and c:/users/jorge/x", "jorge");
         assert_eq!(raw, r"C:\Users\<user>\AppData and c:/users/<user>/x");
         let escaped = redact_username(r"path = 'C:\\Users\\Jorge\\a'", "Jorge");
         assert_eq!(escaped, r"path = 'C:\\Users\\<user>\\a'");
+        let domain = redact_username(r"user = CORP\Jorge and host\\jorge", "jorge");
+        assert_eq!(domain, r"user = <domain>\<user> and <domain>\\<user>");
+        let pii = redact_pii(
+            r"C:\Users\josé\docs on DESKTOP-XYZ99",
+            "otheruser",
+            Some("José"),
+            "desktop-xyz99",
+        );
+        assert_eq!(pii, r"C:\Users\<user>\docs on <host>");
         assert_eq!(redact_username("nothing here", "jorge"), "nothing here");
         assert_eq!(redact_username("Users/a", "a"), "Users/a");
     }

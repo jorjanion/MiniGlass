@@ -1,20 +1,20 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use windows::core::{w, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, RECT, WPARAM};
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+use windows::Win32::Foundation::{
+    BOOL, CloseHandle, ERROR_MORE_DATA, HWND, LPARAM, RECT, WAIT_OBJECT_0, WPARAM,
 };
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Registry::{
     RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
-    REG_SZ, REG_VALUE_TYPE,
+    REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, TerminateProcess, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    OpenProcess, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
@@ -134,7 +134,7 @@ fn query_reg_sz(hkey: HKEY, value_name: &str) -> Option<String> {
         )
         .is_err()
             || size < 2
-            || reg_type != REG_SZ
+            || (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ)
         {
             return None;
         }
@@ -190,6 +190,9 @@ fn read_notify_icon_settings() -> Vec<NotifySettingEntry> {
                 None,
             );
             idx += 1;
+            if res == ERROR_MORE_DATA {
+                continue;
+            }
             if res.is_err() {
                 break;
             }
@@ -470,8 +473,8 @@ unsafe fn collect_tray_container_hwnds(include_shell_tray: bool) -> Vec<(HWND, H
 
 fn collect_uia_tray_buttons() -> Vec<(String, u32, bool)> {
     let mut items = Vec::new();
+    let _com = crate::ComGuard::apartment();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let Ok(ui): windows::core::Result<IUIAutomation> =
             CoCreateInstance(&CUIAutomation, None, CLSCTX_ALL)
         else {
@@ -854,7 +857,7 @@ unsafe fn find_tray_uia_element_for_app(
     allow_open_overflow: bool,
     require_visible_rect: bool,
 ) -> Option<(IUIAutomationElement, HWND, bool)> {
-    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    let _com = crate::ComGuard::apartment();
     let ui: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_ALL).ok()?;
 
     let existing = collect_tray_container_hwnds(true);
@@ -1058,7 +1061,33 @@ pub fn close_tray_app(app: &SystemTrayApp) -> bool {
         };
         let _ = EnumWindows(Some(enum_close), LPARAM(&mut st as *mut CloseState as isize));
 
-        if let Ok(proc_h) = OpenProcess(PROCESS_TERMINATE, false, app.pid) {
+        if let Ok(proc_h) = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
+            false,
+            app.pid,
+        ) {
+            if st.posted && WaitForSingleObject(proc_h, 400) == WAIT_OBJECT_0 {
+                let _ = CloseHandle(proc_h);
+                return true;
+            }
+            let mut buf = [0u16; 512];
+            let mut len = buf.len() as u32;
+            let live_ok = QueryFullProcessImageNameW(
+                proc_h,
+                PROCESS_NAME_WIN32,
+                PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
+            .is_ok();
+            if !live_ok {
+                let _ = CloseHandle(proc_h);
+                return st.posted;
+            }
+            let live_exe = String::from_utf16_lossy(&buf[..len as usize]);
+            if is_critical_system_exe(&live_exe) {
+                let _ = CloseHandle(proc_h);
+                return false;
+            }
             let ok = TerminateProcess(proc_h, 0).is_ok();
             let _ = CloseHandle(proc_h);
             return ok || st.posted;
@@ -1068,8 +1097,8 @@ pub fn close_tray_app(app: &SystemTrayApp) -> bool {
 }
 
 pub fn open_native_tray_overflow(anchor_x: i32, anchor_y: i32) -> bool {
+    let _com = crate::ComGuard::apartment();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         if let Ok(ui) = CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_ALL) {
             if invoke_show_hidden_icons_button(&ui) {
                 return true;

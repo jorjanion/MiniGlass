@@ -2,9 +2,10 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::config::MiniGlassConfig;
 
@@ -59,10 +60,29 @@ struct FetchJob {
     duration_sec: f64,
 }
 
+const MAX_LYRICS_RESPONSE_BYTES: u64 = 1024 * 1024;
+const MAX_CACHE_ENTRIES: usize = 128;
+
 #[derive(Default)]
 struct LyricsStore {
     cache: HashMap<String, CachedLyrics>,
     in_flight: HashSet<String>,
+}
+
+impl LyricsStore {
+    fn insert_cache(&mut self, key: String, entry: CachedLyrics) {
+        if self.cache.len() >= MAX_CACHE_ENTRIES && !self.cache.contains_key(&key) {
+            if let Some(evict_key) = self
+                .cache
+                .iter()
+                .min_by_key(|(_, v)| v.fetched_epoch_secs)
+                .map(|(k, _)| k.clone())
+            {
+                self.cache.remove(&evict_key);
+            }
+        }
+        self.cache.insert(key, entry);
+    }
 }
 
 #[derive(Clone)]
@@ -100,7 +120,7 @@ impl LyricsService {
                         });
                     let mut guard = worker_store.lock();
                     guard.in_flight.remove(&job.key);
-                    guard.cache.insert(job.key, cached);
+                    guard.insert_cache(job.key, cached);
                 }
             });
 
@@ -129,14 +149,6 @@ impl LyricsService {
                 guard.cache.remove(&key);
             } else {
                 return resolve_state_from_cached(entry, position_sec);
-            }
-        }
-
-        if let Some(disk) = load_disk_cache(&key) {
-            if disk.found || !is_negative_cache_expired(disk.fetched_epoch_secs) {
-                let state = resolve_state_from_cached(&disk, position_sec);
-                guard.cache.insert(key, disk);
-                return state;
             }
         }
 
@@ -383,7 +395,8 @@ fn fetch_from_lrclib(title: &str, artist: &str, album: &str, duration_sec: f64) 
     }
 
     if let Ok(resp) = agent.get(&url).call() {
-        if let Ok(parsed) = resp.into_json::<LrcLibResponse>() {
+        let reader = resp.into_reader().take(MAX_LYRICS_RESPONSE_BYTES);
+        if let Ok(parsed) = serde_json::from_reader::<_, LrcLibResponse>(reader) {
             return response_to_cached(parsed);
         }
     }
@@ -397,7 +410,8 @@ fn fetch_from_lrclib(title: &str, artist: &str, album: &str, duration_sec: f64) 
         search_url.push_str(&url_encode_component(artist));
     }
     if let Ok(resp) = agent.get(&search_url).call() {
-        if let Ok(list) = resp.into_json::<Vec<LrcLibResponse>>() {
+        let reader = resp.into_reader().take(MAX_LYRICS_RESPONSE_BYTES);
+        if let Ok(list) = serde_json::from_reader::<_, Vec<LrcLibResponse>>(reader) {
             if let Some(first) = list
                 .into_iter()
                 .find(|r| r.synced_lyrics.is_some() || r.plain_lyrics.is_some())
@@ -407,7 +421,6 @@ fn fetch_from_lrclib(title: &str, artist: &str, album: &str, duration_sec: f64) 
         }
     }
 
-    let _ = Instant::now();
     CachedLyrics {
         found: false,
         synced: Vec::new(),

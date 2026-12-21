@@ -1,6 +1,7 @@
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
@@ -263,7 +264,8 @@ fn fetch_public_ipv4() -> Option<String> {
         "https://ifconfig.me/ip",
     ] {
         if let Ok(resp) = agent.get(url).call() {
-            if let Ok(body) = resp.into_string() {
+            let mut body = String::new();
+            if resp.into_reader().take(256).read_to_string(&mut body).is_ok() {
                 if let Some(ip) = parse_public_ip_response(&body) {
                     return Some(ip);
                 }
@@ -621,7 +623,10 @@ unsafe fn first_valid_ipv4(adapter: &IP_ADAPTER_ADDRESSES_LH) -> Option<String> 
     while !uni.is_null() {
         let u = &*uni;
         let sa = u.Address.lpSockaddr;
-        if !sa.is_null() && (*sa).sa_family == AF_INET {
+        if !sa.is_null()
+            && u.Address.iSockaddrLength as usize >= std::mem::size_of::<SOCKADDR_IN>()
+            && (*sa).sa_family == AF_INET
+        {
             let sin = &*(sa as *const SOCKADDR_IN);
             let b = sin.sin_addr.S_un.S_un_b;
             let ip = format!("{}.{}.{}.{}", b.s_b1, b.s_b2, b.s_b3, b.s_b4);
@@ -636,7 +641,9 @@ unsafe fn first_valid_ipv4(adapter: &IP_ADAPTER_ADDRESSES_LH) -> Option<String> 
 
 fn collect_adapters_info() -> (Option<EthernetInfo>, Option<String>) {
     let mut buf_len: u32 = 16 * 1024;
-    let mut buf = vec![0u8; buf_len as usize];
+    let initial_words = (buf_len as usize).div_ceil(std::mem::size_of::<u64>());
+    let mut buf = vec![0u64; initial_words];
+    let mut succeeded = false;
     for _ in 0..4 {
         let ret = unsafe {
             GetAdaptersAddresses(
@@ -648,12 +655,17 @@ fn collect_adapters_info() -> (Option<EthernetInfo>, Option<String>) {
             )
         };
         if ret == ERROR_SUCCESS.0 {
+            succeeded = true;
             break;
         }
         if ret == ERROR_BUFFER_OVERFLOW.0 {
-            buf.resize(buf_len as usize, 0);
+            let words = (buf_len as usize).div_ceil(std::mem::size_of::<u64>());
+            buf.resize(words, 0);
             continue;
         }
+        return (None, None);
+    }
+    if !succeeded {
         return (None, None);
     }
 

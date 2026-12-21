@@ -1,6 +1,7 @@
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
@@ -9,6 +10,11 @@ use crate::config::MiniGlassConfig;
 
 const WEATHER_TTL_SECS: u64 = 15 * 60;
 const ERROR_RETRY_SECS: u64 = 60;
+const MAX_WEATHER_RESPONSE_BYTES: u64 = 512 * 1024;
+const IP_GEO_ENDPOINTS: &[&str] = &[
+    "https://ipapi.co/json/",
+    "https://get.geojs.io/v1/ip/geo.json",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -159,6 +165,15 @@ impl WeatherService {
         let _ = std::thread::Builder::new()
             .name("miniglass-weather".into())
             .spawn(move || {
+                // Load disk cache off the caller/UI thread before processing jobs.
+                let disk = load_disk_cache();
+                {
+                    let mut guard = worker_store.lock();
+                    guard.disk_loaded = true;
+                    if guard.snapshot.is_none() {
+                        guard.snapshot = disk;
+                    }
+                }
                 while let Ok(mut job) = rx.recv() {
                     while let Ok(newer) = rx.try_recv() {
                         job = newer;
@@ -184,14 +199,7 @@ impl WeatherService {
         let mut guard = self.store.lock();
 
         if !guard.disk_loaded {
-            guard.disk_loaded = true;
-            if let Some(disk) = load_disk_cache() {
-                if disk.query_city.eq_ignore_ascii_case(&clean_city)
-                    && disk.fahrenheit == fahrenheit
-                {
-                    guard.snapshot = Some(disk);
-                }
-            }
+            return guard.snapshot.clone().unwrap_or_default();
         }
 
         let needs_refresh = match &guard.snapshot {
@@ -244,12 +252,33 @@ struct GeocodeResult {
     longitude: f64,
 }
 
+fn deserialize_opt_f64_or_str<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum NumOrStr {
+        Num(f64),
+        Str(String),
+    }
+    let opt = Option::<NumOrStr>::deserialize(deserializer)?;
+    Ok(opt.and_then(|v| match v {
+        NumOrStr::Num(n) => Some(n),
+        NumOrStr::Str(s) => s.trim().parse::<f64>().ok(),
+    }))
+}
+
 #[derive(Debug, Deserialize)]
 struct IpGeoResponse {
     city: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_f64_or_str")]
     latitude: Option<f64>,
+    #[serde(default, deserialize_with = "deserialize_opt_f64_or_str")]
     longitude: Option<f64>,
+    #[serde(default, deserialize_with = "deserialize_opt_f64_or_str")]
     lat: Option<f64>,
+    #[serde(default, deserialize_with = "deserialize_opt_f64_or_str")]
     lon: Option<f64>,
 }
 
@@ -339,6 +368,14 @@ fn url_encode_component(input: &str) -> String {
     out
 }
 
+fn read_json_bounded<T: serde::de::DeserializeOwned>(
+    resp: ureq::Response,
+    max_bytes: u64,
+) -> Option<T> {
+    let reader = resp.into_reader().take(max_bytes);
+    serde_json::from_reader(reader).ok()
+}
+
 fn resolve_coords(agent: &ureq::Agent, city: &str) -> Option<(f64, f64, String)> {
     if !city.trim().is_empty() {
         let url = format!(
@@ -346,7 +383,8 @@ fn resolve_coords(agent: &ureq::Agent, city: &str) -> Option<(f64, f64, String)>
             url_encode_component(city.trim())
         );
         if let Ok(resp) = agent.get(&url).call() {
-            if let Ok(geo) = resp.into_json::<GeocodeResponse>() {
+            if let Some(geo) = read_json_bounded::<GeocodeResponse>(resp, MAX_WEATHER_RESPONSE_BYTES)
+            {
                 if let Some(first) = geo.results.and_then(|v| v.into_iter().next()) {
                     return Some((first.latitude, first.longitude, first.name));
                 }
@@ -355,12 +393,9 @@ fn resolve_coords(agent: &ureq::Agent, city: &str) -> Option<(f64, f64, String)>
         return None;
     }
 
-    for ip_url in [
-        "https://ipapi.co/json/",
-        "http://ip-api.com/json/?fields=city,lat,lon",
-    ] {
+    for ip_url in IP_GEO_ENDPOINTS {
         if let Ok(resp) = agent.get(ip_url).call() {
-            if let Ok(ip) = resp.into_json::<IpGeoResponse>() {
+            if let Some(ip) = read_json_bounded::<IpGeoResponse>(resp, MAX_WEATHER_RESPONSE_BYTES) {
                 let lat = ip.latitude.or(ip.lat);
                 let lon = ip.longitude.or(ip.lon);
                 if let (Some(la), Some(lo)) = (lat, lon) {
@@ -493,7 +528,11 @@ fn fetch_weather(city: &str, fahrenheit: bool) -> Option<WeatherSnapshot> {
         "https://api.open-meteo.com/v1/forecast?latitude={lat:.4}&longitude={lon:.4}&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,is_day,wind_speed_10m&hourly=temperature_2m,weather_code,is_day&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max&forecast_days=5&temperature_unit={unit}&timezone=auto"
     );
     let resp = agent.get(&url).call().ok()?;
-    let body = resp.into_string().ok()?;
+    let mut body = String::new();
+    resp.into_reader()
+        .take(MAX_WEATHER_RESPONSE_BYTES)
+        .read_to_string(&mut body)
+        .ok()?;
     parse_open_meteo_current(&body, loc_name, city.trim().to_string(), fahrenheit)
 }
 
@@ -573,5 +612,33 @@ mod tests {
         assert_eq!(snap.daily[0].day_label, "Today");
         assert_eq!(snap.daily[1].day_label, "Thu");
         assert_eq!(snap.daily[1].precip_prob, 75);
+    }
+
+    #[test]
+    fn geolocation_endpoints_use_https_only() {
+        assert!(!IP_GEO_ENDPOINTS.is_empty());
+        for url in IP_GEO_ENDPOINTS {
+            assert!(
+                url.starts_with("https://"),
+                "expected HTTPS geolocation endpoint, got {url}"
+            );
+            assert!(
+                !url.contains("http://"),
+                "unexpected plaintext HTTP endpoint: {url}"
+            );
+        }
+    }
+
+    #[test]
+    fn ip_geo_response_parses_numeric_and_string_coords() {
+        let num_json = r#"{"city":"Madrid","latitude":40.4168,"longitude":-3.7038}"#;
+        let parsed: IpGeoResponse = serde_json::from_str(num_json).unwrap();
+        assert_eq!(parsed.latitude, Some(40.4168));
+        assert_eq!(parsed.longitude, Some(-3.7038));
+
+        let str_json = r#"{"city":"Seattle","latitude":"47.6062","longitude":"-122.3321"}"#;
+        let parsed_str: IpGeoResponse = serde_json::from_str(str_json).unwrap();
+        assert_eq!(parsed_str.latitude, Some(47.6062));
+        assert_eq!(parsed_str.longitude, Some(-122.3321));
     }
 }
