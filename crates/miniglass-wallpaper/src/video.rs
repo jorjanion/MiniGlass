@@ -26,9 +26,25 @@ const MIN_FRAME_INTERVAL: Duration = Duration::from_millis(33);
 const MAX_FRAME_INTERVAL: Duration = Duration::from_millis(125);
 const MAX_VIDEO_DIM: u32 = 4096;
 
-/// Returns `true` when `path` points to an existing file with a supported video extension.
+/// Returns `true` when `path` is a UNC or device namespace path (which must not be passed to
+/// Media Foundation or probed on the filesystem to avoid leaking NTLM credentials).
+fn is_unc_path(path: &Path) -> bool {
+    if let Some(std::path::Component::Prefix(prefix)) = path.components().next() {
+        match prefix.kind() {
+            std::path::Prefix::UNC(..)
+            | std::path::Prefix::VerbatimUNC(..)
+            | std::path::Prefix::DeviceNS(..) => return true,
+            std::path::Prefix::VerbatimDisk(_) => return false,
+            _ => {}
+        }
+    }
+    let raw = path.to_string_lossy();
+    raw.starts_with(r"\\") || raw.starts_with("//")
+}
+
+/// Returns `true` when `path` points to an existing local file with a supported video extension.
 pub fn is_supported_video_path(path: &Path) -> bool {
-    if !path.is_file() {
+    if is_unc_path(path) || !path.is_file() {
         return false;
     }
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
@@ -137,29 +153,50 @@ impl ReusableVideoTexture {
         height: u32,
         bgra: &[u8],
     ) -> Result<()> {
+        if width == 0 || height == 0 || width > MAX_VIDEO_DIM || height > MAX_VIDEO_DIM {
+            return Err(anyhow!(
+                "invalid video BGRA buffer dimensions {}x{} (max {})",
+                width,
+                height,
+                MAX_VIDEO_DIM
+            ));
+        }
         let expected = (width as usize)
-            .saturating_mul(height as usize)
-            .saturating_mul(4);
-        if bgra.len() < expected || width == 0 || height == 0 {
-            return Err(anyhow!("invalid video BGRA buffer dimensions"));
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| anyhow!("video BGRA buffer size overflow"))?;
+        if bgra.len() < expected {
+            return Err(anyhow!(
+                "undersized video BGRA buffer: got {} bytes, need {}",
+                bgra.len(),
+                expected
+            ));
         }
         if self.width != width || self.height != height {
             *self = Self::new(device, width, height)?;
         }
 
-        let row_bytes = (width as usize) * 4;
+        let row_bytes = (self.width as usize) * 4;
         let _guard = device.lock.lock();
         unsafe {
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            device
-                .d3d_context
-                .Map(&self.texture, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
-                .context("Map dynamic video texture failed")?;
+            if let Err(err) = device.d3d_context.Map(
+                &self.texture,
+                0,
+                D3D11_MAP_WRITE_DISCARD,
+                0,
+                Some(&mut mapped),
+            ) {
+                if miniglass_render::is_device_lost_hresult(err.code().0) {
+                    device.note_device_lost();
+                }
+                return Err(err).context("Map dynamic video texture failed");
+            }
 
             let dst_pitch = mapped.RowPitch as usize;
             let dst_base = mapped.pData as *mut u8;
             if dst_pitch >= row_bytes && !dst_base.is_null() {
-                for y in 0..(height as usize) {
+                for y in 0..(self.height as usize) {
                     let src_ptr = bgra.as_ptr().add(y * row_bytes);
                     let dst_ptr = dst_base.add(y * dst_pitch);
                     std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, row_bytes);
@@ -188,10 +225,12 @@ struct DecodedVideoFrame {
 struct VideoSharedState {
     paused: bool,
     stop: bool,
+    exited: bool,
     failed: bool,
     error_message: Option<String>,
     frame_seq: u64,
     latest_frame: Option<DecodedVideoFrame>,
+    spare_buf: Vec<u8>,
 }
 
 struct VideoSync {
@@ -215,10 +254,12 @@ impl VideoWallpaperPlayer {
             state: Mutex::new(VideoSharedState {
                 paused: false,
                 stop: false,
+                exited: false,
                 failed: false,
                 error_message: None,
                 frame_seq: 0,
                 latest_frame: None,
+                spare_buf: Vec::new(),
             }),
             cond: Condvar::new(),
         });
@@ -315,13 +356,25 @@ impl VideoWallpaperPlayer {
             return Ok(false);
         };
 
-        if let Some(tex) = &mut self.gpu_tex {
-            tex.update_bgra(device, frame.width, frame.height, &frame.bgra)?;
+        let upload_res = if let Some(tex) = &mut self.gpu_tex {
+            tex.update_bgra(device, frame.width, frame.height, &frame.bgra)
         } else {
-            let mut tex = ReusableVideoTexture::new(device, frame.width, frame.height)?;
-            tex.update_bgra(device, frame.width, frame.height, &frame.bgra)?;
-            self.gpu_tex = Some(tex);
+            ReusableVideoTexture::new(device, frame.width, frame.height).and_then(|mut tex| {
+                tex.update_bgra(device, frame.width, frame.height, &frame.bgra)?;
+                self.gpu_tex = Some(tex);
+                Ok(())
+            })
+        };
+
+        // Return the backing buffer to the decoder thread for zero-allocation double buffering.
+        {
+            let mut guard = self.sync.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.spare_buf.capacity() < frame.bgra.capacity() {
+                guard.spare_buf = frame.bgra;
+            }
         }
+
+        upload_res?;
         self.uploaded_seq = seq;
         Ok(true)
     }
@@ -335,14 +388,42 @@ impl VideoWallpaperPlayer {
 
 impl Drop for VideoWallpaperPlayer {
     fn drop(&mut self) {
-        {
+        let Some(handle) = self.worker.take() else {
+            return;
+        };
+
+        const DROP_JOIN_TIMEOUT: Duration = Duration::from_millis(250);
+        let exited = {
             let mut guard = self.sync.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.stop = true;
             guard.paused = false;
             self.sync.cond.notify_all();
-        }
-        if let Some(handle) = self.worker.take() {
+            let deadline = Instant::now() + DROP_JOIN_TIMEOUT;
+            while !guard.exited {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                let (next_guard, wait_res) = self
+                    .sync
+                    .cond
+                    .wait_timeout(guard, remaining)
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = next_guard;
+                if wait_res.timed_out() {
+                    break;
+                }
+            }
+            guard.exited
+        };
+
+        if exited {
             let _ = handle.join();
+        } else {
+            tracing::warn!(
+                "video wallpaper decoder thread for '{}' did not exit within {:?}; detaching",
+                self.path.display(),
+                DROP_JOIN_TIMEOUT
+            );
         }
     }
 }
@@ -435,6 +516,12 @@ fn read_video_format(reader: &IMFSourceReader) -> Result<VideoStreamFormat> {
 }
 
 fn create_video_source_reader(path: &Path) -> Result<(IMFSourceReader, VideoStreamFormat)> {
+    if is_unc_path(path) {
+        return Err(anyhow!(
+            "refusing to open UNC or device video path '{}'",
+            path.display()
+        ));
+    }
     unsafe {
         let mut attrs = None;
         MFCreateAttributes(&mut attrs, 1).context("MFCreateAttributes failed")?;
@@ -495,7 +582,18 @@ fn extract_sample_bgra(
     }
 }
 
+struct ThreadExitGuard(Arc<VideoSync>);
+
+impl Drop for ThreadExitGuard {
+    fn drop(&mut self) {
+        let mut guard = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.exited = true;
+        self.0.cond.notify_all();
+    }
+}
+
 fn video_decoder_thread(path: PathBuf, sync: Arc<VideoSync>) {
+    let _exit_guard = ThreadExitGuard(sync.clone());
     let _mf = match MfSessionGuard::start() {
         Ok(g) => g,
         Err(err) => {
@@ -519,6 +617,7 @@ fn video_decoder_thread(path: PathBuf, sync: Arc<VideoSync>) {
 
     let mut scratch = Vec::new();
     let mut consecutive_errors = 0u32;
+    let mut consecutive_empty_eofs = 0u32;
 
     loop {
         // Park completely (0% CPU) while paused or exit immediately when stopped.
@@ -567,6 +666,22 @@ fn video_decoder_thread(path: PathBuf, sync: Arc<VideoSync>) {
         }
 
         if (stream_flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 as u32)) != 0 {
+            consecutive_empty_eofs += 1;
+            if consecutive_empty_eofs >= 2 {
+                tracing::warn!(
+                    "video wallpaper '{}' hit EOF {} times without decoding a frame; stopping",
+                    path.display(),
+                    consecutive_empty_eofs
+                );
+                mark_failed(
+                    &sync,
+                    format!(
+                        "video stream ended repeatedly without decoded frames: '{}'",
+                        path.display()
+                    ),
+                );
+                break;
+            }
             let zero_pos = PROPVARIANT::from(0i64);
             let seek_res = unsafe { reader.SetCurrentPosition(&GUID::zeroed(), &zero_pos) };
             if let Err(err) = seek_res {
@@ -584,15 +699,22 @@ fn video_decoder_thread(path: PathBuf, sync: Arc<VideoSync>) {
         if let Some(sample) = sample_opt {
             match extract_sample_bgra(&sample, &fmt, &mut scratch) {
                 Ok(true) => {
+                    consecutive_empty_eofs = 0;
                     let mut guard = sync.state.lock().unwrap_or_else(|e| e.into_inner());
                     if guard.stop {
                         break;
                     }
+                    // Swap buffers with the unconsumed frame or spare buffer to avoid per-frame allocations.
+                    let mut recycled = match guard.latest_frame.take() {
+                        Some(prev) => prev.bgra,
+                        None => std::mem::take(&mut guard.spare_buf),
+                    };
+                    std::mem::swap(&mut scratch, &mut recycled);
                     guard.frame_seq = guard.frame_seq.wrapping_add(1);
                     guard.latest_frame = Some(DecodedVideoFrame {
                         width: fmt.width,
                         height: fmt.height,
-                        bgra: scratch.clone(),
+                        bgra: recycled,
                     });
                 }
                 Ok(false) => {}
@@ -702,5 +824,35 @@ mod tests {
         tex.update_bgra(&dev, 8, 4, &frame_b)
             .expect("resize and upload 8x4 frame");
         assert!((tex.aspect() - 2.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn reusable_video_texture_rejects_oversized_and_undersized_buffers() {
+        let dev = RenderDevice::new().expect("render device");
+        let mut tex = ReusableVideoTexture::new(&dev, 4, 4).expect("create video texture");
+        let small = vec![0u8; 16];
+
+        assert!(tex.update_bgra(&dev, 0, 4, &small).is_err());
+        assert!(tex.update_bgra(&dev, 4, 0, &small).is_err());
+        assert!(tex
+            .update_bgra(&dev, MAX_VIDEO_DIM + 1, 4, &small)
+            .is_err());
+        assert!(tex
+            .update_bgra(&dev, 4, MAX_VIDEO_DIM + 1, &small)
+            .is_err());
+        assert!(tex.update_bgra(&dev, 4, 4, &small).is_err());
+    }
+
+    #[test]
+    fn supported_video_path_rejects_unc_paths() {
+        assert!(!is_supported_video_path(Path::new(
+            r"\\server\share\video.mp4"
+        )));
+        assert!(!is_supported_video_path(Path::new(
+            r"\\?\UNC\server\share\video.mp4"
+        )));
+        assert!(!is_supported_video_path(Path::new(
+            r"//server/share/video.mp4"
+        )));
     }
 }

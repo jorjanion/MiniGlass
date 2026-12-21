@@ -1,8 +1,8 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use miniglass_core::config::WallpaperPackMode;
-use miniglass_core::{MiniGlassConfig, ThemeId};
+use miniglass_core::{atomic_write_file, MiniGlassConfig, ThemeId};
 use std::fs;
-use std::io::Read;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -239,6 +239,9 @@ const CRYSTAL_LIGHT_PACK: &[BundledWallpaper] = &[
 ];
 
 const PACK_VERSION: &str = "4";
+const MAX_PACK_REDIRECTS: usize = 5;
+const MAX_PACK_IMAGE_DIM: u32 = 16_384;
+const ALLOWED_PACK_HOSTS: &[&str] = &["images.unsplash.com"];
 
 const ONLINE_LIQUID_GLASS: &[OnlineWallpaperSource] = &[
     OnlineWallpaperSource {
@@ -359,13 +362,8 @@ pub fn ensure_theme_pack_installed_at(root: &Path, theme: ThemeId) -> Result<Pat
             Err(_) => true,
         };
         if needs_write {
-            let tmp = dir.join(format!(".{}.tmp", item.filename));
             let payload = source_bytes.as_deref().unwrap_or(item.bytes);
-            fs::write(&tmp, payload)?;
-            if dst.exists() {
-                let _ = fs::remove_file(&dst);
-            }
-            fs::rename(tmp, &dst)?;
+            atomic_write_file(&dst, payload)?;
         }
     }
     Ok(dir)
@@ -486,6 +484,7 @@ pub(crate) fn spawn_online_theme_pack_sync_to(
 fn sync_theme_pack_blocking(theme: ThemeId, dest_root: &Path) -> Result<(usize, usize)> {
     let dir = ensure_theme_pack_installed_at(dest_root, theme)?;
     let agent = ureq::AgentBuilder::new()
+        .redirects(0)
         .timeout_connect(Duration::from_secs(5))
         .timeout_read(Duration::from_secs(8))
         .build();
@@ -501,12 +500,7 @@ fn sync_theme_pack_blocking(theme: ThemeId, dest_root: &Path) -> Result<(usize, 
         }
         match download_and_validate_image(&agent, src.url) {
             Ok(bytes) => {
-                let tmp = dir.join(format!(".{}.tmp", src.filename));
-                fs::write(&tmp, &bytes)?;
-                if dst.exists() {
-                    let _ = fs::remove_file(&dst);
-                }
-                fs::rename(tmp, &dst)?;
+                atomic_write_file(&dst, &bytes)?;
                 downloaded += 1;
             }
             Err(err) => {
@@ -542,12 +536,82 @@ fn sync_theme_pack_blocking(theme: ThemeId, dest_root: &Path) -> Result<(usize, 
     Ok((downloaded, total_in_pack))
 }
 
+fn validate_pack_https_url(url: &str) -> Result<()> {
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        anyhow::bail!("wallpaper URL contains disallowed characters");
+    }
+    let Some(rest) = url.strip_prefix("https://") else {
+        anyhow::bail!("wallpaper URL must use HTTPS");
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
+        anyhow::bail!("invalid wallpaper URL authority");
+    }
+    let host = match authority.split_once(':') {
+        Some((h, port)) => {
+            if port != "443" {
+                anyhow::bail!("disallowed wallpaper URL port: {port}");
+            }
+            h
+        }
+        None => authority,
+    };
+    let host_lower = host.to_ascii_lowercase();
+    if !ALLOWED_PACK_HOSTS.contains(&host_lower.as_str()) {
+        anyhow::bail!("wallpaper URL host not in allowlist: {host}");
+    }
+    Ok(())
+}
+
+fn resolve_pack_redirect_url(base: &str, location: &str) -> Result<String> {
+    let loc = location.trim();
+    if loc.contains("://") {
+        validate_pack_https_url(loc)?;
+        return Ok(loc.to_string());
+    }
+    if loc.starts_with('/') && !loc.starts_with("//") {
+        let (_, rest) = base
+            .split_once("://")
+            .context("invalid base URL for redirect")?;
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let resolved = format!("https://{}{}", &rest[..authority_end], loc);
+        validate_pack_https_url(&resolved)?;
+        return Ok(resolved);
+    }
+    anyhow::bail!("disallowed wallpaper redirect location");
+}
+
 fn download_and_validate_image(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>> {
     const MAX_BYTES: usize = 10 * 1024 * 1024;
-    let resp = agent
-        .get(url)
-        .set("User-Agent", "MiniGlass-WallpaperSync/0.1")
-        .call()?;
+    let mut current_url = url.to_string();
+    let mut final_resp = None;
+
+    for hop in 0..=MAX_PACK_REDIRECTS {
+        validate_pack_https_url(&current_url)?;
+        let resp = agent
+            .get(&current_url)
+            .set("User-Agent", "MiniGlass-WallpaperSync/0.1")
+            .call()?;
+        let status = resp.status();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if hop == MAX_PACK_REDIRECTS {
+                anyhow::bail!("too many redirects while downloading wallpaper");
+            }
+            let location = resp
+                .header("Location")
+                .context("redirect response missing Location header")?;
+            current_url = resolve_pack_redirect_url(&current_url, location)?;
+            continue;
+        }
+        if !(200..300).contains(&status) {
+            anyhow::bail!("unexpected HTTP status {status} for wallpaper download");
+        }
+        final_resp = Some(resp);
+        break;
+    }
+
+    let resp = final_resp.context("wallpaper download did not complete")?;
 
     let mut bytes = Vec::with_capacity(256 * 1024);
     resp.into_reader()
@@ -559,8 +623,18 @@ fn download_and_validate_image(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>
     if bytes.len() < 1024 {
         anyhow::bail!("downloaded payload too small");
     }
-    // Validate actual image format header before saving to disk
-    let _fmt = image::guess_format(&bytes)?;
+
+    // Validate actual image format and header dimensions before saving to disk.
+    let mut reader = image::ImageReader::new(Cursor::new(&bytes)).with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_PACK_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_PACK_IMAGE_DIM);
+    limits.max_alloc = Some(512 * 1024 * 1024);
+    reader.limits(limits);
+    let (w, h) = reader.into_dimensions()?;
+    if w == 0 || h == 0 || w > MAX_PACK_IMAGE_DIM || h > MAX_PACK_IMAGE_DIM {
+        anyhow::bail!("downloaded wallpaper has invalid dimensions {}x{}", w, h);
+    }
     Ok(bytes)
 }
 

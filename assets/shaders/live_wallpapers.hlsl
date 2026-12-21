@@ -252,7 +252,11 @@ float4 PSMain(VSOut input) : SV_TARGET
     float3 accent = saturate(AccentColor.rgb);
 
     float3 col;
-    if (Mode == 1)
+    if (Mode == 0)
+    {
+        return float4(0.0, 0.0, 0.0, 0.0);
+    }
+    else if (Mode == 1)
     {
         col = render_liquid_caustics(uv, p, cursorP, Time, accent);
     }
@@ -260,9 +264,13 @@ float4 PSMain(VSOut input) : SV_TARGET
     {
         col = render_aurora_drift(uv, p, cursorP, Time, accent);
     }
-    else
+    else if (Mode == 3)
     {
         col = render_weather_sky(uv, p, cursorP, Time, accent, WeatherCode, IsDay);
+    }
+    else
+    {
+        return float4(0.0, 0.0, 0.0, 0.0);
     }
 
     // OLED safety luminance cap: scale peak output and preserve true black floor

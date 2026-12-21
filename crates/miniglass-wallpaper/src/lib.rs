@@ -134,15 +134,33 @@ struct WallpaperLoadBatchResult {
 }
 
 fn decode_wallpaper_file(path: &Path, compute_palette: bool) -> Result<DecodedWallpaperAsset> {
-    let img = image::open(path)?.to_rgba8();
+    const MAX_WALLPAPER_DIM: u32 = 16_384;
+    const MAX_WALLPAPER_ALLOC_BYTES: u64 = 512 * 1024 * 1024;
+
+    let mut reader = image::ImageReader::open(path)?.with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_WALLPAPER_DIM);
+    limits.max_image_height = Some(MAX_WALLPAPER_DIM);
+    limits.max_alloc = Some(MAX_WALLPAPER_ALLOC_BYTES);
+    reader.limits(limits);
+
+    let img = reader.decode()?.to_rgba8();
     let (w, h) = img.dimensions();
+    if w == 0 || h == 0 || w > MAX_WALLPAPER_DIM || h > MAX_WALLPAPER_DIM {
+        anyhow::bail!("unsupported wallpaper dimensions {}x{}", w, h);
+    }
+    let byte_len = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| anyhow::anyhow!("wallpaper buffer size overflow for {}x{}", w, h))?;
+
     let palette = if compute_palette {
         Some(extract_adaptive_palette(img.as_raw(), w, h))
     } else {
         None
     };
 
-    let mut bgra = vec![0u8; (w * h * 4) as usize];
+    let mut bgra = vec![0u8; byte_len];
     for (src, dst) in img
         .as_raw()
         .as_chunks::<4>()
