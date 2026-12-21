@@ -18,6 +18,7 @@ pub fn evaluate_expression(raw: &str) -> Option<f64> {
     let mut parser = Parser {
         tokens: &tokens,
         pos: 0,
+        depth: 0,
     };
     let val = parser.parse_expr()?;
     if parser.pos != tokens.len() || !val.is_finite() {
@@ -103,12 +104,25 @@ fn tokenize(s: &str) -> Option<Vec<Tok>> {
     Some(out)
 }
 
+const MAX_DEPTH: usize = 64;
+
 struct Parser<'a> {
     tokens: &'a [Tok],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
+    fn with_depth<T>(&mut self, f: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
+        if self.depth >= MAX_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        let res = f(self);
+        self.depth -= 1;
+        res
+    }
+
     fn peek(&self) -> Option<&Tok> {
         self.tokens.get(self.pos)
     }
@@ -122,21 +136,23 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_expr(&mut self) -> Option<f64> {
-        let mut lhs = self.parse_term()?;
-        while let Some(t) = self.peek() {
-            match t {
-                Tok::Plus => {
-                    self.next();
-                    lhs += self.parse_term()?;
+        self.with_depth(|this| {
+            let mut lhs = this.parse_term()?;
+            while let Some(t) = this.peek() {
+                match t {
+                    Tok::Plus => {
+                        this.next();
+                        lhs += this.parse_term()?;
+                    }
+                    Tok::Minus => {
+                        this.next();
+                        lhs -= this.parse_term()?;
+                    }
+                    _ => break,
                 }
-                Tok::Minus => {
-                    self.next();
-                    lhs -= self.parse_term()?;
-                }
-                _ => break,
             }
-        }
-        Some(lhs)
+            Some(lhs)
+        })
     }
 
     fn parse_term(&mut self) -> Option<f64> {
@@ -170,45 +186,47 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_power(&mut self) -> Option<f64> {
-        let base = self.parse_unary()?;
-        if matches!(self.peek(), Some(Tok::Pow)) {
-            self.next();
-            let exp = self.parse_power()?;
-            Some(base.powf(exp))
-        } else {
-            Some(base)
-        }
+        self.with_depth(|this| {
+            let base = this.parse_unary()?;
+            if matches!(this.peek(), Some(Tok::Pow)) {
+                this.next();
+                let exp = this.parse_power()?;
+                Some(base.powf(exp))
+            } else {
+                Some(base)
+            }
+        })
     }
 
     fn parse_unary(&mut self) -> Option<f64> {
-        match self.peek() {
+        self.with_depth(|this| match this.peek() {
             Some(Tok::Minus) => {
-                self.next();
-                Some(-self.parse_unary()?)
+                this.next();
+                Some(-this.parse_unary()?)
             }
             Some(Tok::Plus) => {
-                self.next();
-                self.parse_unary()
+                this.next();
+                this.parse_unary()
             }
-            _ => self.parse_primary(),
-        }
+            _ => this.parse_primary(),
+        })
     }
 
     fn parse_primary(&mut self) -> Option<f64> {
-        match self.next()?.clone() {
+        self.with_depth(|this| match this.next()?.clone() {
             Tok::Num(n) => Some(n),
             Tok::LParen => {
-                let v = self.parse_expr()?;
-                if !matches!(self.next(), Some(Tok::RParen)) {
+                let v = this.parse_expr()?;
+                if !matches!(this.next(), Some(Tok::RParen)) {
                     return None;
                 }
                 Some(v)
             }
             Tok::Ident(name) => {
-                if matches!(self.peek(), Some(Tok::LParen)) {
-                    self.next();
-                    let arg = self.parse_expr()?;
-                    if !matches!(self.next(), Some(Tok::RParen)) {
+                if matches!(this.peek(), Some(Tok::LParen)) {
+                    this.next();
+                    let arg = this.parse_expr()?;
+                    if !matches!(this.next(), Some(Tok::RParen)) {
                         return None;
                     }
                     match name.as_str() {
@@ -233,7 +251,7 @@ impl<'a> Parser<'a> {
                 }
             }
             _ => None,
-        }
+        })
     }
 }
 
@@ -250,5 +268,17 @@ mod tests {
         assert!(evaluate_expression("chrome").is_none());
         assert_eq!(format_calc_result(1440.0), "1440");
         assert_eq!(format_calc_result(3.25), "3.25");
+    }
+
+    #[test]
+    fn rejects_deeply_nested_expressions_without_stack_overflow() {
+        let deep_parens = format!("{}1{}", "(".repeat(1000), ")".repeat(1000));
+        assert!(evaluate_expression(&deep_parens).is_none());
+
+        let deep_unary = format!("{}1", "-".repeat(1000));
+        assert!(evaluate_expression(&deep_unary).is_none());
+
+        let deep_pow = "2^".repeat(1000) + "2";
+        assert!(evaluate_expression(&deep_pow).is_none());
     }
 }

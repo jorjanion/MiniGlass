@@ -527,6 +527,22 @@ fn utf16_slice_to_string(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..len]).trim().to_string()
 }
 
+const MAX_ICON_DIM: u32 = 4096;
+
+fn validated_rgba_byte_len(width: i32, height: i32, is_mono_mask: bool) -> Option<(u32, u32, usize)> {
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    let w = width as u32;
+    let raw_h = height as u32;
+    let h = if is_mono_mask { raw_h / 2 } else { raw_h };
+    if h == 0 || w > MAX_ICON_DIM || h > MAX_ICON_DIM {
+        return None;
+    }
+    let byte_len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    Some((w, h, byte_len))
+}
+
 fn hicon_to_rgba(hicon: HICON) -> Option<AppIconRgba> {
     if hicon.is_invalid() {
         return None;
@@ -536,21 +552,31 @@ fn hicon_to_rgba(hicon: HICON) -> Option<AppIconRgba> {
         if GetIconInfo(hicon, &mut ii).is_err() {
             return None;
         }
-        let hbm = if !ii.hbmColor.is_invalid() {
+        let is_mono_only = ii.hbmColor.is_invalid();
+        let hbm = if !is_mono_only {
             ii.hbmColor
         } else {
             ii.hbmMask
         };
-        let mut bmp = BITMAP::default();
-        let got = GetObjectW(
-            hbm,
-            std::mem::size_of::<BITMAP>() as i32,
-            Some(&mut bmp as *mut BITMAP as *mut _),
-        );
-        let res = if got > 0 && bmp.bmWidth > 0 && bmp.bmHeight > 0 {
-            let w = bmp.bmWidth as u32;
-            let h = bmp.bmHeight as u32;
+        let res = (|| {
+            if hbm.is_invalid() {
+                return None;
+            }
+            let mut bmp = BITMAP::default();
+            let got = GetObjectW(
+                hbm,
+                std::mem::size_of::<BITMAP>() as i32,
+                Some(&mut bmp as *mut BITMAP as *mut _),
+            );
+            if got <= 0 {
+                return None;
+            }
+            let (w, h, byte_len) =
+                validated_rgba_byte_len(bmp.bmWidth, bmp.bmHeight, is_mono_only)?;
             let hdc = CreateCompatibleDC(None);
+            if hdc.is_invalid() {
+                return None;
+            }
             let old = SelectObject(hdc, hbm);
             let mut bi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
@@ -564,7 +590,7 @@ fn hicon_to_rgba(hicon: HICON) -> Option<AppIconRgba> {
                 },
                 ..Default::default()
             };
-            let mut bgra = vec![0u8; (w * h * 4) as usize];
+            let mut bgra = vec![0u8; byte_len];
             let lines = GetDIBits(
                 hdc,
                 hbm,
@@ -577,7 +603,7 @@ fn hicon_to_rgba(hicon: HICON) -> Option<AppIconRgba> {
             let any_alpha = lines > 0 && bgra.as_chunks::<4>().0.iter().any(|px| px[3] != 0);
             let mut mask_bgra = Vec::new();
             if lines > 0 && !any_alpha && !ii.hbmMask.is_invalid() {
-                mask_bgra.resize((w * h * 4) as usize, 0);
+                mask_bgra.resize(byte_len, 0);
                 let old_m = SelectObject(hdc, ii.hbmMask);
                 let _ = GetDIBits(
                     hdc,
@@ -593,48 +619,45 @@ fn hicon_to_rgba(hicon: HICON) -> Option<AppIconRgba> {
             SelectObject(hdc, old);
             let _ = DeleteDC(hdc);
 
-            if lines > 0 {
-                let mut rgba = vec![0u8; (w * h * 4) as usize];
-                let mut any_visible = false;
-                for (idx, (src, dst)) in bgra
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .zip(rgba.as_chunks_mut::<4>().0.iter_mut())
-                    .enumerate()
-                {
-                    let a = if !any_alpha {
-                        if !mask_bgra.is_empty() && mask_bgra[idx * 4] != 0 {
-                            0
-                        } else {
-                            255
-                        }
+            if lines <= 0 {
+                return None;
+            }
+            let mut rgba = vec![0u8; byte_len];
+            let mut any_visible = false;
+            for (idx, (src, dst)) in bgra
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(rgba.as_chunks_mut::<4>().0.iter_mut())
+                .enumerate()
+            {
+                let a = if !any_alpha {
+                    if !mask_bgra.is_empty() && mask_bgra[idx * 4] != 0 {
+                        0
                     } else {
-                        src[3]
-                    };
-                    if a != 0 {
-                        any_visible = true;
+                        255
                     }
-                    dst[0] = src[2];
-                    dst[1] = src[1];
-                    dst[2] = src[0];
-                    dst[3] = a;
-                }
-                if any_visible {
-                    Some(AppIconRgba {
-                        width: w,
-                        height: h,
-                        rgba,
-                    })
                 } else {
-                    None
+                    src[3]
+                };
+                if a != 0 {
+                    any_visible = true;
                 }
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
+                dst[3] = a;
+            }
+            if any_visible {
+                Some(AppIconRgba {
+                    width: w,
+                    height: h,
+                    rgba,
+                })
             } else {
                 None
             }
-        } else {
-            None
-        };
+        })();
 
         if !ii.hbmColor.is_invalid() {
             let _ = DeleteObject(ii.hbmColor);
@@ -657,12 +680,14 @@ fn hbitmap_to_rgba(hbmp: HBITMAP) -> Option<AppIconRgba> {
             std::mem::size_of::<BITMAP>() as i32,
             Some(&mut bmp as *mut BITMAP as *mut _),
         );
-        if got <= 0 || bmp.bmWidth <= 0 || bmp.bmHeight <= 0 {
+        if got <= 0 {
             return None;
         }
-        let w = bmp.bmWidth as u32;
-        let h = bmp.bmHeight as u32;
+        let (w, h, byte_len) = validated_rgba_byte_len(bmp.bmWidth, bmp.bmHeight, false)?;
         let hdc = CreateCompatibleDC(None);
+        if hdc.is_invalid() {
+            return None;
+        }
         let old = SelectObject(hdc, hbmp);
         let mut bi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -676,7 +701,7 @@ fn hbitmap_to_rgba(hbmp: HBITMAP) -> Option<AppIconRgba> {
             },
             ..Default::default()
         };
-        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        let mut bgra = vec![0u8; byte_len];
         let lines = GetDIBits(
             hdc,
             hbmp,
@@ -692,7 +717,7 @@ fn hbitmap_to_rgba(hbmp: HBITMAP) -> Option<AppIconRgba> {
             return None;
         }
         let any_alpha = bgra.as_chunks::<4>().0.iter().any(|px| px[3] != 0);
-        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        let mut rgba = vec![0u8; byte_len];
         let mut any_visible = false;
         for (src, dst) in bgra
             .as_chunks::<4>()
@@ -771,5 +796,16 @@ mod tests {
         assert!(extract_app_icon_rgba("widget:clock_calendar", 64).is_none());
         assert!(extract_app_icon_rgba("miniglass://settings", 64).is_none());
         assert!(extract_app_icon_rgba("https://duckduckgo.com", 64).is_none());
+    }
+
+    #[test]
+    fn validates_icon_dimensions_and_halves_mono_mask_height() {
+        assert_eq!(validated_rgba_byte_len(0, 32, false), None);
+        assert_eq!(validated_rgba_byte_len(-16, 32, false), None);
+        assert_eq!(validated_rgba_byte_len(4097, 32, false), None);
+        assert_eq!(validated_rgba_byte_len(32, 4097, false), None);
+        assert_eq!(validated_rgba_byte_len(32, 1, true), None);
+        assert_eq!(validated_rgba_byte_len(32, 64, true), Some((32, 32, 32 * 32 * 4)));
+        assert_eq!(validated_rgba_byte_len(4096, 4096, false), Some((4096, 4096, 4096 * 4096 * 4)));
     }
 }

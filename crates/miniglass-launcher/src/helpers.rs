@@ -10,10 +10,6 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
-use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
-};
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{SetActiveWindow, SetFocus};
 use windows::Win32::UI::Shell::{
@@ -224,11 +220,69 @@ pub(crate) fn local_time_and_date(lang: Language) -> (String, String) {
     }
 }
 
+const BLOCKED_SHELL_SCHEMES: &[&str] = &["javascript:", "vbscript:", "ms-msdt:", "search-ms:"];
+
+pub(crate) fn is_shell_open_allowed(target: &str) -> bool {
+    if target.is_empty() || target.contains('\0') {
+        return false;
+    }
+    let trimmed = target.trim_start();
+    if trimmed.is_empty() {
+        return false;
+    }
+    !BLOCKED_SHELL_SCHEMES.iter().any(|scheme| {
+        trimmed
+            .get(..scheme.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
+    })
+}
+
+pub(crate) fn is_http_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || trimmed
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+}
+
+pub(crate) fn percent_encode_rfc3986(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+pub(crate) fn build_web_search_url(template: &str, query: &str) -> Option<String> {
+    if !is_http_url(template) {
+        return None;
+    }
+    let encoded = percent_encode_rfc3986(query);
+    let url = template.trim().replace("{query}", &encoded);
+    is_http_url(&url).then_some(url)
+}
+
 pub(crate) fn shell_open(target: &str) {
+    if !is_shell_open_allowed(target) {
+        tracing::warn!(target = %target, "blocked unsafe ShellExecuteW target");
+        return;
+    }
     let w: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
     let verb: Vec<u16> = "open\0".encode_utf16().collect();
     unsafe {
-        let _ = windows::Win32::UI::Shell::ShellExecuteW(
+        let hinst = windows::Win32::UI::Shell::ShellExecuteW(
             None,
             PCWSTR(verb.as_ptr()),
             PCWSTR(w.as_ptr()),
@@ -236,50 +290,21 @@ pub(crate) fn shell_open(target: &str) {
             PCWSTR::null(),
             windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
         );
+        let code = hinst.0 as isize;
+        if code <= 32 {
+            tracing::warn!(target = %target, code, "ShellExecuteW failed");
+        }
     }
 }
 
 pub(crate) fn copy_to_clipboard(text: &str) {
-    unsafe {
-        if OpenClipboard(None).is_ok() {
-            let _ = EmptyClipboard();
-            let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-            let bytes = wide.len() * 2;
-            if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes) {
-                let ptr = GlobalLock(hmem);
-                if !ptr.is_null() {
-                    std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr as *mut u16, wide.len());
-                    let _ = GlobalUnlock(hmem);
-                    let _ = SetClipboardData(13, windows::Win32::Foundation::HANDLE(hmem.0));
-                }
-            }
-            let _ = CloseClipboard();
-        }
-    }
+    let _ = miniglass_core::copy_text_to_clipboard(text);
 }
 
 pub(crate) fn read_clipboard_text() -> Option<String> {
-    unsafe {
-        if OpenClipboard(None).is_err() {
-            return None;
-        }
-        let mut out = None;
-        if let Ok(h) = GetClipboardData(13) {
-            let hmem = windows::Win32::Foundation::HGLOBAL(h.0);
-            let ptr = GlobalLock(hmem);
-            if !ptr.is_null() {
-                if let Ok(text) = PCWSTR(ptr as *const u16).to_string() {
-                    let cleaned = text.trim().to_string();
-                    if !cleaned.is_empty() {
-                        out = Some(cleaned);
-                    }
-                }
-                let _ = GlobalUnlock(hmem);
-            }
-        }
-        let _ = CloseClipboard();
-        out
-    }
+    miniglass_core::read_clipboard_text_safe()
+        .map(|text| text.trim().to_string())
+        .filter(|cleaned| !cleaned.is_empty())
 }
 
 pub(crate) fn pick_path_dialog(owner: HWND, pick_folder: bool) -> Option<String> {
@@ -304,5 +329,44 @@ pub(crate) fn pick_path_dialog(owner: HWND, pick_folder: bool) -> Option<String>
         let path = pwstr.to_string().ok();
         CoTaskMemFree(Some(pwstr.0 as *const std::ffi::c_void));
         path.filter(|p| !p.trim().is_empty())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn web_search_percent_encodes_rfc3986_and_validates_scheme() {
+        assert_eq!(
+            percent_encode_rfc3986("C++ & rust #1?x=2"),
+            "C%2B%2B%20%26%20rust%20%231%3Fx%3D2"
+        );
+        assert_eq!(percent_encode_rfc3986("AZaz09-._~"), "AZaz09-._~");
+        assert_eq!(
+            build_web_search_url("https://duckduckgo.com/?q={query}", "C++ & rust #1?x=2"),
+            Some("https://duckduckgo.com/?q=C%2B%2B%20%26%20rust%20%231%3Fx%3D2".to_string())
+        );
+        assert!(build_web_search_url("http://example.com/?q={query}", "ok").is_some());
+        assert!(build_web_search_url("file:///C:/Windows/System32/cmd.exe", "x").is_none());
+        assert!(build_web_search_url("ms-msdt:/id PCWDiagnostic", "x").is_none());
+        assert!(build_web_search_url("javascript:alert(1)", "x").is_none());
+        assert!(!is_http_url("file:///etc/passwd"));
+        assert!(!is_http_url("ms-msdt:foo"));
+        assert!(!is_http_url("https://example.com/\0bad"));
+        assert!(is_http_url("https://example.com/page"));
+    }
+
+    #[test]
+    fn shell_open_blocks_nuls_and_dangerous_schemes() {
+        assert!(!is_shell_open_allowed(""));
+        assert!(!is_shell_open_allowed("notepad.exe\0calc.exe"));
+        assert!(!is_shell_open_allowed("javascript:alert(1)"));
+        assert!(!is_shell_open_allowed("  JAVASCRIPT:void(0)"));
+        assert!(!is_shell_open_allowed("vbscript:msgbox(1)"));
+        assert!(!is_shell_open_allowed("ms-msdt:/id PCWDiagnostic"));
+        assert!(!is_shell_open_allowed("search-ms:query=foo"));
+        assert!(is_shell_open_allowed("https://duckduckgo.com"));
+        assert!(is_shell_open_allowed("notepad.exe"));
     }
 }

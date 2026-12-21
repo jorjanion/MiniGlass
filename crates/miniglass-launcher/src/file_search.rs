@@ -1,7 +1,8 @@
 use std::collections::{HashSet, VecDeque};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -22,6 +23,9 @@ use windows::Win32::UI::Shell::{
 pub const DEFAULT_MAX_DEPTH: usize = 4;
 pub const DEFAULT_BUDGET_MS: u64 = 200;
 pub const DEFAULT_MAX_RESULTS: usize = 12;
+const EVERYTHING_CLI_TIMEOUT: Duration = Duration::from_secs(3);
+const EVERYTHING_CLI_MAX_STDOUT_BYTES: u64 = 256 * 1024;
+const EVERYTHING_CLI_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -150,9 +154,20 @@ impl FileSearchService {
 }
 
 pub fn find_everything_cli() -> Option<PathBuf> {
+    static CACHE: OnceLock<Option<PathBuf>> = OnceLock::new();
+    CACHE.get_or_init(find_everything_cli_uncached).clone()
+}
+
+fn find_everything_cli_uncached() -> Option<PathBuf> {
+    let pf = std::env::var_os("ProgramFiles")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+    let pf86 = std::env::var_os("ProgramFiles(x86)")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)"));
     let default_paths = [
-        PathBuf::from(r"C:\Program Files\Everything\es.exe"),
-        PathBuf::from(r"C:\Program Files (x86)\Everything\es.exe"),
+        pf.join("Everything").join("es.exe"),
+        pf86.join("Everything").join("es.exe"),
     ];
     for candidate in &default_paths {
         if candidate.is_file() {
@@ -168,6 +183,29 @@ pub fn find_everything_cli() -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Validates a query before passing it to Everything's `es.exe` CLI.
+/// Returns `None` if the query is empty, contains control characters, or has
+/// any whitespace-separated token starting with `-` or `/` that `es.exe` could
+/// interpret as a CLI option (such as `-export-txt` or `/save-settings`).
+pub(crate) fn sanitize_everything_query(query: &str) -> Option<String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let mut safe_tokens = Vec::new();
+    for token in trimmed.split_whitespace() {
+        let stripped = token.trim_start_matches(['"', '\'']);
+        if stripped.is_empty() || stripped.starts_with('-') || stripped.starts_with('/') {
+            return None;
+        }
+        safe_tokens.push(token);
+    }
+    if safe_tokens.is_empty() {
+        return None;
+    }
+    Some(safe_tokens.join(" "))
 }
 
 #[derive(Debug, Clone)]
@@ -442,17 +480,56 @@ pub fn search_files_sync(query: &str, is_cancelled: impl Fn() -> bool) -> Vec<Fi
     )
 }
 
+fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<Vec<u8>> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout
+            .take(EVERYTHING_CLI_MAX_STDOUT_BYTES)
+            .read_to_end(&mut buf);
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    tracing::warn!(timeout_ms = timeout.as_millis() as u64, "es.exe timed out");
+                    return None;
+                }
+                std::thread::sleep(EVERYTHING_CLI_POLL_INTERVAL);
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+
+    if !status.success() {
+        return None;
+    }
+    reader.join().ok()
+}
+
 fn run_everything_cli(es_path: &Path, query: &str, max_results: usize) -> Option<Vec<FileMatch>> {
+    let safe_query = sanitize_everything_query(query)?;
     let mut cmd = Command::new(es_path);
-    cmd.args(["-n", &max_results.to_string(), query]);
+    cmd.args(["-n", &max_results.to_string(), &safe_query]);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let output = cmd.output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let raw_stdout = run_command_with_timeout(&mut cmd, EVERYTHING_CLI_TIMEOUT)?;
+    let stdout = String::from_utf8_lossy(&raw_stdout);
     let mut out = Vec::new();
     for line in stdout.lines() {
         let trimmed = line.trim();
@@ -724,5 +801,26 @@ mod tests {
         assert!(!names.contains(&"descargas_pkg.json"));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn everything_query_sanitization_rejects_flag_injection() {
+        assert_eq!(sanitize_everything_query(""), None);
+        assert_eq!(sanitize_everything_query("   "), None);
+        assert_eq!(sanitize_everything_query("-export-txt foo.txt"), None);
+        assert_eq!(sanitize_everything_query("report -export-txt foo.txt"), None);
+        assert_eq!(sanitize_everything_query("/flag"), None);
+        assert_eq!(sanitize_everything_query("notes /save-settings"), None);
+        assert_eq!(sanitize_everything_query("\"-export-txt\" foo"), None);
+        assert_eq!(sanitize_everything_query("report\0.txt"), None);
+        assert_eq!(sanitize_everything_query("report\n-flag"), None);
+        assert_eq!(
+            sanitize_everything_query("  quarterly   report.pdf  "),
+            Some("quarterly report.pdf".to_string())
+        );
+        assert_eq!(
+            sanitize_everything_query("my-file_2026.txt"),
+            Some("my-file_2026.txt".to_string())
+        );
     }
 }

@@ -65,8 +65,8 @@ use crate::quick_actions::{
     list_killable_processes, parse_audio_query, parse_kill_query, RunningProcess,
 };
 use crate::helpers::{
-    copy_to_clipboard, filter_apps, focus_window_hwnd, force_foreground, pick_path_dialog,
-    point_in_rect, read_clipboard_text, scale_rect, shell_open,
+    build_web_search_url, copy_to_clipboard, filter_apps, focus_window_hwnd, force_foreground,
+    is_http_url, pick_path_dialog, point_in_rect, read_clipboard_text, scale_rect, shell_open,
 };
 use crate::launchpad::{
     add_section, compute_drop_target, compute_launchpad_plan, delete_section, duplicate_tile,
@@ -230,6 +230,7 @@ impl LauncherLayout {
 
 const CARET_BLINK_TIMER_ID: usize = 1;
 const CARET_BLINK_INTERVAL_MS: u32 = 530;
+const MAX_SPOTLIGHT_QUERY_CHARS: usize = 512;
 
 pub struct LauncherController {
     device: Arc<RenderDevice>,
@@ -390,13 +391,18 @@ impl LauncherController {
 
     fn sync_clipboard_persistence(&mut self, cfg: &LauncherConfig) {
         self.clipboard.set_max_items(cfg.clipboard_max_items);
-        if cfg.persist_clipboard_history && !self.clipboard_persistence_loaded {
-            let mut loaded = ClipboardHistory::load_default(cfg.clipboard_max_items);
-            for existing in self.clipboard.entries().iter().rev() {
-                loaded.push_at(existing.text.clone(), existing.copied_unix);
+        if cfg.persist_clipboard_history && cfg.enable_clipboard_history {
+            if !self.clipboard_persistence_loaded {
+                let mut loaded = ClipboardHistory::load_default(cfg.clipboard_max_items);
+                for existing in self.clipboard.entries().iter().rev() {
+                    loaded.push_at(existing.text.clone(), existing.copied_unix);
+                }
+                self.clipboard = loaded;
+                self.clipboard_persistence_loaded = true;
             }
-            self.clipboard = loaded;
-            self.clipboard_persistence_loaded = true;
+        } else {
+            ClipboardHistory::delete_default();
+            self.clipboard_persistence_loaded = false;
         }
     }
 
@@ -714,6 +720,8 @@ impl LauncherController {
             if let Some(current_clip) = read_clipboard_text() {
                 self.push_clipboard_text(current_clip, &cfg.launcher);
             }
+        } else {
+            self.sync_clipboard_persistence(&cfg.launcher);
         }
         if cfg.launcher.enable_currency_converter {
             self.fx_service.trigger_refresh_if_stale();
@@ -835,6 +843,9 @@ impl LauncherController {
             }
             self.power_menu_open = false;
             self.pending_power_confirm = None;
+            if self.query.chars().count() >= MAX_SPOTLIGHT_QUERY_CHARS {
+                return;
+            }
             self.query.push(ch);
             self.refresh_results();
             self.reset_caret_blink();
@@ -1804,7 +1815,11 @@ impl LauncherController {
                 LauncherAction::None
             }
             SearchResultKind::Bookmark { url, .. } => {
-                shell_open(&url);
+                if is_http_url(&url) {
+                    shell_open(&url);
+                } else {
+                    tracing::warn!(url = %url, "blocked non-http(s) bookmark URL");
+                }
                 LauncherAction::None
             }
             SearchResultKind::QuickAction { command } => {
@@ -1820,9 +1835,16 @@ impl LauncherController {
                 LauncherAction::None
             }
             SearchResultKind::WebSearch { query } => {
-                let encoded = query.replace(' ', "+");
-                let url = cfg.launcher.web_search_template.replace("{query}", &encoded);
-                shell_open(&url);
+                if let Some(url) =
+                    build_web_search_url(&cfg.launcher.web_search_template, &query)
+                {
+                    shell_open(&url);
+                } else {
+                    tracing::warn!(
+                        template = %cfg.launcher.web_search_template,
+                        "blocked non-http(s) web search template"
+                    );
+                }
                 LauncherAction::None
             }
             SearchResultKind::SystemCommand { command_id } => {
