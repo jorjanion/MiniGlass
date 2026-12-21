@@ -37,31 +37,31 @@ pub enum ThemeSyncState {
 const LIQUID_GLASS_PACK: &[BundledWallpaper] = &[
     BundledWallpaper {
         filename: "01_cobalt_caustics.jpg",
-        bytes: include_bytes!("../../../assets/wallpapers/liquid_glass/01_cobalt_caustics.jpg"),
+        bytes: &[],
     },
     BundledWallpaper {
         filename: "02_ocean_refraction.jpg",
-        bytes: include_bytes!("../../../assets/wallpapers/liquid_glass/02_ocean_refraction.jpg"),
+        bytes: &[],
     },
     BundledWallpaper {
         filename: "03_midnight_currents.jpg",
-        bytes: include_bytes!("../../../assets/wallpapers/liquid_glass/03_midnight_currents.jpg"),
+        bytes: &[],
     },
     BundledWallpaper {
         filename: "04_azure_prism.jpg",
-        bytes: include_bytes!("../../../assets/wallpapers/liquid_glass/04_azure_prism.jpg"),
+        bytes: &[],
     },
     BundledWallpaper {
         filename: "05_sapphire_wave.jpg",
-        bytes: include_bytes!("../../../assets/wallpapers/liquid_glass/05_sapphire_wave.jpg"),
+        bytes: &[],
     },
     BundledWallpaper {
         filename: "06_aurora_refraction.jpg",
-        bytes: include_bytes!("../../../assets/wallpapers/liquid_glass/06_aurora_refraction.jpg"),
+        bytes: &[],
     },
     BundledWallpaper {
         filename: "07_deep_prism_drift.jpg",
-        bytes: include_bytes!("../../../assets/wallpapers/liquid_glass/07_deep_prism_drift.jpg"),
+        bytes: &[],
     },
     BundledWallpaper {
         filename: "08_teal_caustic_silk.jpg",
@@ -69,50 +69,50 @@ const LIQUID_GLASS_PACK: &[BundledWallpaper] = &[
     },
     BundledWallpaper {
         filename: "09_cyan_refraction.jpg",
-        bytes: include_bytes!("../../../assets/wallpapers/liquid_glass/09_cyan_refraction.jpg"),
+        bytes: &[],
     },
     BundledWallpaper {
         filename: "10_deep_caustic_lens.jpg",
-        bytes: include_bytes!("../../../assets/wallpapers/liquid_glass/10_deep_caustic_lens.jpg"),
+        bytes: &[],
     },
     BundledWallpaper {
         filename: "11_cobalt_glass_folds.jpg",
-        bytes: include_bytes!("../../../assets/wallpapers/liquid_glass/11_cobalt_glass_folds.jpg"),
+        bytes: &[],
     },
     BundledWallpaper {
         filename: "12_indigo_prism_mist.jpg",
-        bytes: include_bytes!("../../../assets/wallpapers/liquid_glass/12_indigo_prism_mist.jpg"),
+        bytes: &[],
     },
 ];
 
 const FROSTED_MATTE_PACK: &[BundledWallpaper] = &[
     BundledWallpaper {
         filename: "01_slate_monolith.jpg",
-        bytes: include_bytes!("../../../assets/wallpapers/frosted_matte/01_slate_monolith.jpg"),
+        bytes: &[],
     },
     BundledWallpaper {
         filename: "02_indigo_horizon.jpg",
-        bytes: include_bytes!("../../../assets/wallpapers/frosted_matte/02_indigo_horizon.jpg"),
+        bytes: &[],
     },
     BundledWallpaper {
         filename: "03_architectural_folds.jpg",
-        bytes: include_bytes!("../../../assets/wallpapers/frosted_matte/03_architectural_folds.jpg"),
+        bytes: &[],
     },
     BundledWallpaper {
         filename: "04_smoky_zenith.jpg",
-        bytes: include_bytes!("../../../assets/wallpapers/frosted_matte/04_smoky_zenith.jpg"),
+        bytes: &[],
     },
     BundledWallpaper {
         filename: "05_graphite_dunes.jpg",
-        bytes: include_bytes!("../../../assets/wallpapers/frosted_matte/05_graphite_dunes.jpg"),
+        bytes: &[],
     },
     BundledWallpaper {
         filename: "06_nordic_fog.jpg",
-        bytes: include_bytes!("../../../assets/wallpapers/frosted_matte/06_nordic_fog.jpg"),
+        bytes: &[],
     },
     BundledWallpaper {
         filename: "07_basalt_planes.jpg",
-        bytes: include_bytes!("../../../assets/wallpapers/frosted_matte/07_basalt_planes.jpg"),
+        bytes: &[],
     },
     BundledWallpaper {
         filename: "08_dusk_concrete.jpg",
@@ -120,26 +120,26 @@ const FROSTED_MATTE_PACK: &[BundledWallpaper] = &[
     },
     BundledWallpaper {
         filename: "09_charcoal_monolith.jpg",
-        bytes: include_bytes!("../../../assets/wallpapers/frosted_matte/09_charcoal_monolith.jpg"),
+        bytes: &[],
     },
     BundledWallpaper {
         filename: "10_frosted_ridge.jpg",
-        bytes: include_bytes!("../../../assets/wallpapers/frosted_matte/10_frosted_ridge.jpg"),
+        bytes: &[],
     },
     BundledWallpaper {
         filename: "11_slate_horizon.jpg",
-        bytes: include_bytes!("../../../assets/wallpapers/frosted_matte/11_slate_horizon.jpg"),
+        bytes: &[],
     },
     BundledWallpaper {
         filename: "12_mist_geometry.jpg",
-        bytes: include_bytes!("../../../assets/wallpapers/frosted_matte/12_mist_geometry.jpg"),
+        bytes: &[],
     },
 ];
 
 const OLED_PURE_PACK: &[BundledWallpaper] = &[
     BundledWallpaper {
         filename: "01_obsidian_ribbon.jpg",
-        bytes: include_bytes!("../../../assets/wallpapers/oled_pure/01_obsidian_ribbon.jpg"),
+        bytes: &[],
     },
     BundledWallpaper {
         filename: "02_eclipse_arc.jpg",
@@ -147,43 +147,43 @@ const OLED_PURE_PACK: &[BundledWallpaper] = &[
     },
     BundledWallpaper {
         filename: "03_nebula_vein.jpg",
-        bytes: include_bytes!("../../../assets/wallpapers/oled_pure/03_nebula_vein.jpg"),
+        bytes: &[],
     },
     BundledWallpaper {
         filename: "04_void_caustic.jpg",
-        bytes: include_bytes!("../../../assets/wallpapers/oled_pure/04_void_caustic.jpg"),
+        bytes: &[],
     },
     BundledWallpaper {
         filename: "05_crimson_filament.jpg",
-        bytes: include_bytes!("../../../assets/wallpapers/oled_pure/05_crimson_filament.jpg"),
+        bytes: &[],
     },
     BundledWallpaper {
         filename: "06_cyber_horizon.jpg",
-        bytes: include_bytes!("../../../assets/wallpapers/oled_pure/06_cyber_horizon.jpg"),
+        bytes: &[],
     },
     BundledWallpaper {
         filename: "07_midnight_halo.jpg",
-        bytes: include_bytes!("../../../assets/wallpapers/oled_pure/07_midnight_halo.jpg"),
+        bytes: &[],
     },
     BundledWallpaper {
         filename: "08_abyss_silk.jpg",
-        bytes: include_bytes!("../../../assets/wallpapers/oled_pure/08_abyss_silk.jpg"),
+        bytes: &[],
     },
     BundledWallpaper {
         filename: "09_pure_void_filament.jpg",
-        bytes: include_bytes!("../../../assets/wallpapers/oled_pure/09_pure_void_filament.jpg"),
+        bytes: &[],
     },
     BundledWallpaper {
         filename: "10_obsidian_pulse.jpg",
-        bytes: include_bytes!("../../../assets/wallpapers/oled_pure/10_obsidian_pulse.jpg"),
+        bytes: &[],
     },
     BundledWallpaper {
         filename: "11_dark_eclipse_ribbon.jpg",
-        bytes: include_bytes!("../../../assets/wallpapers/oled_pure/11_dark_eclipse_ribbon.jpg"),
+        bytes: &[],
     },
     BundledWallpaper {
         filename: "12_midnight_ember_arc.jpg",
-        bytes: include_bytes!("../../../assets/wallpapers/oled_pure/12_midnight_ember_arc.jpg"),
+        bytes: &[],
     },
 ];
 
@@ -194,47 +194,47 @@ const CRYSTAL_LIGHT_PACK: &[BundledWallpaper] = &[
     },
     BundledWallpaper {
         filename: "02_sky_refraction.jpg",
-        bytes: include_bytes!("../../../assets/wallpapers/crystal_light/02_sky_refraction.jpg"),
+        bytes: &[],
     },
     BundledWallpaper {
         filename: "03_pearl_geometry.jpg",
-        bytes: include_bytes!("../../../assets/wallpapers/crystal_light/03_pearl_geometry.jpg"),
+        bytes: &[],
     },
     BundledWallpaper {
         filename: "04_glacier_veil.jpg",
-        bytes: include_bytes!("../../../assets/wallpapers/crystal_light/04_glacier_veil.jpg"),
+        bytes: &[],
     },
     BundledWallpaper {
         filename: "05_alabaster_wave.jpg",
-        bytes: include_bytes!("../../../assets/wallpapers/crystal_light/05_alabaster_wave.jpg"),
+        bytes: &[],
     },
     BundledWallpaper {
         filename: "06_morning_prism.jpg",
-        bytes: include_bytes!("../../../assets/wallpapers/crystal_light/06_morning_prism.jpg"),
+        bytes: &[],
     },
     BundledWallpaper {
         filename: "07_opal_silk.jpg",
-        bytes: include_bytes!("../../../assets/wallpapers/crystal_light/07_opal_silk.jpg"),
+        bytes: &[],
     },
     BundledWallpaper {
         filename: "08_frost_horizon.jpg",
-        bytes: include_bytes!("../../../assets/wallpapers/crystal_light/08_frost_horizon.jpg"),
+        bytes: &[],
     },
     BundledWallpaper {
         filename: "09_ice_prism_veil.jpg",
-        bytes: include_bytes!("../../../assets/wallpapers/crystal_light/09_ice_prism_veil.jpg"),
+        bytes: &[],
     },
     BundledWallpaper {
         filename: "10_alabaster_caustics.jpg",
-        bytes: include_bytes!("../../../assets/wallpapers/crystal_light/10_alabaster_caustics.jpg"),
+        bytes: &[],
     },
     BundledWallpaper {
         filename: "11_pearl_refraction.jpg",
-        bytes: include_bytes!("../../../assets/wallpapers/crystal_light/11_pearl_refraction.jpg"),
+        bytes: &[],
     },
     BundledWallpaper {
         filename: "12_frost_silk_wave.jpg",
-        bytes: include_bytes!("../../../assets/wallpapers/crystal_light/12_frost_silk_wave.jpg"),
+        bytes: &[],
     },
 ];
 
@@ -353,16 +353,20 @@ pub fn ensure_theme_pack_installed_at(root: &Path, theme: ThemeId) -> Result<Pat
             .filter(|p| p.is_file())
             .and_then(|p| fs::read(p).ok());
 
-        let expected_len = source_bytes
-            .as_ref()
-            .map_or(item.bytes.len() as u64, |b| b.len() as u64);
+        let payload: &[u8] = if let Some(ref disk_bytes) = source_bytes {
+            disk_bytes.as_slice()
+        } else if !item.bytes.is_empty() {
+            item.bytes
+        } else {
+            // External pack folder is unavailable and this entry has no embedded fallback.
+            continue;
+        };
 
         let needs_write = match fs::metadata(&dst) {
-            Ok(meta) => meta.len() != expected_len,
+            Ok(meta) => meta.len() != payload.len() as u64,
             Err(_) => true,
         };
         if needs_write {
-            let payload = source_bytes.as_deref().unwrap_or(item.bytes);
             atomic_write_file(&dst, payload)?;
         }
     }
@@ -370,17 +374,32 @@ pub fn ensure_theme_pack_installed_at(root: &Path, theme: ThemeId) -> Result<Pat
 }
 
 fn exe_relative_pack_dir(theme: ThemeId) -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let exe_dir = exe.parent()?;
-    let candidate = exe_dir
-        .join("assets")
-        .join("wallpapers")
-        .join(theme_slug(theme));
-    if candidate.is_dir() {
-        Some(candidate)
-    } else {
-        None
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            let candidate = exe_dir
+                .join("assets")
+                .join("wallpapers")
+                .join(theme_slug(theme));
+            if candidate.is_dir() {
+                return Some(candidate);
+            }
+        }
     }
+
+    #[cfg(any(debug_assertions, test))]
+    {
+        let workspace_candidate = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("assets")
+            .join("wallpapers")
+            .join(theme_slug(theme));
+        if workspace_candidate.is_dir() {
+            return Some(workspace_candidate);
+        }
+    }
+
+    None
 }
 
 /// Installs all 4 curated theme starter packs into `%APPDATA%\MiniGlass\wallpapers\packs\`
@@ -644,14 +663,15 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn all_theme_packs_have_twelve_wallpapers_and_new_entries_decode_to_2560x1440() {
+    fn all_theme_packs_have_twelve_entries_one_embedded_fallback_and_valid_assets() {
         let mut total_wallpapers = 0usize;
+        let mut total_embedded = 0usize;
         for theme in ThemeId::all() {
             let pack = bundled_pack_for_theme(theme);
             assert_eq!(
                 pack.len(),
                 12,
-                "expected 12 bundled wallpapers for {:?}",
+                "expected 12 wallpaper entries for {:?}",
                 theme
             );
             total_wallpapers += pack.len();
@@ -664,40 +684,107 @@ mod tests {
                 theme
             );
 
-            // Decode each of the 4 newly added wallpapers (09..=12) and validate exact 2560x1440 dimensions
-            for item in &pack[8..] {
-                let img = image::load_from_memory(item.bytes).unwrap_or_else(|err| {
-                    panic!(
-                        "failed to decode bundled wallpaper {:?}/{}: {err}",
-                        theme, item.filename
-                    )
-                });
-                assert_eq!(
-                    (img.width(), img.height()),
-                    (2560, 1440),
-                    "unexpected dimensions for {:?}/{}",
-                    theme,
-                    item.filename
-                );
+            // Exactly one lightweight starter fallback must be embedded per theme.
+            let embedded: Vec<&BundledWallpaper> =
+                pack.iter().filter(|w| !w.bytes.is_empty()).collect();
+            assert_eq!(
+                embedded.len(),
+                1,
+                "expected exactly 1 embedded fallback wallpaper for {:?}",
+                theme
+            );
+            total_embedded += embedded.len();
+            image::load_from_memory(embedded[0].bytes).unwrap_or_else(|err| {
+                panic!(
+                    "failed to decode embedded fallback {:?}/{}: {err}",
+                    theme, embedded[0].filename
+                )
+            });
 
-                if theme == ThemeId::OledPure {
-                    let rgb = img.to_rgb8();
-                    let dark_pixels = rgb
-                        .pixels()
-                        .filter(|p| p[0] <= 4 && p[1] <= 4 && p[2] <= 4)
-                        .count();
-                    let total = (rgb.width() * rgb.height()) as usize;
+            // When external assets are available (dev/test workspace), validate all 12 files on disk
+            // and verify entries 09..=12 decode to exact 2560x1440 dimensions.
+            if let Some(pack_dir) = exe_relative_pack_dir(theme) {
+                for (idx, item) in pack.iter().enumerate() {
+                    let path = pack_dir.join(item.filename);
                     assert!(
-                        dark_pixels * 100 / total >= 70,
-                        "OLED Pure wallpaper {} must remain majority true-black",
-                        item.filename
+                        path.is_file(),
+                        "missing external wallpaper asset {:?}",
+                        path
                     );
+                    if idx >= 8 {
+                        let img = image::open(&path).unwrap_or_else(|err| {
+                            panic!(
+                                "failed to decode external wallpaper {:?}/{}: {err}",
+                                theme, item.filename
+                            )
+                        });
+                        assert_eq!(
+                            (img.width(), img.height()),
+                            (2560, 1440),
+                            "unexpected dimensions for {:?}/{}",
+                            theme,
+                            item.filename
+                        );
+
+                        if theme == ThemeId::OledPure {
+                            let rgb = img.to_rgb8();
+                            let dark_pixels = rgb
+                                .pixels()
+                                .filter(|p| p[0] <= 4 && p[1] <= 4 && p[2] <= 4)
+                                .count();
+                            let total = (rgb.width() * rgb.height()) as usize;
+                            assert!(
+                                dark_pixels * 100 / total >= 70,
+                                "OLED Pure wallpaper {} must remain majority true-black",
+                                item.filename
+                            );
+                        }
+                    }
                 }
             }
         }
         assert_eq!(
             total_wallpapers, 48,
-            "expected 48 total bundled wallpapers across all 4 themes"
+            "expected 48 total wallpaper entries across all 4 themes"
         );
+        assert_eq!(
+            total_embedded, 4,
+            "expected exactly 4 embedded fallback wallpapers (1 per theme)"
+        );
+    }
+
+    #[test]
+    fn ensure_theme_pack_installed_writes_non_empty_files() {
+        let temp_root = std::env::temp_dir().join(format!(
+            "miniglass_packs_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_root);
+
+        for theme in ThemeId::all() {
+            let dir = ensure_theme_pack_installed_at(&temp_root, theme)
+                .expect("install theme pack into temp dir");
+            let mut count = 0usize;
+            for entry in fs::read_dir(&dir).expect("read installed pack dir").flatten() {
+                let path = entry.path();
+                if path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("jpg"))
+                {
+                    let len = fs::metadata(&path).expect("stat wallpaper").len();
+                    assert!(len > 0, "installed wallpaper {:?} must not be empty", path);
+                    count += 1;
+                }
+            }
+            let expected = if exe_relative_pack_dir(theme).is_some() {
+                12
+            } else {
+                1
+            };
+            assert_eq!(count, expected, "unexpected installed count for {:?}", theme);
+        }
+
+        let _ = fs::remove_dir_all(&temp_root);
     }
 }

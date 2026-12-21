@@ -108,8 +108,10 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist/portable/assets/icons | Out-Null
+          New-Item -ItemType Directory -Force -Path dist/portable/assets/wallpapers | Out-Null
           Copy-Item target/release/miniglass.exe dist/portable/miniglass.exe
           Copy-Item assets/icons/miniglass.ico dist/portable/assets/icons/miniglass.ico
+          Copy-Item -Recurse -Force assets/wallpapers/* dist/portable/assets/wallpapers/
           Copy-Item LICENSE dist/portable/LICENSE
           Copy-Item README.md dist/portable/README.md
           "portable=1" | Out-File -FilePath dist/portable/portable.flag -Encoding ascii

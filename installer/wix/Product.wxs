@@ -85,6 +85,72 @@
               <File Source="$(var.AssetsDir)\icons\miniglass.ico" KeyPath="yes" />
             </Component>
           </Directory>
+          <Directory Id="WallpapersDir" Name="wallpapers">
+            <Directory Id="WallpapersLiquidGlassDir" Name="liquid_glass">
+              <Component Id="WallpapersLiquidGlassComponent" Guid="2B1C3D4E-5F6A-47B8-9C0D-1E2F3A4B5C01">
+                <File Source="$(var.AssetsDir)\wallpapers\liquid_glass\01_cobalt_caustics.jpg" KeyPath="yes" />
+                <File Source="$(var.AssetsDir)\wallpapers\liquid_glass\02_ocean_refraction.jpg" />
+                <File Source="$(var.AssetsDir)\wallpapers\liquid_glass\03_midnight_currents.jpg" />
+                <File Source="$(var.AssetsDir)\wallpapers\liquid_glass\04_azure_prism.jpg" />
+                <File Source="$(var.AssetsDir)\wallpapers\liquid_glass\05_sapphire_wave.jpg" />
+                <File Source="$(var.AssetsDir)\wallpapers\liquid_glass\06_aurora_refraction.jpg" />
+                <File Source="$(var.AssetsDir)\wallpapers\liquid_glass\07_deep_prism_drift.jpg" />
+                <File Source="$(var.AssetsDir)\wallpapers\liquid_glass\08_teal_caustic_silk.jpg" />
+                <File Source="$(var.AssetsDir)\wallpapers\liquid_glass\09_cyan_refraction.jpg" />
+                <File Source="$(var.AssetsDir)\wallpapers\liquid_glass\10_deep_caustic_lens.jpg" />
+                <File Source="$(var.AssetsDir)\wallpapers\liquid_glass\11_cobalt_glass_folds.jpg" />
+                <File Source="$(var.AssetsDir)\wallpapers\liquid_glass\12_indigo_prism_mist.jpg" />
+              </Component>
+            </Directory>
+            <Directory Id="WallpapersFrostedMatteDir" Name="frosted_matte">
+              <Component Id="WallpapersFrostedMatteComponent" Guid="2B1C3D4E-5F6A-47B8-9C0D-1E2F3A4B5C02">
+                <File Source="$(var.AssetsDir)\wallpapers\frosted_matte\01_slate_monolith.jpg" KeyPath="yes" />
+                <File Source="$(var.AssetsDir)\wallpapers\frosted_matte\02_indigo_horizon.jpg" />
+                <File Source="$(var.AssetsDir)\wallpapers\frosted_matte\03_architectural_folds.jpg" />
+                <File Source="$(var.AssetsDir)\wallpapers\frosted_matte\04_smoky_zenith.jpg" />
+                <File Source="$(var.AssetsDir)\wallpapers\frosted_matte\05_graphite_dunes.jpg" />
+                <File Source="$(var.AssetsDir)\wallpapers\frosted_matte\06_nordic_fog.jpg" />
+                <File Source="$(var.AssetsDir)\wallpapers\frosted_matte\07_basalt_planes.jpg" />
+                <File Source="$(var.AssetsDir)\wallpapers\frosted_matte\08_dusk_concrete.jpg" />
+                <File Source="$(var.AssetsDir)\wallpapers\frosted_matte\09_charcoal_monolith.jpg" />
+                <File Source="$(var.AssetsDir)\wallpapers\frosted_matte\10_frosted_ridge.jpg" />
+                <File Source="$(var.AssetsDir)\wallpapers\frosted_matte\11_slate_horizon.jpg" />
+                <File Source="$(var.AssetsDir)\wallpapers\frosted_matte\12_mist_geometry.jpg" />
+              </Component>
+            </Directory>
+            <Directory Id="WallpapersOledPureDir" Name="oled_pure">
+              <Component Id="WallpapersOledPureComponent" Guid="2B1C3D4E-5F6A-47B8-9C0D-1E2F3A4B5C03">
+                <File Source="$(var.AssetsDir)\wallpapers\oled_pure\01_obsidian_ribbon.jpg" KeyPath="yes" />
+                <File Source="$(var.AssetsDir)\wallpapers\oled_pure\02_eclipse_arc.jpg" />
+                <File Source="$(var.AssetsDir)\wallpapers\oled_pure\03_nebula_vein.jpg" />
+                <File Source="$(var.AssetsDir)\wallpapers\oled_pure\04_void_caustic.jpg" />
+                <File Source="$(var.AssetsDir)\wallpapers\oled_pure\05_crimson_filament.jpg" />
+                <File Source="$(var.AssetsDir)\wallpapers\oled_pure\06_cyber_horizon.jpg" />
+                <File Source="$(var.AssetsDir)\wallpapers\oled_pure\07_midnight_halo.jpg" />
+                <File Source="$(var.AssetsDir)\wallpapers\oled_pure\08_abyss_silk.jpg" />
+                <File Source="$(var.AssetsDir)\wallpapers\oled_pure\09_pure_void_filament.jpg" />
+                <File Source="$(var.AssetsDir)\wallpapers\oled_pure\10_obsidian_pulse.jpg" />
+                <File Source="$(var.AssetsDir)\wallpapers\oled_pure\11_dark_eclipse_ribbon.jpg" />
+                <File Source="$(var.AssetsDir)\wallpapers\oled_pure\12_midnight_ember_arc.jpg" />
+              </Component>
+            </Directory>
+            <Directory Id="WallpapersCrystalLightDir" Name="crystal_light">
+              <Component Id="WallpapersCrystalLightComponent" Guid="2B1C3D4E-5F6A-47B8-9C0D-1E2F3A4B5C04">
+                <File Source="$(var.AssetsDir)\wallpapers\crystal_light\01_porcelain_prism.jpg" KeyPath="yes" />
+                <File Source="$(var.AssetsDir)\wallpapers\crystal_light\02_sky_refraction.jpg" />
+                <File Source="$(var.AssetsDir)\wallpapers\crystal_light\03_pearl_geometry.jpg" />
+                <File Source="$(var.AssetsDir)\wallpapers\crystal_light\04_glacier_veil.jpg" />
+                <File Source="$(var.AssetsDir)\wallpapers\crystal_light\05_alabaster_wave.jpg" />
+                <File Source="$(var.AssetsDir)\wallpapers\crystal_light\06_morning_prism.jpg" />
+                <File Source="$(var.AssetsDir)\wallpapers\crystal_light\07_opal_silk.jpg" />
+                <File Source="$(var.AssetsDir)\wallpapers\crystal_light\08_frost_horizon.jpg" />
+                <File Source="$(var.AssetsDir)\wallpapers\crystal_light\09_ice_prism_veil.jpg" />
+                <File Source="$(var.AssetsDir)\wallpapers\crystal_light\10_alabaster_caustics.jpg" />
+                <File Source="$(var.AssetsDir)\wallpapers\crystal_light\11_pearl_refraction.jpg" />
+                <File Source="$(var.AssetsDir)\wallpapers\crystal_light\12_frost_silk_wave.jpg" />
+              </Component>
+            </Directory>
+          </Directory>
         </Directory>
       </Directory>
     </StandardDirectory>
@@ -127,16 +193,20 @@
     <InstallExecuteSequence>
       <Custom Action="RestoreWindowsTaskbar"
               Before="RemoveFiles"
-              Condition='REMOVE="ALL"' />
+              Condition='REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE' />
       <Custom Action="DisableAutostartOnUninstall"
               Before="RemoveFiles"
-              Condition='REMOVE="ALL"' />
+              Condition='REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE' />
     </InstallExecuteSequence>
 
     <Feature Id="MainFeature" Title="MiniGlass" Level="1">
       <ComponentRef Id="MainExeComponent" />
       <ComponentRef Id="AutostartComponent" />
       <ComponentRef Id="IconsComponent" />
+      <ComponentRef Id="WallpapersLiquidGlassComponent" />
+      <ComponentRef Id="WallpapersFrostedMatteComponent" />
+      <ComponentRef Id="WallpapersOledPureComponent" />
+      <ComponentRef Id="WallpapersCrystalLightComponent" />
       <ComponentRef Id="StartMenuShortcut" />
     </Feature>
   </Package>

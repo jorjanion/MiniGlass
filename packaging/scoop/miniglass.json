@@ -18,7 +18,7 @@
     ],
     "pre_install": "if (-not (Test-Path \"$dir\\portable.flag\")) { 'portable=1' | Out-File \"$dir\\portable.flag\" -Encoding ascii }",
     "uninstaller": {
-        "script": "& \"$dir\\miniglass.exe\" --restore-taskbar"
+        "script": "& \"$dir\\miniglass.exe\" --restore-taskbar; & \"$dir\\miniglass.exe\" --disable-autostart"
     },
     "persist": [
         "themes",

@@ -4,19 +4,23 @@ use miniglass_core::i18n::{tr, Language};
 use miniglass_render::{
     show_glass_context_menu, GlassMenuTheme, MenuIcon, MenuItem, RenderDevice,
 };
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::HWND;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
     NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateIconFromResourceEx, DestroyIcon, HICON, LR_DEFAULTCOLOR, WM_USER,
+    CopyIcon, DestroyIcon, LoadIconW, LoadImageW, HICON, IDI_APPLICATION, IMAGE_ICON,
+    LR_DEFAULTCOLOR, WM_USER,
 };
 
 pub const WM_TRAY_CALLBACK: u32 = WM_USER + 42;
 pub const WM_OPEN_SETTINGS: u32 = WM_USER + 43;
 
-const ICON_BYTES: &[u8] = include_bytes!("../../../assets/icons/miniglass.ico");
+/// Default icon resource ID emitted by `winresource::WindowsResource::set_icon`.
+const APP_ICON_RESOURCE_ID: usize = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCommand {
@@ -35,47 +39,30 @@ pub fn tray_version_label() -> String {
     format!("MiniGlass v{}", env!("CARGO_PKG_VERSION"))
 }
 
-/// Parses a standard `.ico` (`ICONDIR` + 16-byte `ICONDIRENTRY`) and creates a 32x32 `HICON`.
+/// Loads the tray icon from the executable's embedded PE icon resource (emitted by `build.rs`).
+/// Falls back to a cloned `IDI_APPLICATION` icon if the current binary has no embedded icon
+/// resource (for example, inside a standalone unit test executable).
 pub fn load_embedded_hicon() -> Option<HICON> {
-    if ICON_BYTES.len() < 6 {
-        return None;
-    }
-    let reserved = u16::from_le_bytes([ICON_BYTES[0], ICON_BYTES[1]]);
-    let ico_type = u16::from_le_bytes([ICON_BYTES[2], ICON_BYTES[3]]);
-    let count = u16::from_le_bytes([ICON_BYTES[4], ICON_BYTES[5]]) as usize;
-    if reserved != 0 || ico_type != 1 || count == 0 || ICON_BYTES.len() < 6 + count * 16 {
-        return None;
-    }
-
-    let mut best: Option<(i32, usize, usize, i32, i32)> = None;
-    for i in 0..count {
-        let off = 6 + i * 16;
-        let w = if ICON_BYTES[off] == 0 { 256 } else { ICON_BYTES[off] as i32 };
-        let h = if ICON_BYTES[off + 1] == 0 { 256 } else { ICON_BYTES[off + 1] as i32 };
-        let size = u32::from_le_bytes([
-            ICON_BYTES[off + 8],
-            ICON_BYTES[off + 9],
-            ICON_BYTES[off + 10],
-            ICON_BYTES[off + 11],
-        ]) as usize;
-        let img_off = u32::from_le_bytes([
-            ICON_BYTES[off + 12],
-            ICON_BYTES[off + 13],
-            ICON_BYTES[off + 14],
-            ICON_BYTES[off + 15],
-        ]) as usize;
-        if size == 0 || img_off.saturating_add(size) > ICON_BYTES.len() {
-            continue;
+    unsafe {
+        if let Ok(hmodule) = GetModuleHandleW(None) {
+            if let Ok(handle) = LoadImageW(
+                hmodule,
+                PCWSTR(APP_ICON_RESOURCE_ID as *const u16),
+                IMAGE_ICON,
+                32,
+                32,
+                LR_DEFAULTCOLOR,
+            ) {
+                if !handle.is_invalid() {
+                    return Some(HICON(handle.0));
+                }
+            }
         }
-        let score = -(w - 32).abs();
-        if best.is_none_or(|(bscore, ..)| score > bscore) {
-            best = Some((score, img_off, size, w, h));
-        }
-    }
 
-    let (_, img_off, size, w, h) = best?;
-    let slice = &ICON_BYTES[img_off..img_off + size];
-    unsafe { CreateIconFromResourceEx(slice, true, 0x0003_0000, w, h, LR_DEFAULTCOLOR).ok() }
+        // Shared system icon fallback; clone so callers can always pass the result to DestroyIcon.
+        let fallback = LoadIconW(None, IDI_APPLICATION).ok()?;
+        CopyIcon(fallback).ok()
+    }
 }
 
 pub struct TrayIcon {
