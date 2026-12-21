@@ -1,5 +1,4 @@
 use anyhow::Result;
-use windows::core::s;
 use windows::Win32::Graphics::Direct3D::D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11Buffer, ID3D11Device, ID3D11PixelShader, ID3D11RenderTargetView, ID3D11VertexShader,
@@ -9,10 +8,12 @@ use windows::Win32::Graphics::Direct3D11::{
 
 use miniglass_core::weather::WeatherCondition;
 use miniglass_core::{LiveShaderKind, ThemeId, WeatherSnapshot};
-use miniglass_render::shaders::compile_hlsl;
 use miniglass_render::RenderDevice;
 
-pub const LIVE_WALLPAPERS_HLSL: &str = include_str!("../../../assets/shaders/live_wallpapers.hlsl");
+pub const LIVE_WALLPAPERS_VS_CSO: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/live_wallpapers_vs.cso"));
+pub const LIVE_WALLPAPERS_PS_CSO: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/live_wallpapers_ps.cso"));
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -124,33 +125,11 @@ pub struct LiveShaderPipeline {
 
 impl LiveShaderPipeline {
     pub fn new(device: &ID3D11Device) -> Result<Self> {
-        let vs_blob = compile_hlsl(
-            LIVE_WALLPAPERS_HLSL,
-            s!("VSMain"),
-            s!("vs_4_0"),
-            "live_wallpaper_vs",
-        )?;
-        let ps_blob = compile_hlsl(
-            LIVE_WALLPAPERS_HLSL,
-            s!("PSMain"),
-            s!("ps_4_0"),
-            "live_wallpaper_ps",
-        )?;
-
         unsafe {
-            let vs_bytes = std::slice::from_raw_parts(
-                vs_blob.GetBufferPointer() as *const u8,
-                vs_blob.GetBufferSize(),
-            );
-            let ps_bytes = std::slice::from_raw_parts(
-                ps_blob.GetBufferPointer() as *const u8,
-                ps_blob.GetBufferSize(),
-            );
-
             let mut vs = None;
-            device.CreateVertexShader(vs_bytes, None, Some(&mut vs))?;
+            device.CreateVertexShader(LIVE_WALLPAPERS_VS_CSO, None, Some(&mut vs))?;
             let mut ps = None;
-            device.CreatePixelShader(ps_bytes, None, Some(&mut ps))?;
+            device.CreatePixelShader(LIVE_WALLPAPERS_PS_CSO, None, Some(&mut ps))?;
 
             let aligned = std::mem::size_of::<LiveWallpaperUniforms>().div_ceil(16) * 16;
             let cb_desc = D3D11_BUFFER_DESC {

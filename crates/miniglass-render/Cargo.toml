@@ -13,3 +13,9 @@ tracing.workspace = true
 parking_lot.workspace = true
 windows.workspace = true
 windows-core.workspace = true
+
+[build-dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D_Fxc",
+] }

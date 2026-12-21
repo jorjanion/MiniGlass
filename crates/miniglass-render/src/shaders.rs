@@ -1,7 +1,4 @@
-use anyhow::{Context, Result};
-use windows::core::{s, PCSTR};
-use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-use windows::Win32::Graphics::Direct3D::ID3DBlob;
+use anyhow::Result;
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11Buffer, ID3D11Device, ID3D11PixelShader, ID3D11SamplerState, ID3D11VertexShader,
     D3D11_BIND_CONSTANT_BUFFER, D3D11_BUFFER_DESC, D3D11_COMPARISON_NEVER, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
@@ -9,10 +6,20 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_WRITE,
 };
 
-pub const LIQUID_GLASS_HLSL: &str = include_str!("../../../assets/shaders/liquid_glass.hlsl");
-pub const DUAL_KAWASE_HLSL: &str = include_str!("../../../assets/shaders/dual_kawase.hlsl");
-pub const WALLPAPER_TRANSITIONS_HLSL: &str =
-    include_str!("../../../assets/shaders/wallpaper_transitions.hlsl");
+pub const LIQUID_GLASS_VS_CSO: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/liquid_glass_vs.cso"));
+pub const LIQUID_GLASS_PS_CSO: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/liquid_glass_ps.cso"));
+pub const DUAL_KAWASE_VS_CSO: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/dual_kawase_vs.cso"));
+pub const DUAL_KAWASE_DOWN_PS_CSO: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/dual_kawase_down_ps.cso"));
+pub const DUAL_KAWASE_UP_PS_CSO: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/dual_kawase_up_ps.cso"));
+pub const WALLPAPER_TRANSITIONS_VS_CSO: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/wallpaper_transitions_vs.cso"));
+pub const WALLPAPER_TRANSITIONS_PS_CSO: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/wallpaper_transitions_ps.cso"));
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -100,36 +107,6 @@ impl Default for TransitionUniforms {
     }
 }
 
-pub fn compile_hlsl(source: &str, entry: PCSTR, target: PCSTR, label: &str) -> Result<ID3DBlob> {
-    let mut code: Option<ID3DBlob> = None;
-    let mut err: Option<ID3DBlob> = None;
-    let hr = unsafe {
-        D3DCompile(
-            source.as_ptr() as *const _,
-            source.len(),
-            None,
-            None,
-            None,
-            entry,
-            target,
-            0,
-            0,
-            &mut code,
-            Some(&mut err),
-        )
-    };
-    if let Err(e) = hr {
-        let msg = err
-            .map(|b| unsafe {
-                std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize())
-            })
-            .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
-            .unwrap_or_else(|| format!("{e:?}"));
-        anyhow::bail!("HLSL compile error ({label}): {msg}");
-    }
-    code.context("D3DCompile returned null blob")
-}
-
 pub struct CompiledGlassShaders {
     pub glass_vs: ID3D11VertexShader,
     pub glass_ps: ID3D11PixelShader,
@@ -149,53 +126,31 @@ pub struct CompiledGlassShaders {
 
 impl CompiledGlassShaders {
     pub fn compile_all(device: &ID3D11Device) -> Result<Self> {
-        let glass_vs_blob = compile_hlsl(LIQUID_GLASS_HLSL, s!("VSMain"), s!("vs_4_0"), "glass_vs")?;
-        let glass_ps_blob = compile_hlsl(LIQUID_GLASS_HLSL, s!("PSMain"), s!("ps_4_0"), "glass_ps")?;
-
-        let kawase_vs_blob = compile_hlsl(DUAL_KAWASE_HLSL, s!("VSMain"), s!("vs_4_0"), "kawase_vs")?;
-        let kawase_down_blob = compile_hlsl(
-            DUAL_KAWASE_HLSL,
-            s!("PSDownsample"),
-            s!("ps_4_0"),
-            "kawase_down",
-        )?;
-        let kawase_up_blob =
-            compile_hlsl(DUAL_KAWASE_HLSL, s!("PSUpsample"), s!("ps_4_0"), "kawase_up")?;
-
-        let trans_vs_blob = compile_hlsl(
-            WALLPAPER_TRANSITIONS_HLSL,
-            s!("VSMain"),
-            s!("vs_4_0"),
-            "trans_vs",
-        )?;
-        let trans_ps_blob = compile_hlsl(
-            WALLPAPER_TRANSITIONS_HLSL,
-            s!("PSMain"),
-            s!("ps_4_0"),
-            "trans_ps",
-        )?;
-
         unsafe {
             let mut glass_vs = None;
-            device.CreateVertexShader(blob_bytes(&glass_vs_blob), None, Some(&mut glass_vs))?;
+            device.CreateVertexShader(LIQUID_GLASS_VS_CSO, None, Some(&mut glass_vs))?;
             let mut glass_ps = None;
-            device.CreatePixelShader(blob_bytes(&glass_ps_blob), None, Some(&mut glass_ps))?;
+            device.CreatePixelShader(LIQUID_GLASS_PS_CSO, None, Some(&mut glass_ps))?;
 
             let mut kawase_vs = None;
-            device.CreateVertexShader(blob_bytes(&kawase_vs_blob), None, Some(&mut kawase_vs))?;
+            device.CreateVertexShader(DUAL_KAWASE_VS_CSO, None, Some(&mut kawase_vs))?;
             let mut kawase_down_ps = None;
-            device.CreatePixelShader(
-                blob_bytes(&kawase_down_blob),
-                None,
-                Some(&mut kawase_down_ps),
-            )?;
+            device.CreatePixelShader(DUAL_KAWASE_DOWN_PS_CSO, None, Some(&mut kawase_down_ps))?;
             let mut kawase_up_ps = None;
-            device.CreatePixelShader(blob_bytes(&kawase_up_blob), None, Some(&mut kawase_up_ps))?;
+            device.CreatePixelShader(DUAL_KAWASE_UP_PS_CSO, None, Some(&mut kawase_up_ps))?;
 
             let mut transition_vs = None;
-            device.CreateVertexShader(blob_bytes(&trans_vs_blob), None, Some(&mut transition_vs))?;
+            device.CreateVertexShader(
+                WALLPAPER_TRANSITIONS_VS_CSO,
+                None,
+                Some(&mut transition_vs),
+            )?;
             let mut transition_ps = None;
-            device.CreatePixelShader(blob_bytes(&trans_ps_blob), None, Some(&mut transition_ps))?;
+            device.CreatePixelShader(
+                WALLPAPER_TRANSITIONS_PS_CSO,
+                None,
+                Some(&mut transition_ps),
+            )?;
 
             let glass_cb = create_dynamic_cb(device, std::mem::size_of::<GlassUniforms>())?;
             let kawase_cb = create_dynamic_cb(device, std::mem::size_of::<KawaseUniforms>())?;
@@ -232,10 +187,6 @@ impl CompiledGlassShaders {
     }
 }
 
-unsafe fn blob_bytes(blob: &ID3DBlob) -> &[u8] {
-    std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize())
-}
-
 unsafe fn create_dynamic_cb(device: &ID3D11Device, byte_width: usize) -> Result<ID3D11Buffer> {
     let aligned = byte_width.div_ceil(16) * 16;
     let desc = D3D11_BUFFER_DESC {
@@ -256,36 +207,21 @@ mod tests {
 
     #[test]
     fn all_embedded_hlsl_shaders_compile() {
-        compile_hlsl(LIQUID_GLASS_HLSL, s!("VSMain"), s!("vs_4_0"), "glass_vs").unwrap();
-        compile_hlsl(LIQUID_GLASS_HLSL, s!("PSMain"), s!("ps_4_0"), "glass_ps").unwrap();
-        compile_hlsl(DUAL_KAWASE_HLSL, s!("VSMain"), s!("vs_4_0"), "kawase_vs").unwrap();
-        compile_hlsl(
-            DUAL_KAWASE_HLSL,
-            s!("PSDownsample"),
-            s!("ps_4_0"),
-            "kawase_down",
-        )
-        .unwrap();
-        compile_hlsl(
-            DUAL_KAWASE_HLSL,
-            s!("PSUpsample"),
-            s!("ps_4_0"),
-            "kawase_up",
-        )
-        .unwrap();
-        compile_hlsl(
-            WALLPAPER_TRANSITIONS_HLSL,
-            s!("VSMain"),
-            s!("vs_4_0"),
-            "trans_vs",
-        )
-        .unwrap();
-        compile_hlsl(
-            WALLPAPER_TRANSITIONS_HLSL,
-            s!("PSMain"),
-            s!("ps_4_0"),
-            "trans_ps",
-        )
-        .unwrap();
+        let shaders = [
+            ("liquid_glass_vs", LIQUID_GLASS_VS_CSO),
+            ("liquid_glass_ps", LIQUID_GLASS_PS_CSO),
+            ("dual_kawase_vs", DUAL_KAWASE_VS_CSO),
+            ("dual_kawase_down_ps", DUAL_KAWASE_DOWN_PS_CSO),
+            ("dual_kawase_up_ps", DUAL_KAWASE_UP_PS_CSO),
+            ("wallpaper_transitions_vs", WALLPAPER_TRANSITIONS_VS_CSO),
+            ("wallpaper_transitions_ps", WALLPAPER_TRANSITIONS_PS_CSO),
+        ];
+        for (name, cso) in shaders {
+            assert!(cso.len() >= 4, "{name} bytecode is too short");
+            assert_eq!(&cso[..4], b"DXBC", "{name} is missing DXBC header");
+        }
+        let dev = crate::RenderDevice::new().expect("render device");
+        let _compiled =
+            CompiledGlassShaders::compile_all(&dev.d3d_device).expect("create shaders from CSO");
     }
 }
