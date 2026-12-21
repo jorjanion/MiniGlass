@@ -89,8 +89,11 @@ pub(crate) fn compute_flyout_placement(
     pad_dip: f32,
 ) -> FlyoutPlacement {
     let scale = monitor.scale_factor.max(0.5);
-    let width = ((w_dip + pad_dip * 2.0) * scale).round() as i32;
-    let height = ((h_dip + pad_dip * 2.0) * scale).round() as i32;
+    let margin = (8.0 * scale).round() as i32;
+    let max_width = (monitor.width - margin * 2).max(100);
+    let max_height = (monitor.height - margin * 2).max(100);
+    let width = (((w_dip + pad_dip * 2.0) * scale).round() as i32).clamp(1, max_width);
+    let height = (((h_dip + pad_dip * 2.0) * scale).round() as i32).clamp(1, max_height);
     let anchor_gx = dock_rect.x + (anchor_x_dip * scale).round() as i32;
     let anchor_gy = dock_rect.y + (anchor_y_dip * scale).round() as i32;
     let gap = (8.0 * scale).round() as i32;
@@ -118,8 +121,12 @@ pub(crate) fn compute_flyout_placement(
         ),
     };
 
-    let x = raw_x.clamp(monitor.x + 8, (monitor.x + monitor.width - width - 8).max(monitor.x));
-    let y = raw_y.clamp(monitor.y + 8, (monitor.y + monitor.height - height - 8).max(monitor.y));
+    let min_x = monitor.x + margin;
+    let max_x = (monitor.x + monitor.width - width - margin).max(min_x);
+    let min_y = monitor.y + margin;
+    let max_y = (monitor.y + monitor.height - height - margin).max(min_y);
+    let x = raw_x.clamp(min_x, max_x);
+    let y = raw_y.clamp(min_y, max_y);
     let local_anchor_x = ((anchor_gx - x) as f32 / scale).clamp(pad_dip, pad_dip + w_dip);
     let local_anchor_y = ((anchor_gy - y) as f32 / scale).clamp(pad_dip, pad_dip + h_dip);
     let origin_dip = match position {
@@ -1185,5 +1192,41 @@ mod tests {
         }
         assert!(!battery_widget_has_content(&cfg, &snap));
         assert_eq!(resolve_battery_dock_layout(&cfg, &snap, 320.0).0, 0.0);
+    }
+
+    #[test]
+    fn compute_flyout_placement_clamps_safely_on_small_high_dpi_portrait_monitors() {
+        let mon = MonitorInfo {
+            id: "SMALL".into(),
+            is_primary: true,
+            x: 100,
+            y: 50,
+            width: 600,
+            height: 700,
+            work_x: 100,
+            work_y: 50,
+            work_width: 600,
+            work_height: 620,
+            dpi_x: 192,
+            dpi_y: 192,
+            scale_factor: 2.0,
+            refresh_hz: 60,
+            is_portrait: true,
+            hmonitor_raw: 0,
+        };
+        let dock_rect = DockRect {
+            x: 100,
+            y: 670,
+            width: 600,
+            height: 80,
+        };
+        let pl = compute_flyout_placement(&mon, DockPosition::Bottom, dock_rect, 150.0, 0.0, 348.0, 384.0, 10.0);
+        let margin = (8.0 * mon.scale_factor).round() as i32;
+        assert!(pl.width <= mon.width - margin * 2);
+        assert!(pl.height <= mon.height - margin * 2);
+        assert!(pl.x >= mon.x + margin);
+        assert!(pl.y >= mon.y + margin);
+        assert!(pl.x + pl.width <= mon.x + mon.width - margin);
+        assert!(pl.y + pl.height <= mon.y + mon.height - margin);
     }
 }

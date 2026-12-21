@@ -5,14 +5,14 @@ use miniglass_core::{
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
-use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, WPARAM};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{BOOL, FILETIME, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
 use windows::Win32::System::Threading::{
-    AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
-    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    AttachThreadInput, GetCurrentThreadId, GetProcessTimes, OpenProcess,
+    QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     IsWindowEnabled, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
@@ -38,32 +38,61 @@ pub struct RunningWindow {
     pub rect: [i32; 4],
 }
 
+type PidCacheKey = (u32, u64);
+
 struct EnumWindowsState {
     list: Vec<RunningWindow>,
-    seen_pids: HashSet<u32>,
+    seen_pids: HashSet<PidCacheKey>,
 }
 
-type PidProcessCache = Mutex<HashMap<u32, (String, Option<String>)>>;
+type PidProcessCache = Mutex<HashMap<PidCacheKey, (String, Option<String>)>>;
 
 fn pid_process_cache() -> &'static PidProcessCache {
     static CACHE: OnceLock<PidProcessCache> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-unsafe fn cached_pid_exe_and_aumid(pid: u32, seen_pids: &mut HashSet<u32>) -> (String, Option<String>) {
+unsafe fn query_pid_creation_time(pid: u32) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
+    let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+    let mut creation = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    let ok = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user).is_ok();
+    let _ = windows::Win32::Foundation::CloseHandle(handle);
+    if ok {
+        Some((u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
+    } else {
+        None
+    }
+}
+
+unsafe fn cached_pid_exe_and_aumid(
+    pid: u32,
+    seen_pids: &mut HashSet<PidCacheKey>,
+) -> (String, Option<String>) {
     if pid == 0 {
         return (String::new(), None);
     }
-    seen_pids.insert(pid);
+    let Some(creation_time) = query_pid_creation_time(pid) else {
+        let exe = query_pid_exe(pid).unwrap_or_default();
+        let aumid = query_process_aumid(pid);
+        return (exe, aumid);
+    };
+    let key = (pid, creation_time);
+    seen_pids.insert(key);
     if let Ok(guard) = pid_process_cache().lock() {
-        if let Some(entry) = guard.get(&pid) {
+        if let Some(entry) = guard.get(&key) {
             return entry.clone();
         }
     }
     let exe = query_pid_exe(pid).unwrap_or_default();
     let aumid = query_process_aumid(pid);
     if let Ok(mut guard) = pid_process_cache().lock() {
-        guard.insert(pid, (exe.clone(), aumid.clone()));
+        guard.insert(key, (exe.clone(), aumid.clone()));
     }
     (exe, aumid)
 }
@@ -130,8 +159,8 @@ unsafe extern "system" fn open_window_rect_enum_proc(hwnd: HWND, lparam: LPARAM)
     }
 
     let mut class_buf = [0u16; 128];
-    let clen = GetClassNameW(hwnd, &mut class_buf);
-    let class_name = String::from_utf16_lossy(&class_buf[..clen as usize]);
+    let clen = GetClassNameW(hwnd, &mut class_buf).clamp(0, class_buf.len() as i32) as usize;
+    let class_name = String::from_utf16_lossy(&class_buf[..clen]);
     if matches!(
         class_name.as_str(),
         "Progman"
@@ -201,8 +230,8 @@ unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     }
 
     let mut class_buf = [0u16; 128];
-    let clen = GetClassNameW(hwnd, &mut class_buf);
-    let class_name = String::from_utf16_lossy(&class_buf[..clen as usize]);
+    let clen = GetClassNameW(hwnd, &mut class_buf).clamp(0, class_buf.len() as i32) as usize;
+    let class_name = String::from_utf16_lossy(&class_buf[..clen]);
     if matches!(
         class_name.as_str(),
         "Progman"
@@ -233,8 +262,8 @@ unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         return BOOL(1);
     }
     let mut tbuf = vec![0u16; (tlen + 1) as usize];
-    let got = GetWindowTextW(hwnd, &mut tbuf);
-    let title = String::from_utf16_lossy(&tbuf[..got as usize]);
+    let got = GetWindowTextW(hwnd, &mut tbuf).clamp(0, tbuf.len() as i32) as usize;
+    let title = String::from_utf16_lossy(&tbuf[..got]);
     if title.trim().is_empty() {
         return BOOL(1);
     }
@@ -265,21 +294,32 @@ unsafe fn query_pid_exe(pid: u32) -> Option<String> {
         return None;
     }
     let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-    let mut buf = [0u16; 512];
-    let mut size = buf.len() as u32;
-    let ok = QueryFullProcessImageNameW(
-        handle,
-        PROCESS_NAME_WIN32,
-        windows::core::PWSTR(buf.as_mut_ptr()),
-        &mut size,
-    )
-    .is_ok();
+    let mut buf_len = 512usize;
+    let result = loop {
+        let mut buf = vec![0u16; buf_len];
+        let mut size = buf.len() as u32;
+        match QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            windows::core::PWSTR(buf.as_mut_ptr()),
+            &mut size,
+        ) {
+            Ok(()) => {
+                let end = (size as usize).min(buf.len());
+                break Some(String::from_utf16_lossy(&buf[..end]));
+            }
+            Err(err)
+                if err.code()
+                    == windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER.to_hresult()
+                    && buf_len < 32_768 =>
+            {
+                buf_len = (buf_len * 2).min(32_768);
+            }
+            Err(_) => break None,
+        }
+    };
     let _ = windows::Win32::Foundation::CloseHandle(handle);
-    if ok {
-        Some(String::from_utf16_lossy(&buf[..size as usize]))
-    } else {
-        None
-    }
+    result
 }
 
 unsafe fn find_hosted_uwp_child_pid(parent: HWND, host_pid: u32) -> Option<u32> {
@@ -307,7 +347,7 @@ unsafe fn find_hosted_uwp_child_pid(parent: HWND, host_pid: u32) -> Option<u32> 
 
 unsafe fn query_hwnd_exe_and_aumid(
     hwnd: HWND,
-    seen_pids: &mut HashSet<u32>,
+    seen_pids: &mut HashSet<PidCacheKey>,
 ) -> (String, Option<String>) {
     let mut pid = 0u32;
     GetWindowThreadProcessId(hwnd, Some(&mut pid));
@@ -462,13 +502,13 @@ pub fn is_uac_prompt_window(hwnd_raw: isize) -> bool {
             return false;
         }
         let mut class_buf = [0u16; 128];
-        let clen = GetClassNameW(hwnd, &mut class_buf) as usize;
+        let clen = GetClassNameW(hwnd, &mut class_buf).clamp(0, class_buf.len() as i32) as usize;
         let class_name = String::from_utf16_lossy(&class_buf[..clen]);
 
         let tlen = GetWindowTextLengthW(hwnd);
         let title = if tlen > 0 {
             let mut tbuf = vec![0u16; (tlen + 1) as usize];
-            let got = GetWindowTextW(hwnd, &mut tbuf) as usize;
+            let got = GetWindowTextW(hwnd, &mut tbuf).clamp(0, tbuf.len() as i32) as usize;
             String::from_utf16_lossy(&tbuf[..got])
         } else {
             String::new()
@@ -616,17 +656,56 @@ pub fn trigger_windows_notification_center() {
     }
 }
 
+pub(crate) fn quote_windows_arg(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
 pub fn launch_app(exec_path: &str, args: &str) {
     let exec_w: Vec<u16> = exec_path.encode_utf16().chain(std::iter::once(0)).collect();
     let args_w: Vec<u16> = args.encode_utf16().chain(std::iter::once(0)).collect();
     let verb: Vec<u16> = "open\0".encode_utf16().collect();
     unsafe {
         if extract_aumid_from_exec_path(exec_path).is_some() {
+            let explorer = miniglass_core::windows_exe("explorer.exe");
+            let explorer_w: Vec<u16> = explorer
+                .to_string_lossy()
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let quoted_param = quote_windows_arg(exec_path);
+            let param_w: Vec<u16> = quoted_param
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
             let _ = windows::Win32::UI::Shell::ShellExecuteW(
                 None,
                 PCWSTR(verb.as_ptr()),
-                w!("explorer.exe"),
-                PCWSTR(exec_w.as_ptr()),
+                PCWSTR(explorer_w.as_ptr()),
+                PCWSTR(param_w.as_ptr()),
                 PCWSTR::null(),
                 windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
             );
@@ -659,8 +738,7 @@ pub fn format_dropped_file_args(base_args: &str, files: &[String]) -> String {
         if trimmed.is_empty() {
             continue;
         }
-        let escaped = trimmed.replace('"', "\\\"");
-        parts.push(format!("\"{escaped}\""));
+        parts.push(quote_windows_arg(trimmed));
     }
     parts.join(" ")
 }
@@ -679,6 +757,17 @@ pub fn launch_app_with_files(exec_path: &str, base_args: &str, files: &[String])
             .ends_with("applicationframehost.exe")
     {
         open_files_with_shell(files);
+        return;
+    }
+    let is_batch_script = Path::new(trimmed_exec)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("bat") || e.eq_ignore_ascii_case("cmd"));
+    if is_batch_script {
+        tracing::warn!(
+            "Refusing to pass dropped file arguments to batch interpreter: {}",
+            trimmed_exec
+        );
         return;
     }
     let combined_args = format_dropped_file_args(base_args, files);
@@ -967,5 +1056,19 @@ mod tests {
             "Chrome_WidgetWin_1",
             "New Tab"
         ));
+    }
+
+    #[test]
+    fn format_dropped_file_args_escapes_trailing_backslashes_quotes_and_spaces() {
+        let files = vec![
+            r"C:\".to_string(),
+            r"D:\folder\".to_string(),
+            r#"C:\dir with spaces\file "name".txt"#.to_string(),
+            r#"C:\edge\"case\"#.to_string(),
+        ];
+        assert_eq!(
+            format_dropped_file_args("--open", &files),
+            r#"--open "C:\\" "D:\folder\\" "C:\dir with spaces\file \"name\".txt" "C:\edge\\\"case\\""#
+        );
     }
 }

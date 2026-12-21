@@ -72,16 +72,24 @@ pub fn default_downloads_dir() -> PathBuf {
     PathBuf::from(r"C:\Users\Public\Downloads")
 }
 
+fn is_unc_path(path: &str) -> bool {
+    path.starts_with(r"\\") || path.starts_with("//")
+}
+
 pub fn resolve_stack_folder(configured_path: &str) -> PathBuf {
     let trimmed = configured_path.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || is_unc_path(trimmed) {
         return default_downloads_dir();
     }
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        let expanded = trimmed.replace("%USERPROFILE%", &profile);
-        return PathBuf::from(expanded);
+    let expanded = if let Ok(profile) = std::env::var("USERPROFILE") {
+        trimmed.replace("%USERPROFILE%", &profile)
+    } else {
+        trimmed.to_string()
+    };
+    if is_unc_path(&expanded) {
+        return default_downloads_dir();
     }
-    PathBuf::from(trimmed)
+    PathBuf::from(expanded)
 }
 
 pub fn scan_stack_folder(folder: &Path, max_items: usize) -> Vec<StackFileEntry> {
@@ -167,15 +175,18 @@ pub fn open_stack_item(path: &Path) {
 }
 
 pub fn reveal_stack_item_in_explorer(path: &Path) {
-    let arg = format!("/select,\"{}\"", path.to_string_lossy());
-    let _ = Command::new("explorer.exe")
+    let explorer = miniglass_core::windows_exe("explorer.exe");
+    let quoted = crate::windows_enum::quote_windows_arg(&path.to_string_lossy());
+    let arg = format!("/select,{quoted}");
+    let _ = Command::new(explorer)
         .raw_arg(arg)
         .creation_flags(CREATE_NO_WINDOW)
         .spawn();
 }
 
 pub fn open_stack_folder(folder: &Path) {
-    let _ = Command::new("explorer.exe")
+    let explorer = miniglass_core::windows_exe("explorer.exe");
+    let _ = Command::new(explorer)
         .arg(folder)
         .creation_flags(CREATE_NO_WINDOW)
         .spawn();
@@ -932,6 +943,14 @@ mod tests {
             .file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.eq_ignore_ascii_case("Downloads")));
+    }
+
+    #[test]
+    fn resolve_stack_folder_rejects_unc_paths() {
+        let fallback = default_downloads_dir();
+        assert_eq!(resolve_stack_folder(r"\\server\share"), fallback);
+        assert_eq!(resolve_stack_folder(r"\\?\UNC\server\share"), fallback);
+        assert_eq!(resolve_stack_folder("//server/share/folder"), fallback);
     }
 
     #[test]

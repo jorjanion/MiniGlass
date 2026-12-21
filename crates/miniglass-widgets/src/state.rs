@@ -340,9 +340,9 @@ fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
     era * 146097 + doe - 719468
 }
 
-fn parse_iso_ymd(raw: &str) -> Option<(i32, u32, u32, &str)> {
+pub(crate) fn parse_iso_ymd(raw: &str) -> Option<(i32, u32, u32, &str)> {
     let s = raw.trim();
-    if s.len() < 10 {
+    if s.len() < 10 || !s.is_char_boundary(10) || !s.as_bytes()[..10].is_ascii() {
         return None;
     }
     let (date_part, rest) = s.split_at(10);

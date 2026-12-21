@@ -39,6 +39,34 @@ use crate::state::{
 };
 use crate::widgets::draw_widget_d2d;
 
+const MAX_QUICK_NOTE_CHARS: usize = 16_384;
+const MAX_TODOS_COUNT: usize = 500;
+const MAX_THUMBNAIL_DIM: u32 = 2048;
+
+fn compute_artwork_sig(title: &str, artist: &str, thumb: Option<&[u8]>) -> String {
+    let (len, hash) = match thumb {
+        Some(bytes) => {
+            let mut h = DefaultHasher::new();
+            bytes.hash(&mut h);
+            (bytes.len(), h.finish())
+        }
+        None => (0, 0),
+    };
+    format!("{title}:{artist}:{len}:{hash:016x}")
+}
+
+fn decode_bounded_thumbnail(bytes: &[u8]) -> Option<image::RgbaImage> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_THUMBNAIL_DIM);
+    limits.max_image_height = Some(MAX_THUMBNAIL_DIM);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    Some(reader.decode().ok()?.to_rgba8())
+}
+
 struct WidgetWindow {
     _id: String,
     surface: CompositionSurface,
@@ -415,6 +443,9 @@ impl WidgetsController {
         if text.is_empty() {
             return false;
         }
+        if cfg.widgets.todos.len() >= MAX_TODOS_COUNT {
+            return false;
+        }
         let deadline = resolve_deadline_value(
             win.todo_draft_deadline.as_deref(),
             &win.todo_custom_deadline_buf,
@@ -547,7 +578,9 @@ impl WidgetsController {
                 }
             }
             TodoInputFocus::QuickNote => {
-                if !ch.is_control() || ch == '\r' || ch == '\n' {
+                if (!ch.is_control() || ch == '\r' || ch == '\n')
+                    && cfg.widgets.quick_note.chars().count() < MAX_QUICK_NOTE_CHARS
+                {
                     if ch == '\r' {
                         cfg.widgets.quick_note.push('\n');
                     } else {
@@ -1292,12 +1325,15 @@ impl WidgetsController {
 
             // Decode SMTC album art if changed
             if inst.kind == WidgetKind::MediaPlayer {
-                let thumb_len = media.thumbnail_bytes.as_ref().map(|b| b.len()).unwrap_or(0);
-                let sig = format!("{}:{}:{}", media.title, media.artist, thumb_len);
+                let sig = compute_artwork_sig(
+                    &media.title,
+                    &media.artist,
+                    media.thumbnail_bytes.as_deref(),
+                );
                 if sig != win.last_album_sig {
                     win.last_album_sig = sig;
                     win.album_art_bmp = media.thumbnail_bytes.as_ref().and_then(|bytes| {
-                        let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+                        let img = decode_bounded_thumbnail(bytes)?;
                         let (aw, ah) = img.dimensions();
                         create_bitmap_from_rgba(&win.surface.d2d_ctx, aw, ah, img.as_raw())
                     });
@@ -1753,5 +1789,30 @@ mod tests {
         assert!(focus_opacity_multiplier(WidgetKind::MediaPlayer, true) < 0.6);
         assert!(focus_opacity_multiplier(WidgetKind::SystemMonitor, true) < 0.6);
         assert!(focus_opacity_multiplier(WidgetKind::TodoNotes, true) < 0.6);
+    }
+
+    #[test]
+    fn parse_iso_ymd_and_classify_deadline_handle_non_ascii_utf8() {
+        use crate::state::parse_iso_ymd;
+        use miniglass_core::i18n::Language;
+
+        let today = (2026, 12, 8);
+        for input in [
+            "mañana por la tarde",
+            "日本語の期限です",
+            "🔥🔥🔥🔥🔥",
+        ] {
+            assert_eq!(parse_iso_ymd(input), None, "input={input}");
+            let (label, urgency) = classify_deadline(input, today, Language::En);
+            assert_eq!(label, input);
+            assert_eq!(urgency, DeadlineUrgency::Normal);
+        }
+    }
+
+    #[test]
+    fn artwork_sig_distinguishes_same_length_thumbnails() {
+        let a = compute_artwork_sig("Track", "Artist", Some(b"1234"));
+        let b = compute_artwork_sig("Track", "Artist", Some(b"5678"));
+        assert_ne!(a, b);
     }
 }
