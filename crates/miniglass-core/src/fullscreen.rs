@@ -110,6 +110,46 @@ unsafe fn query_window_bounds(hwnd: HWND) -> Option<RECT> {
     }
 }
 
+/// Returns `true` when the foreground application window is a normal maximized window with
+/// standard frame styles (caption, thickframe, or dialog frame) rather than a borderless or
+/// exclusive fullscreen surface.
+pub fn is_normal_maximized_window(fg_is_app: bool, style: u32, is_zoomed: bool) -> bool {
+    fg_is_app && is_zoomed && !is_borderless_fullscreen_style(style, true)
+}
+
+fn classify_fullscreen_state(
+    fg_is_app: bool,
+    fg_hmon: Option<isize>,
+    style: u32,
+    is_zoomed: bool,
+    quns_is_d3d: bool,
+    quns_is_presentation: bool,
+    borderless_covers_monitor: bool,
+) -> FullscreenReport {
+    if is_normal_maximized_window(fg_is_app, style, is_zoomed) {
+        return FullscreenReport::default();
+    }
+    if quns_is_d3d {
+        return FullscreenReport {
+            state: FullscreenState::D3dFullscreen,
+            monitor_hmon: fg_hmon,
+        };
+    }
+    if quns_is_presentation {
+        return FullscreenReport {
+            state: FullscreenState::PresentationOrBusy,
+            monitor_hmon: fg_hmon,
+        };
+    }
+    if fg_is_app && is_borderless_fullscreen_style(style, is_zoomed) && borderless_covers_monitor {
+        return FullscreenReport {
+            state: FullscreenState::BorderlessFullscreenWindow,
+            monitor_hmon: fg_hmon,
+        };
+    }
+    FullscreenReport::default()
+}
+
 pub fn query_fullscreen_report() -> FullscreenReport {
     unsafe {
         let fg = GetForegroundWindow();
@@ -131,53 +171,63 @@ pub fn query_fullscreen_report() -> FullscreenReport {
             None
         };
 
-        if let Ok(state) = SHQueryUserNotificationState() {
-            if state == QUNS_RUNNING_D3D_FULL_SCREEN {
-                return FullscreenReport {
-                    state: FullscreenState::D3dFullscreen,
-                    monitor_hmon: fg_hmon,
-                };
-            }
-            if state == QUNS_PRESENTATION_MODE {
-                return FullscreenReport {
-                    state: FullscreenState::PresentationOrBusy,
-                    monitor_hmon: fg_hmon,
-                };
-            }
-        }
+        let (style, zoomed) = if fg_is_app {
+            (
+                GetWindowLongW(fg, GWL_STYLE) as u32,
+                IsZoomed(fg).as_bool(),
+            )
+        } else {
+            (0, false)
+        };
 
-        if !fg_is_app {
+        // Never let transient QUNS_RUNNING_D3D_FULL_SCREEN / presentation states hide the dock
+        // while a normal maximized app window is focused during a work-area transition.
+        if is_normal_maximized_window(fg_is_app, style, zoomed) {
             return FullscreenReport::default();
         }
 
-        let style = GetWindowLongW(fg, GWL_STYLE) as u32;
-        let zoomed = IsZoomed(fg).as_bool();
-        if !is_borderless_fullscreen_style(style, zoomed) {
-            return FullscreenReport::default();
-        }
+        let (quns_is_d3d, quns_is_presentation) = match SHQueryUserNotificationState() {
+            Ok(state) => (
+                state == QUNS_RUNNING_D3D_FULL_SCREEN,
+                state == QUNS_PRESENTATION_MODE,
+            ),
+            Err(_) => (false, false),
+        };
 
-        if let Some(win_rect) = query_window_bounds(fg) {
-            let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
-            let mut mi = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-                let mr = mi.rcMonitor;
-                if win_rect.left <= mr.left + 1
-                    && win_rect.top <= mr.top + 1
-                    && win_rect.right >= mr.right - 1
-                    && win_rect.bottom >= mr.bottom - 1
-                {
-                    return FullscreenReport {
-                        state: FullscreenState::BorderlessFullscreenWindow,
-                        monitor_hmon: Some(hmon.0 as isize),
-                    };
+        let mut borderless_covers_monitor = false;
+        let mut target_hmon = fg_hmon;
+        if fg_is_app && !quns_is_d3d && !quns_is_presentation && is_borderless_fullscreen_style(style, zoomed)
+        {
+            if let Some(win_rect) = query_window_bounds(fg) {
+                let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                    let mr = mi.rcMonitor;
+                    if win_rect.left <= mr.left + 1
+                        && win_rect.top <= mr.top + 1
+                        && win_rect.right >= mr.right - 1
+                        && win_rect.bottom >= mr.bottom - 1
+                    {
+                        borderless_covers_monitor = true;
+                        target_hmon = Some(hmon.0 as isize);
+                    }
                 }
             }
         }
+
+        classify_fullscreen_state(
+            fg_is_app,
+            target_hmon,
+            style,
+            zoomed,
+            quns_is_d3d,
+            quns_is_presentation,
+            borderless_covers_monitor,
+        )
     }
-    FullscreenReport::default()
 }
 
 pub fn is_fullscreen_or_busy() -> FullscreenState {
@@ -287,5 +337,45 @@ mod tests {
         };
         assert!(d3d_unknown_mon.is_fullscreen_on_monitor(101));
         assert!(d3d_unknown_mon.is_fullscreen_on_monitor(202));
+    }
+
+    #[test]
+    fn zoomed_framed_window_suppresses_false_quns_fullscreen() {
+        let framed_style = WS_CAPTION.0 | WS_THICKFRAME.0;
+        assert!(is_normal_maximized_window(true, framed_style, true));
+        assert!(!is_normal_maximized_window(true, framed_style, false));
+        assert!(!is_normal_maximized_window(false, framed_style, true));
+
+        // Even if QUNS transiently flags D3D or Presentation mode while rcWork transitions,
+        // a zoomed window with WS_CAPTION | WS_THICKFRAME must stay Normal.
+        assert_eq!(
+            classify_fullscreen_state(true, Some(202), framed_style, true, true, false, true),
+            FullscreenReport::default()
+        );
+        assert_eq!(
+            classify_fullscreen_state(true, Some(202), framed_style, true, false, true, true),
+            FullscreenReport::default()
+        );
+        assert_eq!(
+            classify_fullscreen_state(true, Some(202), framed_style, true, false, false, true),
+            FullscreenReport::default()
+        );
+
+        // Genuine borderless fullscreen still triggers D3D / Presentation / Borderless detection.
+        let borderless_style = 0x9600_0000;
+        assert_eq!(
+            classify_fullscreen_state(true, Some(202), borderless_style, false, true, false, true),
+            FullscreenReport {
+                state: FullscreenState::D3dFullscreen,
+                monitor_hmon: Some(202),
+            }
+        );
+        assert_eq!(
+            classify_fullscreen_state(true, Some(202), borderless_style, true, false, false, true),
+            FullscreenReport {
+                state: FullscreenState::BorderlessFullscreenWindow,
+                monitor_hmon: Some(202),
+            }
+        );
     }
 }

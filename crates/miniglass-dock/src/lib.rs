@@ -966,10 +966,28 @@ impl DockController {
         cfg: &MiniGlassConfig,
         monitors: &[MonitorInfo],
     ) -> bool {
-        let (reservations, fallback_rects, changed) =
-            self.collect_work_area_updates(cfg, monitors, Instant::now());
+        if monitors.is_empty() {
+            return false;
+        }
+        let now = Instant::now();
+        let prev_reservations = self.last_reservations.clone();
+        let prev_had_reserved = self.any_work_reserved;
+        let (mut reservations, fallback_rects, changed) =
+            self.collect_work_area_updates(cfg, monitors, now);
         if !changed {
             return false;
+        }
+        let reservations_changed =
+            prev_reservations != self.last_reservations || (prev_had_reserved && !self.any_work_reserved);
+        if cfg.taskbar.hide_native && !reservations_changed {
+            reservations.retain(|r| {
+                self.last_work_area_applied_at
+                    .get(&r.monitor_id)
+                    .is_some_and(|(last_at, _, attempts)| *last_at == now && *attempts > 0)
+            });
+            if reservations.is_empty() && fallback_rects.is_empty() {
+                return false;
+            }
         }
         sync_reserved_appbars_async(reservations, fallback_rects, cfg.taskbar.hide_native);
         true

@@ -2,6 +2,7 @@ use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::w;
@@ -32,6 +33,7 @@ use crate::monitors::{enumerate_monitors, MonitorInfo};
 struct WorkAreaBatch {
     rects: Vec<RECT>,
     rehide_taskbar: bool,
+    gen: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,8 +121,59 @@ enum AppBarCommand {
         reservations: Vec<AppBarReservation>,
         fallback_work_rects: Vec<RECT>,
         rehide_taskbar: bool,
+        gen: u64,
     },
     RemoveAll,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SyncAppBarPlan {
+    PureWorkArea(Vec<RECT>),
+    AppBarSentinels {
+        reservations: Vec<AppBarReservation>,
+        fallback_work_rects: Vec<RECT>,
+    },
+}
+
+fn plan_reserved_appbars(
+    reservations: Vec<AppBarReservation>,
+    fallback_work_rects: Vec<RECT>,
+    rehide_taskbar: bool,
+) -> SyncAppBarPlan {
+    if rehide_taskbar {
+        let mut all_rects: Vec<RECT> = reservations.into_iter().map(|r| r.work_rect).collect();
+        all_rects.extend(fallback_work_rects);
+        SyncAppBarPlan::PureWorkArea(all_rects)
+    } else {
+        SyncAppBarPlan::AppBarSentinels {
+            reservations,
+            fallback_work_rects,
+        }
+    }
+}
+
+const APPBAR_POS_COOLDOWN: Duration = Duration::from_millis(500);
+const APPBAR_MAX_CONSECUTIVE_REPOSITIONS: u8 = 3;
+const APPBAR_BACKOFF_COOLDOWN: Duration = Duration::from_secs(30);
+
+fn should_reposition_appbar(
+    last_positioned_at: Option<Instant>,
+    attempts: u8,
+    now: Instant,
+) -> Option<u8> {
+    if let Some(last) = last_positioned_at {
+        let elapsed = now.saturating_duration_since(last);
+        if elapsed < APPBAR_POS_COOLDOWN {
+            return None;
+        }
+        if attempts >= APPBAR_MAX_CONSECUTIVE_REPOSITIONS {
+            if elapsed < APPBAR_BACKOFF_COOLDOWN {
+                return None;
+            }
+            return Some(1);
+        }
+    }
+    Some(attempts.saturating_add(1))
 }
 
 struct AppBarSentinelEntry {
@@ -128,6 +181,7 @@ struct AppBarSentinelEntry {
     reservation: AppBarReservation,
     last_rc: Option<RECT>,
     last_positioned_at: Option<Instant>,
+    reposition_attempts: u8,
 }
 
 struct AppBarThreadState {
@@ -137,11 +191,26 @@ struct AppBarThreadState {
 const WM_APPBAR_CALLBACK: u32 = WM_APP + 0x55;
 const WM_APPBAR_COMMAND: u32 = WM_APP + 0x56;
 
+static WORKAREA_GENERATION: AtomicU64 = AtomicU64::new(0);
+static LAST_AUTOHIDE_SET_AT: Mutex<Option<Instant>> = Mutex::new(None);
 static WORKAREA_TX: OnceLock<mpsc::Sender<WorkAreaBatch>> = OnceLock::new();
+static APPBAR_CTRL_INIT: Mutex<()> = Mutex::new(());
 static APPBAR_CTRL: OnceLock<(isize, std::sync::Arc<AppBarThreadStateWrapper>)> = OnceLock::new();
 static REGISTERED_APPBAR_HWNDS: OnceLock<Mutex<Vec<isize>>> = OnceLock::new();
 static ORIGINAL_APPBAR_STATE: Mutex<Option<u32>> = Mutex::new(None);
 static ORIGINAL_EX_STYLES: OnceLock<Mutex<HashMap<isize, isize>>> = OnceLock::new();
+
+fn current_workarea_generation() -> u64 {
+    WORKAREA_GENERATION.load(Ordering::Acquire)
+}
+
+fn bump_workarea_generation() -> u64 {
+    WORKAREA_GENERATION.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+fn is_workarea_generation_current(gen: u64) -> bool {
+    WORKAREA_GENERATION.load(Ordering::Acquire) == gen
+}
 
 struct AppBarThreadStateWrapper {
     pending: Mutex<Option<AppBarCommand>>,
@@ -236,24 +305,52 @@ fn work_area_sender() -> &'static mpsc::Sender<WorkAreaBatch> {
         let _ = std::thread::Builder::new()
             .name("miniglass-workarea".into())
             .spawn(move || {
-                while let Ok(mut batch) = rx.recv() {
+                let mut next_batch: Option<WorkAreaBatch> = None;
+                loop {
+                    let mut batch = match next_batch.take() {
+                        Some(b) => b,
+                        None => match rx.recv() {
+                            Ok(b) => b,
+                            Err(_) => return,
+                        },
+                    };
                     while let Ok(newer) = rx.try_recv() {
                         batch = newer;
+                    }
+                    if !is_workarea_generation_current(batch.gen) {
+                        continue;
                     }
                     if batch.rehide_taskbar {
                         enforce_native_taskbars_hidden();
                     }
+                    if !is_workarea_generation_current(batch.gen) {
+                        continue;
+                    }
                     let updated = apply_work_areas_deduped(&batch.rects);
-                    if (batch.rehide_taskbar && (updated > 0 || is_native_taskbar_visible()))
-                        || updated > 0
-                    {
+                    if !is_workarea_generation_current(batch.gen) {
+                        continue;
+                    }
+                    if updated > 0 || (batch.rehide_taskbar && is_native_taskbar_visible()) {
                         if batch.rehide_taskbar {
                             enforce_native_taskbars_hidden();
                         }
                         for delay_ms in [50u64, 180, 450] {
-                            std::thread::sleep(Duration::from_millis(delay_ms));
+                            match rx.recv_timeout(Duration::from_millis(delay_ms)) {
+                                Ok(newer) => {
+                                    next_batch = Some(newer);
+                                    break;
+                                }
+                                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                            }
+                            if !is_workarea_generation_current(batch.gen) {
+                                break;
+                            }
                             if batch.rehide_taskbar {
                                 enforce_native_taskbars_hidden();
+                            }
+                            if !is_workarea_generation_current(batch.gen) {
+                                break;
                             }
                             let _ = apply_work_areas_deduped(&batch.rects);
                         }
@@ -290,9 +387,11 @@ pub fn apply_monitor_work_areas_async(rects: Vec<RECT>, rehide_taskbar: bool) {
     if rects.is_empty() && !rehide_taskbar {
         return;
     }
+    let gen = current_workarea_generation();
     let _ = work_area_sender().send(WorkAreaBatch {
         rects,
         rehide_taskbar,
+        gen,
     });
 }
 
@@ -403,9 +502,25 @@ fn sync_appbar_entries(
     reservations: Vec<AppBarReservation>,
     fallback_work_rects: Vec<RECT>,
     rehide_taskbar: bool,
+    gen: u64,
 ) {
+    if !is_workarea_generation_current(gen) {
+        return;
+    }
+
     if rehide_taskbar {
+        remove_all_appbar_entries(state);
         enforce_native_taskbars_hidden();
+        if !is_workarea_generation_current(gen) {
+            return;
+        }
+        let mut all_rects: Vec<RECT> = reservations.into_iter().map(|r| r.work_rect).collect();
+        all_rects.extend(fallback_work_rects);
+        let _ = apply_work_areas_deduped(&all_rects);
+        if is_workarea_generation_current(gen) {
+            enforce_native_taskbars_hidden();
+        }
+        return;
     }
 
     // Remove sentinels for monitors no longer in ReserveWorkArea mode
@@ -426,14 +541,25 @@ fn sync_appbar_entries(
         }
     }
 
+    if !is_workarea_generation_current(gen) {
+        return;
+    }
+
     if !fallback_work_rects.is_empty() {
         let _ = apply_work_areas_deduped(&fallback_work_rects);
     }
 
-    let mut unverified_work_rects = Vec::new();
+    // When AppBar sentinels are active, never mix ABM_SETPOS with SPI_SETWORKAREA on the same
+    // monitor, because Explorer reacts by reverting rcWork and sending ABN_POSCHANGED in a loop.
     for res in reservations {
+        if !is_workarea_generation_current(gen) {
+            return;
+        }
         if let Some(entry) = state.sentinels.get_mut(&res.monitor_id) {
-            entry.reservation = res.clone();
+            if entry.reservation != res {
+                entry.reposition_attempts = 0;
+            }
+            entry.reservation = res;
             register_and_position_appbar(entry);
         } else if let Some(hwnd) = create_appbar_sentinel_window(&res.monitor_id, state_ptr) {
             let mut abd_new = APPBARDATA {
@@ -452,24 +578,11 @@ fn sync_appbar_entries(
                 reservation: res.clone(),
                 last_rc: None,
                 last_positioned_at: None,
+                reposition_attempts: 0,
             };
             register_and_position_appbar(&mut entry);
-            state.sentinels.insert(res.monitor_id.clone(), entry);
+            state.sentinels.insert(res.monitor_id, entry);
         }
-
-        if current_work_area_for_target(res.work_rect)
-            .is_some_and(|cur| !rects_equal(cur, res.work_rect))
-        {
-            unverified_work_rects.push(res.work_rect);
-        }
-    }
-
-    if !unverified_work_rects.is_empty() {
-        let _ = apply_work_areas_deduped(&unverified_work_rects);
-    }
-
-    if rehide_taskbar {
-        enforce_native_taskbars_hidden();
     }
 }
 
@@ -500,13 +613,14 @@ unsafe extern "system" fn appbar_ctrl_wnd_proc(
     if !ptr.is_null() {
         let wrapper = &*ptr;
         if msg == WM_APPBAR_COMMAND {
-            if let Some(cmd) = wrapper.pending.lock().take() {
-                if let Some(mut guard) = wrapper.inner.try_lock() {
+            if let Some(mut guard) = wrapper.inner.try_lock() {
+                if let Some(cmd) = wrapper.pending.lock().take() {
                     match cmd {
                         AppBarCommand::Sync {
                             reservations,
                             fallback_work_rects,
                             rehide_taskbar,
+                            gen,
                         } => {
                             sync_appbar_entries(
                                 &mut guard,
@@ -514,6 +628,7 @@ unsafe extern "system" fn appbar_ctrl_wnd_proc(
                                 reservations,
                                 fallback_work_rects,
                                 rehide_taskbar,
+                                gen,
                             );
                         }
                         AppBarCommand::RemoveAll => {
@@ -521,6 +636,9 @@ unsafe extern "system" fn appbar_ctrl_wnd_proc(
                         }
                     }
                 }
+            } else {
+                // Re-post so the pending command is processed once the re-entrant lock unwinds.
+                let _ = PostMessageW(hwnd, WM_APPBAR_COMMAND, WPARAM(0), LPARAM(0));
             }
             return LRESULT(0);
         }
@@ -553,12 +671,13 @@ unsafe extern "system" fn appbar_sentinel_wnd_proc(
                 .values_mut()
                 .find(|e| e.hwnd_raw == hwnd_raw)
             {
-                if entry
-                    .last_positioned_at
-                    .is_some_and(|t| t.elapsed() < Duration::from_millis(500))
-                {
+                let Some(next_attempts) = should_reposition_appbar(
+                    entry.last_positioned_at,
+                    entry.reposition_attempts,
+                    Instant::now(),
+                ) else {
                     return LRESULT(0);
-                }
+                };
                 if !active_monitor_matches_rect(entry.reservation.monitor_rect) {
                     return LRESULT(0);
                 }
@@ -566,7 +685,10 @@ unsafe extern "system" fn appbar_sentinel_wnd_proc(
                 let drifted = current_work_area_for_target(res_work)
                     .is_some_and(|cur| !rects_equal(cur, res_work));
                 if drifted {
+                    entry.reposition_attempts = next_attempts;
                     register_and_position_appbar(entry);
+                } else {
+                    entry.reposition_attempts = 0;
                 }
             }
         }
@@ -576,6 +698,10 @@ unsafe extern "system" fn appbar_sentinel_wnd_proc(
 }
 
 fn appbar_controller() -> Option<&'static (isize, std::sync::Arc<AppBarThreadStateWrapper>)> {
+    if let Some(ctrl) = APPBAR_CTRL.get() {
+        return Some(ctrl);
+    }
+    let _init_guard = APPBAR_CTRL_INIT.lock();
     if let Some(ctrl) = APPBAR_CTRL.get() {
         return Some(ctrl);
     }
@@ -639,35 +765,51 @@ fn appbar_controller() -> Option<&'static (isize, std::sync::Arc<AppBarThreadSta
     Some(APPBAR_CTRL.get_or_init(|| (hwnd_raw, wrapper)))
 }
 
-/// Registers and positions per-monitor Win32 AppBars asynchronously so Windows Explorer
-/// and DWM reserve work area across all monitors (including vertical/portrait secondary displays)
-/// and immediately resize already-maximized windows without blocking the UI thread.
+/// Registers and positions per-monitor Win32 AppBars asynchronously when `rehide_taskbar` is
+/// `false`. When `rehide_taskbar` is `true`, removes any existing AppBar sentinels and applies
+/// per-monitor work-area reservations purely via `SPI_SETWORKAREA` so Explorer never shows the
+/// duplicate auto-hide toolbar dialog or loops `ABM_SETPOS` against `SPI_SETWORKAREA`.
 pub fn sync_reserved_appbars_async(
     reservations: Vec<AppBarReservation>,
     fallback_work_rects: Vec<RECT>,
     rehide_taskbar: bool,
 ) {
-    if !reservations.is_empty() || !registered_appbar_hwnds().lock().is_empty() {
-        if let Some((hwnd_raw, wrapper)) = appbar_controller() {
-            *wrapper.pending.lock() = Some(AppBarCommand::Sync {
-                reservations,
-                fallback_work_rects,
-                rehide_taskbar,
-            });
-            unsafe {
-                let _ = PostMessageW(
-                    HWND(*hwnd_raw as *mut std::ffi::c_void),
-                    WM_APPBAR_COMMAND,
-                    WPARAM(0),
-                    LPARAM(0),
-                );
+    let gen = current_workarea_generation();
+    match plan_reserved_appbars(reservations, fallback_work_rects, rehide_taskbar) {
+        SyncAppBarPlan::PureWorkArea(all_rects) => {
+            if !registered_appbar_hwnds().lock().is_empty() {
+                remove_all_reserved_appbars();
             }
-            return;
+            apply_monitor_work_areas_async(all_rects, true);
+        }
+        SyncAppBarPlan::AppBarSentinels {
+            reservations,
+            fallback_work_rects,
+        } => {
+            if !reservations.is_empty() || !registered_appbar_hwnds().lock().is_empty() {
+                if let Some((hwnd_raw, wrapper)) = appbar_controller() {
+                    *wrapper.pending.lock() = Some(AppBarCommand::Sync {
+                        reservations,
+                        fallback_work_rects,
+                        rehide_taskbar: false,
+                        gen,
+                    });
+                    unsafe {
+                        let _ = PostMessageW(
+                            HWND(*hwnd_raw as *mut std::ffi::c_void),
+                            WM_APPBAR_COMMAND,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                    return;
+                }
+            }
+            let mut all_rects: Vec<RECT> = reservations.into_iter().map(|r| r.work_rect).collect();
+            all_rects.extend(fallback_work_rects);
+            apply_monitor_work_areas_async(all_rects, false);
         }
     }
-    let mut all_rects: Vec<RECT> = reservations.into_iter().map(|r| r.work_rect).collect();
-    all_rects.extend(fallback_work_rects);
-    apply_monitor_work_areas_async(all_rects, rehide_taskbar);
 }
 
 /// Immediately unregisters every reserved Win32 AppBar (safe to call on shutdown or panic).
@@ -820,6 +962,13 @@ unsafe fn uncloak_taskbar(hwnd: HWND) {
         if cur_ex != ex {
             let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
         }
+    } else {
+        // Crash recovery: original ex-style was not recorded in this process.
+        let cur_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let cleared = cur_ex & !(WS_EX_LAYERED.0 as isize);
+        if cleared != cur_ex {
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, cleared);
+        }
     }
 }
 
@@ -848,6 +997,7 @@ pub fn hide_native_taskbar() {
         let cur_state = get_appbar_state(primary_hwnd);
         if (cur_state & ABS_AUTOHIDE) == 0 {
             set_appbar_state(primary_hwnd, cur_state | ABS_AUTOHIDE);
+            *LAST_AUTOHIDE_SET_AT.lock() = Some(Instant::now());
         }
     }
 
@@ -861,14 +1011,9 @@ pub fn hide_native_taskbar() {
 /// Re-hides any primary or secondary Windows taskbar that Explorer re-showed
 /// while keeping it 0%-alpha cloaked so `SPI_SETWORKAREA` transitions never flash pixels.
 pub fn enforce_native_taskbars_hidden() {
+    const AUTOHIDE_SET_COOLDOWN: Duration = Duration::from_secs(5);
     let hwnds = find_all_taskbars();
     for (hwnd, is_primary) in hwnds {
-        if is_primary {
-            let cur_state = get_appbar_state(hwnd);
-            if (cur_state & ABS_AUTOHIDE) == 0 {
-                set_appbar_state(hwnd, cur_state | ABS_AUTOHIDE);
-            }
-        }
         unsafe {
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             let has_layered = (ex & WS_EX_LAYERED.0 as isize) != 0;
@@ -876,7 +1021,20 @@ pub fn enforce_native_taskbars_hidden() {
             let alpha_nonzero = !has_layered
                 || GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), None).is_err()
                 || alpha != 0;
-            if alpha_nonzero || IsWindowVisible(hwnd).as_bool() {
+            let visible = IsWindowVisible(hwnd).as_bool();
+            if is_primary {
+                let cur_state = get_appbar_state(hwnd);
+                if (cur_state & ABS_AUTOHIDE) == 0 {
+                    let allow_set = LAST_AUTOHIDE_SET_AT
+                        .lock()
+                        .is_none_or(|t| t.elapsed() >= AUTOHIDE_SET_COOLDOWN);
+                    if allow_set {
+                        set_appbar_state(hwnd, cur_state | ABS_AUTOHIDE);
+                        *LAST_AUTOHIDE_SET_AT.lock() = Some(Instant::now());
+                    }
+                }
+            }
+            if alpha_nonzero || visible {
                 cloak_and_hide_taskbar(hwnd);
             }
         }
@@ -884,7 +1042,9 @@ pub fn enforce_native_taskbars_hidden() {
 }
 
 pub fn restore_native_taskbar() {
+    bump_workarea_generation();
     remove_all_reserved_appbars();
+    *LAST_AUTOHIDE_SET_AT.lock() = None;
     let saved_orig = ORIGINAL_APPBAR_STATE
         .lock()
         .take()
@@ -994,6 +1154,7 @@ pub fn set_monitor_work_area(rect: RECT) {
 
 /// Restores work areas across all monitors back to full monitor bounds (deduplicated).
 pub fn restore_all_work_areas() {
+    bump_workarea_generation();
     remove_all_reserved_appbars();
     let monitors = enumerate_monitors();
     let targets: Vec<RECT> = monitors
@@ -1122,5 +1283,86 @@ mod tests {
         assert!(rect_contained_in(work, mon));
         assert!(rect_contained_in(mon, mon));
         assert!(!rect_contained_in(other_mon, mon));
+    }
+
+    #[test]
+    fn workarea_generation_invalidates_stale_batches_on_bump() {
+        let g0 = current_workarea_generation();
+        assert!(is_workarea_generation_current(g0));
+        let g1 = bump_workarea_generation();
+        assert!(g1 > g0);
+        assert!(!is_workarea_generation_current(g0));
+        assert!(is_workarea_generation_current(g1));
+    }
+
+    #[test]
+    fn plan_reserved_appbars_uses_pure_work_area_when_taskbar_hidden() {
+        let mon_rc = RECT {
+            left: 1920,
+            top: 0,
+            right: 3840,
+            bottom: 1080,
+        };
+        let work_rc = RECT {
+            left: 1920,
+            top: 0,
+            right: 3840,
+            bottom: 1020,
+        };
+        let fb_rc = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let res = AppBarReservation {
+            monitor_id: "SEC".into(),
+            edge: ABE_BOTTOM,
+            monitor_rect: mon_rc,
+            reserve_px: 60,
+            work_rect: work_rc,
+        };
+
+        assert_eq!(
+            plan_reserved_appbars(vec![res.clone()], vec![fb_rc], true),
+            SyncAppBarPlan::PureWorkArea(vec![work_rc, fb_rc])
+        );
+        assert_eq!(
+            plan_reserved_appbars(vec![res.clone()], vec![fb_rc], false),
+            SyncAppBarPlan::AppBarSentinels {
+                reservations: vec![res],
+                fallback_work_rects: vec![fb_rc],
+            }
+        );
+    }
+
+    #[test]
+    fn appbar_reposition_backoff_stops_infinite_loops() {
+        let t0 = Instant::now();
+        // First reposition allowed when never positioned before
+        assert_eq!(should_reposition_appbar(None, 0, t0), Some(1));
+        // Within 500ms cooldown -> blocked
+        assert_eq!(
+            should_reposition_appbar(Some(t0), 1, t0 + Duration::from_millis(200)),
+            None
+        );
+        // After 500ms -> allowed up to 3 attempts
+        assert_eq!(
+            should_reposition_appbar(Some(t0), 1, t0 + Duration::from_millis(600)),
+            Some(2)
+        );
+        assert_eq!(
+            should_reposition_appbar(Some(t0), 2, t0 + Duration::from_millis(600)),
+            Some(3)
+        );
+        // At max attempts -> suppressed until 30s backoff expires
+        assert_eq!(
+            should_reposition_appbar(Some(t0), 3, t0 + Duration::from_secs(5)),
+            None
+        );
+        assert_eq!(
+            should_reposition_appbar(Some(t0), 3, t0 + Duration::from_secs(31)),
+            Some(1)
+        );
     }
 }

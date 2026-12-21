@@ -106,6 +106,11 @@ const HOTKEY_TILE_RIGHT: i32 = 9102;
 const HOTKEY_TILE_UP: i32 = 9103;
 const HOTKEY_TILE_DOWN: i32 = 9104;
 
+const PBT_APMSUSPEND: usize = 0x0004;
+const PBT_APMRESUMESUSPEND: usize = 0x0007;
+const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+const DISPLAY_CHANGE_DEBOUNCE: Duration = Duration::from_millis(600);
+
 #[derive(Debug, Clone, Copy)]
 enum HostEvent {
     TrayClick(u32),
@@ -118,6 +123,7 @@ enum HostEvent {
     WindowFlashing(isize),
     ThemeSettingChanged,
     PowerStatusChanged,
+    PowerSuspend,
     TilingArrow(TilingDirection),
 }
 
@@ -508,6 +514,7 @@ fn run_app() -> Result<()> {
     let mut audio_playing = false;
     let mut pending_backdrop_refreshes: Vec<Instant> = Vec::new();
     let mut pending_display_change: Option<Instant> = None;
+    let mut power_suspended = false;
     let mut last_native_wp_sig = native_wallpaper_signature();
     let mut last_backdrop_cfg_key = (
         cfg.wallpaper.enabled,
@@ -549,16 +556,22 @@ fn run_app() -> Result<()> {
                 let wheel = ((msg.wParam.0 >> 16) & 0xFFFF) as i16;
 
                 if msg.hwnd != host_hwnd && msg.message == WM_DPICHANGED {
-                    monitors = enumerate_monitors();
-                    if dock.sync_monitors(&cfg, &monitors).unwrap_or(false) {
-                        monitors = enumerate_monitors();
+                    let next_monitors = enumerate_monitors();
+                    if !next_monitors.is_empty() {
+                        monitors = next_monitors;
+                        if dock.sync_monitors(&cfg, &monitors).unwrap_or(false) {
+                            let refreshed = enumerate_monitors();
+                            if !refreshed.is_empty() {
+                                monitors = refreshed;
+                            }
+                        }
+                        let _ = widgets.sync_widgets(&cfg, &monitors);
+                        let _ = wallpaper.sync_monitors(&cfg, &monitors);
+                        if !power_suspended && cfg.taskbar.hide_native {
+                            enforce_native_taskbars_hidden();
+                        }
+                        needs_redraw = true;
                     }
-                    let _ = widgets.sync_widgets(&cfg, &monitors);
-                    let _ = wallpaper.sync_monitors(&cfg, &monitors);
-                    if cfg.taskbar.hide_native {
-                        enforce_native_taskbars_hidden();
-                    }
-                    needs_redraw = true;
                 } else if color_picker.owns_hwnd(hwnd_raw) {
                     if msg.message == WM_CLOSE {
                         color_picker.close();
@@ -1036,19 +1049,28 @@ fn run_app() -> Result<()> {
                     let _ = settings.open(&monitors);
                     needs_redraw = true;
                 }
+                HostEvent::PowerSuspend => {
+                    power_suspended = true;
+                    pending_display_change = None;
+                    remove_all_reserved_appbars();
+                }
                 HostEvent::DisplayChanged => {
-                    pending_display_change = Some(Instant::now() + Duration::from_millis(300));
+                    power_suspended = false;
+                    pending_display_change = Some(Instant::now() + DISPLAY_CHANGE_DEBOUNCE);
                     needs_redraw = true;
                 }
                 HostEvent::WorkAreaChanged => {
-                    if pending_display_change.is_none() {
-                        monitors = enumerate_monitors();
-                        if dock.reconcile_work_areas(&cfg, &monitors) {
-                            needs_redraw = true;
+                    if !power_suspended && pending_display_change.is_none() {
+                        let live = enumerate_monitors();
+                        if !live.is_empty() {
+                            monitors = live;
+                            if dock.reconcile_work_areas(&cfg, &monitors) {
+                                needs_redraw = true;
+                            }
+                            if cfg.taskbar.hide_native {
+                                enforce_native_taskbars_hidden();
+                            }
                         }
-                    }
-                    if cfg.taskbar.hide_native {
-                        enforce_native_taskbars_hidden();
                     }
                 }
                 HostEvent::WallpaperChanged => {
@@ -1502,13 +1524,17 @@ fn run_app() -> Result<()> {
             pending_display_change = None;
             let next_monitors = enumerate_monitors();
             if !next_monitors.is_empty() {
+                power_suspended = false;
                 monitors = next_monitors;
                 dock.reset_work_area_backoff();
                 if cfg.taskbar.hide_native {
                     hide_native_taskbar();
                 }
                 if dock.sync_monitors(&cfg, &monitors).unwrap_or(false) {
-                    monitors = enumerate_monitors();
+                    let refreshed = enumerate_monitors();
+                    if !refreshed.is_empty() {
+                        monitors = refreshed;
+                    }
                 }
                 let _ = widgets.sync_widgets(&cfg, &monitors);
                 let _ = wallpaper.sync_monitors(&cfg, &monitors);
@@ -1545,28 +1571,31 @@ fn run_app() -> Result<()> {
             if !tray.is_added() {
                 tray.readd();
             }
-            if cfg.taskbar.hide_native {
-                enforce_native_taskbars_hidden();
-            }
-            if pending_display_change.is_none() {
+            if !power_suspended && pending_display_change.is_none() {
                 let live_monitors = enumerate_monitors();
-                let topology_changed = live_monitors.len() != monitors.len()
-                    || live_monitors.iter().zip(monitors.iter()).any(|(a, b)| {
-                        a.id != b.id
-                            || a.x != b.x
-                            || a.y != b.y
-                            || a.width != b.width
-                            || a.height != b.height
-                    });
-                if topology_changed {
-                    pending_display_change = Some(now + Duration::from_millis(300));
-                } else {
-                    if !live_monitors.is_empty() {
-                        monitors = live_monitors;
+                if !live_monitors.is_empty() {
+                    if cfg.taskbar.hide_native {
+                        enforce_native_taskbars_hidden();
                     }
-                    if dock.reconcile_work_areas(&cfg, &monitors) {
-                        monitors = enumerate_monitors();
-                        needs_redraw = true;
+                    let topology_changed = live_monitors.len() != monitors.len()
+                        || live_monitors.iter().zip(monitors.iter()).any(|(a, b)| {
+                            a.id != b.id
+                                || a.x != b.x
+                                || a.y != b.y
+                                || a.width != b.width
+                                || a.height != b.height
+                        });
+                    if topology_changed {
+                        pending_display_change = Some(now + DISPLAY_CHANGE_DEBOUNCE);
+                    } else {
+                        monitors = live_monitors;
+                        if dock.reconcile_work_areas(&cfg, &monitors) {
+                            let refreshed = enumerate_monitors();
+                            if !refreshed.is_empty() {
+                                monitors = refreshed;
+                            }
+                            needs_redraw = true;
+                        }
                     }
                 }
             }
@@ -1680,7 +1709,12 @@ fn run_app() -> Result<()> {
         // Refresh running windows on foreground change or every 1.5s
         if fg_changed || now - last_windows_check >= Duration::from_millis(1500) {
             last_windows_check = now;
-            if fg_changed && cfg.taskbar.hide_native {
+            if fg_changed
+                && !power_suspended
+                && pending_display_change.is_none()
+                && !monitors.is_empty()
+                && cfg.taskbar.hide_native
+            {
                 enforce_native_taskbars_hidden();
             }
             if dock.refresh_running_windows() {
@@ -3342,8 +3376,9 @@ unsafe extern "system" fn host_wnd_proc(
         }
         if msg == WM_POWERBROADCAST {
             let _ = st.tx.send(HostEvent::PowerStatusChanged);
-            // PBT_APMRESUMESUSPEND (0x0007) / PBT_APMRESUMEAUTOMATIC (0x0012)
-            if matches!(wparam.0, 0x0007 | 0x0012) {
+            if wparam.0 == PBT_APMSUSPEND {
+                let _ = st.tx.send(HostEvent::PowerSuspend);
+            } else if matches!(wparam.0, PBT_APMRESUMESUSPEND | PBT_APMRESUMEAUTOMATIC) {
                 let _ = st.tx.send(HostEvent::DisplayChanged);
             }
         }
