@@ -97,7 +97,8 @@ pub fn resolve_language(lang: Language) -> Language {
     }
     #[cfg(windows)]
     {
-        let lang_id = unsafe { GetUserDefaultUILanguage() };
+        static SYSTEM_LANG_ID: OnceLock<u16> = OnceLock::new();
+        let lang_id = *SYSTEM_LANG_ID.get_or_init(|| unsafe { GetUserDefaultUILanguage() });
         language_from_primary_lang_id(lang_id & 0x03FF)
     }
     #[cfg(not(windows))]

@@ -10,15 +10,22 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
+use windows::core::GUID;
 use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::Win32::Media::Audio::{
     eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
     AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, WAVEFORMATEX,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
-    COINIT_MULTITHREADED,
+    CoCreateInstance, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
+
+const KSDATAFORMAT_SUBTYPE_PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
+const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID =
+    GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+const WAVE_FORMAT_PCM: u16 = 1;
+const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
+const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 
 /// Number of frequency bands exposed to the UI.
 pub const SPECTRUM_BANDS: usize = 16;
@@ -225,11 +232,27 @@ pub fn smooth_bands(prev: &SpectrumBands, next: &SpectrumBands) -> SpectrumBands
 // Worker thread
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SampleFormat {
     Float32,
+    Int32,
     Int16,
     Unsupported,
+}
+
+fn classify_sample_format(tag: u16, bits: u16, subformat: Option<GUID>) -> SampleFormat {
+    match tag {
+        WAVE_FORMAT_IEEE_FLOAT if bits == 32 => SampleFormat::Float32,
+        WAVE_FORMAT_PCM if bits == 32 => SampleFormat::Int32,
+        WAVE_FORMAT_PCM if bits == 16 => SampleFormat::Int16,
+        WAVE_FORMAT_EXTENSIBLE => match subformat {
+            Some(g) if g == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT && bits == 32 => SampleFormat::Float32,
+            Some(g) if g == KSDATAFORMAT_SUBTYPE_PCM && bits == 32 => SampleFormat::Int32,
+            Some(g) if g == KSDATAFORMAT_SUBTYPE_PCM && bits == 16 => SampleFormat::Int16,
+            _ => SampleFormat::Unsupported,
+        },
+        _ => SampleFormat::Unsupported,
+    }
 }
 
 struct LoopbackCapture {
@@ -254,11 +277,16 @@ impl LoopbackCapture {
             let fmt: WAVEFORMATEX = std::ptr::read_unaligned(fmt_ptr);
             let tag = fmt.wFormatTag;
             let bits = fmt.wBitsPerSample;
-            let format = match (tag, bits) {
-                (3, 32) | (0xFFFE, 32) => SampleFormat::Float32,
-                (1, 16) | (0xFFFE, 16) => SampleFormat::Int16,
-                _ => SampleFormat::Unsupported,
+            let subformat = if tag == WAVE_FORMAT_EXTENSIBLE && fmt.cbSize >= 22 {
+                // In WAVEFORMATEXTENSIBLE, SubFormat (GUID, 16 bytes) follows the 18-byte
+                // WAVEFORMATEX header, wValidBitsPerSample (2 bytes), and dwChannelMask (4 bytes).
+                const _: () = assert!(std::mem::size_of::<WAVEFORMATEX>() == 18);
+                let guid_ptr = (fmt_ptr as *const u8).add(24) as *const GUID;
+                Some(std::ptr::read_unaligned(guid_ptr))
+            } else {
+                None
             };
+            let format = classify_sample_format(tag, bits, subformat);
             let channels = fmt.nChannels.max(1) as usize;
             let sample_rate = fmt.nSamplesPerSec;
             let init = client.Initialize(
@@ -309,15 +337,28 @@ impl LoopbackCapture {
                     if !silent {
                         for c in 0..self.channels {
                             let idx = f * self.channels + c;
-                            acc += match self.format {
-                                SampleFormat::Float32 => *(data as *const f32).add(idx),
+                            let sample = match self.format {
+                                SampleFormat::Float32 => {
+                                    std::ptr::read_unaligned((data as *const f32).add(idx))
+                                }
+                                SampleFormat::Int32 => {
+                                    std::ptr::read_unaligned((data as *const i32).add(idx)) as f32
+                                        / 2_147_483_648.0
+                                }
                                 SampleFormat::Int16 => {
-                                    *(data as *const i16).add(idx) as f32 / 32768.0
+                                    std::ptr::read_unaligned((data as *const i16).add(idx)) as f32
+                                        / 32_768.0
                                 }
                                 SampleFormat::Unsupported => 0.0,
                             };
+                            if sample.is_finite() {
+                                acc += sample;
+                            }
                         }
                         acc /= self.channels as f32;
+                        if !acc.is_finite() {
+                            acc = 0.0;
+                        }
                     }
                     peak = peak.max(acc.abs());
                     mono.push(acc);
@@ -384,9 +425,7 @@ fn control_state(shared: &Shared) -> (bool, bool) {
 }
 
 fn worker_loop(shared: Arc<Shared>) {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
+    let _com = crate::ComGuard::new(COINIT_MULTITHREADED);
     let mut current = [0.0f32; SPECTRUM_BANDS];
     let mut history: Vec<f32> = Vec::with_capacity(FFT_SIZE * 4);
 
@@ -471,9 +510,6 @@ fn worker_loop(shared: Arc<Shared>) {
             .store(false, std::sync::atomic::Ordering::Relaxed);
     }
     publish(&shared, [0.0; SPECTRUM_BANDS]);
-    unsafe {
-        CoUninitialize();
-    }
 }
 
 #[cfg(test)]
@@ -527,6 +563,30 @@ mod tests {
             v = smooth_bands(&v, &zero);
         }
         assert_eq!(v, zero);
+    }
+
+    #[test]
+    fn classify_sample_format_distinguishes_float_and_int_pcm() {
+        assert_eq!(
+            classify_sample_format(WAVE_FORMAT_EXTENSIBLE, 32, Some(KSDATAFORMAT_SUBTYPE_IEEE_FLOAT)),
+            SampleFormat::Float32
+        );
+        assert_eq!(
+            classify_sample_format(WAVE_FORMAT_EXTENSIBLE, 32, Some(KSDATAFORMAT_SUBTYPE_PCM)),
+            SampleFormat::Int32
+        );
+        assert_eq!(
+            classify_sample_format(WAVE_FORMAT_EXTENSIBLE, 16, Some(KSDATAFORMAT_SUBTYPE_PCM)),
+            SampleFormat::Int16
+        );
+        assert_eq!(
+            classify_sample_format(WAVE_FORMAT_EXTENSIBLE, 32, None),
+            SampleFormat::Unsupported
+        );
+        assert_eq!(
+            classify_sample_format(WAVE_FORMAT_PCM, 32, None),
+            SampleFormat::Int32
+        );
     }
 
     #[test]

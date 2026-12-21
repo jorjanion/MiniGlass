@@ -2,19 +2,23 @@ mod renderer;
 
 use anyhow::Result;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::SYSTEMTIME;
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::WindowsAndMessaging::{
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_RBUTTONDOWN,
+    ShowCursor, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_RBUTTONDOWN, WM_SYSKEYDOWN,
 };
 
-use miniglass_core::{is_any_monitor_fullscreen, MediaSnapshot, MiniGlassConfig, MonitorInfo};
+use miniglass_core::{
+    is_any_monitor_fullscreen, month_short_name, weekday_short_name, Language, MediaSnapshot,
+    MiniGlassConfig, MonitorInfo,
+};
 use miniglass_render::{ease_in_out_cubic, CompositionSurface, RenderDevice, WindowPlacement};
 
 pub use renderer::cap_oled_color;
-use renderer::{draw_screensaver_d2d, make_screensaver_panels};
+use renderer::{draw_screensaver_d2d, make_screensaver_panels, ScreensaverRenderCache};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScreensaverState {
@@ -59,12 +63,21 @@ struct SaverSurface {
 pub struct ScreensaverController {
     device: Arc<RenderDevice>,
     surfaces: Vec<SaverSurface>,
+    render_cache: ScreensaverRenderCache,
     pub state: ScreensaverState,
     progress: f32, // 0.0 = live desktop, 1.0 = pure OLED screensaver
     last_cursor: Option<[i32; 2]>,
     manual_trigger: bool,
     last_block_at: Option<Instant>,
+    last_render_at: Option<Instant>,
+    cursor_hidden: bool,
     audio_spectrum: [f32; 16],
+}
+
+impl Drop for ScreensaverController {
+    fn drop(&mut self) {
+        self.restore_cursor();
+    }
 }
 
 impl ScreensaverController {
@@ -72,12 +85,33 @@ impl ScreensaverController {
         Self {
             device,
             surfaces: Vec::new(),
+            render_cache: ScreensaverRenderCache::default(),
             state: ScreensaverState::Inactive,
             progress: 0.0,
             last_cursor: None,
             manual_trigger: false,
             last_block_at: None,
+            last_render_at: None,
+            cursor_hidden: false,
             audio_spectrum: [0.0; 16],
+        }
+    }
+
+    fn hide_cursor(&mut self) {
+        if !self.cursor_hidden {
+            unsafe {
+                ShowCursor(false);
+            }
+            self.cursor_hidden = true;
+        }
+    }
+
+    fn restore_cursor(&mut self) {
+        if self.cursor_hidden {
+            unsafe {
+                ShowCursor(true);
+            }
+            self.cursor_hidden = false;
         }
     }
 
@@ -96,12 +130,15 @@ impl ScreensaverController {
     }
 
     pub fn replace_device(&mut self, device: Arc<RenderDevice>) {
+        self.restore_cursor();
         self.device = device;
         self.surfaces.clear();
+        self.render_cache = ScreensaverRenderCache::default();
         self.state = ScreensaverState::Inactive;
         self.progress = 0.0;
         self.manual_trigger = false;
         self.last_cursor = None;
+        self.last_render_at = None;
     }
 
     pub fn is_active(&self) -> bool {
@@ -170,6 +207,8 @@ impl ScreensaverController {
         self.state = ScreensaverState::FadingIn;
         self.progress = 0.0;
         self.last_cursor = None;
+        self.last_render_at = None;
+        self.hide_cursor();
         Ok(())
     }
 
@@ -188,7 +227,8 @@ impl ScreensaverController {
             return;
         }
         match msg {
-            WM_KEYDOWN | WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
+            WM_KEYDOWN | WM_SYSKEYDOWN | WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN
+            | WM_MOUSEWHEEL => {
                 self.wake_up();
             }
             WM_MOUSEMOVE => {
@@ -214,8 +254,10 @@ impl ScreensaverController {
     ) -> Result<bool> {
         if !cfg.screensaver.enabled && !self.manual_trigger {
             if self.is_active() {
+                self.restore_cursor();
                 self.surfaces.clear();
                 self.state = ScreensaverState::Inactive;
+                self.last_render_at = None;
             }
             return Ok(false);
         }
@@ -270,6 +312,10 @@ impl ScreensaverController {
                 self.progress = (self.progress + dt.max(0.0) / dur).min(1.0);
                 if self.progress >= 1.0 {
                     self.state = ScreensaverState::Active;
+                    // Free the captured desktop backdrop texture once pure OLED black is reached.
+                    for ss in &mut self.surfaces {
+                        ss.surface.backdrop_srv = None;
+                    }
                 }
                 true
             }
@@ -277,19 +323,38 @@ impl ScreensaverController {
                 self.progress = (self.progress - dt.max(0.0) / (dur * 0.58)).max(0.0);
                 if self.progress <= 0.0 {
                     self.state = ScreensaverState::Inactive;
+                    self.restore_cursor();
                     self.surfaces.clear();
+                    self.last_render_at = None;
                     return Ok(false);
                 }
                 true
             }
-            ScreensaverState::Active => true,
+            ScreensaverState::Active => {
+                let has_live_audio =
+                    cfg.enable_audio_visualizer && self.audio_spectrum.iter().any(|&v| v > 0.005);
+                let min_interval = if has_live_audio {
+                    Duration::from_millis(16)
+                } else {
+                    Duration::from_millis(33)
+                };
+                if self
+                    .last_render_at
+                    .is_some_and(|t| t.elapsed() < min_interval)
+                {
+                    return Ok(true);
+                }
+                true
+            }
             ScreensaverState::Inactive => false,
         };
+
+        self.last_render_at = Some(Instant::now());
 
         let eased = ease_in_out_cubic(self.progress);
         let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
         let clock_str = format!("{:02}:{:02}", st.wHour, st.wMinute);
-        let date_str = format_oled_date(&st);
+        let date_str = format_oled_date(&st, cfg.language);
         let seconds_frac = (st.wSecond as f32 + st.wMilliseconds as f32 / 1000.0) / 60.0;
 
         let effective_spectrum = if cfg.enable_audio_visualizer {
@@ -298,6 +363,7 @@ impl ScreensaverController {
             [0.0; 16]
         };
 
+        let render_cache = &mut self.render_cache;
         for ss in &mut self.surfaces {
             let sw = ss.surface.width as f32;
             let sh = ss.surface.height as f32;
@@ -327,6 +393,7 @@ impl ScreensaverController {
                     ctx,
                     &dwrite,
                     &d2d_factory,
+                    render_cache,
                     dip_w,
                     dip_h,
                     cfg,
@@ -350,17 +417,9 @@ impl ScreensaverController {
     }
 }
 
-pub fn format_oled_date(st: &SYSTEMTIME) -> String {
-    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    let dow = DAYS.get(st.wDayOfWeek as usize).copied().unwrap_or("");
-    let mon = st
-        .wMonth
-        .checked_sub(1)
-        .and_then(|i| MONTHS.get(i as usize).copied())
-        .unwrap_or("");
+pub fn format_oled_date(st: &SYSTEMTIME, lang: Language) -> String {
+    let dow = weekday_short_name(lang, st.wDayOfWeek);
+    let mon = month_short_name(lang, st.wMonth);
     if dow.is_empty() || mon.is_empty() {
         format!("{:04}-{:02}-{:02}", st.wYear, st.wMonth, st.wDay)
     } else {
@@ -390,7 +449,9 @@ mod tests {
             wDay: 1,
             ..Default::default()
         };
-        assert_eq!(format_oled_date(&st), "Tue, 01 Dec");
+        assert_eq!(format_oled_date(&st, Language::En), "Tue, 01 Dec");
+        let es = format_oled_date(&st, Language::Es);
+        assert!(es.contains("01"));
     }
 
     #[test]

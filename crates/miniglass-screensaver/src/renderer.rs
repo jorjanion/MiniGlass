@@ -6,11 +6,11 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     ID2D1DeviceContext, ID2D1Factory1, ID2D1LinearGradientBrush, ID2D1RenderTarget,
-    ID2D1StrokeStyle1, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL,
-    D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-    D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LINE_JOIN_ROUND,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_STROKE_STYLE_PROPERTIES1,
-    D2D1_SWEEP_DIRECTION_CLOCKWISE,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle1, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE,
+    D2D1_ARC_SIZE_SMALL, D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_GAMMA_2_2, D2D1_LINE_JOIN_ROUND, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_STROKE_STYLE_PROPERTIES1, D2D1_SWEEP_DIRECTION_CLOCKWISE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteTextFormat, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -29,6 +29,28 @@ use miniglass_render::{
 const NOW_PLAYING_W: f32 = 368.0;
 const NOW_PLAYING_H: f32 = 62.0;
 const CLOCK_RING_RADIUS: f32 = 128.0;
+
+#[derive(Default)]
+pub struct ScreensaverRenderCache {
+    clock_fmt: Option<IDWriteTextFormat>,
+    date_fmt: Option<IDWriteTextFormat>,
+}
+
+impl ScreensaverRenderCache {
+    fn clock_format(&mut self, dwrite: &IDWriteFactory) -> Option<&IDWriteTextFormat> {
+        if self.clock_fmt.is_none() {
+            self.clock_fmt = create_editorial_format(dwrite, 64.0, true);
+        }
+        self.clock_fmt.as_ref()
+    }
+
+    fn date_format(&mut self, dwrite: &IDWriteFactory) -> Option<&IDWriteTextFormat> {
+        if self.date_fmt.is_none() {
+            self.date_fmt = create_editorial_format(dwrite, 12.5, false);
+        }
+        self.date_fmt.as_ref()
+    }
+}
 
 pub fn cap_oled_color(rgb: [f32; 3], max_brightness: f32, alpha: f32) -> [f32; 4] {
     let b = max_brightness.clamp(0.15, 1.0);
@@ -128,7 +150,9 @@ pub fn make_screensaver_panels(
         pill_glass.tint_color = [0.012 * bright, 0.014 * bright, 0.020 * bright, 0.88 * ui_alpha];
         pill_glass.specular_color =
             cap_oled_color([0.74, 0.82, 0.94], bright, 0.22 * ui_alpha);
-        pill_glass.refraction_strength = 0.22 * (1.0 - eased * 0.65);
+        let fade_out_backdrop = (1.0 - eased).clamp(0.0, 1.0);
+        pill_glass.blur_mix = fade_out_backdrop;
+        pill_glass.refraction_strength = 0.22 * fade_out_backdrop;
         pill_glass.chromatic_strength = 0.06;
         panels.push(pill_glass);
     }
@@ -141,6 +165,7 @@ pub fn draw_screensaver_d2d(
     ctx: &ID2D1DeviceContext,
     dwrite: &IDWriteFactory,
     d2d_factory: &ID2D1Factory1,
+    cache: &mut ScreensaverRenderCache,
     dip_w: f32,
     dip_h: f32,
     cfg: &MiniGlassConfig,
@@ -162,6 +187,9 @@ pub fn draw_screensaver_d2d(
     let bright = cfg.screensaver.max_brightness.clamp(0.15, 1.0);
     let cx = dip_w * 0.5 + orbit[0];
     let cy = dip_h * 0.5 + orbit[1] - if has_media_pill(cfg, media) { 26.0 } else { 0.0 };
+    let Ok(solid_brush) = (unsafe { ctx.CreateSolidColorBrush(&d2d_color([0.0; 4]), None) }) else {
+        return;
+    };
 
     // 1. Background style ambient artwork (strictly OLED-safe, fading to #000000 away from center)
     match cfg.screensaver.style {
@@ -169,6 +197,7 @@ pub fn draw_screensaver_d2d(
             draw_liquid_aurora(
                 ctx,
                 d2d_factory,
+                &solid_brush,
                 dip_w,
                 dip_h,
                 cx,
@@ -184,6 +213,7 @@ pub fn draw_screensaver_d2d(
             draw_cosmic_orbit(
                 ctx,
                 d2d_factory,
+                &solid_brush,
                 dip_w,
                 dip_h,
                 cx,
@@ -199,6 +229,7 @@ pub fn draw_screensaver_d2d(
             draw_breathing_halo(
                 ctx,
                 d2d_factory,
+                &solid_brush,
                 cx,
                 cy,
                 accent,
@@ -216,6 +247,7 @@ pub fn draw_screensaver_d2d(
             draw_seconds_arc(
                 ctx,
                 d2d_factory,
+                &solid_brush,
                 cx,
                 cy,
                 CLOCK_RING_RADIUS,
@@ -227,33 +259,37 @@ pub fn draw_screensaver_d2d(
         }
 
         let clock_rect = [cx - 170.0, cy - 48.0, 340.0, 74.0];
-        draw_editorial_clock(
-            ctx,
-            dwrite,
-            clock_str,
-            clock_rect,
-            64.0,
-            cap_oled_color([0.96, 0.97, 1.0], bright, 0.94 * ui_alpha),
-        );
+        if let Some(fmt) = cache.clock_format(dwrite) {
+            draw_formatted_text(
+                ctx,
+                fmt,
+                &solid_brush,
+                clock_str,
+                clock_rect,
+                cap_oled_color([0.96, 0.97, 1.0], bright, 0.94 * ui_alpha),
+            );
+        }
 
         if cfg.screensaver.show_date && !date_str.is_empty() {
             let date_rect = [cx - 140.0, cy + 28.0, 280.0, 24.0];
-            draw_editorial_subtitle(
-                ctx,
-                dwrite,
-                &date_str.to_uppercase(),
-                date_rect,
-                12.5,
-                cap_oled_color(
-                    [
-                        0.45 + accent[0] * 0.55,
-                        0.48 + accent[1] * 0.52,
-                        0.56 + accent[2] * 0.44,
-                    ],
-                    bright,
-                    0.82 * ui_alpha,
-                ),
-            );
+            if let Some(fmt) = cache.date_format(dwrite) {
+                draw_formatted_text(
+                    ctx,
+                    fmt,
+                    &solid_brush,
+                    &date_str.to_uppercase(),
+                    date_rect,
+                    cap_oled_color(
+                        [
+                            0.45 + accent[0] * 0.55,
+                            0.48 + accent[1] * 0.52,
+                            0.56 + accent[2] * 0.44,
+                        ],
+                        bright,
+                        0.82 * ui_alpha,
+                    ),
+                );
+            }
         }
     }
 
@@ -279,6 +315,7 @@ pub fn draw_screensaver_d2d(
 fn draw_liquid_aurora(
     ctx: &ID2D1DeviceContext,
     d2d_factory: &ID2D1Factory1,
+    brush: &ID2D1SolidColorBrush,
     dip_w: f32,
     dip_h: f32,
     cx: f32,
@@ -395,26 +432,24 @@ fn draw_liquid_aurora(
             let c_halo = cap_oled_color(mote_col, bright, 0.14 * edge_fade * pulse * alpha);
             let c_core = cap_oled_color([0.92, 0.96, 1.0], bright, 0.42 * edge_fade * pulse * alpha);
 
-            if let Ok(b_halo) = ctx.CreateSolidColorBrush(&d2d_color(c_halo), None) {
-                ctx.FillEllipse(
-                    &D2D1_ELLIPSE {
-                        point: D2D_POINT_2F { x: mx, y: my },
-                        radiusX: rad * 2.6,
-                        radiusY: rad * 2.6,
-                    },
-                    &b_halo,
-                );
-            }
-            if let Ok(b_core) = ctx.CreateSolidColorBrush(&d2d_color(c_core), None) {
-                ctx.FillEllipse(
-                    &D2D1_ELLIPSE {
-                        point: D2D_POINT_2F { x: mx, y: my },
-                        radiusX: rad,
-                        radiusY: rad,
-                    },
-                    &b_core,
-                );
-            }
+            brush.SetColor(&d2d_color(c_halo));
+            ctx.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: mx, y: my },
+                    radiusX: rad * 2.6,
+                    radiusY: rad * 2.6,
+                },
+                brush,
+            );
+            brush.SetColor(&d2d_color(c_core));
+            ctx.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: mx, y: my },
+                    radiusX: rad,
+                    radiusY: rad,
+                },
+                brush,
+            );
         }
     }
 }
@@ -423,6 +458,7 @@ fn draw_liquid_aurora(
 fn draw_cosmic_orbit(
     ctx: &ID2D1DeviceContext,
     d2d_factory: &ID2D1Factory1,
+    brush: &ID2D1SolidColorBrush,
     dip_w: f32,
     dip_h: f32,
     cx: f32,
@@ -469,18 +505,15 @@ fn draw_cosmic_orbit(
             if op <= 0.004 {
                 continue;
             }
-            if let Ok(brush) =
-                ctx.CreateSolidColorBrush(&d2d_color(cap_oled_color(star_rgb, bright, op)), None)
-            {
-                ctx.FillEllipse(
-                    &D2D1_ELLIPSE {
-                        point: D2D_POINT_2F { x: sx, y: sy },
-                        radiusX: r,
-                        radiusY: r,
-                    },
-                    &brush,
-                );
-            }
+            brush.SetColor(&d2d_color(cap_oled_color(star_rgb, bright, op)));
+            ctx.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: sx, y: sy },
+                    radiusX: r,
+                    radiusY: r,
+                },
+                brush,
+            );
         }
 
         // Thin geometric orbital rings + orbiting satellite nodes
@@ -493,51 +526,43 @@ fn draw_cosmic_orbit(
         for (idx, (rx, ry, speed, tilt, col, ring_op)) in rings.into_iter().enumerate() {
             let ox = cx + (time_sec * 0.12 + idx as f32).sin() * 4.0;
             let oy = cy + (time_sec * 0.09 + idx as f32 * 1.7).cos() * 3.0;
-            if let Ok(ring_brush) = ctx.CreateSolidColorBrush(
-                &d2d_color(cap_oled_color(col, bright, ring_op * alpha)),
-                None,
-            ) {
-                ctx.DrawEllipse(
-                    &D2D1_ELLIPSE {
-                        point: D2D_POINT_2F { x: ox, y: oy },
-                        radiusX: rx,
-                        radiusY: ry,
-                    },
-                    &ring_brush,
-                    0.95,
-                    &stroke,
-                );
-            }
+            brush.SetColor(&d2d_color(cap_oled_color(col, bright, ring_op * alpha)));
+            ctx.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: ox, y: oy },
+                    radiusX: rx,
+                    radiusY: ry,
+                },
+                brush,
+                0.95,
+                &stroke,
+            );
 
             let ang = time_sec * speed + idx as f32 * 2.1 + tilt;
             let sat_x = ox + rx * ang.cos();
             let sat_y = oy + ry * ang.sin();
-            if let Ok(halo_brush) = ctx.CreateSolidColorBrush(
-                &d2d_color(cap_oled_color(col, bright, 0.22 * alpha)),
-                None,
-            ) {
-                ctx.FillEllipse(
-                    &D2D1_ELLIPSE {
-                        point: D2D_POINT_2F { x: sat_x, y: sat_y },
-                        radiusX: 5.5,
-                        radiusY: 5.5,
-                    },
-                    &halo_brush,
-                );
-            }
-            if let Ok(node_brush) = ctx.CreateSolidColorBrush(
-                &d2d_color(cap_oled_color([0.94, 0.97, 1.0], bright, 0.72 * alpha)),
-                None,
-            ) {
-                ctx.FillEllipse(
-                    &D2D1_ELLIPSE {
-                        point: D2D_POINT_2F { x: sat_x, y: sat_y },
-                        radiusX: 2.1,
-                        radiusY: 2.1,
-                    },
-                    &node_brush,
-                );
-            }
+            brush.SetColor(&d2d_color(cap_oled_color(col, bright, 0.22 * alpha)));
+            ctx.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: sat_x, y: sat_y },
+                    radiusX: 5.5,
+                    radiusY: 5.5,
+                },
+                brush,
+            );
+            brush.SetColor(&d2d_color(cap_oled_color(
+                [0.94, 0.97, 1.0],
+                bright,
+                0.72 * alpha,
+            )));
+            ctx.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: sat_x, y: sat_y },
+                    radiusX: 2.1,
+                    radiusY: 2.1,
+                },
+                brush,
+            );
         }
     }
 }
@@ -546,6 +571,7 @@ fn draw_cosmic_orbit(
 fn draw_breathing_halo(
     ctx: &ID2D1DeviceContext,
     d2d_factory: &ID2D1Factory1,
+    brush: &ID2D1SolidColorBrush,
     cx: f32,
     cy: f32,
     accent: [f32; 4],
@@ -574,21 +600,17 @@ fn draw_breathing_halo(
         ];
 
         for (r, width, col, op) in layers {
-            if let Ok(brush) = ctx.CreateSolidColorBrush(
-                &d2d_color(cap_oled_color(col, bright, op * alpha)),
-                None,
-            ) {
-                ctx.DrawEllipse(
-                    &D2D1_ELLIPSE {
-                        point: D2D_POINT_2F { x: drift_x, y: drift_y },
-                        radiusX: r,
-                        radiusY: r,
-                    },
-                    &brush,
-                    width,
-                    &stroke,
-                );
-            }
+            brush.SetColor(&d2d_color(cap_oled_color(col, bright, op * alpha)));
+            ctx.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: drift_x, y: drift_y },
+                    radiusX: r,
+                    radiusY: r,
+                },
+                brush,
+                width,
+                &stroke,
+            );
         }
 
         // Orbiting specular caustic arc segment along the refractive halo
@@ -597,6 +619,7 @@ fn draw_breathing_halo(
         draw_arc_segment(
             ctx,
             d2d_factory,
+            brush,
             drift_x,
             drift_y,
             base_r,
@@ -609,6 +632,7 @@ fn draw_breathing_halo(
         draw_arc_segment(
             ctx,
             d2d_factory,
+            brush,
             drift_x,
             drift_y,
             base_r,
@@ -625,6 +649,7 @@ fn draw_breathing_halo(
 fn draw_seconds_arc(
     ctx: &ID2D1DeviceContext,
     d2d_factory: &ID2D1Factory1,
+    brush: &ID2D1SolidColorBrush,
     cx: f32,
     cy: f32,
     radius: f32,
@@ -639,21 +664,21 @@ fn draw_seconds_arc(
         };
 
         // Faint hairline track
-        if let Ok(track_brush) = ctx.CreateSolidColorBrush(
-            &d2d_color(cap_oled_color([0.85, 0.90, 0.98], bright, 0.08 * alpha)),
-            None,
-        ) {
-            ctx.DrawEllipse(
-                &D2D1_ELLIPSE {
-                    point: D2D_POINT_2F { x: cx, y: cy },
-                    radiusX: radius,
-                    radiusY: radius,
-                },
-                &track_brush,
-                1.25,
-                &stroke,
-            );
-        }
+        brush.SetColor(&d2d_color(cap_oled_color(
+            [0.85, 0.90, 0.98],
+            bright,
+            0.08 * alpha,
+        )));
+        ctx.DrawEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: cx, y: cy },
+                radiusX: radius,
+                radiusY: radius,
+            },
+            brush,
+            1.25,
+            &stroke,
+        );
 
         let frac = seconds_frac.clamp(0.015, 0.998);
         let start_ang = -FRAC_PI_2;
@@ -662,6 +687,7 @@ fn draw_seconds_arc(
         draw_arc_segment(
             ctx,
             d2d_factory,
+            brush,
             cx,
             cy,
             radius,
@@ -675,32 +701,32 @@ fn draw_seconds_arc(
         // Luminous leading dot at current second position
         let tip_x = cx + radius * end_ang.cos();
         let tip_y = cy + radius * end_ang.sin();
-        if let Ok(glow_brush) = ctx.CreateSolidColorBrush(
-            &d2d_color(cap_oled_color([accent[0], accent[1], accent[2]], bright, 0.28 * alpha)),
-            None,
-        ) {
-            ctx.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: D2D_POINT_2F { x: tip_x, y: tip_y },
-                    radiusX: 5.5,
-                    radiusY: 5.5,
-                },
-                &glow_brush,
-            );
-        }
-        if let Ok(dot_brush) = ctx.CreateSolidColorBrush(
-            &d2d_color(cap_oled_color([0.98, 0.99, 1.0], bright, 0.92 * alpha)),
-            None,
-        ) {
-            ctx.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: D2D_POINT_2F { x: tip_x, y: tip_y },
-                    radiusX: 2.3,
-                    radiusY: 2.3,
-                },
-                &dot_brush,
-            );
-        }
+        brush.SetColor(&d2d_color(cap_oled_color(
+            [accent[0], accent[1], accent[2]],
+            bright,
+            0.28 * alpha,
+        )));
+        ctx.FillEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: tip_x, y: tip_y },
+                radiusX: 5.5,
+                radiusY: 5.5,
+            },
+            brush,
+        );
+        brush.SetColor(&d2d_color(cap_oled_color(
+            [0.98, 0.99, 1.0],
+            bright,
+            0.92 * alpha,
+        )));
+        ctx.FillEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: tip_x, y: tip_y },
+                radiusX: 2.3,
+                radiusY: 2.3,
+            },
+            brush,
+        );
     }
 }
 
@@ -842,34 +868,6 @@ fn draw_now_playing_pill(
     }
 }
 
-fn draw_editorial_clock(
-    ctx: &ID2D1DeviceContext,
-    dwrite: &IDWriteFactory,
-    text: &str,
-    rect: [f32; 4],
-    size: f32,
-    color: [f32; 4],
-) {
-    let Some(fmt) = create_editorial_format(dwrite, size, true) else {
-        return;
-    };
-    draw_formatted_text(ctx, &fmt, text, rect, color);
-}
-
-fn draw_editorial_subtitle(
-    ctx: &ID2D1DeviceContext,
-    dwrite: &IDWriteFactory,
-    text: &str,
-    rect: [f32; 4],
-    size: f32,
-    color: [f32; 4],
-) {
-    let Some(fmt) = create_editorial_format(dwrite, size, false) else {
-        return;
-    };
-    draw_formatted_text(ctx, &fmt, text, rect, color);
-}
-
 fn create_editorial_format(
     dwrite: &IDWriteFactory,
     size: f32,
@@ -919,28 +917,28 @@ fn create_editorial_format(
 fn draw_formatted_text(
     ctx: &ID2D1DeviceContext,
     fmt: &IDWriteTextFormat,
+    brush: &ID2D1SolidColorBrush,
     text: &str,
     rect: [f32; 4],
     color: [f32; 4],
 ) {
     unsafe {
-        if let Ok(brush) = ctx.CreateSolidColorBrush(&d2d_color(color), None) {
-            let wide: Vec<u16> = text.encode_utf16().collect();
-            let drect = D2D_RECT_F {
-                left: rect[0],
-                top: rect[1],
-                right: rect[0] + rect[2],
-                bottom: rect[1] + rect[3],
-            };
-            ctx.DrawText(
-                &wide,
-                fmt,
-                &drect,
-                &brush,
-                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                DWRITE_MEASURING_MODE_NATURAL,
-            );
-        }
+        brush.SetColor(&d2d_color(color));
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let drect = D2D_RECT_F {
+            left: rect[0],
+            top: rect[1],
+            right: rect[0] + rect[2],
+            bottom: rect[1] + rect[3],
+        };
+        ctx.DrawText(
+            &wide,
+            fmt,
+            &drect,
+            brush,
+            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            DWRITE_MEASURING_MODE_NATURAL,
+        );
     }
 }
 
@@ -948,6 +946,7 @@ fn draw_formatted_text(
 unsafe fn draw_arc_segment(
     ctx: &ID2D1DeviceContext,
     d2d_factory: &ID2D1Factory1,
+    brush: &ID2D1SolidColorBrush,
     cx: f32,
     cy: f32,
     radius: f32,
@@ -990,9 +989,8 @@ unsafe fn draw_arc_segment(
         });
         sink.EndFigure(D2D1_FIGURE_END_OPEN);
         let _ = sink.Close();
-        if let Ok(brush) = ctx.CreateSolidColorBrush(&d2d_color(color), None) {
-            ctx.DrawGeometry(&geom, &brush, stroke_w, stroke);
-        }
+        brush.SetColor(&d2d_color(color));
+        ctx.DrawGeometry(&geom, brush, stroke_w, stroke);
     }
 }
 

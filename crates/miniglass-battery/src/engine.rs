@@ -164,20 +164,18 @@ impl BatteryEngine {
 
     fn apply_custom_names(devices: &mut [DeviceBattery], config: &BatteryConfig) {
         for dev in devices.iter_mut() {
-            if let Some(cfg) = config.device_configs.get(&dev.id) {
-                if let Some(ref custom_name) = cfg.custom_name {
-                    let trimmed = custom_name.trim();
-                    if !trimmed.is_empty() {
-                        dev.name = trimmed.to_string();
-                    }
-                }
+            let display = config.get_device_display_name(&dev.id, &dev.name);
+            if display != dev.name {
+                dev.name = display.to_string();
             }
         }
     }
 
     pub fn stop(&mut self) {
-        self.is_running.store(false, Ordering::Release);
-        let _ = self.cmd_sender.try_send(EngineCmd::Shutdown);
+        if !self.is_running.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let _ = self.cmd_sender.send(EngineCmd::Shutdown);
         if let Ok(mut guard) = self.snapshot.lock() {
             guard.engine_running = false;
         }
@@ -187,7 +185,7 @@ impl BatteryEngine {
     }
 
     pub fn update_config(&self, cfg: BatteryConfig) {
-        let _ = self.cmd_sender.try_send(EngineCmd::UpdateConfig(cfg));
+        let _ = self.cmd_sender.send(EngineCmd::UpdateConfig(cfg));
     }
 
     pub fn set_fullscreen(&self, is_fullscreen: bool) {

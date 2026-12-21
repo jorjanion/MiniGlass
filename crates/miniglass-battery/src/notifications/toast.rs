@@ -2,7 +2,7 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -11,10 +11,18 @@ use windows::Win32::UI::Shell::{
     NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, LoadIconW, PeekMessageW,
-    RegisterClassExW, TranslateMessage, IDI_INFORMATION, IDI_WARNING, MSG, PM_REMOVE, WNDCLASSEXW,
-    WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer,
+    LoadIconW, RegisterClassExW, SetTimer, TranslateMessage, IDI_INFORMATION, IDI_WARNING, MSG,
+    WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
+
+const TOAST_TIMER_ID: usize = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastSeverity {
+    Info,
+    Critical,
+}
 
 static NEXT_TOAST_ID: AtomicU32 = AtomicU32::new(100);
 static TOAST_CLASS_ATOM: OnceLock<Result<u16, u32>> = OnceLock::new();
@@ -70,9 +78,10 @@ pub fn show_toast_with_hold(
     title: &str,
     message: &str,
     hold_duration: Duration,
+    severity: ToastSeverity,
 ) -> Result<(), u32> {
     let _atom = ensure_toast_window_class()?;
-    let is_critical = title.to_ascii_lowercase().contains("critical");
+    let is_critical = severity == ToastSeverity::Critical;
 
     unsafe {
         let hinstance = GetModuleHandleW(None).map_err(|e| e.code().0 as u32)?;
@@ -133,18 +142,22 @@ pub fn show_toast_with_hold(
             return Err(if err == 0 { 1 } else { err });
         }
 
-        let deadline = Instant::now() + hold_duration;
-        let mut msg = MSG::default();
-        while Instant::now() < deadline {
-            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+        let hold_ms = hold_duration.as_millis().clamp(1, u32::MAX as u128) as u32;
+        let timer_id = SetTimer(hwnd, TOAST_TIMER_ID, hold_ms, None);
+        if timer_id != 0 {
+            let mut msg = MSG::default();
+            loop {
+                let status = GetMessageW(&mut msg, hwnd, 0, 0).0;
+                if status <= 0 {
+                    break;
+                }
+                if msg.message == WM_TIMER && msg.wParam.0 == TOAST_TIMER_ID {
+                    break;
+                }
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            std::thread::sleep(remaining.min(Duration::from_millis(50)));
+            let _ = KillTimer(hwnd, TOAST_TIMER_ID);
         }
 
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
@@ -153,12 +166,12 @@ pub fn show_toast_with_hold(
     }
 }
 
-pub fn show_toast(title: &str, message: &str) {
+pub fn show_toast(title: &str, message: &str, severity: ToastSeverity) {
     let title = title.to_string();
     let message = message.to_string();
 
     std::thread::spawn(move || {
-        let _ = show_toast_with_hold(&title, &message, Duration::from_secs(7));
+        let _ = show_toast_with_hold(&title, &message, Duration::from_secs(7), severity);
     });
 }
 
@@ -197,6 +210,7 @@ mod tests {
             "MiniGlass Test",
             "Toast helper window verification",
             Duration::from_millis(50),
+            ToastSeverity::Info,
         );
 
         if has_tray {

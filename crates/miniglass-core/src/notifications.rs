@@ -18,7 +18,7 @@ use windows::UI::Notifications::Management::{
     UserNotificationListener, UserNotificationListenerAccessStatus,
 };
 use windows::UI::Notifications::{KnownNotificationBindings, NotificationKinds};
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::COINIT_MULTITHREADED;
 
 /// Maximum number of notifications kept in a snapshot.
 const MAX_ITEMS: usize = 50;
@@ -250,9 +250,7 @@ fn read_notifications(listener: &UserNotificationListener) -> Option<Vec<Notific
 }
 
 fn worker_loop(shared: Arc<Shared>) {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
+    let _com = crate::ComGuard::new(COINIT_MULTITHREADED);
     let mut listener: Option<UserNotificationListener> = None;
     let mut next_access_attempt = std::time::Instant::now();
 
@@ -331,9 +329,6 @@ fn worker_loop(shared: Arc<Shared>) {
         if !ctl.stop && ctl.enabled && ctl.commands.is_empty() && !ctl.refresh {
             let _ = shared.wake.wait_for(&mut ctl, wait);
         }
-    }
-    unsafe {
-        CoUninitialize();
     }
 }
 

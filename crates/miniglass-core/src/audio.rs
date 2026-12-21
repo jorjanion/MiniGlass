@@ -7,10 +7,7 @@ use windows::Win32::Media::Audio::{
     IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
-    STGM_READ,
-};
+use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL, STGM_READ};
 use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -44,8 +41,8 @@ fn endpoint_id_changed(cached_id: &str, current_id: &str) -> bool {
 }
 
 fn acquire_endpoint_volume() -> Option<CachedEndpointAudio> {
+    let _com = crate::ComGuard::apartment();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
         let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
@@ -214,9 +211,9 @@ unsafe fn pwstr_to_string_and_free(ptr: PWSTR) -> String {
 }
 
 pub fn list_audio_output_devices() -> Vec<AudioOutputDevice> {
+    let _com = crate::ComGuard::apartment();
     let mut out = Vec::new();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
         else {
@@ -281,8 +278,8 @@ pub fn set_default_audio_output_device(device_id: &str) -> bool {
     const IID_POLICY_CONFIG: GUID = GUID::from_u128(0xf8679f50_850a_41cf_9c72_430f290290c8);
     const IID_POLICY_CONFIG_VISTA: GUID = GUID::from_u128(0x568b9108_44bf_40b4_9006_86afe5b5a620);
 
+    let _com = crate::ComGuard::apartment();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let Ok(unk): Result<IUnknown, _> =
             CoCreateInstance(&CLSID_POLICY_CONFIG_CLIENT, None, CLSCTX_ALL)
         else {
@@ -299,6 +296,18 @@ pub fn set_default_audio_output_device(device_id: &str) -> bool {
             return false;
         }
 
+        struct RawComGuard(
+            *mut std::ffi::c_void,
+            unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
+        );
+        impl Drop for RawComGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = (self.1)(self.0);
+                }
+            }
+        }
+
         let wide: Vec<u16> = device_id.encode_utf16().chain(std::iter::once(0)).collect();
         let vtable = *(raw_ptr as *const *const usize);
         let set_default_fn: unsafe extern "system" fn(
@@ -308,6 +317,7 @@ pub fn set_default_audio_output_device(device_id: &str) -> bool {
         ) -> HRESULT = std::mem::transmute(*vtable.add(13));
         let release_fn: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32 =
             std::mem::transmute(*vtable.add(2));
+        let _raw_guard = RawComGuard(raw_ptr, release_fn);
 
         let mut ok = true;
         for role in [eConsole, eMultimedia, eCommunications] {
@@ -315,7 +325,7 @@ pub fn set_default_audio_output_device(device_id: &str) -> bool {
                 ok = false;
             }
         }
-        let _ = release_fn(raw_ptr);
+        drop(_raw_guard);
         if ok {
             clear_audio_endpoint_cache();
         }
@@ -394,9 +404,9 @@ struct RawAppSession {
 }
 
 fn enumerate_app_sessions() -> Vec<RawAppSession> {
+    let _com = crate::ComGuard::apartment();
     let mut out = Vec::new();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
         else {

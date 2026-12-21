@@ -48,7 +48,7 @@ impl NotificationManager {
                     let title = format!("Battery Full: {display_name}");
                     let message = "Fully charged (100%). You can unplug the charger.";
                     if config.visual_alert_enabled {
-                        toast::show_toast(&title, message);
+                        toast::show_toast(&title, message, toast::ToastSeverity::Info);
                     }
                     if config.audio_alert_enabled {
                         audio::play_gentle_chime();
@@ -95,7 +95,7 @@ impl NotificationManager {
                 );
 
                 if config.visual_alert_enabled {
-                    toast::show_toast(&title, &message);
+                    toast::show_toast(&title, &message, toast::ToastSeverity::Critical);
                 }
                 if config.audio_alert_enabled {
                     audio::play_gentle_chime();
@@ -108,7 +108,7 @@ impl NotificationManager {
                 );
 
                 if config.visual_alert_enabled {
-                    toast::show_toast(&title, &message);
+                    toast::show_toast(&title, &message, toast::ToastSeverity::Info);
                 }
                 if config.audio_alert_enabled {
                     audio::play_gentle_chime();

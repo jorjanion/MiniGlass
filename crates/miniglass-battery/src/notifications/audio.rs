@@ -1,9 +1,11 @@
 use std::f32::consts::PI;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 use windows::core::w;
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_MEMORY, SND_NODEFAULT, SND_SYNC};
 
 static CHIME_PLAYING: AtomicBool = AtomicBool::new(false);
+static CACHED_CHIME_WAV: OnceLock<Vec<u16>> = OnceLock::new();
 
 struct ChimeGuard;
 
@@ -76,17 +78,17 @@ fn wav_bytes_to_aligned_u16(bytes: &[u8]) -> Vec<u16> {
     out
 }
 
-pub fn play_chime_sync() -> bool {
-    if CHIME_PLAYING
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return false;
-    }
+fn cached_chime_wav_aligned() -> &'static [u16] {
+    CACHED_CHIME_WAV.get_or_init(|| {
+        let wav_bytes = generate_soft_chime_wav();
+        wav_bytes_to_aligned_u16(&wav_bytes)
+    })
+}
+
+fn play_chime_sync_guarded() -> bool {
     let _guard = ChimeGuard;
 
-    let wav_bytes = generate_soft_chime_wav();
-    let wav_aligned = wav_bytes_to_aligned_u16(&wav_bytes);
+    let wav_aligned = cached_chime_wav_aligned();
     unsafe {
         let res = PlaySoundW(
             windows::core::PCWSTR(wav_aligned.as_ptr()),
@@ -105,10 +107,31 @@ pub fn play_chime_sync() -> bool {
     }
 }
 
+pub fn play_chime_sync() -> bool {
+    if CHIME_PLAYING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return false;
+    }
+    play_chime_sync_guarded()
+}
+
 pub fn play_gentle_chime() {
-    std::thread::spawn(|| {
-        let _ = play_chime_sync();
-    });
+    if CHIME_PLAYING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("miniglass-battery-chime".to_string())
+        .spawn(|| {
+            let _ = play_chime_sync_guarded();
+        });
+    if spawned.is_err() {
+        CHIME_PLAYING.store(false, Ordering::Release);
+    }
 }
 
 #[cfg(test)]
