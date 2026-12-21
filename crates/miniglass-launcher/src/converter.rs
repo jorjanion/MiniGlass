@@ -4,11 +4,12 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::frecency::now_unix_secs;
 
 const FX_REFRESH_INTERVAL_SECS: u64 = 12 * 3600;
+const FX_RETRY_BACKOFF: Duration = Duration::from_secs(5 * 60);
 const FX_API_URL: &str = "https://open.er-api.com/v6/latest/USD";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,7 +124,7 @@ impl FxRates {
 pub struct FxRatesService {
     rates: FxRates,
     rx: Option<mpsc::Receiver<FxRates>>,
-    refresh_attempted: bool,
+    last_attempt_at: Option<Instant>,
 }
 
 impl Default for FxRatesService {
@@ -137,7 +138,7 @@ impl FxRatesService {
         Self {
             rates: FxRates::load_default(),
             rx: None,
-            refresh_attempted: false,
+            last_attempt_at: None,
         }
     }
 
@@ -145,15 +146,23 @@ impl FxRatesService {
         &self.rates
     }
 
+    fn can_attempt_refresh(&self, now_unix: u64, now_instant: Instant) -> bool {
+        if self.rx.is_some() || !self.rates.is_stale(now_unix) {
+            return false;
+        }
+        match self.last_attempt_at {
+            Some(last) => now_instant.saturating_duration_since(last) >= FX_RETRY_BACKOFF,
+            None => true,
+        }
+    }
+
     pub fn trigger_refresh_if_stale(&mut self) {
-        if self.refresh_attempted || self.rx.is_some() {
+        let now_unix = now_unix_secs();
+        let now_instant = Instant::now();
+        if !self.can_attempt_refresh(now_unix, now_instant) {
             return;
         }
-        let now = now_unix_secs();
-        if !self.rates.is_stale(now) {
-            return;
-        }
-        self.refresh_attempted = true;
+        self.last_attempt_at = Some(now_instant);
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         let cache_path = FxRates::default_cache_path();
@@ -175,6 +184,7 @@ impl FxRatesService {
             Ok(fresh) => {
                 self.rates = fresh;
                 self.rx = None;
+                self.last_attempt_at = None;
                 true
             }
             Err(mpsc::TryRecvError::Disconnected) => {
@@ -808,5 +818,34 @@ mod tests {
         assert!(loaded.rates.contains_key("KRW"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fx_rates_service_retries_after_backoff_following_failure() {
+        let now_unix = 1_700_000_000;
+        let t0 = Instant::now();
+        let mut svc = FxRatesService {
+            rates: FxRates::offline_default(),
+            rx: None,
+            last_attempt_at: None,
+        };
+
+        // Initial stale state allows a fetch attempt.
+        assert!(svc.can_attempt_refresh(now_unix, t0));
+
+        // Simulate a failed fetch: disconnected channel clears rx, keeps last_attempt_at.
+        let (tx, rx) = mpsc::channel();
+        svc.rx = Some(rx);
+        svc.last_attempt_at = Some(t0);
+        drop(tx);
+        assert!(!svc.poll());
+        assert!(svc.rx.is_none());
+
+        // Immediately after failure (and before 5 min backoff), retry is suppressed.
+        assert!(!svc.can_attempt_refresh(now_unix, t0));
+        assert!(!svc.can_attempt_refresh(now_unix, t0 + FX_RETRY_BACKOFF - Duration::from_secs(1)));
+
+        // Once the retry backoff elapses, a new attempt is permitted.
+        assert!(svc.can_attempt_refresh(now_unix, t0 + FX_RETRY_BACKOFF));
     }
 }

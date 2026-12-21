@@ -395,7 +395,6 @@ impl DockTrayFlyout {
                     }
                     Some(TrayAppMenuChoice::CloseApp) => {
                         let _ = close_tray_app(&app);
-                        std::thread::sleep(std::time::Duration::from_millis(80));
                         self.refresh_apps();
                         force_foreground(hwnd);
                         self.deactivated_flag.store(false, Ordering::Release);
@@ -472,7 +471,7 @@ impl DockTrayFlyout {
         self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
         let scroll_y = self.scroll_y;
 
-        surf.render_frame(&[glass], |ctx, _dip_w, _dip_h| {
+        surf.render_frame_deferred_commit(&[glass], |ctx, _dip_w, _dip_h| {
             let xform_pushed = push_origin_transform(ctx, origin_sample);
             let pushed = push_opacity_layer(ctx, fade);
             draw_tray_flyout_d2d(

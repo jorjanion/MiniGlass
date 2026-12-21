@@ -402,7 +402,21 @@ impl WindowPreviewPopup {
                     && cursor_px[1] >= rect.top
                     && cursor_px[1] <= rect.bottom
                 {
-                    return true;
+                    let scale = self
+                        .monitor
+                        .as_ref()
+                        .map(|m| m.scale_factor.max(0.5))
+                        .unwrap_or(1.0);
+                    let local = [
+                        (cursor_px[0] - rect.left) as f32 / scale,
+                        (cursor_px[1] - rect.top) as f32 / scale,
+                    ];
+                    let moved = self.cursor_local.is_none_or(|[lx, ly]| {
+                        (local[0] - lx).abs() > 0.5 || (local[1] - ly).abs() > 0.5
+                    });
+                    if moved {
+                        return true;
+                    }
                 }
             }
         }

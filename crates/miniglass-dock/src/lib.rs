@@ -508,7 +508,8 @@ pub struct DockController {
     flashing_hwnds: HashSet<isize>,
     pending_events: Vec<DockEvent>,
     queued_surface_drops: Arc<Mutex<Vec<QueuedFileDrop>>>,
-    consumed_hdrops: Arc<Mutex<HashSet<isize>>>,
+    album_art_sig: String,
+    album_art_rgba: Option<(u32, u32, Vec<u8>)>,
     monitors_with_dock_overlap: HashSet<isize>,
     monitors_with_open_windows: HashSet<isize>,
     audio: AudioStatus,
@@ -561,7 +562,8 @@ impl DockController {
             flashing_hwnds: HashSet::new(),
             pending_events: Vec::new(),
             queued_surface_drops: Arc::new(Mutex::new(Vec::new())),
-            consumed_hdrops: Arc::new(Mutex::new(HashSet::new())),
+            album_art_sig: String::new(),
+            album_art_rgba: None,
             monitors_with_dock_overlap: HashSet::new(),
             monitors_with_open_windows: HashSet::new(),
             audio: get_master_volume(),
@@ -726,25 +728,15 @@ impl DockController {
         }
     }
 
-    /// Handles a `WM_DROPFILES` message routed to a dock surface (`hdrop_raw` = `wParam`).
-    /// Calls `DragFinish` cleanly and queues any `DockEvent::PinRunningApp` events into `take_pending_events()`.
+    /// Retained as a safe no-op for API compatibility.
+    /// `WM_DROPFILES` is handled exclusively inside each dock surface's `WndProc` callback.
     pub fn handle_drop_files(
         &mut self,
-        hwnd_raw: isize,
-        hdrop_raw: isize,
-        cfg: &MiniGlassConfig,
+        _hwnd_raw: isize,
+        _hdrop_raw: isize,
+        _cfg: &MiniGlassConfig,
     ) -> bool {
-        if hdrop_raw == 0 || !self.instances.iter().any(|i| i.surface.hwnd.0 as isize == hwnd_raw) {
-            return false;
-        }
-        if let Ok(mut guard) = self.consumed_hdrops.lock() {
-            guard.insert(hdrop_raw);
-        }
-        let (pt_px, files) = extract_hdrop_files_and_point(HDROP(hdrop_raw as *mut _));
-        if !cfg.dock.enable_drag_drop || files.is_empty() {
-            return false;
-        }
-        self.process_file_drop(hwnd_raw, pt_px, &files, cfg)
+        false
     }
 
     fn process_file_drop(
@@ -994,7 +986,9 @@ impl DockController {
     }
 
     pub fn sync_monitors(&mut self, cfg: &MiniGlassConfig, monitors: &[MonitorInfo]) -> Result<bool> {
-        self.cached_dock_cfg = cfg.dock.clone();
+        if self.cached_dock_cfg != cfg.dock {
+            self.cached_dock_cfg = cfg.dock.clone();
+        }
         self.language = cfg.language;
         self.last_menu_theme = GlassMenuTheme {
             tokens: ThemeTokens::from_preset(cfg.theme),
@@ -1010,6 +1004,7 @@ impl DockController {
             self.timers.close_flyout();
             self.tray_flyout.close_flyout();
             self.stacks_flyout.close_flyout();
+            self.widget_popup.close_immediately();
             self.window_preview.close_immediately();
             if changed_work_area {
                 sync_reserved_appbars_async(reservations, fallback_rects, cfg.taskbar.hide_native);
@@ -1061,17 +1056,11 @@ impl DockController {
             let scfg = surface_cfg(&mcfg);
             let rect = compute_dock_rect(m, &scfg, init_len, surf_thick, 0.0);
             let queued_drops = self.queued_surface_drops.clone();
-            let consumed_hdrops = self.consumed_hdrops.clone();
             let drop_cb: miniglass_render::surface::WindowMsgCallback = Box::new(move |hwnd: HWND, msg: u32, wparam: WPARAM, _lparam: LPARAM| {
                 if msg == WM_DROPFILES {
                     let hdrop_raw = wparam.0 as isize;
                     if hdrop_raw == 0 {
                         return Some(LRESULT(0));
-                    }
-                    if let Ok(mut guard) = consumed_hdrops.lock() {
-                        if guard.remove(&hdrop_raw) {
-                            return Some(LRESULT(0));
-                        }
                     }
                     let (pt_px, files) =
                         extract_hdrop_files_and_point(HDROP(hdrop_raw as *mut _));
@@ -1958,9 +1947,13 @@ impl DockController {
             inst.cursor_local = Some([dip_x, dip_y]);
             inst.hover_spring.set_target(1.0);
 
-            if (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONUP)
-                && (tray_active || timers_active || popup_kind_active.is_some())
-            {
+            if should_consider_dismissing_popup(
+                msg,
+                tray_active,
+                stacks_active,
+                timers_active,
+                popup_kind_active.is_some(),
+            ) {
                 let hit_kind = inst
                     .hits
                     .iter()
@@ -2752,7 +2745,9 @@ impl DockController {
             return Ok(false);
         }
 
-        self.cached_dock_cfg = cfg.dock.clone();
+        if self.cached_dock_cfg != cfg.dock {
+            self.cached_dock_cfg = cfg.dock.clone();
+        }
         self.language = cfg.language;
         self.last_menu_theme = GlassMenuTheme {
             tokens: tokens.clone(),
@@ -2822,10 +2817,17 @@ impl DockController {
                 any_animating = true;
             }
         }
-        let has_vdesk_widget = self.instances.iter().any(|inst| {
-            cfg.dock
-                .config_for_monitor(&inst.monitor.id)
-                .effective_widgets(&cfg.dock.custom_buttons)
+        let per_inst_cfgs: Vec<_> = self
+            .instances
+            .iter()
+            .map(|inst| {
+                let mcfg = cfg.dock.config_for_monitor(&inst.monitor.id);
+                let effective_widgets = mcfg.effective_widgets(&cfg.dock.custom_buttons);
+                (mcfg, effective_widgets)
+            })
+            .collect();
+        let has_vdesk_widget = per_inst_cfgs.iter().any(|(_, widgets)| {
+            widgets
                 .iter()
                 .any(|w| w.visible && w.kind == DockWidgetKind::VirtualDesktops)
         });
@@ -2878,21 +2880,28 @@ impl DockController {
         let power_popup_open = self.is_power_popup_open();
         let thumb_len = media.thumbnail_bytes.as_ref().map(|b| b.len()).unwrap_or(0);
         let album_sig = format!("{}:{}:{}", media.title, media.artist, thumb_len);
+        if self.album_art_sig != album_sig {
+            self.album_art_sig = album_sig.clone();
+            self.album_art_rgba = media.thumbnail_bytes.as_ref().and_then(|bytes| {
+                let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+                let (aw, ah) = img.dimensions();
+                Some((aw, ah, img.into_raw()))
+            });
+        }
 
-        for inst in &mut self.instances {
+        for (inst, (mcfg, effective_widgets)) in
+            self.instances.iter_mut().zip(per_inst_cfgs)
+        {
             if inst.drop_files_enabled != cfg.dock.enable_drag_drop {
                 inst.surface.enable_drop_files(cfg.dock.enable_drag_drop);
                 inst.drop_files_enabled = cfg.dock.enable_drag_drop;
             }
             if inst.last_album_sig != album_sig {
                 inst.last_album_sig = album_sig.clone();
-                inst.album_art_bmp = media.thumbnail_bytes.as_ref().and_then(|bytes| {
-                    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
-                    let (aw, ah) = img.dimensions();
-                    create_bitmap_from_rgba(&inst.surface.d2d_ctx, aw, ah, img.as_raw())
+                inst.album_art_bmp = self.album_art_rgba.as_ref().and_then(|(aw, ah, rgba)| {
+                    create_bitmap_from_rgba(&inst.surface.d2d_ctx, *aw, *ah, rgba)
                 });
             }
-            let mcfg = cfg.dock.config_for_monitor(&inst.monitor.id);
             if inst.cached_mcfg != mcfg {
                 inst.force_redraw = true;
             }
@@ -3037,7 +3046,6 @@ impl DockController {
                 Vec::new()
             };
 
-            let effective_widgets = mcfg.effective_widgets(&cfg.dock.custom_buttons);
             let active_lyric = if cfg.dock.show_lyrics_in_dock && mcfg.show_lyrics {
                 self.last_lyrics.active_line.as_deref()
             } else {
@@ -3205,6 +3213,7 @@ impl DockController {
                 sw,
                 sh,
                 inst.monitor.scale_factor,
+                mcfg.scale,
                 time_sec,
                 inst.hover_spring.value,
                 inst.cursor_local,
@@ -3265,7 +3274,7 @@ impl DockController {
                         self.flashing_hwnds.iter().copied().collect();
                     sorted_flashing.sort_unstable();
                     sorted_flashing.hash(&mut h);
-                    ((time_sec * 16.0).round() as i32).hash(&mut h);
+                    ((time_sec * 15.0).round() as i32).hash(&mut h);
                 }
                 max_mag.to_bits().hash(&mut h);
                 now_str.0.hash(&mut h);
@@ -3325,7 +3334,7 @@ impl DockController {
                     }
                 }
                 if any_batt_critical {
-                    ((time_sec * 12.0).round() as i32).hash(&mut h);
+                    ((time_sec * 15.0).round() as i32).hash(&mut h);
                 }
                 pinned.len().hash(&mut h);
                 for p in pinned {
@@ -3442,7 +3451,6 @@ impl DockController {
             let mut frame_animating = false;
 
             let attention_pulse = if cfg.dock.show_attention_badges && !self.flashing_hwnds.is_empty() {
-                frame_animating = true;
                 (time_sec * 4.5).sin() * 0.5 + 0.5
             } else {
                 0.0
@@ -3455,7 +3463,6 @@ impl DockController {
                     .iter()
                     .any(|d| !d.is_charging && d.percentage <= cfg.battery.get_device_thresholds(&d.id).1)
             {
-                frame_animating = true;
                 (time_sec * 4.2).sin() * 0.5 + 0.5
             } else {
                 0.0
@@ -3650,6 +3657,17 @@ impl DockController {
     }
 }
 
+fn should_consider_dismissing_popup(
+    msg: u32,
+    tray_active: bool,
+    stacks_active: bool,
+    timers_active: bool,
+    popup_open: bool,
+) -> bool {
+    (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONUP)
+        && (tray_active || stacks_active || timers_active || popup_open)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn make_dock_glass_uniform(
     tokens: &ThemeTokens,
@@ -3658,13 +3676,14 @@ fn make_dock_glass_uniform(
     sw: f32,
     sh: f32,
     scale_factor: f32,
+    dock_scale: f32,
     time_sec: f32,
     hover: f32,
     cursor_local: Option<[f32; 2]>,
     compact_morph: f32,
 ) -> GlassUniforms {
     let m = compact_morph.clamp(0.0, 1.0);
-    let pad_px = SHADOW_PAD_DIP * (1.0 - m) * scale_factor;
+    let pad_px = SHADOW_PAD_DIP * (1.0 - m) * dock_scale.clamp(0.65, 1.8) * scale_factor;
     let cap_w_px = (sw - pad_px * 2.0).max(20.0);
     let cap_h_px = (sh - pad_px * 2.0).max(20.0);
     let base_radius_px = (cap_w_px.min(cap_h_px) * 0.5).min(tokens.corner_radius * scale_factor);
@@ -4711,5 +4730,44 @@ mod tests {
             is_maximized: false,
         };
         assert!(window_triggers_compact_bar_on_monitor(borderless_full, &mon));
+    }
+
+    #[test]
+    fn sync_monitors_closes_widget_popup_when_dock_disabled() {
+        let dev = RenderDevice::new().expect("render device");
+        let mon = sample_monitor();
+        let mut dock = DockController::new(dev);
+        let dock_rect = DockRect {
+            x: 600,
+            y: 1360,
+            width: 800,
+            height: 76,
+        };
+        dock.widget_popup
+            .toggle_popup(
+                &dock.device,
+                WidgetPopupKind::Clock,
+                &mon,
+                DockPosition::Bottom,
+                dock_rect,
+                400.0,
+                38.0,
+                None,
+            )
+            .expect("open widget popup");
+        assert!(dock.widget_popup.is_visible());
+
+        let mut cfg = MiniGlassConfig::default();
+        cfg.dock.enabled = false;
+        let _ = dock.sync_monitors(&cfg, &[]).expect("sync disabled dock");
+        assert!(!dock.widget_popup.is_visible());
+    }
+
+    #[test]
+    fn click_dismiss_condition_includes_stacks_active() {
+        assert!(should_consider_dismissing_popup(WM_LBUTTONDOWN, false, true, false, false));
+        assert!(should_consider_dismissing_popup(WM_RBUTTONUP, false, true, false, false));
+        assert!(!should_consider_dismissing_popup(WM_LBUTTONDOWN, false, false, false, false));
+        assert!(!should_consider_dismissing_popup(WM_MOUSEMOVE, true, true, true, true));
     }
 }

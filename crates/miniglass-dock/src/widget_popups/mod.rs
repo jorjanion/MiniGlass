@@ -15,10 +15,6 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory1};
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
-use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
-};
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -26,8 +22,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use miniglass_core::{
-    get_master_volume, list_audio_app_sessions, list_audio_output_devices, seek_media_position,
-    send_media_action, set_app_session_mute, set_app_session_volume,
+    copy_text_to_clipboard, get_master_volume, list_audio_app_sessions, list_audio_output_devices,
+    seek_media_position, send_media_action, set_app_session_mute, set_app_session_volume,
     set_default_audio_output_device, set_master_volume, toggle_master_mute, AudioAppSession,
     AudioOutputDevice, AudioStatus, BatterySnapshot, ConnectivitySnapshot, DockConfig, DockPosition,
     HardwareSnapshot, LyricsState, MediaAction, MediaSnapshot, MiniGlassConfig, MonitorInfo,
@@ -617,6 +613,9 @@ impl DockWidgetPopup {
             if msg == WM_LBUTTONUP || msg == WM_CAPTURECHANGED {
                 self.dragging_volume = false;
                 if msg == WM_LBUTTONUP {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
                     let st = self.apply_volume_slider_x(dip_x);
                     return PopupOutcome::VolumeChanged(st);
                 }
@@ -646,6 +645,11 @@ impl DockWidgetPopup {
             }
             if kind == WidgetPopupKind::Volume && pt_in(dip_x, dip_y, self.volume_slider_rect) {
                 self.dragging_volume = true;
+                if let Some(surf) = &self.surface {
+                    unsafe {
+                        SetCapture(surf.hwnd);
+                    }
+                }
                 let st = self.apply_volume_slider_x(dip_x);
                 return PopupOutcome::VolumeChanged(st);
             }
@@ -1060,26 +1064,7 @@ impl DockWidgetPopup {
         self.app_mixer_max_scroll_y = app_mixer_max_scroll_y;
         self.media_seek_bar_rect = media_seek_bar_rect;
         self.media_duration_sec = media_duration_sec;
-        Ok(animating || copied_ip_active.is_some())
-    }
-}
-
-fn copy_text_to_clipboard(text: &str) {
-    unsafe {
-        if OpenClipboard(None).is_ok() {
-            let _ = EmptyClipboard();
-            let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-            let bytes = wide.len() * 2;
-            if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes) {
-                let ptr = GlobalLock(hmem);
-                if !ptr.is_null() {
-                    std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr as *mut u16, wide.len());
-                    let _ = GlobalUnlock(hmem);
-                    let _ = SetClipboardData(13, windows::Win32::Foundation::HANDLE(hmem.0));
-                }
-            }
-            let _ = CloseClipboard();
-        }
+        Ok(animating)
     }
 }
 

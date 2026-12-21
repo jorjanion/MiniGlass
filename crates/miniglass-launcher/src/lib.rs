@@ -245,6 +245,7 @@ pub struct LauncherController {
     caret_blink_epoch: Instant,
     last_caret_on: bool,
     query: String,
+    query_selected_all: bool,
     selected_idx: usize,
     apps: Vec<IndexedApp>,
     apps_tx: mpsc::Sender<Vec<IndexedApp>>,
@@ -308,6 +309,7 @@ impl LauncherController {
             caret_blink_epoch: Instant::now(),
             last_caret_on: true,
             query: String::new(),
+            query_selected_all: false,
             selected_idx: 0,
             apps: Vec::new(),
             apps_tx,
@@ -470,7 +472,6 @@ impl LauncherController {
         self.open_spring.is_active()
             || self.results_spring.is_active()
             || self.drop_h_spring.is_active()
-            || self.file_search.is_searching()
             || (!self.is_closing && self.caret_is_on() != self.last_caret_on)
     }
 
@@ -819,6 +820,7 @@ impl LauncherController {
         self.results_spring.snap(0.0);
         self.drop_h_spring.snap(0.0);
         self.query.clear();
+        self.query_selected_all = false;
         self.results.clear();
         self.cached_audio_devices.clear();
         self.cached_processes.clear();
@@ -843,6 +845,10 @@ impl LauncherController {
             }
             self.power_menu_open = false;
             self.pending_power_confirm = None;
+            if self.query_selected_all {
+                self.query.clear();
+                self.query_selected_all = false;
+            }
             if self.query.chars().count() >= MAX_SPOTLIGHT_QUERY_CHARS {
                 return;
             }
@@ -934,6 +940,7 @@ impl LauncherController {
             }
             if !self.query.is_empty() {
                 self.query.clear();
+                self.query_selected_all = false;
                 self.refresh_results();
                 self.reset_caret_blink();
             } else if self.edit_mode {
@@ -943,8 +950,35 @@ impl LauncherController {
             }
             return LauncherAction::None;
         }
+        let ctrl_down = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+        if ctrl_down && vk == b'A' as u16 {
+            self.query_selected_all = !self.query.is_empty();
+            self.reset_caret_blink();
+            return LauncherAction::None;
+        }
+        if ctrl_down && vk == b'V' as u16 {
+            if let Some(pasted) = miniglass_core::read_clipboard_text_safe() {
+                self.power_menu_open = false;
+                self.pending_power_confirm = None;
+                if self.query_selected_all {
+                    self.query.clear();
+                    self.query_selected_all = false;
+                }
+                append_query_capped(&mut self.query, &pasted, MAX_SPOTLIGHT_QUERY_CHARS);
+                self.refresh_results();
+                self.reset_caret_blink();
+            }
+            return LauncherAction::None;
+        }
         if vk == VK_BACK.0 {
-            self.query.pop();
+            if self.query_selected_all {
+                self.query.clear();
+                self.query_selected_all = false;
+            } else if ctrl_down {
+                delete_last_word(&mut self.query);
+            } else {
+                self.query.pop();
+            }
             self.refresh_results();
             self.reset_caret_blink();
             return LauncherAction::None;
@@ -2443,10 +2477,10 @@ fn draw_launcher_d2d(
             ctx.SetTransform(&xform);
             let params = D2D1_LAYER_PARAMETERS1 {
                 contentBounds: D2D_RECT_F {
-                    left: -10000.0,
-                    top: -10000.0,
-                    right: 10000.0,
-                    bottom: 10000.0,
+                    left: 0.0,
+                    top: 0.0,
+                    right: dip_w,
+                    bottom: dip_h,
                 },
                 maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
                 maskTransform: Matrix3x2::identity(),
@@ -2543,10 +2577,10 @@ fn draw_launcher_d2d(
             if fade_lp {
                 let params = D2D1_LAYER_PARAMETERS1 {
                     contentBounds: D2D_RECT_F {
-                        left: -10000.0,
-                        top: -10000.0,
-                        right: 10000.0,
-                        bottom: 10000.0,
+                        left: 0.0,
+                        top: 0.0,
+                        right: dip_w,
+                        bottom: dip_h,
                     },
                     maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
                     maskTransform: Matrix3x2::identity(),
@@ -2635,6 +2669,36 @@ fn draw_launcher_d2d(
     }
 
     modal_max_scroll_y
+}
+
+fn append_query_capped(query: &mut String, text: &str, max_chars: usize) {
+    let mut count = query.chars().count();
+    if count >= max_chars {
+        return;
+    }
+    for ch in text.chars() {
+        if count >= max_chars {
+            break;
+        }
+        let mapped = if matches!(ch, '\r' | '\n' | '\t') {
+            ' '
+        } else if ch.is_control() {
+            continue;
+        } else {
+            ch
+        };
+        query.push(mapped);
+        count += 1;
+    }
+}
+
+fn delete_last_word(s: &mut String) {
+    while s.chars().last().is_some_and(|c| c.is_whitespace()) {
+        s.pop();
+    }
+    while s.chars().last().is_some_and(|c| !c.is_whitespace()) {
+        s.pop();
+    }
 }
 
 #[cfg(test)]
