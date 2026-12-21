@@ -4,7 +4,8 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetCursorPos, GetForegroundWindow, IsWindow, IsWindowVisible,
+    GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowLongW, IsIconic, IsWindow,
+    IsWindowVisible, GWL_EXSTYLE, GWL_STYLE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use miniglass_core::i18n::{tr, Language};
@@ -96,6 +97,11 @@ impl TilingOverlay {
 
     pub fn is_dirty(&self) -> bool {
         self.dirty
+    }
+
+    pub fn flash_remaining(&self) -> Option<Duration> {
+        self.flash_until
+            .map(|until| until.saturating_duration_since(Instant::now()))
     }
 
     pub fn active_layout(&self) -> TilingLayout {
@@ -396,7 +402,7 @@ impl TilingOverlay {
             return Ok(false);
         }
 
-        if !self.dirty && !animating && self.flash_until.is_none() {
+        if !self.dirty && !animating {
             return Ok(false);
         }
         self.dirty = false;
@@ -530,7 +536,7 @@ impl TilingOverlay {
             }
         })?;
 
-        Ok(animating || self.flash_until.is_some())
+        Ok(animating)
     }
 }
 
@@ -550,27 +556,38 @@ fn localized_zone_label(raw: &str, lang: Language) -> &str {
     }
 }
 
+fn is_excluded_window_class(cls: &str) -> bool {
+    cls.starts_with("MiniGlass")
+        || matches!(
+            cls,
+            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+        )
+}
+
 fn is_tileable_window(hwnd: HWND) -> bool {
     if hwnd.0.is_null() {
         return false;
     }
     unsafe {
-        if !IsWindow(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+        if !IsWindow(hwnd).as_bool()
+            || !IsWindowVisible(hwnd).as_bool()
+            || IsIconic(hwnd).as_bool()
+        {
             return false;
         }
-        let mut class_buf = [0u16; 64];
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        if (style & WS_POPUP.0) != 0 {
+            return false;
+        }
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+            return false;
+        }
+        let mut class_buf = [0u16; 128];
         let len = GetClassNameW(hwnd, &mut class_buf) as usize;
         if len > 0 {
             let cls = String::from_utf16_lossy(&class_buf[..len]);
-            if matches!(
-                cls.as_str(),
-                "Progman"
-                    | "WorkerW"
-                    | "Shell_TrayWnd"
-                    | "Shell_SecondaryTrayWnd"
-                    | "MiniGlassTilingOverlay"
-                    | "MiniGlassColorPickerOverlay"
-            ) {
+            if is_excluded_window_class(&cls) {
                 return false;
             }
         }
@@ -703,5 +720,21 @@ mod tests {
         assert_eq!(localized_zone_label("Left", Language::Es), "Izquierda");
         assert_eq!(localized_zone_label("Top right", Language::Ja), "右上");
         assert_eq!(localized_zone_label("Custom Zone", Language::Es), "Custom Zone");
+    }
+
+    #[test]
+    fn excluded_window_classes_block_miniglass_and_shell_windows() {
+        assert!(is_excluded_window_class("MiniGlassDockWindow"));
+        assert!(is_excluded_window_class("MiniGlassSettingsWindow"));
+        assert!(is_excluded_window_class("MiniGlassTilingOverlay"));
+        assert!(is_excluded_window_class("MiniGlassColorPickerOverlay"));
+        assert!(is_excluded_window_class("MiniGlassWidgetClock"));
+        assert!(is_excluded_window_class("Progman"));
+        assert!(is_excluded_window_class("WorkerW"));
+        assert!(is_excluded_window_class("Shell_TrayWnd"));
+        assert!(is_excluded_window_class("Shell_SecondaryTrayWnd"));
+        assert!(!is_excluded_window_class("Notepad"));
+        assert!(!is_excluded_window_class("CabinetWClass"));
+        assert!(!is_tileable_window(HWND::default()));
     }
 }

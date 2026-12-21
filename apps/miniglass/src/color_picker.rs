@@ -1,6 +1,6 @@
 use anyhow::Result;
 use std::sync::Arc;
-use windows::Win32::Foundation::{HANDLE, HWND, POINT};
+use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ELLIPSE, D2D1_LAYER_OPTIONS1_NONE,
@@ -10,18 +10,14 @@ use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
     ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
 };
-use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
-};
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, LoadCursorW, SetCursor, SetForegroundWindow, SetWindowDisplayAffinity,
     IDC_CROSS, WDA_EXCLUDEFROMCAPTURE, WM_SETCURSOR,
 };
 
 use miniglass_core::i18n::{tr, Language};
-use miniglass_core::{cursor_monitor, MonitorInfo, ThemeTokens};
+use miniglass_core::{copy_text_to_clipboard, cursor_monitor, MonitorInfo, ThemeTokens};
 use miniglass_render::surface::make_glass_uniforms_from_theme;
 use miniglass_render::{
     d2d_color, draw_glass_pill, draw_text, draw_text_centered, hairline_color, CompositionSurface,
@@ -34,7 +30,6 @@ pub const PIXEL_ZOOM_DIP: f32 = 8.0;
 const LOUPE_DIAMETER_DIP: f32 = SAMPLE_GRID as f32 * PIXEL_ZOOM_DIP; // 136.0 DIP
 const READOUT_W_DIP: f32 = 212.0;
 const READOUT_H_DIP: f32 = 76.0;
-const CF_UNICODETEXT: u32 = 13;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RgbColor {
@@ -87,6 +82,7 @@ pub struct ColorPickerOverlay {
     surface: Option<CompositionSurface>,
     is_open: bool,
     scale: f32,
+    mon_id: String,
     mon_origin: [i32; 2],
     mon_size: [i32; 2],
     cursor_screen: [i32; 2],
@@ -101,6 +97,7 @@ impl ColorPickerOverlay {
             surface: None,
             is_open: false,
             scale: 1.0,
+            mon_id: String::new(),
             mon_origin: [0, 0],
             mon_size: [1920, 1080],
             cursor_screen: [0, 0],
@@ -146,21 +143,22 @@ impl ColorPickerOverlay {
     }
 
     pub fn open(&mut self, monitors: &[MonitorInfo]) -> Result<()> {
-        let cur_mon = cursor_monitor();
-        let mon = cur_mon.as_ref().or_else(|| monitors.first());
-        let (x, y, w, h, scale) = if let Some(m) = mon {
-            (m.x, m.y, m.width, m.height, m.scale_factor.max(0.5))
-        } else {
-            (0, 0, 1920, 1080, 1.0)
-        };
-        self.mon_origin = [x, y];
-        self.mon_size = [w.max(1), h.max(1)];
-        self.scale = scale;
-
         let mut pt = POINT::default();
         unsafe {
             let _ = GetCursorPos(&mut pt);
         }
+        let cur_mon = cursor_monitor()
+            .or_else(|| monitors.iter().find(|m| m.contains_point(pt.x, pt.y)).cloned())
+            .or_else(|| monitors.first().cloned());
+        let (mon_id, x, y, w, h, scale) = if let Some(m) = cur_mon {
+            (m.id, m.x, m.y, m.width, m.height, m.scale_factor.max(0.5))
+        } else {
+            (String::new(), 0, 0, 1920, 1080, 1.0)
+        };
+        self.mon_id = mon_id;
+        self.mon_origin = [x, y];
+        self.mon_size = [w.max(1), h.max(1)];
+        self.scale = scale;
         self.cursor_screen = [pt.x, pt.y];
         self.pixels = capture_pixel_region(pt.x, pt.y);
 
@@ -170,6 +168,7 @@ impl ColorPickerOverlay {
             surf.show();
             unsafe {
                 let _ = SetForegroundWindow(surf.hwnd);
+                let _ = SetCapture(surf.hwnd);
             }
         } else {
             let on_msg = Box::new(
@@ -208,6 +207,7 @@ impl ColorPickerOverlay {
             surf.show();
             unsafe {
                 let _ = SetForegroundWindow(surf.hwnd);
+                let _ = SetCapture(surf.hwnd);
             }
             self.surface = Some(surf);
         }
@@ -221,21 +221,81 @@ impl ColorPickerOverlay {
         self.is_open = false;
         self.dirty = false;
         if let Some(surf) = &mut self.surface {
+            unsafe {
+                if GetCapture() == surf.hwnd {
+                    let _ = ReleaseCapture();
+                }
+            }
             surf.hide();
         }
     }
 
-    pub fn on_mouse_move(&mut self, local_px_x: i32, local_px_y: i32) {
+    fn reposition_for_cursor(&mut self, sx: i32, sy: i32, monitors: &[MonitorInfo]) {
+        let target_mon = monitors
+            .iter()
+            .find(|m| m.contains_point(sx, sy))
+            .cloned()
+            .or_else(cursor_monitor);
+        let Some(m) = target_mon else {
+            return;
+        };
+        let scale = m.scale_factor.max(0.5);
+        if m.id == self.mon_id
+            && m.x == self.mon_origin[0]
+            && m.y == self.mon_origin[1]
+            && m.width == self.mon_size[0]
+            && m.height == self.mon_size[1]
+            && (self.scale - scale).abs() <= 0.01
+        {
+            return;
+        }
+        self.mon_id = m.id;
+        self.mon_origin = [m.x, m.y];
+        self.mon_size = [m.width.max(1), m.height.max(1)];
+        self.scale = scale;
+        if let Some(surf) = &mut self.surface {
+            if surf.set_bounds(m.x, m.y, m.width, m.height, scale).is_ok() {
+                let _ = unsafe { SetWindowDisplayAffinity(surf.hwnd, WDA_EXCLUDEFROMCAPTURE) };
+                surf.show();
+            }
+        }
+        self.dirty = true;
+    }
+
+    pub fn on_mouse_move(&mut self, local_px_x: i32, local_px_y: i32, monitors: &[MonitorInfo]) {
         if !self.is_open {
             return;
         }
-        let sx = self.mon_origin[0] + local_px_x;
-        let sy = self.mon_origin[1] + local_px_y;
+        let mut pt = POINT::default();
+        let (sx, sy) = if unsafe { GetCursorPos(&mut pt).is_ok() } {
+            (pt.x, pt.y)
+        } else {
+            (self.mon_origin[0] + local_px_x, self.mon_origin[1] + local_px_y)
+        };
+        self.reposition_for_cursor(sx, sy, monitors);
         if self.cursor_screen != [sx, sy] {
             self.cursor_screen = [sx, sy];
             self.pixels = capture_pixel_region(sx, sy);
             self.dirty = true;
         }
+    }
+
+    pub fn sync_cursor_monitor(&mut self, monitors: &[MonitorInfo]) -> bool {
+        if !self.is_open {
+            return false;
+        }
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt).is_err() } {
+            return false;
+        }
+        let prev_dirty = self.dirty;
+        self.reposition_for_cursor(pt.x, pt.y, monitors);
+        if self.cursor_screen != [pt.x, pt.y] {
+            self.cursor_screen = [pt.x, pt.y];
+            self.pixels = capture_pixel_region(pt.x, pt.y);
+            self.dirty = true;
+        }
+        self.dirty && !prev_dirty || self.dirty
     }
 
     pub fn on_left_click(&mut self) -> ColorPickerEvent {
@@ -333,31 +393,31 @@ impl ColorPickerOverlay {
 
             // Subtle target crosshair at the exact cursor position (open center so pixel is visible)
             unsafe {
-                if let Ok(ring_brush) = ctx.CreateSolidColorBrush(&d2d_color([1.0, 1.0, 1.0, 0.90]), None) {
-                    let ellipse = D2D1_ELLIPSE {
-                        point: D2D_POINT_2F {
-                            x: cur_dip_x,
-                            y: cur_dip_y,
-                        },
-                        radiusX: 7.0,
-                        radiusY: 7.0,
-                    };
-                    ctx.DrawEllipse(&ellipse, &ring_brush, 1.5, None);
-                }
-            }
-
-            // Circular 8x pixel magnifier loupe
-            let cx = loupe_x + LOUPE_DIAMETER_DIP * 0.5;
-            let cy = loupe_y + LOUPE_DIAMETER_DIP * 0.5;
-            let radius = LOUPE_DIAMETER_DIP * 0.5;
-
-            unsafe {
+                let Ok(brush) = ctx.CreateSolidColorBrush(&d2d_color([1.0, 1.0, 1.0, 0.90]), None)
+                else {
+                    return;
+                };
                 let ellipse = D2D1_ELLIPSE {
+                    point: D2D_POINT_2F {
+                        x: cur_dip_x,
+                        y: cur_dip_y,
+                    },
+                    radiusX: 7.0,
+                    radiusY: 7.0,
+                };
+                ctx.DrawEllipse(&ellipse, &brush, 1.5, None);
+
+                // Circular 8x pixel magnifier loupe
+                let cx = loupe_x + LOUPE_DIAMETER_DIP * 0.5;
+                let cy = loupe_y + LOUPE_DIAMETER_DIP * 0.5;
+                let radius = LOUPE_DIAMETER_DIP * 0.5;
+
+                let loupe_ellipse = D2D1_ELLIPSE {
                     point: D2D_POINT_2F { x: cx, y: cy },
                     radiusX: radius,
                     radiusY: radius,
                 };
-                if let Ok(clip_geom) = d2d_factory.CreateEllipseGeometry(&ellipse) {
+                if let Ok(clip_geom) = d2d_factory.CreateEllipseGeometry(&loupe_ellipse) {
                     let layer_params = D2D1_LAYER_PARAMETERS1 {
                         contentBounds: D2D_RECT_F {
                             left: loupe_x,
@@ -383,31 +443,41 @@ impl ColorPickerOverlay {
                                 right: loupe_x + (col + 1) as f32 * PIXEL_ZOOM_DIP,
                                 bottom: loupe_y + (row + 1) as f32 * PIXEL_ZOOM_DIP,
                             };
-                            if let Ok(brush) = ctx.CreateSolidColorBrush(&d2d_color(c.to_rgba_f32()), None) {
-                                ctx.FillRectangle(&rect, &brush);
-                            }
+                            brush.SetColor(&d2d_color(c.to_rgba_f32()));
+                            ctx.FillRectangle(&rect, &brush);
                         }
                     }
 
                     // Faint pixel grid inside loupe
-                    if let Ok(grid_brush) = ctx.CreateSolidColorBrush(&d2d_color([1.0, 1.0, 1.0, 0.12]), None) {
-                        for i in 1..SAMPLE_GRID {
-                            let offset = i as f32 * PIXEL_ZOOM_DIP;
-                            ctx.DrawLine(
-                                D2D_POINT_2F { x: loupe_x + offset, y: loupe_y },
-                                D2D_POINT_2F { x: loupe_x + offset, y: loupe_y + LOUPE_DIAMETER_DIP },
-                                &grid_brush,
-                                0.5,
-                                None,
-                            );
-                            ctx.DrawLine(
-                                D2D_POINT_2F { x: loupe_x, y: loupe_y + offset },
-                                D2D_POINT_2F { x: loupe_x + LOUPE_DIAMETER_DIP, y: loupe_y + offset },
-                                &grid_brush,
-                                0.5,
-                                None,
-                            );
-                        }
+                    brush.SetColor(&d2d_color([1.0, 1.0, 1.0, 0.12]));
+                    for i in 1..SAMPLE_GRID {
+                        let offset = i as f32 * PIXEL_ZOOM_DIP;
+                        ctx.DrawLine(
+                            D2D_POINT_2F {
+                                x: loupe_x + offset,
+                                y: loupe_y,
+                            },
+                            D2D_POINT_2F {
+                                x: loupe_x + offset,
+                                y: loupe_y + LOUPE_DIAMETER_DIP,
+                            },
+                            &brush,
+                            0.5,
+                            None,
+                        );
+                        ctx.DrawLine(
+                            D2D_POINT_2F {
+                                x: loupe_x,
+                                y: loupe_y + offset,
+                            },
+                            D2D_POINT_2F {
+                                x: loupe_x + LOUPE_DIAMETER_DIP,
+                                y: loupe_y + offset,
+                            },
+                            &brush,
+                            0.5,
+                            None,
+                        );
                     }
 
                     // Highlighted center pixel box
@@ -418,12 +488,10 @@ impl ColorPickerOverlay {
                         right: loupe_x + mid + PIXEL_ZOOM_DIP,
                         bottom: loupe_y + mid + PIXEL_ZOOM_DIP,
                     };
-                    if let Ok(dark_brush) = ctx.CreateSolidColorBrush(&d2d_color([0.0, 0.0, 0.0, 0.85]), None) {
-                        ctx.DrawRectangle(&mid_rect, &dark_brush, 2.2, None);
-                    }
-                    if let Ok(white_brush) = ctx.CreateSolidColorBrush(&d2d_color([1.0, 1.0, 1.0, 0.96]), None) {
-                        ctx.DrawRectangle(&mid_rect, &white_brush, 1.1, None);
-                    }
+                    brush.SetColor(&d2d_color([0.0, 0.0, 0.0, 0.85]));
+                    ctx.DrawRectangle(&mid_rect, &brush, 2.2, None);
+                    brush.SetColor(&d2d_color([1.0, 1.0, 1.0, 0.96]));
+                    ctx.DrawRectangle(&mid_rect, &brush, 1.1, None);
 
                     ctx.PopLayer();
                     // Explicitly drop ManuallyDrop mask inside layer_params
@@ -433,30 +501,28 @@ impl ColorPickerOverlay {
                 }
 
                 // Liquid Glass specular outer rim around loupe
-                if let Ok(outer_ring) = ctx.CreateSolidColorBrush(&d2d_color([0.0, 0.0, 0.0, 0.35]), None) {
-                    ctx.DrawEllipse(
-                        &D2D1_ELLIPSE {
-                            point: D2D_POINT_2F { x: cx, y: cy },
-                            radiusX: radius + 1.5,
-                            radiusY: radius + 1.5,
-                        },
-                        &outer_ring,
-                        2.5,
-                        None,
-                    );
-                }
-                if let Ok(rim_brush) = ctx.CreateSolidColorBrush(&d2d_color(tokens.specular), None) {
-                    ctx.DrawEllipse(
-                        &D2D1_ELLIPSE {
-                            point: D2D_POINT_2F { x: cx, y: cy },
-                            radiusX: radius,
-                            radiusY: radius,
-                        },
-                        &rim_brush,
-                        2.2,
-                        None,
-                    );
-                }
+                brush.SetColor(&d2d_color([0.0, 0.0, 0.0, 0.35]));
+                ctx.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: cx, y: cy },
+                        radiusX: radius + 1.5,
+                        radiusY: radius + 1.5,
+                    },
+                    &brush,
+                    2.5,
+                    None,
+                );
+                brush.SetColor(&d2d_color(tokens.specular));
+                ctx.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: cx, y: cy },
+                        radiusX: radius,
+                        radiusY: radius,
+                    },
+                    &brush,
+                    2.2,
+                    None,
+                );
             }
 
             // Readout glass card content (#HEX, RGB, and short hint)
@@ -602,31 +668,6 @@ pub fn capture_pixel_region(screen_x: i32, screen_y: i32) -> [RgbColor; SAMPLE_G
         let _ = ReleaseDC(None, screen_dc);
     }
     out
-}
-
-fn copy_text_to_clipboard(text: &str) -> bool {
-    let utf16: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
-    let byte_len = utf16.len() * std::mem::size_of::<u16>();
-    unsafe {
-        if OpenClipboard(None).is_err() {
-            return false;
-        }
-        let _ = EmptyClipboard();
-        let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, byte_len) else {
-            let _ = CloseClipboard();
-            return false;
-        };
-        let ptr = GlobalLock(hmem);
-        if ptr.is_null() {
-            let _ = CloseClipboard();
-            return false;
-        }
-        std::ptr::copy_nonoverlapping(utf16.as_ptr() as *const u8, ptr as *mut u8, byte_len);
-        let _ = GlobalUnlock(hmem);
-        let ok = SetClipboardData(CF_UNICODETEXT, HANDLE(hmem.0)).is_ok();
-        let _ = CloseClipboard();
-        ok
-    }
 }
 
 #[cfg(test)]
