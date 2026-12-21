@@ -1,5 +1,6 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use windows::core::{w, Interface};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
@@ -45,6 +46,20 @@ struct TextFormatCacheKey {
     wrap: bool,
 }
 
+const MAX_BITMAP_DIM: u32 = 8192;
+
+fn checked_bitmap_byte_len(width: u32, height: u32) -> Option<usize> {
+    if width == 0 || height == 0 || width > MAX_BITMAP_DIM || height > MAX_BITMAP_DIM {
+        return None;
+    }
+    (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+}
+
+static SURFACE_DROP_EPOCH: AtomicU64 = AtomicU64::new(0);
+static DEVICE_DROP_EPOCH: AtomicU64 = AtomicU64::new(0);
+
 thread_local! {
     static TEXT_FORMAT_CACHE: RefCell<HashMap<TextFormatCacheKey, IDWriteTextFormat>> =
         RefCell::new(HashMap::new());
@@ -52,12 +67,53 @@ thread_local! {
         RefCell::new(HashMap::new());
     static ROUND_STROKE_CACHE: RefCell<HashMap<usize, ID2D1StrokeStyle1>> =
         RefCell::new(HashMap::new());
+    static LAST_SURFACE_EPOCH: Cell<u64> = const { Cell::new(0) };
+    static LAST_DEVICE_EPOCH: Cell<u64> = const { Cell::new(0) };
+}
+
+fn sync_surface_epoch() {
+    let cur = SURFACE_DROP_EPOCH.load(Ordering::Acquire);
+    LAST_SURFACE_EPOCH.with(|last| {
+        if last.get() != cur {
+            SOLID_BRUSH_CACHE.with(|cache| cache.borrow_mut().clear());
+            last.set(cur);
+        }
+    });
+}
+
+fn sync_device_epoch() {
+    let cur = DEVICE_DROP_EPOCH.load(Ordering::Acquire);
+    LAST_DEVICE_EPOCH.with(|last| {
+        if last.get() != cur {
+            SOLID_BRUSH_CACHE.with(|cache| cache.borrow_mut().clear());
+            ROUND_STROKE_CACHE.with(|cache| cache.borrow_mut().clear());
+            TEXT_FORMAT_CACHE.with(|cache| cache.borrow_mut().clear());
+            last.set(cur);
+        }
+    });
+}
+
+/// Evicts cached resources bound to `ctx` from the current thread and bumps the surface drop
+/// epoch so other threads drop stale solid-brush entries before reusing a COM pointer address.
+pub fn evict_d2d_context_cache(ctx: &ID2D1DeviceContext) {
+    let key = ctx.as_raw() as usize;
+    SOLID_BRUSH_CACHE.with(|cache| {
+        cache.borrow_mut().remove(&key);
+    });
+    SURFACE_DROP_EPOCH.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Invalidates factory-bound thread-local D2D/DWrite caches after a `RenderDevice` is dropped.
+pub(crate) fn notify_device_dropped() {
+    DEVICE_DROP_EPOCH.fetch_add(1, Ordering::AcqRel);
 }
 
 unsafe fn cached_solid_brush(
     ctx: &ID2D1DeviceContext,
     color: [f32; 4],
 ) -> Option<ID2D1SolidColorBrush> {
+    sync_device_epoch();
+    sync_surface_epoch();
     let key = ctx.as_raw() as usize;
     let d2d_col = d2d_color(color);
     if let Some(brush) = SOLID_BRUSH_CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
@@ -67,7 +123,7 @@ unsafe fn cached_solid_brush(
     let brush = ctx.CreateSolidColorBrush(&d2d_col, None).ok()?;
     SOLID_BRUSH_CACHE.with(|cache| {
         let mut map = cache.borrow_mut();
-        if map.len() >= 64 {
+        if map.len() >= 32 {
             map.clear();
         }
         map.insert(key, brush.clone());
@@ -76,6 +132,7 @@ unsafe fn cached_solid_brush(
 }
 
 unsafe fn cached_round_stroke(d2d_factory: &ID2D1Factory1) -> Option<ID2D1StrokeStyle1> {
+    sync_device_epoch();
     let key = d2d_factory.as_raw() as usize;
     if let Some(stroke) = ROUND_STROKE_CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
         return Some(stroke);
@@ -93,7 +150,7 @@ unsafe fn cached_round_stroke(d2d_factory: &ID2D1Factory1) -> Option<ID2D1Stroke
         .ok()?;
     ROUND_STROKE_CACHE.with(|cache| {
         let mut map = cache.borrow_mut();
-        if map.len() >= 64 {
+        if map.len() >= 16 {
             map.clear();
         }
         map.insert(key, stroke.clone());
@@ -107,6 +164,8 @@ pub fn clear_d2d_resource_caches() {
     SOLID_BRUSH_CACHE.with(|cache| cache.borrow_mut().clear());
     ROUND_STROKE_CACHE.with(|cache| cache.borrow_mut().clear());
     TEXT_FORMAT_CACHE.with(|cache| cache.borrow_mut().clear());
+    LAST_SURFACE_EPOCH.with(|last| last.set(SURFACE_DROP_EPOCH.load(Ordering::Acquire)));
+    LAST_DEVICE_EPOCH.with(|last| last.set(DEVICE_DROP_EPOCH.load(Ordering::Acquire)));
 }
 
 fn create_text_format_cached(
@@ -117,6 +176,7 @@ fn create_text_format_cached(
     wrap: bool,
     text_align_override: Option<u8>,
 ) -> Option<IDWriteTextFormat> {
+    sync_device_epoch();
     let weight_bucket = match weight {
         600..=900 => 600,
         500..=599 => 500,
@@ -358,11 +418,12 @@ pub fn create_bitmap_from_rgba(
     height: u32,
     rgba: &[u8],
 ) -> Option<ID2D1Bitmap1> {
-    if width == 0 || height == 0 || rgba.len() < (width * height * 4) as usize {
+    let byte_len = checked_bitmap_byte_len(width, height)?;
+    if rgba.len() < byte_len {
         return None;
     }
-    let mut bgra = vec![0u8; (width * height * 4) as usize];
-    for (src, dst) in rgba
+    let mut bgra = vec![0u8; byte_len];
+    for (src, dst) in rgba[..byte_len]
         .as_chunks::<4>()
         .0
         .iter()
@@ -416,85 +477,95 @@ pub fn create_bitmap_from_hicon(ctx: &ID2D1DeviceContext, hicon: HICON) -> Optio
             Some(&mut bmp as *mut BITMAP as *mut _),
         );
         let res = if got > 0 && bmp.bmWidth > 0 && bmp.bmHeight > 0 {
+            let is_monochrome = ii.hbmColor.is_invalid();
             let w = bmp.bmWidth as u32;
-            let h = bmp.bmHeight as u32;
-            let hdc = CreateCompatibleDC(None);
-            let old = SelectObject(hdc, hbm);
-            let mut bi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w as i32,
-                    biHeight: -(h as i32),
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let mut bgra = vec![0u8; (w * h * 4) as usize];
-            let lines = GetDIBits(
-                hdc,
-                hbm,
-                0,
-                h,
-                Some(bgra.as_mut_ptr() as *mut _),
-                &mut bi,
-                DIB_RGB_COLORS,
-            );
-            let mut mask_bgra = Vec::new();
-            let any_alpha = lines > 0 && bgra.as_chunks::<4>().0.iter().any(|px| px[3] != 0);
-            if lines > 0 && !any_alpha && !ii.hbmMask.is_invalid() {
-                mask_bgra.resize((w * h * 4) as usize, 0);
-                let old_m = SelectObject(hdc, ii.hbmMask);
-                let _ = GetDIBits(
-                    hdc,
-                    ii.hbmMask,
-                    0,
-                    h,
-                    Some(mask_bgra.as_mut_ptr() as *mut _),
-                    &mut bi,
-                    DIB_RGB_COLORS,
-                );
-                SelectObject(hdc, old_m);
-            }
-            SelectObject(hdc, old);
-            let _ = DeleteDC(hdc);
-
-            if lines > 0 {
-                for (idx, px) in bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                    if !any_alpha {
-                        px[3] = if !mask_bgra.is_empty() && mask_bgra[idx * 4] != 0 {
-                            0
-                        } else {
-                            255
-                        };
+            let raw_h = bmp.bmHeight as u32;
+            let h = if is_monochrome { raw_h / 2 } else { raw_h };
+            if let Some(byte_len) = checked_bitmap_byte_len(w, h) {
+                let hdc = CreateCompatibleDC(None);
+                if hdc.is_invalid() {
+                    None
+                } else {
+                    let old = SelectObject(hdc, hbm);
+                    let mut bi = BITMAPINFO {
+                        bmiHeader: BITMAPINFOHEADER {
+                            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                            biWidth: w as i32,
+                            biHeight: -(h as i32),
+                            biPlanes: 1,
+                            biBitCount: 32,
+                            biCompression: BI_RGB.0,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    };
+                    let mut bgra = vec![0u8; byte_len];
+                    let lines = GetDIBits(
+                        hdc,
+                        hbm,
+                        0,
+                        h,
+                        Some(bgra.as_mut_ptr() as *mut _),
+                        &mut bi,
+                        DIB_RGB_COLORS,
+                    );
+                    let mut mask_bgra = Vec::new();
+                    let any_alpha = lines > 0 && bgra.as_chunks::<4>().0.iter().any(|px| px[3] != 0);
+                    if lines > 0 && !any_alpha && !ii.hbmMask.is_invalid() {
+                        mask_bgra.resize(byte_len, 0);
+                        let old_m = SelectObject(hdc, ii.hbmMask);
+                        let _ = GetDIBits(
+                            hdc,
+                            ii.hbmMask,
+                            0,
+                            h,
+                            Some(mask_bgra.as_mut_ptr() as *mut _),
+                            &mut bi,
+                            DIB_RGB_COLORS,
+                        );
+                        SelectObject(hdc, old_m);
                     }
-                    let a = px[3] as f32 / 255.0;
-                    px[0] = (px[0] as f32 * a) as u8;
-                    px[1] = (px[1] as f32 * a) as u8;
-                    px[2] = (px[2] as f32 * a) as u8;
+                    SelectObject(hdc, old);
+                    let _ = DeleteDC(hdc);
+
+                    if lines > 0 {
+                        for (idx, px) in bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                            if !any_alpha {
+                                px[3] = if !mask_bgra.is_empty() && mask_bgra[idx * 4] != 0 {
+                                    0
+                                } else {
+                                    255
+                                };
+                            }
+                            let a = px[3] as f32 / 255.0;
+                            px[0] = (px[0] as f32 * a) as u8;
+                            px[1] = (px[1] as f32 * a) as u8;
+                            px[2] = (px[2] as f32 * a) as u8;
+                        }
+                        let props = D2D1_BITMAP_PROPERTIES1 {
+                            pixelFormat: D2D1_PIXEL_FORMAT {
+                                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                            },
+                            dpiX: 96.0,
+                            dpiY: 96.0,
+                            bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                            ..Default::default()
+                        };
+                        ctx.CreateBitmap(
+                            windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U {
+                                width: w,
+                                height: h,
+                            },
+                            Some(bgra.as_ptr() as *const _),
+                            w * 4,
+                            &props,
+                        )
+                        .ok()
+                    } else {
+                        None
+                    }
                 }
-                let props = D2D1_BITMAP_PROPERTIES1 {
-                    pixelFormat: D2D1_PIXEL_FORMAT {
-                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                    },
-                    dpiX: 96.0,
-                    dpiY: 96.0,
-                    bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
-                    ..Default::default()
-                };
-                ctx.CreateBitmap(
-                    windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U {
-                        width: w,
-                        height: h,
-                    },
-                    Some(bgra.as_ptr() as *const _),
-                    w * 4,
-                    &props,
-                )
-                .ok()
             } else {
                 None
             }
@@ -519,11 +590,12 @@ pub fn create_bitmap_from_bgra(
     height: u32,
     bgra_straight: &[u8],
 ) -> Option<ID2D1Bitmap1> {
-    if width == 0 || height == 0 || bgra_straight.len() < (width * height * 4) as usize {
+    let byte_len = checked_bitmap_byte_len(width, height)?;
+    if bgra_straight.len() < byte_len {
         return None;
     }
-    let mut premul = vec![0u8; (width * height * 4) as usize];
-    for (src, dst) in bgra_straight
+    let mut premul = vec![0u8; byte_len];
+    for (src, dst) in bgra_straight[..byte_len]
         .as_chunks::<4>()
         .0
         .iter()
@@ -1929,5 +2001,31 @@ mod tests {
         SOLID_BRUSH_CACHE.with(|c| assert!(c.borrow().is_empty()));
         ROUND_STROKE_CACHE.with(|c| assert!(c.borrow().is_empty()));
         TEXT_FORMAT_CACHE.with(|c| assert!(c.borrow().is_empty()));
+    }
+
+    #[test]
+    fn create_bitmap_rejects_invalid_dimensions_overflow_and_short_slice() {
+        let dev = RenderDevice::new().expect("render device");
+        let ctx = unsafe {
+            dev.d2d_device
+                .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+        }
+        .expect("d2d device context");
+        let short = [0u8; 63];
+        let one_px = [255u8; 4];
+
+        assert!(create_bitmap_from_rgba(&ctx, 0, 1, &one_px).is_none());
+        assert!(create_bitmap_from_rgba(&ctx, 1, 0, &one_px).is_none());
+        assert!(create_bitmap_from_rgba(&ctx, 8193, 1, &one_px).is_none());
+        assert!(create_bitmap_from_rgba(&ctx, 1, 8193, &one_px).is_none());
+        assert!(create_bitmap_from_rgba(&ctx, u32::MAX, 2, &one_px).is_none());
+        assert!(create_bitmap_from_rgba(&ctx, 4, 4, &short).is_none());
+
+        assert!(create_bitmap_from_bgra(&ctx, 0, 1, &one_px).is_none());
+        assert!(create_bitmap_from_bgra(&ctx, 1, 0, &one_px).is_none());
+        assert!(create_bitmap_from_bgra(&ctx, 8193, 1, &one_px).is_none());
+        assert!(create_bitmap_from_bgra(&ctx, 1, 8193, &one_px).is_none());
+        assert!(create_bitmap_from_bgra(&ctx, u32::MAX, 2, &one_px).is_none());
+        assert!(create_bitmap_from_bgra(&ctx, 4, 4, &short).is_none());
     }
 }

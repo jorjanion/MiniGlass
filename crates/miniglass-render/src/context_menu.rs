@@ -21,9 +21,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, DispatchMessageW, GetCursorPos,
     GetForegroundWindow, GetWindowThreadProcessId, MsgWaitForMultipleObjects, PeekMessageW,
-    PostMessageW, SetForegroundWindow, TranslateMessage, ASFW_ANY, MSG, PM_REMOVE, QS_ALLINPUT,
-    WM_ACTIVATE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL,
-    WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    PostMessageW, PostQuitMessage, SetForegroundWindow, TranslateMessage, ASFW_ANY, MSG, PM_REMOVE,
+    QS_ALLINPUT, WM_ACTIVATE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NULL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
 
 use miniglass_core::{cursor_monitor, enumerate_monitors, MiniGlassConfig, MonitorInfo, ThemeTokens};
@@ -35,8 +35,8 @@ use crate::d2d_helpers::{
 };
 use crate::device::RenderDevice;
 use crate::surface::{
-    apply_surface_opacity, make_glass_uniforms_from_theme, CompositionSurface, WindowMsgCallback,
-    WindowPlacement,
+    apply_surface_opacity, make_glass_uniforms_from_theme, CompositionSurface, RenderOutcome,
+    WindowMsgCallback, WindowPlacement,
 };
 use crate::tokens::{draw_hairline_h, hairline_color, surface_fill};
 
@@ -686,7 +686,7 @@ impl PanelState {
         dt: f32,
         time_sec: f32,
         cursor_screen_px: [i32; 2],
-    ) {
+    ) -> RenderOutcome {
         let _ = self.transition.step(dt);
         let _ = self.hover_y.step(dt);
         let _ = self.hover_alpha.step(dt);
@@ -748,7 +748,9 @@ impl PanelState {
         let scroll_y = self.scroll_y;
         let max_scroll_y = self.max_scroll_y;
 
-        let _ = self.surface.render_frame(&[glass], |ctx, _dip_w, _dip_h| unsafe {
+        let outcome = self
+            .surface
+            .render_frame_with_outcome(&[glass], |ctx, _dip_w, _dip_h| unsafe {
             let xform = Matrix3x2 {
                 M11: s,
                 M12: 0.0,
@@ -1065,6 +1067,17 @@ impl PanelState {
             }
             ctx.SetTransform(&Matrix3x2::identity());
         });
+        match outcome {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                tracing::debug!("context menu render_frame failed: {err:#}");
+                if self.surface.device.is_device_lost() {
+                    RenderOutcome::DeviceLost
+                } else {
+                    RenderOutcome::Presented
+                }
+            }
+        }
     }
 }
 
@@ -1684,7 +1697,10 @@ fn spawn_panel(
     unsafe {
         let _ = GetCursorPos(&mut pt);
     }
-    panel.update_and_render(theme, 1.0 / 120.0, 0.0, [pt.x, pt.y]);
+    if panel.update_and_render(theme, 1.0 / 120.0, 0.0, [pt.x, pt.y]) == RenderOutcome::DeviceLost
+    {
+        return None;
+    }
     panel.surface.show();
     if !is_submenu {
         force_foreground_menu(panel.surface.hwnd);
@@ -1746,7 +1762,7 @@ pub fn show_glass_context_menu(
     let start = Instant::now();
     let mut last_frame = start;
 
-    loop {
+    'modal: loop {
         let now = Instant::now();
         let dt = (now - last_frame).as_secs_f32().clamp(0.001, 0.05);
         last_frame = now;
@@ -1755,8 +1771,11 @@ pub fn show_glass_context_menu(
         let mut msg = MSG::default();
         while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() } {
             if msg.message == WM_QUIT {
-                dismissing = true;
-                break;
+                unsafe {
+                    PostQuitMessage(msg.wParam.0 as i32);
+                }
+                chosen = None;
+                break 'modal;
             }
             let hwnd_raw = msg.hwnd.0 as isize;
             let panel_pos = panels.iter().position(|p| p.hwnd_raw() == hwnd_raw);
@@ -2004,8 +2023,10 @@ pub fn show_glass_context_menu(
         let cursor_px = [pt.x, pt.y];
 
         for p in &mut panels {
-            if p.is_animating() {
-                p.update_and_render(theme, dt, time_sec, cursor_px);
+            if p.is_animating()
+                && p.update_and_render(theme, dt, time_sec, cursor_px) == RenderOutcome::DeviceLost
+            {
+                break 'modal;
             }
         }
 

@@ -28,11 +28,12 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11ShaderResourceView, ID3D11Texture2D, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC,
     D3D11_USAGE_DEFAULT,
 };
-use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
     IDXGIAdapter, IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
-    DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, DXGI_ERROR_SESSION_DISCONNECTED,
-    DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+    DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_UNSUPPORTED,
+    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
 };
 
 use crate::device::{BlurScratch, RenderDevice};
@@ -84,6 +85,8 @@ pub enum DupErrorKind {
     Timeout,
     /// The duplication object was invalidated and must be recreated.
     AccessLost,
+    /// The underlying D3D11/DXGI device was removed or reset.
+    DeviceLost,
     /// Duplication cannot be used right now (remote session, secure desktop, no permission).
     Unavailable,
     /// Anything else.
@@ -96,6 +99,8 @@ pub fn classify_dup_error(code: i32) -> DupErrorKind {
         DupErrorKind::Timeout
     } else if code == DXGI_ERROR_ACCESS_LOST.0 {
         DupErrorKind::AccessLost
+    } else if code == DXGI_ERROR_DEVICE_REMOVED.0 || code == DXGI_ERROR_DEVICE_RESET.0 {
+        DupErrorKind::DeviceLost
     } else if code == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE.0
         || code == DXGI_ERROR_UNSUPPORTED.0
         || code == DXGI_ERROR_SESSION_DISCONNECTED.0
@@ -213,6 +218,7 @@ struct OutputSlot {
     blurred_srv: Option<ID3D11ShaderResourceView>,
     scratch: Option<BlurScratch>,
     tex_size: (u32, u32),
+    tex_format: Option<DXGI_FORMAT>,
     has_frame: bool,
     serial: u64,
 }
@@ -277,12 +283,23 @@ impl DesktopDuplicator {
         self.gate.set_paused(paused);
     }
 
-    /// Pauses or resumes polling. A paused duplicator costs nothing and keeps its last frame.
+    /// Pauses or resumes polling. When paused, active duplication handles are released so
+    /// DirectFlip/MPO in fullscreen games is not penalized, while the last frame is kept.
     pub fn set_paused(&mut self, paused: bool) {
-        if self.gate.is_paused() && !paused {
-            self.gate.wake(Instant::now());
-        }
+        let was_paused = self.gate.is_paused();
         self.gate.set_paused(paused);
+        if paused && !was_paused {
+            for slot in &mut self.slots {
+                slot.duplication = None;
+            }
+            self.rebuild_at = None;
+        } else if !paused && was_paused {
+            let now = Instant::now();
+            self.gate.wake(now);
+            if !self.is_available() {
+                self.rebuild_at = Some(now);
+            }
+        }
     }
 
     pub fn is_paused(&self) -> bool {
@@ -357,6 +374,9 @@ impl DesktopDuplicator {
         }
 
         if let Some(kind) = lost {
+            if kind == DupErrorKind::DeviceLost {
+                self.device.note_device_lost();
+            }
             // Mode changes can add or remove monitors, so rebuild every output.
             self.schedule_rebuild(now, kind);
         }
@@ -405,6 +425,9 @@ impl DesktopDuplicator {
                 Ok(dup) => Some(dup),
                 Err(err) => {
                     let kind = classify_dup_error(err.code().0);
+                    if kind == DupErrorKind::DeviceLost {
+                        self.device.note_device_lost();
+                    }
                     tracing::debug!(
                         "desktop duplication unavailable for {}: {err} ({kind:?})",
                         info.name
@@ -432,6 +455,7 @@ impl DesktopDuplicator {
                 blurred_srv: None,
                 scratch: None,
                 tex_size: (0, 0),
+                tex_format: None,
                 has_frame: false,
                 serial: 0,
             };
@@ -442,6 +466,7 @@ impl DesktopDuplicator {
                     slot.blurred_srv = prev.blurred_srv;
                     slot.scratch = prev.scratch;
                     slot.tex_size = prev.tex_size;
+                    slot.tex_format = prev.tex_format;
                     slot.has_frame = prev.has_frame;
                     slot.serial = prev.serial;
                 }
@@ -467,6 +492,10 @@ impl DesktopDuplicator {
         if let Err(err) = unsafe { dup.AcquireNextFrame(0, &mut info, &mut resource) } {
             return match classify_dup_error(err.code().0) {
                 DupErrorKind::Timeout => Ok(false),
+                DupErrorKind::DeviceLost => {
+                    self.device.note_device_lost();
+                    Err(DupErrorKind::DeviceLost)
+                }
                 kind => Err(kind),
             };
         }
@@ -483,6 +512,13 @@ impl DesktopDuplicator {
         match result {
             Ok(changed) => Ok(changed),
             Err(err) => {
+                if err
+                    .downcast_ref::<windows::core::Error>()
+                    .is_some_and(|e| crate::surface::is_device_lost_hresult(e.code().0))
+                {
+                    self.device.note_device_lost();
+                    return Err(DupErrorKind::DeviceLost);
+                }
                 tracing::debug!("desktop duplication frame copy failed: {err:#}");
                 Err(DupErrorKind::Other)
             }
@@ -499,7 +535,10 @@ impl DesktopDuplicator {
         let slot = &mut self.slots[idx];
 
         let _guard = device.lock.lock();
-        if slot.texture.is_none() || slot.tex_size != (desc.Width, desc.Height) {
+        if slot.texture.is_none()
+            || slot.tex_size != (desc.Width, desc.Height)
+            || slot.tex_format != Some(desc.Format)
+        {
             let tex_desc = D3D11_TEXTURE2D_DESC {
                 Width: desc.Width,
                 Height: desc.Height,
@@ -530,6 +569,7 @@ impl DesktopDuplicator {
             slot.blurred_srv = None;
             slot.scratch = None;
             slot.tex_size = (desc.Width, desc.Height);
+            slot.tex_format = Some(desc.Format);
         }
 
         let (Some(texture), Some(raw_srv)) = (slot.texture.as_ref(), slot.raw_srv.as_ref()) else {
@@ -665,6 +705,14 @@ mod tests {
         assert_eq!(
             classify_dup_error(DXGI_ERROR_ACCESS_LOST.0),
             DupErrorKind::AccessLost
+        );
+        assert_eq!(
+            classify_dup_error(DXGI_ERROR_DEVICE_REMOVED.0),
+            DupErrorKind::DeviceLost
+        );
+        assert_eq!(
+            classify_dup_error(DXGI_ERROR_DEVICE_RESET.0),
+            DupErrorKind::DeviceLost
         );
         assert_eq!(
             classify_dup_error(DXGI_ERROR_NOT_CURRENTLY_AVAILABLE.0),

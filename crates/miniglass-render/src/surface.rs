@@ -1,4 +1,5 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
+use std::cell::RefCell;
 use std::sync::Arc;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -39,8 +40,40 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_POPUP,
 };
 
-use crate::device::RenderDevice;
+use crate::device::{BlurScratch, RenderDevice};
 use crate::shaders::GlassUniforms;
+
+const MAX_CAPTURE_DIM: i32 = 4096;
+
+fn checked_bgra_len(width: i32, height: i32) -> Option<usize> {
+    if width <= 0 || height <= 0 || width > MAX_CAPTURE_DIM || height > MAX_CAPTURE_DIM {
+        return None;
+    }
+    (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+}
+
+struct HwndGuard(HWND);
+
+impl HwndGuard {
+    fn disarm(mut self) -> HWND {
+        let hwnd = self.0;
+        self.0 = HWND::default();
+        hwnd
+    }
+}
+
+impl Drop for HwndGuard {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            unsafe {
+                let _ = SetWindowLongPtrW(self.0, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(self.0);
+            }
+        }
+    }
+}
 
 const DXGI_ERR_DEVICE_REMOVED: i32 = 0x887A_0005u32 as i32;
 const DXGI_ERR_DEVICE_HUNG: i32 = 0x887A_0006u32 as i32;
@@ -91,7 +124,7 @@ impl Default for WindowPlacement {
 pub type WindowMsgCallback = Box<dyn FnMut(HWND, u32, WPARAM, LPARAM) -> Option<LRESULT>>;
 
 struct SurfaceCallbacks {
-    on_msg: Option<WindowMsgCallback>,
+    on_msg: RefCell<Option<WindowMsgCallback>>,
 }
 
 #[derive(Clone)]
@@ -128,6 +161,8 @@ pub struct CompositionSurface {
     live_backdrop: Option<CachedScreenBackdrop>,
     live_win_pos: [i32; 2],
     duplicated_backdrop: Option<CachedScreenBackdrop>,
+    blur_scratch: Option<BlurScratch>,
+    live_blur_scratch: Option<BlurScratch>,
     _callbacks: Box<SurfaceCallbacks>,
 }
 
@@ -166,8 +201,10 @@ impl CompositionSurface {
                 ex_style |= WS_EX_LAYERED | windows::Win32::UI::WindowsAndMessaging::WS_EX_TRANSPARENT;
             }
 
-            let mut callbacks = Box::new(SurfaceCallbacks { on_msg });
-            let cb_ptr = &mut *callbacks as *mut SurfaceCallbacks as isize;
+            let callbacks = Box::new(SurfaceCallbacks {
+                on_msg: RefCell::new(on_msg),
+            });
+            let cb_ptr = &*callbacks as *const SurfaceCallbacks as isize;
 
             let w = placement.width.max(16) as u32;
             let h = placement.height.max(16) as u32;
@@ -186,6 +223,9 @@ impl CompositionSurface {
                 hinst,
                 Some(cb_ptr as *const _),
             )?;
+            // Declared after `callbacks` so partial init failures clear GWLP_USERDATA and
+            // destroy the HWND before `callbacks` is dropped.
+            let hwnd_guard = HwndGuard(hwnd);
 
             let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: w,
@@ -211,7 +251,12 @@ impl CompositionSurface {
             let dcomp_visual = device.dcomp_device.CreateVisual()?;
             dcomp_visual.SetContent(&swapchain)?;
             dcomp_target.SetRoot(&dcomp_visual)?;
-            device.dcomp_device.Commit()?;
+            if let Err(err) = device.dcomp_device.Commit() {
+                if is_device_lost_hresult(err.code().0) {
+                    device.note_device_lost();
+                }
+                return Err(err.into());
+            }
 
             let d2d_ctx = device
                 .d2d_device
@@ -222,7 +267,7 @@ impl CompositionSurface {
             let (rtv, target_bitmap) = Self::bind_backbuffer(&device, &swapchain, &d2d_ctx, dpi)?;
 
             Ok(Self {
-                hwnd,
+                hwnd: hwnd_guard.disarm(),
                 device,
                 swapchain,
                 dcomp_target,
@@ -238,6 +283,8 @@ impl CompositionSurface {
                 live_backdrop: None,
                 live_win_pos: [placement.x, placement.y],
                 duplicated_backdrop: None,
+                blur_scratch: None,
+                live_blur_scratch: None,
                 _callbacks: callbacks,
             })
         }
@@ -254,7 +301,7 @@ impl CompositionSurface {
         device
             .d3d_device
             .CreateRenderTargetView(&backbuffer, None, Some(&mut rtv))?;
-        let rtv = rtv.unwrap();
+        let rtv = rtv.context("CreateRenderTargetView returned null")?;
 
         let dxgi_surface: IDXGISurface = swapchain.GetBuffer(0)?;
         let bmp_props = D2D1_BITMAP_PROPERTIES1 {
@@ -288,11 +335,29 @@ impl CompositionSurface {
             self.rtv.take();
             self.device.d3d_context.Flush();
 
-            self.swapchain
-                .ResizeBuffers(2, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, Default::default())?;
+            if let Err(err) = self
+                .swapchain
+                .ResizeBuffers(2, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, Default::default())
+            {
+                if is_device_lost_hresult(err.code().0) {
+                    self.device.note_device_lost();
+                }
+                return Err(err.into());
+            }
             self.d2d_ctx.SetDpi(dpi, dpi);
             let (rtv, bmp) =
-                Self::bind_backbuffer(&self.device, &self.swapchain, &self.d2d_ctx, dpi)?;
+                match Self::bind_backbuffer(&self.device, &self.swapchain, &self.d2d_ctx, dpi) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        if err
+                            .downcast_ref::<windows::core::Error>()
+                            .is_some_and(|e| is_device_lost_hresult(e.code().0))
+                        {
+                            self.device.note_device_lost();
+                        }
+                        return Err(err);
+                    }
+                };
             self.rtv = Some(rtv);
             self.target_bitmap = Some(bmp);
             self.width = w;
@@ -450,8 +515,11 @@ impl CompositionSurface {
         passes: u32,
     ) {
         unsafe {
-            let w = width.max(16);
-            let h = height.max(16);
+            let w = width.clamp(16, MAX_CAPTURE_DIM);
+            let h = height.clamp(16, MAX_CAPTURE_DIM);
+            let Some(byte_len) = checked_bgra_len(w, h) else {
+                return;
+            };
 
             // Exclude this window from screen capture without hiding or flashing the HWND.
             // Only fall back to keeping the cached backdrop if exclusion fails while visible.
@@ -484,42 +552,48 @@ impl CompositionSurface {
                 return;
             }
             let mem_dc = CreateCompatibleDC(screen_dc);
-            let bmp = CreateCompatibleBitmap(screen_dc, w, h);
-            let old = SelectObject(mem_dc, bmp);
-
-            let ok =
-                BitBlt(mem_dc, 0, 0, w, h, screen_dc, screen_x, screen_y, SRCCOPY).is_ok();
-            let mut pixels = vec![0u8; (w * h * 4) as usize];
-            if ok {
-                let mut bi = BITMAPINFO {
-                    bmiHeader: BITMAPINFOHEADER {
-                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                        biWidth: w,
-                        biHeight: -h, // top-down
-                        biPlanes: 1,
-                        biBitCount: 32,
-                        biCompression: BI_RGB.0,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                };
-                let _ = GetDIBits(
-                    mem_dc,
-                    bmp,
-                    0,
-                    h as u32,
-                    Some(pixels.as_mut_ptr() as *mut _),
-                    &mut bi,
-                    DIB_RGB_COLORS,
-                );
-                // Force opaque alpha on captured screen pixels
-                for px in pixels.as_chunks_mut::<4>().0 {
-                    px[3] = 255;
+            let mut pixels = Vec::new();
+            let mut ok = false;
+            if !mem_dc.is_invalid() {
+                let bmp = CreateCompatibleBitmap(screen_dc, w, h);
+                if !bmp.is_invalid() {
+                    let old = SelectObject(mem_dc, bmp);
+                    if BitBlt(mem_dc, 0, 0, w, h, screen_dc, screen_x, screen_y, SRCCOPY).is_ok() {
+                        pixels.resize(byte_len, 0u8);
+                        let mut bi = BITMAPINFO {
+                            bmiHeader: BITMAPINFOHEADER {
+                                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                                biWidth: w,
+                                biHeight: -h, // top-down
+                                biPlanes: 1,
+                                biBitCount: 32,
+                                biCompression: BI_RGB.0,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        };
+                        let lines = GetDIBits(
+                            mem_dc,
+                            bmp,
+                            0,
+                            h as u32,
+                            Some(pixels.as_mut_ptr() as *mut _),
+                            &mut bi,
+                            DIB_RGB_COLORS,
+                        );
+                        if lines > 0 {
+                            // Force opaque alpha on captured screen pixels
+                            for px in pixels.as_chunks_mut::<4>().0 {
+                                px[3] = 255;
+                            }
+                            ok = true;
+                        }
+                    }
+                    SelectObject(mem_dc, old);
+                    let _ = DeleteObject(bmp);
                 }
+                let _ = DeleteDC(mem_dc);
             }
-            SelectObject(mem_dc, old);
-            let _ = DeleteObject(bmp);
-            let _ = DeleteDC(mem_dc);
             let _ = ReleaseDC(None, screen_dc);
 
             if let Some(prev) = restore_affinity {
@@ -531,10 +605,13 @@ impl CompositionSurface {
                 if let Ok(raw_srv) =
                     RenderDevice::create_srv_from_bgra(&self.device.d3d_device, w as u32, h as u32, &pixels)
                 {
-                    if let Ok(blurred) =
-                        self.device
-                            .blur_backdrop(&raw_srv, w as u32, h as u32, passes)
-                    {
+                    if let Ok(blurred) = self.device.blur_backdrop_into(
+                        &raw_srv,
+                        w as u32,
+                        h as u32,
+                        passes,
+                        &mut self.blur_scratch,
+                    ) {
                         self.backdrop_srv = Some(blurred);
                         self.backdrop_uv_rect = [0.0, 0.0, 1.0, 1.0];
                     }
@@ -581,8 +658,14 @@ impl CompositionSurface {
                 }
             }
 
-            let cap_w = (vw / 2).clamp(64, 4096);
-            let cap_h = (vh / 2).clamp(64, 4096);
+            let cap_w = (vw / 2).clamp(64, MAX_CAPTURE_DIM);
+            let cap_h = (vh / 2).clamp(64, MAX_CAPTURE_DIM);
+            let Some(byte_len) = checked_bgra_len(cap_w, cap_h) else {
+                if let Some(prev) = restore_affinity {
+                    let _ = SetWindowDisplayAffinity(self.hwnd, prev);
+                }
+                return;
+            };
             let screen_dc = GetDC(None);
             if screen_dc.is_invalid() {
                 if let Some(prev) = restore_affinity {
@@ -591,44 +674,52 @@ impl CompositionSurface {
                 return;
             }
             let mem_dc = CreateCompatibleDC(screen_dc);
-            let bmp = CreateCompatibleBitmap(screen_dc, cap_w, cap_h);
-            let old = SelectObject(mem_dc, bmp);
-            let _ = SetStretchBltMode(mem_dc, HALFTONE);
-            let ok = StretchBlt(
-                mem_dc, 0, 0, cap_w, cap_h, screen_dc, vx, vy, vw, vh, SRCCOPY,
-            )
-            .as_bool();
-
-            let mut pixels = vec![0u8; (cap_w * cap_h * 4) as usize];
-            if ok {
-                let mut bi = BITMAPINFO {
-                    bmiHeader: BITMAPINFOHEADER {
-                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                        biWidth: cap_w,
-                        biHeight: -cap_h,
-                        biPlanes: 1,
-                        biBitCount: 32,
-                        biCompression: BI_RGB.0,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                };
-                let _ = GetDIBits(
-                    mem_dc,
-                    bmp,
-                    0,
-                    cap_h as u32,
-                    Some(pixels.as_mut_ptr() as *mut _),
-                    &mut bi,
-                    DIB_RGB_COLORS,
-                );
-                for px in pixels.as_chunks_mut::<4>().0 {
-                    px[3] = 255;
+            let mut pixels = Vec::new();
+            let mut ok = false;
+            if !mem_dc.is_invalid() {
+                let bmp = CreateCompatibleBitmap(screen_dc, cap_w, cap_h);
+                if !bmp.is_invalid() {
+                    let old = SelectObject(mem_dc, bmp);
+                    let _ = SetStretchBltMode(mem_dc, HALFTONE);
+                    let blt_ok = StretchBlt(
+                        mem_dc, 0, 0, cap_w, cap_h, screen_dc, vx, vy, vw, vh, SRCCOPY,
+                    )
+                    .as_bool();
+                    if blt_ok {
+                        pixels.resize(byte_len, 0u8);
+                        let mut bi = BITMAPINFO {
+                            bmiHeader: BITMAPINFOHEADER {
+                                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                                biWidth: cap_w,
+                                biHeight: -cap_h,
+                                biPlanes: 1,
+                                biBitCount: 32,
+                                biCompression: BI_RGB.0,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        };
+                        let lines = GetDIBits(
+                            mem_dc,
+                            bmp,
+                            0,
+                            cap_h as u32,
+                            Some(pixels.as_mut_ptr() as *mut _),
+                            &mut bi,
+                            DIB_RGB_COLORS,
+                        );
+                        if lines > 0 {
+                            for px in pixels.as_chunks_mut::<4>().0 {
+                                px[3] = 255;
+                            }
+                            ok = true;
+                        }
+                    }
+                    SelectObject(mem_dc, old);
+                    let _ = DeleteObject(bmp);
                 }
+                let _ = DeleteDC(mem_dc);
             }
-            SelectObject(mem_dc, old);
-            let _ = DeleteObject(bmp);
-            let _ = DeleteDC(mem_dc);
             let _ = ReleaseDC(None, screen_dc);
 
             if let Some(prev) = restore_affinity {
@@ -643,10 +734,13 @@ impl CompositionSurface {
                     cap_h as u32,
                     &pixels,
                 ) {
-                    if let Ok(blurred) =
-                        self.device
-                            .blur_backdrop(&raw_srv, cap_w as u32, cap_h as u32, passes)
-                    {
+                    if let Ok(blurred) = self.device.blur_backdrop_into(
+                        &raw_srv,
+                        cap_w as u32,
+                        cap_h as u32,
+                        passes,
+                        &mut self.live_blur_scratch,
+                    ) {
                         self.live_backdrop = Some(CachedScreenBackdrop {
                             srv: blurred,
                             origin_x: vx,
@@ -772,7 +866,11 @@ impl CompositionSurface {
         F: FnOnce(&ID2D1DeviceContext, f32, f32),
     {
         let (Some(rtv), Some(target_bmp)) = (&self.rtv, &self.target_bitmap) else {
-            return Ok(RenderOutcome::Presented);
+            return Ok(if self.device.is_device_lost() {
+                RenderOutcome::DeviceLost
+            } else {
+                RenderOutcome::Presented
+            });
         };
         let live_uv = self
             .compute_live_uv_rect()
@@ -825,7 +923,13 @@ impl CompositionSurface {
                 return Ok(RenderOutcome::DeviceLost);
             }
             if commit_now {
-                let _ = self.device.dcomp_device.Commit();
+                if let Err(err) = self.device.dcomp_device.Commit() {
+                    if is_device_lost_hresult(err.code().0) {
+                        self.device.note_device_lost();
+                        return Ok(RenderOutcome::DeviceLost);
+                    }
+                    return Err(err.into());
+                }
             }
         }
         Ok(RenderOutcome::Presented)
@@ -864,6 +968,7 @@ impl CompositionSurface {
 
 impl Drop for CompositionSurface {
     fn drop(&mut self) {
+        crate::d2d_helpers::evict_d2d_context_cache(&self.d2d_ctx);
         unsafe {
             if !self.hwnd.0.is_null() {
                 let _ = SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
@@ -885,12 +990,23 @@ unsafe extern "system" fn surface_wnd_proc(
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
 
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SurfaceCallbacks;
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const SurfaceCallbacks;
     if !ptr.is_null() {
-        let cbs = &mut *ptr;
-        if let Some(cb) = &mut cbs.on_msg {
-            if let Some(res) = cb(hwnd, msg, wparam, lparam) {
-                return res;
+        let cbs = &*ptr;
+        if let Ok(mut slot) = cbs.on_msg.try_borrow_mut() {
+            if let Some(cb) = slot.as_mut() {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    cb(hwnd, msg, wparam, lparam)
+                }));
+                match res {
+                    Ok(Some(ret)) => return ret,
+                    Ok(None) => {}
+                    Err(_) => {
+                        tracing::error!(
+                            "panic caught in surface_wnd_proc callback for msg {msg:#x}"
+                        );
+                    }
+                }
             }
         }
     }
@@ -936,8 +1052,14 @@ pub fn capture_shared_desktop_backdrop(
             let _ = DwmFlush();
         }
 
-        let cap_w = (vw / 2).clamp(64, 4096);
-        let cap_h = (vh / 2).clamp(64, 4096);
+        let cap_w = (vw / 2).clamp(64, MAX_CAPTURE_DIM);
+        let cap_h = (vh / 2).clamp(64, MAX_CAPTURE_DIM);
+        let Some(byte_len) = checked_bgra_len(cap_w, cap_h) else {
+            for (hwnd, prev) in restore_list {
+                let _ = SetWindowDisplayAffinity(hwnd, prev);
+            }
+            return None;
+        };
         let screen_dc = GetDC(None);
         if screen_dc.is_invalid() {
             for (hwnd, prev) in restore_list {
@@ -946,44 +1068,52 @@ pub fn capture_shared_desktop_backdrop(
             return None;
         }
         let mem_dc = CreateCompatibleDC(screen_dc);
-        let bmp = CreateCompatibleBitmap(screen_dc, cap_w, cap_h);
-        let old = SelectObject(mem_dc, bmp);
-        let _ = SetStretchBltMode(mem_dc, HALFTONE);
-        let ok = StretchBlt(
-            mem_dc, 0, 0, cap_w, cap_h, screen_dc, vx, vy, vw, vh, SRCCOPY,
-        )
-        .as_bool();
-
-        let mut pixels = vec![0u8; (cap_w * cap_h * 4) as usize];
-        if ok {
-            let mut bi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: cap_w,
-                    biHeight: -cap_h,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let _ = GetDIBits(
-                mem_dc,
-                bmp,
-                0,
-                cap_h as u32,
-                Some(pixels.as_mut_ptr() as *mut _),
-                &mut bi,
-                DIB_RGB_COLORS,
-            );
-            for px in pixels.as_chunks_mut::<4>().0 {
-                px[3] = 255;
+        let mut pixels = Vec::new();
+        let mut ok = false;
+        if !mem_dc.is_invalid() {
+            let bmp = CreateCompatibleBitmap(screen_dc, cap_w, cap_h);
+            if !bmp.is_invalid() {
+                let old = SelectObject(mem_dc, bmp);
+                let _ = SetStretchBltMode(mem_dc, HALFTONE);
+                let blt_ok = StretchBlt(
+                    mem_dc, 0, 0, cap_w, cap_h, screen_dc, vx, vy, vw, vh, SRCCOPY,
+                )
+                .as_bool();
+                if blt_ok {
+                    pixels.resize(byte_len, 0u8);
+                    let mut bi = BITMAPINFO {
+                        bmiHeader: BITMAPINFOHEADER {
+                            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                            biWidth: cap_w,
+                            biHeight: -cap_h,
+                            biPlanes: 1,
+                            biBitCount: 32,
+                            biCompression: BI_RGB.0,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    };
+                    let lines = GetDIBits(
+                        mem_dc,
+                        bmp,
+                        0,
+                        cap_h as u32,
+                        Some(pixels.as_mut_ptr() as *mut _),
+                        &mut bi,
+                        DIB_RGB_COLORS,
+                    );
+                    if lines > 0 {
+                        for px in pixels.as_chunks_mut::<4>().0 {
+                            px[3] = 255;
+                        }
+                        ok = true;
+                    }
+                }
+                SelectObject(mem_dc, old);
+                let _ = DeleteObject(bmp);
             }
+            let _ = DeleteDC(mem_dc);
         }
-        SelectObject(mem_dc, old);
-        let _ = DeleteObject(bmp);
-        let _ = DeleteDC(mem_dc);
         let _ = ReleaseDC(None, screen_dc);
 
         for (hwnd, prev) in restore_list {

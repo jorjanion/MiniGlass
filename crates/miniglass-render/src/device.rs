@@ -13,9 +13,10 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11BlendState, ID3D11Device, ID3D11DeviceContext,
     ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D, D3D11_BIND_RENDER_TARGET,
     D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE,
-    D3D11_BLEND_OP_ADD, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_WRITE_DISCARD, D3D11_RENDER_TARGET_BLEND_DESC,
-    D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_BLEND_OP_ADD, D3D11_BUFFER_DESC, D3D11_COLOR_WRITE_ENABLE_ALL,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_WRITE_DISCARD,
+    D3D11_RENDER_TARGET_BLEND_DESC, D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
 };
 use windows::Win32::Graphics::DirectComposition::{DCompositionCreateDevice, IDCompositionDevice};
 use windows::Win32::Graphics::DirectWrite::{
@@ -182,9 +183,23 @@ impl RenderDevice {
         height: u32,
         bgra: &[u8],
     ) -> Result<ID3D11ShaderResourceView> {
+        const MAX_TEXTURE_DIM: u32 = 16384;
+        if width == 0 || height == 0 || width > MAX_TEXTURE_DIM || height > MAX_TEXTURE_DIM {
+            anyhow::bail!("invalid BGRA texture dimensions: {width}x{height}");
+        }
+        let expected_len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| anyhow::anyhow!("BGRA buffer dimensions overflow: {width}x{height}"))?;
+        if bgra.len() < expected_len {
+            anyhow::bail!(
+                "BGRA buffer too small for {width}x{height}: got {} bytes, need {expected_len}",
+                bgra.len()
+            );
+        }
         let desc = D3D11_TEXTURE2D_DESC {
-            Width: width.max(1),
-            Height: height.max(1),
+            Width: width,
+            Height: height,
             MipLevels: 1,
             ArraySize: 1,
             Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -198,26 +213,47 @@ impl RenderDevice {
         };
         let sub = D3D11_SUBRESOURCE_DATA {
             pSysMem: bgra.as_ptr() as *const _,
-            SysMemPitch: width.max(1) * 4,
+            SysMemPitch: width * 4,
             SysMemSlicePitch: 0,
         };
         let mut tex: Option<ID3D11Texture2D> = None;
         device.CreateTexture2D(&desc, Some(&sub), Some(&mut tex))?;
-        let tex = tex.unwrap();
+        let tex = tex.context("CreateTexture2D returned null")?;
         let mut srv: Option<ID3D11ShaderResourceView> = None;
         device.CreateShaderResourceView(&tex, None, Some(&mut srv))?;
-        Ok(srv.unwrap())
+        srv.context("CreateShaderResourceView returned null")
     }
 
-    pub fn update_constant_buffer<T: Copy>(&self, buf: &windows::Win32::Graphics::Direct3D11::ID3D11Buffer, data: &T) {
+    pub fn update_constant_buffer<T: Copy>(
+        &self,
+        buf: &windows::Win32::Graphics::Direct3D11::ID3D11Buffer,
+        data: &T,
+    ) {
+        let size = std::mem::size_of::<T>();
+        if size == 0 {
+            return;
+        }
         unsafe {
+            let mut desc = D3D11_BUFFER_DESC::default();
+            buf.GetDesc(&mut desc);
+            if (desc.ByteWidth as usize) < size {
+                tracing::warn!(
+                    "constant buffer too small: ByteWidth={} < size_of::<T>()={size}",
+                    desc.ByteWidth
+                );
+                return;
+            }
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             if self
                 .d3d_context
                 .Map(buf, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
                 .is_ok()
             {
-                std::ptr::copy_nonoverlapping(data as *const T, mapped.pData as *mut T, 1);
+                if !mapped.pData.is_null() {
+                    std::ptr::copy_nonoverlapping(data as *const T, mapped.pData as *mut T, 1);
+                } else {
+                    tracing::warn!("Map returned null pData for constant buffer");
+                }
                 self.d3d_context.Unmap(buf, 0);
             }
         }
@@ -298,6 +334,8 @@ impl RenderDevice {
                     _pad: 0.0,
                 };
                 self.update_constant_buffer(&self.shaders.kawase_cb, &uni);
+                // Unbind SRV slot before binding dst_rtv to avoid D3D11 SRV/RTV hazard.
+                ctx.PSSetShaderResources(0, Some(&[None]));
                 ctx.OMSetRenderTargets(Some(&[Some(dst_rtv.clone())]), None);
                 ctx.PSSetShader(&self.shaders.kawase_down_ps, None);
                 ctx.PSSetConstantBuffers(0, Some(&[Some(self.shaders.kawase_cb.clone())]));
@@ -318,6 +356,8 @@ impl RenderDevice {
                     _pad: 0.0,
                 };
                 self.update_constant_buffer(&self.shaders.kawase_cb, &uni);
+                // Unbind SRV slot before binding dst_rtv to avoid D3D11 SRV/RTV hazard.
+                ctx.PSSetShaderResources(0, Some(&[None]));
                 ctx.OMSetRenderTargets(Some(&[Some(dst_rtv.clone())]), None);
                 ctx.PSSetShader(&self.shaders.kawase_up_ps, None);
                 ctx.PSSetConstantBuffers(0, Some(&[Some(self.shaders.kawase_cb.clone())]));
@@ -361,14 +401,18 @@ impl RenderDevice {
         };
         let mut tex = None;
         self.d3d_device.CreateTexture2D(&desc, None, Some(&mut tex))?;
-        let tex = tex.unwrap();
+        let tex = tex.context("CreateTexture2D returned null")?;
         let mut rtv = None;
         self.d3d_device
             .CreateRenderTargetView(&tex, None, Some(&mut rtv))?;
         let mut srv = None;
         self.d3d_device
             .CreateShaderResourceView(&tex, None, Some(&mut srv))?;
-        Ok((tex, rtv.unwrap(), srv.unwrap()))
+        Ok((
+            tex,
+            rtv.context("CreateRenderTargetView returned null")?,
+            srv.context("CreateShaderResourceView returned null")?,
+        ))
     }
 
     pub fn draw_glass_panel(
@@ -425,8 +469,18 @@ impl RenderDevice {
 
     pub fn commit_frame(&self) {
         unsafe {
-            let _ = self.dcomp_device.Commit();
+            if let Err(err) = self.dcomp_device.Commit() {
+                if crate::surface::is_device_lost_hresult(err.code().0) {
+                    self.note_device_lost();
+                }
+            }
         }
+    }
+}
+
+impl Drop for RenderDevice {
+    fn drop(&mut self) {
+        crate::d2d_helpers::notify_device_dropped();
     }
 }
 
@@ -456,5 +510,27 @@ mod tests {
         assert!(!dev.is_device_lost());
         dev.note_device_lost();
         assert!(dev.is_device_lost());
+    }
+
+    #[test]
+    fn create_srv_from_bgra_rejects_invalid_dimensions_overflow_and_short_slice() {
+        let dev = RenderDevice::new().expect("D3D11 + DComp + D2D device creation");
+        let small = [0u8; 63];
+        let one_px = [0u8; 4];
+        unsafe {
+            assert!(RenderDevice::create_srv_from_bgra(&dev.d3d_device, 0, 1, &one_px).is_err());
+            assert!(RenderDevice::create_srv_from_bgra(&dev.d3d_device, 1, 0, &one_px).is_err());
+            assert!(
+                RenderDevice::create_srv_from_bgra(&dev.d3d_device, 16385, 1, &one_px).is_err()
+            );
+            assert!(
+                RenderDevice::create_srv_from_bgra(&dev.d3d_device, 1, 16385, &one_px).is_err()
+            );
+            assert!(
+                RenderDevice::create_srv_from_bgra(&dev.d3d_device, u32::MAX, u32::MAX, &one_px)
+                    .is_err()
+            );
+            assert!(RenderDevice::create_srv_from_bgra(&dev.d3d_device, 4, 4, &small).is_err());
+        }
     }
 }
