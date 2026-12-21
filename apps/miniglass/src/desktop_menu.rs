@@ -9,13 +9,14 @@ use std::time::{Duration, Instant};
 
 use miniglass_core::config::ContextMenuScope;
 use miniglass_core::i18n::{tr, truncate_chars, Language};
-use miniglass_core::{MiniGlassConfig, ThemeId, WidgetKind};
+use miniglass_core::{copy_text_to_clipboard, system32_exe, MiniGlassConfig, ThemeId, WidgetKind};
 use miniglass_render::{
     show_glass_context_menu, GlassMenuTheme, MenuIcon, MenuItem, RenderDevice,
 };
 use windows::core::{w, Interface, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, BOOL, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM,
+    CloseHandle, GlobalFree, BOOL, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT,
+    WAIT_FAILED, WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::Storage::FileSystem::{
@@ -46,9 +47,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::{
     DragQueryFileW, FOLDERID_Desktop, FOLDERID_PublicDesktop, Folder2, IShellFolderViewDual,
     IShellWindows, IWebBrowserApp, SHChangeNotify, SHFileOperationW, SHGetKnownFolderPath,
-    ShellExecuteExW, ShellExecuteW, ShellWindows, DROPFILES, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
-    FOF_SILENT, FO_COPY, FO_DELETE, FO_MOVE, HDROP, KF_FLAG_DEFAULT, SEE_MASK_INVOKEIDLIST,
-    SHCNE_CREATE, SHCNE_MKDIR, SHCNF_PATHW, SHELLEXECUTEINFOW, SHFILEOPSTRUCTW,
+    ShellExecuteExW, ShellExecuteW, ShellWindows, DROPFILES, FOF_ALLOWUNDO, FO_COPY, FO_DELETE,
+    FO_MOVE, HDROP, KF_FLAG_DEFAULT, SEE_MASK_INVOKEIDLIST, SHCNE_CREATE, SHCNE_MKDIR, SHCNF_PATHW,
+    SHELLEXECUTEINFOW, SHFILEOPSTRUCTW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, EnumWindows, FindWindowExW, FindWindowW, GetAncestor, GetClassNameW,
@@ -64,9 +65,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows_core::VARIANT;
 
 const LLMHF_INJECTED: u32 = 0x0000_0001;
-const CF_UNICODETEXT_ID: u32 = 13;
 const CF_HDROP_ID: u32 = 15;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const MAX_COPY_DIR_DEPTH: usize = 64;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+fn powershell_exe() -> PathBuf {
+    system32_exe(r"WindowsPowerShell\v1.0\powershell.exe")
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContextMenuTrigger {
@@ -656,6 +662,12 @@ fn desktop_icon_cache_worker(stop: std::sync::Arc<AtomicBool>, wake_raw: isize) 
         let mut wait_handles = vec![wake_handle];
         wait_handles.extend_from_slice(&watch_handles);
         let signaled = unsafe { WaitForMultipleObjects(&wait_handles, false, INFINITE) };
+        if signaled == WAIT_FAILED {
+            tracing::warn!(
+                "desktop_icon_cache_worker: WaitForMultipleObjects returned WAIT_FAILED; exiting"
+            );
+            break;
+        }
         if stop.load(Ordering::Acquire) {
             break;
         }
@@ -706,29 +718,45 @@ fn uia_element_name_at(pt: POINT) -> Option<String> {
 }
 
 fn match_entry_in_dir(dir: &Path, name: &str) -> Option<PathBuf> {
-    let direct = dir.join(name);
-    if direct.exists() {
-        return Some(direct);
+    if name.is_empty()
+        || name == "."
+        || name.contains(['\\', '/', ':', '\0'])
+        || name.contains("..")
+    {
+        return None;
     }
-    for ext in ["lnk", "url", "exe", "bat", "cmd", "msi"] {
-        let cand = dir.join(format!("{name}.{ext}"));
-        if cand.exists() {
-            return Some(cand);
-        }
-    }
+    let target_lower = name.to_lowercase();
+    let mut ci_exact: Option<PathBuf> = None;
+    let mut stem_matches: Vec<PathBuf> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(dir) {
-        let lower = name.to_ascii_lowercase();
         for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(fname_str) = file_name.to_str() else {
+                continue;
+            };
+            if fname_str == name {
+                return Some(entry.path());
+            }
+            if ci_exact.is_none() && fname_str.to_lowercase() == target_lower {
+                ci_exact = Some(entry.path());
+            }
             let p = entry.path();
             if p.file_stem()
                 .and_then(|s| s.to_str())
-                .is_some_and(|s| s.to_ascii_lowercase() == lower)
+                .is_some_and(|s| s.to_lowercase() == target_lower)
             {
-                return Some(p);
+                stem_matches.push(p);
             }
         }
     }
-    None
+    if ci_exact.is_some() {
+        return ci_exact;
+    }
+    if stem_matches.len() == 1 {
+        stem_matches.pop()
+    } else {
+        None
+    }
 }
 
 fn resolve_desktop_item_at(pt: POINT) -> Option<PathBuf> {
@@ -949,6 +977,7 @@ fn alloc_global_bytes(bytes: &[u8]) -> Option<HGLOBAL> {
         let hmem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.len()).ok()?;
         let ptr = GlobalLock(hmem);
         if ptr.is_null() {
+            let _ = GlobalFree(hmem);
             return None;
         }
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len());
@@ -972,30 +1001,18 @@ fn set_clipboard_files(paths: &[PathBuf], is_cut: bool) -> bool {
         if let Some(hdrop_mem) = alloc_global_bytes(&hdrop_bytes) {
             if SetClipboardData(CF_HDROP_ID, HANDLE(hdrop_mem.0)).is_ok() {
                 ok = true;
+            } else {
+                let _ = GlobalFree(hdrop_mem);
             }
         }
         let fmt_drop_effect = RegisterClipboardFormatW(w!("Preferred DropEffect"));
         if fmt_drop_effect != 0 {
             if let Some(eff_mem) = alloc_global_bytes(&drop_effect.to_le_bytes()) {
-                let _ = SetClipboardData(fmt_drop_effect, HANDLE(eff_mem.0));
+                if SetClipboardData(fmt_drop_effect, HANDLE(eff_mem.0)).is_err() {
+                    let _ = GlobalFree(eff_mem);
+                }
             }
         }
-        let _ = CloseClipboard();
-        ok
-    }
-}
-
-fn set_clipboard_text(text: &str) -> bool {
-    let wide = to_wide_z(OsStr::new(text));
-    let bytes = unsafe { std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2) };
-    unsafe {
-        if OpenClipboard(None).is_err() {
-            return false;
-        }
-        let _ = EmptyClipboard();
-        let ok = alloc_global_bytes(bytes)
-            .and_then(|h| SetClipboardData(CF_UNICODETEXT_ID, HANDLE(h.0)).ok())
-            .is_some();
         let _ = CloseClipboard();
         ok
     }
@@ -1074,54 +1091,91 @@ fn delete_paths_to_recycle_bin(paths: &[PathBuf]) -> bool {
     let mut op = SHFILEOPSTRUCTW {
         wFunc: FO_DELETE,
         pFrom: PCWSTR(from_w.as_ptr()),
-        fFlags: (FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0 | FOF_SILENT.0) as u16,
+        fFlags: FOF_ALLOWUNDO.0 as u16,
         ..Default::default()
     };
     unsafe { SHFileOperationW(&mut op) == 0 }
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+fn is_reparse_point_metadata(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+fn copy_dir_recursive_with_depth(src: &Path, dst: &Path, depth: usize) -> std::io::Result<()> {
+    if depth > MAX_COPY_DIR_DEPTH {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "maximum directory copy depth exceeded",
+        ));
+    }
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            continue;
+        }
+        let meta = entry.metadata()?;
+        if is_reparse_point_metadata(&meta) {
+            continue;
+        }
         let path = entry.path();
         let target = dst.join(entry.file_name());
-        if path.is_dir() {
-            copy_dir_recursive(&path, &target)?;
-        } else {
+        if ft.is_dir() {
+            copy_dir_recursive_with_depth(&path, &target, depth + 1)?;
+        } else if ft.is_file() {
             std::fs::copy(&path, &target)?;
         }
     }
     Ok(())
 }
 
-fn duplicate_path(src: &Path) -> Option<PathBuf> {
-    let parent = src.parent()?;
-    let stem = src.file_stem()?.to_string_lossy();
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    copy_dir_recursive_with_depth(src, dst, 0)
+}
+
+fn notify_path_created(dst: &Path, is_dir: bool) {
+    let w = to_wide_z(dst.as_os_str());
+    unsafe {
+        SHChangeNotify(
+            if is_dir { SHCNE_MKDIR } else { SHCNE_CREATE },
+            SHCNF_PATHW,
+            Some(w.as_ptr() as *const _),
+            None,
+        );
+    }
+}
+
+fn duplicate_path(src: PathBuf) {
+    let Ok(meta) = std::fs::symlink_metadata(&src) else {
+        return;
+    };
+    if is_reparse_point_metadata(&meta) {
+        return;
+    }
+    let Some(parent) = src.parent().map(Path::to_path_buf) else {
+        return;
+    };
+    let Some(stem) = src.file_stem().map(|s| s.to_string_lossy().into_owned()) else {
+        return;
+    };
+    let is_dir = meta.is_dir();
     let ext = src
         .extension()
         .and_then(|e| e.to_str())
-        .filter(|_| !src.is_dir());
+        .filter(|_| !is_dir)
+        .map(str::to_string);
     let base = format!("{stem} - Copy");
-    let dst = unique_desktop_entry_name(parent, &base, ext);
-    let ok = if src.is_dir() {
-        copy_dir_recursive(src, &dst).is_ok()
-    } else {
-        std::fs::copy(src, &dst).is_ok()
-    };
-    if ok {
-        let w = to_wide_z(dst.as_os_str());
-        unsafe {
-            SHChangeNotify(
-                if dst.is_dir() { SHCNE_MKDIR } else { SHCNE_CREATE },
-                SHCNF_PATHW,
-                Some(w.as_ptr() as *const _),
-                None,
-            );
-        }
-        Some(dst)
-    } else {
-        None
+    let dst = unique_desktop_entry_name(&parent, &base, ext.as_deref());
+    if is_dir {
+        std::thread::spawn(move || {
+            if copy_dir_recursive(&src, &dst).is_ok() {
+                notify_path_created(&dst, true);
+            }
+        });
+    } else if std::fs::copy(&src, &dst).is_ok() {
+        notify_path_created(&dst, false);
     }
 }
 
@@ -1141,7 +1195,7 @@ fn show_path_properties(path: &Path) {
 }
 
 fn open_with_dialog(path: &Path) {
-    let _ = Command::new("rundll32.exe")
+    let _ = Command::new(system32_exe("rundll32.exe"))
         .arg("shell32.dll,OpenAs_RunDLL")
         .arg(path)
         .spawn();
@@ -1182,6 +1236,39 @@ pub fn is_archive_path(path: &Path) -> bool {
         })
 }
 
+fn sanitize_tar_member_name(name: &str) -> String {
+    if name.starts_with('-') || name.starts_with('@') {
+        format!(r".\{name}")
+    } else {
+        name.to_string()
+    }
+}
+
+fn build_tar_extract_args(archive: &Path, dest: &Path) -> Vec<std::ffi::OsString> {
+    vec![
+        std::ffi::OsString::from("-x"),
+        std::ffi::OsString::from("-C"),
+        dest.as_os_str().to_os_string(),
+        std::ffi::OsString::from("-f"),
+        archive.as_os_str().to_os_string(),
+        std::ffi::OsString::from("--"),
+    ]
+}
+
+fn build_tar_compress_args(zip_path: &Path, names: &[String]) -> Vec<std::ffi::OsString> {
+    let mut args = vec![
+        std::ffi::OsString::from("-a"),
+        std::ffi::OsString::from("-c"),
+        std::ffi::OsString::from("-f"),
+        zip_path.as_os_str().to_os_string(),
+        std::ffi::OsString::from("--"),
+    ];
+    for name in names {
+        args.push(std::ffi::OsString::from(sanitize_tar_member_name(name)));
+    }
+    args
+}
+
 fn extract_archive(archive: &Path, into_subfolder: bool) {
     let Some(parent) = archive.parent() else {
         return;
@@ -1200,23 +1287,20 @@ fn extract_archive(archive: &Path, into_subfolder: bool) {
     let arch_s = archive.to_path_buf();
     std::thread::spawn(move || {
         // Windows 10/11 built-in bsdtar handles zip, 7z, rar, tar, gz, xz natively.
-        let ok = Command::new("tar.exe")
-            .arg("-xf")
-            .arg(&arch_s)
-            .arg("-C")
-            .arg(&dest)
+        let ok = Command::new(system32_exe("tar.exe"))
+            .args(build_tar_extract_args(&arch_s, &dest))
             .creation_flags(CREATE_NO_WINDOW)
             .status()
             .is_ok_and(|s| s.success());
         if !ok && arch_s.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) {
-            let a_esc = arch_s.to_string_lossy().replace('\'', "''");
-            let d_esc = dest.to_string_lossy().replace('\'', "''");
-            let _ = Command::new("powershell.exe")
+            let _ = Command::new(powershell_exe())
                 .args([
                     "-NoProfile",
                     "-Command",
-                    &format!("Expand-Archive -LiteralPath '{a_esc}' -DestinationPath '{d_esc}' -Force"),
+                    "Expand-Archive -LiteralPath $env:MG_ARCHIVE_SRC -DestinationPath $env:MG_ARCHIVE_DST",
                 ])
+                .env("MG_ARCHIVE_SRC", &arch_s)
+                .env("MG_ARCHIVE_DST", &dest)
                 .creation_flags(CREATE_NO_WINDOW)
                 .status();
         }
@@ -1248,42 +1332,30 @@ fn compress_to_zip(paths: &[PathBuf]) {
         return;
     }
     std::thread::spawn(move || {
-        let mut cmd = Command::new("tar.exe");
-        cmd.current_dir(&parent)
-            .arg("-a")
-            .arg("-c")
-            .arg("-f")
-            .arg(&zip_path);
-        for name in &names {
-            cmd.arg(name);
-        }
-        let ok = cmd
+        let ok = Command::new(system32_exe("tar.exe"))
+            .current_dir(&parent)
+            .args(build_tar_compress_args(&zip_path, &names))
             .creation_flags(CREATE_NO_WINDOW)
             .status()
             .is_ok_and(|s| s.success());
         if !ok {
-            let quoted_src: Vec<String> = paths_to_ps_array(&parent, &names);
-            let dst_esc = zip_path.to_string_lossy().replace('\'', "''");
-            let script = format!(
-                "Compress-Archive -LiteralPath @({}) -DestinationPath '{dst_esc}' -Force",
-                quoted_src.join(", ")
-            );
-            let _ = Command::new("powershell.exe")
-                .args(["-NoProfile", "-Command", &script])
+            let list = names
+                .iter()
+                .map(|n| parent.join(n).to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let _ = Command::new(powershell_exe())
+                .args([
+                    "-NoProfile",
+                    "-Command",
+                    "Compress-Archive -LiteralPath ($env:MG_ARCHIVE_LIST.Split([char[]][char]10, [System.StringSplitOptions]::RemoveEmptyEntries)) -DestinationPath $env:MG_ARCHIVE_DST",
+                ])
+                .env("MG_ARCHIVE_LIST", list)
+                .env("MG_ARCHIVE_DST", &zip_path)
                 .creation_flags(CREATE_NO_WINDOW)
                 .status();
         }
     });
-}
-
-fn paths_to_ps_array(parent: &Path, names: &[String]) -> Vec<String> {
-    names
-        .iter()
-        .map(|n| {
-            let full = parent.join(n);
-            format!("'{}'", full.to_string_lossy().replace('\'', "''"))
-        })
-        .collect()
 }
 
 fn send_defview_cmd(cmd_id: usize) {
@@ -1313,9 +1385,9 @@ fn open_terminal_in_dir(dir: &Path) {
     if Command::new("wt.exe").arg("-d").arg(dir).spawn().is_ok() {
         return;
     }
-    let dir_esc = dir.to_string_lossy().replace('\'', "''");
-    let _ = Command::new("powershell.exe")
-        .args(["-NoExit", "-Command", &format!("Set-Location '{dir_esc}'")])
+    let _ = Command::new(powershell_exe())
+        .current_dir(dir)
+        .arg("-NoExit")
         .spawn();
 }
 
@@ -1464,10 +1536,6 @@ fn toggle_window_maximize(hwnd: HWND) {
 
 fn center_window_on_monitor(hwnd: HWND) {
     unsafe {
-        let mut wr = RECT::default();
-        if GetWindowRect(hwnd, &mut wr).is_err() {
-            return;
-        }
         let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -1478,6 +1546,10 @@ fn center_window_on_monitor(hwnd: HWND) {
         }
         if IsZoomed(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let mut wr = RECT::default();
+        if GetWindowRect(hwnd, &mut wr).is_err() {
+            return;
         }
         let w = wr.right - wr.left;
         let h = wr.bottom - wr.top;
@@ -1758,7 +1830,7 @@ fn show_file_items_menu(
                 .map(|p| p.to_string_lossy().into_owned())
                 .collect::<Vec<_>>()
                 .join("\r\n");
-            set_clipboard_text(&joined);
+            copy_text_to_clipboard(&joined);
             DesktopMenuOutcome::HandledLocally
         }
         CMD_ITEM_EXTRACT_HERE => {
@@ -1778,7 +1850,7 @@ fn show_file_items_menu(
             DesktopMenuOutcome::HandledLocally
         }
         CMD_ITEM_DUPLICATE => {
-            let _ = duplicate_path(first);
+            duplicate_path(first.clone());
             DesktopMenuOutcome::HandledLocally
         }
         CMD_ITEM_DELETE => {
@@ -1904,7 +1976,7 @@ fn show_explorer_bg_menu(
             DesktopMenuOutcome::HandledLocally
         }
         CMD_ITEM_COPY_PATH => {
-            set_clipboard_text(&folder.to_string_lossy());
+            copy_text_to_clipboard(&folder.to_string_lossy());
             DesktopMenuOutcome::HandledLocally
         }
         CMD_EXPLORER_REFRESH => {
@@ -2093,7 +2165,7 @@ fn show_app_window_menu(
             DesktopMenuOutcome::HandledLocally
         }
         CMD_TOOL_TASKMGR => {
-            let _ = Command::new("taskmgr.exe").spawn();
+            let _ = Command::new(system32_exe("taskmgr.exe")).spawn();
             DesktopMenuOutcome::HandledLocally
         }
         CMD_NEXT_WALLPAPER => DesktopMenuOutcome::NextWallpaper,
@@ -2605,5 +2677,113 @@ mod tests {
         });
         assert!(has_tools_picker);
         assert!(has_tools_focus);
+    }
+
+    #[test]
+    fn match_entry_in_dir_rejects_traversal_and_avoids_exe_preference() {
+        let dir = std::env::temp_dir().join(format!(
+            "miniglass_match_entry_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp test dir");
+
+        let report_txt = dir.join("report.txt");
+        let report_exe = dir.join("report.exe");
+        let unique_doc = dir.join("notes.md");
+        std::fs::write(&report_txt, "txt").unwrap();
+        std::fs::write(&report_exe, "exe").unwrap();
+        std::fs::write(&unique_doc, "md").unwrap();
+
+        assert_eq!(match_entry_in_dir(&dir, r"..\foo"), None);
+        assert_eq!(match_entry_in_dir(&dir, "a/b"), None);
+        assert_eq!(match_entry_in_dir(&dir, r"a\b"), None);
+        assert_eq!(match_entry_in_dir(&dir, "C:notes.md"), None);
+        assert_eq!(match_entry_in_dir(&dir, "foo..bar"), None);
+        assert_eq!(match_entry_in_dir(&dir, "."), None);
+        assert_eq!(match_entry_in_dir(&dir, ""), None);
+
+        assert_eq!(match_entry_in_dir(&dir, "report.txt"), Some(report_txt));
+        assert_eq!(match_entry_in_dir(&dir, "report.exe"), Some(report_exe));
+        assert_eq!(match_entry_in_dir(&dir, "report"), None);
+        assert_eq!(match_entry_in_dir(&dir, "notes"), Some(unique_doc));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tar_args_guard_against_flag_and_atfile_injection() {
+        assert_eq!(sanitize_tar_member_name("report.txt"), "report.txt");
+        assert_eq!(sanitize_tar_member_name("-flag.txt"), r".\-flag.txt");
+        assert_eq!(sanitize_tar_member_name("@list.txt"), r".\@list.txt");
+
+        let zip = Path::new(r"C:\Temp\out.zip");
+        let names = vec![
+            "normal.txt".to_string(),
+            "-checkpoint-action=exec".to_string(),
+            "@archive.tar".to_string(),
+        ];
+        let compress_args: Vec<String> = build_tar_compress_args(zip, &names)
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            compress_args,
+            vec![
+                "-a",
+                "-c",
+                "-f",
+                r"C:\Temp\out.zip",
+                "--",
+                "normal.txt",
+                r".\-checkpoint-action=exec",
+                r".\@archive.tar",
+            ]
+        );
+
+        let dest = Path::new(r"C:\Temp\dest");
+        let extract_args: Vec<String> = build_tar_extract_args(zip, dest)
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            extract_args,
+            vec!["-x", "-C", r"C:\Temp\dest", "-f", r"C:\Temp\out.zip", "--"]
+        );
+    }
+
+    #[test]
+    fn copy_dir_recursive_enforces_depth_limit_and_copies_tree() {
+        let base = std::env::temp_dir().join(format!(
+            "miniglass_copy_dir_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let src = base.join("src");
+        let dst = base.join("dst");
+        let nested = src.join("sub");
+        std::fs::create_dir_all(&nested).expect("nested src dir");
+        std::fs::write(src.join("root.txt"), "root").unwrap();
+        std::fs::write(nested.join("leaf.txt"), "leaf").unwrap();
+
+        copy_dir_recursive(&src, &dst).expect("shallow recursive copy succeeds");
+        assert_eq!(std::fs::read_to_string(dst.join("root.txt")).unwrap(), "root");
+        assert_eq!(
+            std::fs::read_to_string(dst.join("sub").join("leaf.txt")).unwrap(),
+            "leaf"
+        );
+
+        let deep_src = base.join("deep_src");
+        let mut cursor = deep_src.clone();
+        for i in 0..=(MAX_COPY_DIR_DEPTH + 1) {
+            cursor = cursor.join(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&cursor).expect("deep src dir");
+        let deep_dst = base.join("deep_dst");
+        let err = copy_dir_recursive(&deep_src, &deep_dst)
+            .expect_err("depth limit should reject excessively deep directory tree");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
