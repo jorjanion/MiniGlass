@@ -326,6 +326,46 @@ pub fn draw_peripheral_icon(
                     st_ref,
                 );
             }
+            DeviceType::Phone => {
+                let pw = sz * 0.52;
+                let ph = sz * 0.84;
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: cx - pw * 0.5,
+                        top: cy - ph * 0.5,
+                        right: cx + pw * 0.5,
+                        bottom: cy + ph * 0.5,
+                    },
+                    radiusX: sz * 0.14,
+                    radiusY: sz * 0.14,
+                };
+                ctx.DrawRoundedRectangle(&rr, &brush, sw, st_ref);
+                let bar_h = (sw * 0.85).max(1.0);
+                let speaker_w = pw * 0.36;
+                let speaker = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: cx - speaker_w * 0.5,
+                        top: cy - ph * 0.34 - bar_h * 0.5,
+                        right: cx + speaker_w * 0.5,
+                        bottom: cy - ph * 0.34 + bar_h * 0.5,
+                    },
+                    radiusX: 0.5,
+                    radiusY: 0.5,
+                };
+                ctx.FillRoundedRectangle(&speaker, &brush);
+                let home_w = pw * 0.44;
+                let home = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: cx - home_w * 0.5,
+                        top: cy + ph * 0.35 - bar_h * 0.5,
+                        right: cx + home_w * 0.5,
+                        bottom: cy + ph * 0.35 + bar_h * 0.5,
+                    },
+                    radiusX: 0.5,
+                    radiusY: 0.5,
+                };
+                ctx.FillRoundedRectangle(&home, &brush);
+            }
             DeviceType::Unknown => {
                 let bs = sz * 0.68;
                 let rr = D2D1_ROUNDED_RECT {

@@ -30,7 +30,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 once_cell = "1.20"
 parking_lot = "0.12"
-batterydock-core = { git = "https://github.com/jorjanion/BatteryDock", rev = "088019e7cd7082710bf98c5af49bd457c90d4bb7" }
+batterydock-core = { git = "https://github.com/jorjanion/BatteryDock", rev = "22428ba41d4ba444170043794d6fc7c2d3d7ce95" }
 crossbeam-channel = "0.5"
 sha2 = "0.10"
 hex = "0.4"

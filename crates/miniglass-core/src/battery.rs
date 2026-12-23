@@ -58,6 +58,11 @@ mod tests {
             DeviceType::guess_from_name("Meta Quest 3"),
             DeviceType::VRHeadset
         );
+        assert_eq!(
+            DeviceType::guess_from_name("iPhone 15 Pro"),
+            DeviceType::Phone
+        );
+        assert_eq!(DeviceType::Phone.display_name(), "Phone");
         assert_eq!(DeviceType::Unknown.display_name(), "Peripheral");
     }
 
