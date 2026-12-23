@@ -4065,6 +4065,7 @@ mod tests {
         let fs_this_mon = FullscreenReport {
             state: miniglass_core::FullscreenState::D3dFullscreen,
             monitor_hmon: None,
+            ..Default::default()
         };
         assert!(dock.poll_cursor_state_changed(&cfg, Some([1280, 720]), &fs_this_mon));
         let _ = dock
@@ -4112,6 +4113,7 @@ mod tests {
         let fs_mon1 = FullscreenReport {
             state: miniglass_core::FullscreenState::BorderlessFullscreenWindow,
             monitor_hmon: Some(111),
+            ..Default::default()
         };
         let _ = dock
             .update_and_render(
@@ -4130,6 +4132,58 @@ mod tests {
             .expect("render dual monitor");
         assert!(dock.instances[0].hide_spring.target > 0.5);
         assert!(dock.instances[1].hide_spring.target < 0.5);
+    }
+
+    #[test]
+    fn unfocused_fullscreen_monitor_keeps_compact_bar_hidden_when_focus_moves() {
+        let dev = RenderDevice::new().expect("render device");
+        let mut mon1 = sample_monitor();
+        mon1.id = "DISPLAY1".into();
+        mon1.hmonitor_raw = 111;
+        let mut mon2 = sample_monitor();
+        mon2.id = "DISPLAY2".into();
+        mon2.is_primary = false;
+        mon2.x = 2560;
+        mon2.work_x = 2560;
+        mon2.hmonitor_raw = 222;
+
+        let mut cfg = MiniGlassConfig::default();
+        cfg.dock.default_monitor.visibility = DockVisibilityMode::ReserveWorkArea;
+        cfg.dock.default_monitor.adaptive_compact_bar = true;
+        let tokens = ThemeTokens::from_preset(cfg.theme);
+        let hw = HardwareSnapshot::default();
+        let media = MediaSnapshot::default();
+
+        let mut dock = DockController::new(dev);
+        dock.sync_monitors(&cfg, &[mon1, mon2])
+            .expect("sync dual monitor docks");
+        dock.monitors_with_open_windows.insert(111);
+        dock.monitors_with_open_windows.insert(222);
+
+        let unfocused_fs_mon1 = FullscreenReport {
+            state: miniglass_core::FullscreenState::Normal,
+            monitor_hmon: None,
+            fullscreen_monitors: vec![111],
+        };
+        let _ = dock
+            .update_and_render(
+                &cfg,
+                &tokens,
+                [0.4, 0.7, 1.0, 1.0],
+                &hw,
+                &media,
+                &BatterySnapshot::default(),
+                &ConnectivitySnapshot::default(),
+                0.016,
+                0.1,
+                None,
+                &unfocused_fs_mon1,
+            )
+            .expect("render dual monitor with unfocused fullscreen");
+        assert!(dock.instances[0].hide_spring.target > 0.5);
+        assert!(dock.instances[0].compact_morph_spring.target < 0.5);
+        assert!(dock.instances[1].hide_spring.target < 0.5);
+        assert!(dock.instances[1].compact_morph_spring.target > 0.5);
     }
 
     #[test]

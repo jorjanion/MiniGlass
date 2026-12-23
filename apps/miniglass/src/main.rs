@@ -1856,6 +1856,16 @@ fn run_app(acquired_mutex: &mut bool) -> Result<()> {
         // Refresh running windows on foreground change or every 1.5s
         if fg_changed || now - last_windows_check >= Duration::from_millis(1500) {
             last_windows_check = now;
+            if fg_changed {
+                let next_fullscreen = query_fullscreen_report();
+                if next_fullscreen != fullscreen_report {
+                    fullscreen_report = next_fullscreen;
+                    if let Some(engine) = &battery_engine {
+                        engine.set_fullscreen(fullscreen_report.is_any_fullscreen());
+                    }
+                    needs_redraw = true;
+                }
+            }
             if fg_changed
                 && !power_suspended
                 && pending_display_change.is_none()
