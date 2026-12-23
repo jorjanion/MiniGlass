@@ -2,6 +2,21 @@
 
 All notable changes to MiniGlass are documented in this file.
 
+## [1.0.5] - 2026-12-23
+
+### Added
+- Added Bluetooth `Phone` device type support and smartphone peripheral icon via `batterydock-core`.
+
+### Fixed
+- Improved PlayStation DualSense Bluetooth battery reporting by unlocking extended reports and avoiding legacy `0x01` frames being parsed as `0%` (via `batterydock-core`).
+- Tuned peripheral battery autonomy baselines for more realistic remaining time estimates (via `batterydock-core`).
+- Fixed taskbar auto-hide toolbar collision and secondary-monitor resize loops.
+- Hardened core Win32 helpers, keyboard hook, idle loop, session shutdown, tiling overlay, color picker, OLED screensaver FPS cap, renderer caches, launcher search/clipboard, desktop context menu, wallpaper video decoder, dock/widget parsing, and updater verification.
+- Fixed settings cancel handling, subtitles, dock/launcher UX bugs, and redraw throttling.
+
+### Build
+- Precompiled HLSL shaders to CSO bytecode at build time, embedded the application manifest, externalized wallpapers, hardened linking/installers, and cleaned up unused dependencies.
+
 ## [1.0.4] - 2026-12-17
 
 ### Fixed
