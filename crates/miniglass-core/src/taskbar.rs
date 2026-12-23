@@ -138,17 +138,15 @@ enum SyncAppBarPlan {
 fn plan_reserved_appbars(
     reservations: Vec<AppBarReservation>,
     fallback_work_rects: Vec<RECT>,
-    rehide_taskbar: bool,
+    has_existing_sentinels: bool,
 ) -> SyncAppBarPlan {
-    if rehide_taskbar {
-        let mut all_rects: Vec<RECT> = reservations.into_iter().map(|r| r.work_rect).collect();
-        all_rects.extend(fallback_work_rects);
-        SyncAppBarPlan::PureWorkArea(all_rects)
-    } else {
+    if !reservations.is_empty() || has_existing_sentinels {
         SyncAppBarPlan::AppBarSentinels {
             reservations,
             fallback_work_rects,
         }
+    } else {
+        SyncAppBarPlan::PureWorkArea(fallback_work_rects)
     }
 }
 
@@ -509,18 +507,10 @@ fn sync_appbar_entries(
     }
 
     if rehide_taskbar {
-        remove_all_appbar_entries(state);
         enforce_native_taskbars_hidden();
         if !is_workarea_generation_current(gen) {
             return;
         }
-        let mut all_rects: Vec<RECT> = reservations.into_iter().map(|r| r.work_rect).collect();
-        all_rects.extend(fallback_work_rects);
-        let _ = apply_work_areas_deduped(&all_rects);
-        if is_workarea_generation_current(gen) {
-            enforce_native_taskbars_hidden();
-        }
-        return;
     }
 
     // Remove sentinels for monitors no longer in ReserveWorkArea mode
@@ -558,9 +548,24 @@ fn sync_appbar_entries(
         if let Some(entry) = state.sentinels.get_mut(&res.monitor_id) {
             if entry.reservation != res {
                 entry.reposition_attempts = 0;
+                entry.reservation = res;
+                register_and_position_appbar(entry);
+            } else {
+                let drifted = current_work_area_for_target(res.work_rect)
+                    .is_some_and(|cur| !rects_equal(cur, res.work_rect));
+                if drifted {
+                    if let Some(next_attempts) = should_reposition_appbar(
+                        entry.last_positioned_at,
+                        entry.reposition_attempts,
+                        Instant::now(),
+                    ) {
+                        entry.reposition_attempts = next_attempts;
+                        register_and_position_appbar(entry);
+                    }
+                } else {
+                    entry.reposition_attempts = 0;
+                }
             }
-            entry.reservation = res;
-            register_and_position_appbar(entry);
         } else if let Some(hwnd) = create_appbar_sentinel_window(&res.monitor_id, state_ptr) {
             let mut abd_new = APPBARDATA {
                 cbSize: std::mem::size_of::<APPBARDATA>() as u32,
@@ -583,6 +588,10 @@ fn sync_appbar_entries(
             register_and_position_appbar(&mut entry);
             state.sentinels.insert(res.monitor_id, entry);
         }
+    }
+
+    if rehide_taskbar && is_workarea_generation_current(gen) && is_native_taskbar_visible() {
+        enforce_native_taskbars_hidden();
     }
 }
 
@@ -765,49 +774,44 @@ fn appbar_controller() -> Option<&'static (isize, std::sync::Arc<AppBarThreadSta
     Some(APPBAR_CTRL.get_or_init(|| (hwnd_raw, wrapper)))
 }
 
-/// Registers and positions per-monitor Win32 AppBars asynchronously when `rehide_taskbar` is
-/// `false`. When `rehide_taskbar` is `true`, removes any existing AppBar sentinels and applies
-/// per-monitor work-area reservations purely via `SPI_SETWORKAREA` so Explorer never shows the
-/// duplicate auto-hide toolbar dialog or loops `ABM_SETPOS` against `SPI_SETWORKAREA`.
+/// Registers and positions per-monitor Win32 AppBars asynchronously whenever `ReserveWorkArea`
+/// reservations (or existing sentinels needing cleanup) are present, regardless of
+/// `rehide_taskbar`, without mixing `SPI_SETWORKAREA` on reserved monitors.
 pub fn sync_reserved_appbars_async(
     reservations: Vec<AppBarReservation>,
     fallback_work_rects: Vec<RECT>,
     rehide_taskbar: bool,
 ) {
     let gen = current_workarea_generation();
-    match plan_reserved_appbars(reservations, fallback_work_rects, rehide_taskbar) {
+    let has_existing_sentinels = !registered_appbar_hwnds().lock().is_empty();
+    match plan_reserved_appbars(reservations, fallback_work_rects, has_existing_sentinels) {
         SyncAppBarPlan::PureWorkArea(all_rects) => {
-            if !registered_appbar_hwnds().lock().is_empty() {
-                remove_all_reserved_appbars();
-            }
-            apply_monitor_work_areas_async(all_rects, true);
+            apply_monitor_work_areas_async(all_rects, rehide_taskbar);
         }
         SyncAppBarPlan::AppBarSentinels {
             reservations,
             fallback_work_rects,
         } => {
-            if !reservations.is_empty() || !registered_appbar_hwnds().lock().is_empty() {
-                if let Some((hwnd_raw, wrapper)) = appbar_controller() {
-                    *wrapper.pending.lock() = Some(AppBarCommand::Sync {
-                        reservations,
-                        fallback_work_rects,
-                        rehide_taskbar: false,
-                        gen,
-                    });
-                    unsafe {
-                        let _ = PostMessageW(
-                            HWND(*hwnd_raw as *mut std::ffi::c_void),
-                            WM_APPBAR_COMMAND,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
-                    }
-                    return;
+            if let Some((hwnd_raw, wrapper)) = appbar_controller() {
+                *wrapper.pending.lock() = Some(AppBarCommand::Sync {
+                    reservations,
+                    fallback_work_rects,
+                    rehide_taskbar,
+                    gen,
+                });
+                unsafe {
+                    let _ = PostMessageW(
+                        HWND(*hwnd_raw as *mut std::ffi::c_void),
+                        WM_APPBAR_COMMAND,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
                 }
+                return;
             }
             let mut all_rects: Vec<RECT> = reservations.into_iter().map(|r| r.work_rect).collect();
             all_rects.extend(fallback_work_rects);
-            apply_monitor_work_areas_async(all_rects, false);
+            apply_monitor_work_areas_async(all_rects, rehide_taskbar);
         }
     }
 }
@@ -1296,7 +1300,7 @@ mod tests {
     }
 
     #[test]
-    fn plan_reserved_appbars_uses_pure_work_area_when_taskbar_hidden() {
+    fn plan_reserved_appbars_uses_sentinels_for_reserved_monitors_and_cleanup() {
         let mon_rc = RECT {
             left: 1920,
             top: 0,
@@ -1324,15 +1328,22 @@ mod tests {
         };
 
         assert_eq!(
-            plan_reserved_appbars(vec![res.clone()], vec![fb_rc], true),
-            SyncAppBarPlan::PureWorkArea(vec![work_rc, fb_rc])
-        );
-        assert_eq!(
             plan_reserved_appbars(vec![res.clone()], vec![fb_rc], false),
             SyncAppBarPlan::AppBarSentinels {
                 reservations: vec![res],
                 fallback_work_rects: vec![fb_rc],
             }
+        );
+        assert_eq!(
+            plan_reserved_appbars(vec![], vec![fb_rc], true),
+            SyncAppBarPlan::AppBarSentinels {
+                reservations: vec![],
+                fallback_work_rects: vec![fb_rc],
+            }
+        );
+        assert_eq!(
+            plan_reserved_appbars(vec![], vec![fb_rc], false),
+            SyncAppBarPlan::PureWorkArea(vec![fb_rc])
         );
     }
 
