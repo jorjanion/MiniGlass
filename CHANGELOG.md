@@ -2,6 +2,12 @@
 
 All notable changes to MiniGlass are documented in this file.
 
+## [1.0.6] - 2026-12-23
+
+### Fixed
+- Fixed maximized windows oscillating over and above the compact bar in `ReserveWorkArea` mode by keeping native Win32 AppBar sentinels active while the Windows taskbar is hidden, without mixing `SPI_SETWORKAREA` on reserved monitors or triggering redundant repositions.
+- Kept the dock and compact bar hidden on monitors displaying an unoccluded fullscreen window (such as YouTube fullscreen) when switching focus to another monitor, while keeping normal dock and shell behavior active on the other displays.
+
 ## [1.0.5] - 2026-12-23
 
 ### Added
