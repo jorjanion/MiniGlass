@@ -2,6 +2,16 @@
 
 All notable changes to MiniGlass are documented in this file.
 
+## [1.0.7] - 2026-12-27
+
+### Changed
+- Split `apps/miniglass/src/main.rs` into dedicated modules (`ipc`, `host_window`, `theme_runtime`, `event_dispatch`) and extracted `settings_ui/actions.rs` for cleaner maintenance.
+- Consolidated modal COM file and folder dialogs in `settings_ui` into shared `IFileOpenDialog` / `IFileSaveDialog` helpers with `FOS_PICKFOLDERS` support, and deduplicated localized widget names.
+- Extracted shared `FlyoutShell`, `work_area`, and `DockDrawContext` / `LauncherDrawContext` modules across `miniglass-dock` and `miniglass-launcher`, and delegated launcher icon extraction to `miniglass-core`.
+
+### Fixed
+- Removed redundant `SetCursor` handling in Settings `WM_MOUSEMOVE` (already managed by `WM_SETCURSOR`).
+
 ## [1.0.6] - 2026-12-23
 
 ### Fixed
