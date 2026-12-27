@@ -9,7 +9,6 @@ mod telemetry;
 mod weather;
 
 use anyhow::Result;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, RECT};
@@ -18,7 +17,7 @@ use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowRect, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
 };
 
 use miniglass_core::{
@@ -33,14 +32,15 @@ use miniglass_core::{
 use miniglass_render::surface::make_glass_uniforms_from_theme;
 use miniglass_render::{
     apply_surface_opacity, create_bitmap_from_rgba, draw_glass_pill, draw_text, draw_text_centered,
-    hairline_color, surface_fill, CompositionSurface, RenderDevice, SharedBackdrop,
-    WindowPlacement,
+    hairline_color, surface_fill, RenderDevice, SharedBackdrop,
 };
 
+pub(super) use crate::flyout_shell::pt_in_xy as pt_in;
+use crate::flyout_shell::FlyoutShell;
 use crate::layout::DockRect;
 use crate::widgets_render::{
-    compute_flyout_placement, force_foreground, make_deactivate_callback, pop_opacity_layer,
-    pop_origin_transform, push_opacity_layer, push_origin_transform, FlyoutTransition,
+    compute_flyout_placement, pop_opacity_layer, pop_origin_transform, push_opacity_layer,
+    push_origin_transform,
 };
 
 use audio::{draw_volume_popup, session_target_id, sort_app_sessions};
@@ -188,10 +188,7 @@ pub(super) struct PopupHit {
 }
 
 pub struct DockWidgetPopup {
-    open_kind: Option<WidgetPopupKind>,
-    monitor_id: String,
-    surface: Option<CompositionSurface>,
-    monitor: Option<MonitorInfo>,
+    shell: FlyoutShell<WidgetPopupKind>,
     pub(super) hits: Vec<PopupHit>,
     cursor_local: Option<[f32; 2]>,
     pub(super) scroll_y: f32,
@@ -218,22 +215,13 @@ pub struct DockWidgetPopup {
     connectivity_tab: u8,
     copied_ip_feedback: Option<(String, Instant)>,
     pending_power_confirm: Option<PowerAction>,
-    deactivated_flag: Arc<AtomicBool>,
-    opened_at: Instant,
-    closed_at: Option<Instant>,
-    closed_kind: Option<WidgetPopupKind>,
-    closed_monitor_id: String,
-    transition: FlyoutTransition,
 }
 
 impl Default for DockWidgetPopup {
     fn default() -> Self {
         let st = unsafe { GetLocalTime() };
         Self {
-            open_kind: None,
-            monitor_id: String::new(),
-            surface: None,
-            monitor: None,
+            shell: FlyoutShell::default(),
             hits: Vec::new(),
             cursor_local: None,
             scroll_y: 0.0,
@@ -260,12 +248,6 @@ impl Default for DockWidgetPopup {
             connectivity_tab: 0,
             copied_ip_feedback: None,
             pending_power_confirm: None,
-            deactivated_flag: Arc::new(AtomicBool::new(false)),
-            opened_at: Instant::now(),
-            closed_at: None,
-            closed_kind: None,
-            closed_monitor_id: String::new(),
-            transition: FlyoutTransition::default(),
         }
     }
 }
@@ -289,78 +271,51 @@ pub(crate) struct PopupRenderContext<'a> {
 
 impl DockWidgetPopup {
     pub fn owns_hwnd(&self, hwnd_raw: isize) -> bool {
-        self.surface
-            .as_ref()
-            .is_some_and(|s| s.hwnd.0 as isize == hwnd_raw)
+        self.shell.owns_hwnd(hwnd_raw)
     }
 
     pub fn is_visible(&self) -> bool {
-        self.open_kind.is_some() || self.transition.closing
+        self.shell.is_visible()
     }
 
     pub fn is_open_active(&self) -> bool {
-        self.open_kind.is_some() && !self.transition.closing
+        self.shell.is_open_active()
     }
 
     pub fn open_kind(&self) -> Option<WidgetPopupKind> {
         if self.is_open_active() {
-            self.open_kind
+            self.shell.open_key
         } else {
             None
         }
     }
 
     pub fn opened_elapsed(&self) -> Duration {
-        self.opened_at.elapsed()
+        self.shell.opened_elapsed()
     }
 
     pub fn take_deactivated(&mut self) -> bool {
-        if self.opened_at.elapsed() < Duration::from_millis(120) {
-            self.deactivated_flag.store(false, Ordering::Release);
-            return false;
-        }
-        self.deactivated_flag.swap(false, Ordering::AcqRel)
+        self.shell.take_deactivated(false)
     }
 
     pub fn window_rect(&self) -> Option<RECT> {
-        let surf = self.surface.as_ref()?;
-        let mut rect = RECT::default();
-        unsafe {
-            GetWindowRect(surf.hwnd, &mut rect).ok()?;
-        }
-        Some(rect)
+        self.shell.window_rect()
     }
 
     pub fn hwnd(&self) -> Option<HWND> {
-        self.surface.as_ref().map(|s| s.hwnd)
+        self.shell.hwnd()
     }
 
     pub fn apply_shared_backdrop(&mut self, bd: &SharedBackdrop) {
-        if let Some(surf) = &mut self.surface {
-            let [x, y] = self.transition.target_pos;
-            let [w, h] = self.transition.size_px;
-            surf.set_shared_backdrop(bd, x, y, w, h);
-        }
+        self.shell.apply_shared_backdrop(bd);
     }
 
     pub fn active_monitor_id(&self) -> Option<&str> {
-        if self.is_visible() && !self.monitor_id.is_empty() {
-            Some(self.monitor_id.as_str())
-        } else {
-            None
-        }
+        self.shell.active_monitor_id()
     }
 
     pub fn close_popup(&mut self) {
-        if self.open_kind.is_some() {
-            self.closed_kind = self.open_kind;
-            if !self.monitor_id.is_empty() {
-                self.closed_monitor_id = self.monitor_id.clone();
-            }
-            self.closed_at = Some(Instant::now());
-        }
-        if self.open_kind.is_some() && self.surface.is_some() {
-            self.transition.start_close();
+        if self.shell.begin_close(false) {
             self.hits.clear();
             self.cursor_local = None;
             self.dragging_volume = false;
@@ -373,18 +328,7 @@ impl DockWidgetPopup {
     }
 
     pub fn close_immediately(&mut self) {
-        if self.open_kind.is_some() || self.transition.closing {
-            if self.open_kind.is_some() {
-                self.closed_kind = self.open_kind;
-            }
-            if !self.monitor_id.is_empty() {
-                self.closed_monitor_id = self.monitor_id.clone();
-            }
-            self.closed_at = Some(Instant::now());
-        }
-        self.open_kind = None;
-        self.transition.closing = false;
-        self.surface = None;
+        self.shell.close_immediately(false);
         self.hits.clear();
         self.cursor_local = None;
         self.scroll_y = 0.0;
@@ -409,13 +353,13 @@ impl DockWidgetPopup {
     }
 
     pub fn handle_deactivate(&mut self, hwnd_raw: isize) {
-        if self.owns_hwnd(hwnd_raw) {
+        if self.shell.should_deactivate(hwnd_raw, false) {
             self.close_popup();
         }
     }
 
     pub fn handle_key(&mut self, hwnd_raw: isize, vk: u16) -> bool {
-        if self.owns_hwnd(hwnd_raw) && vk == 0x1B {
+        if self.shell.is_escape_key(hwnd_raw, vk) {
             if self.pending_power_confirm.take().is_some() {
                 return true;
             }
@@ -426,14 +370,7 @@ impl DockWidgetPopup {
     }
 
     fn should_suppress_reopen(&self, kind: WidgetPopupKind, monitor_id: &str) -> bool {
-        if self.open_kind == Some(kind) && self.monitor_id == monitor_id {
-            return true;
-        }
-        self.closed_kind == Some(kind)
-            && self.closed_monitor_id == monitor_id
-            && self
-                .closed_at
-                .is_some_and(|t| t.elapsed() < Duration::from_millis(280))
+        self.shell.should_suppress_reopen(&kind, monitor_id)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -448,8 +385,8 @@ impl DockWidgetPopup {
         anchor_y_dip: f32,
         initial_backdrop: Option<&SharedBackdrop>,
     ) -> Result<()> {
-        if self.open_kind == Some(kind) && self.monitor_id == monitor.id {
-            if !self.transition.closing {
+        if self.shell.open_key == Some(kind) && self.shell.monitor_id == monitor.id {
+            if !self.shell.transition.closing {
                 self.close_popup();
             }
             return Ok(());
@@ -457,8 +394,8 @@ impl DockWidgetPopup {
         if self.should_suppress_reopen(kind, &monitor.id) {
             return Ok(());
         }
-        self.closed_at = None;
-        self.closed_kind = None;
+        self.shell.closed_at = None;
+        self.shell.closed_key = None;
 
         // Destroy any previous popup surface cleanly before creating the new kind.
         self.close_immediately();
@@ -474,34 +411,14 @@ impl DockWidgetPopup {
             h_dip,
             POPUP_PAD_DIP,
         );
-        self.transition.start_open(&pl);
-
-        self.deactivated_flag.store(false, Ordering::Release);
-        let mut surface = CompositionSurface::new(
-            device.clone(),
+        self.shell.open_surface(
+            device,
             "MiniGlassDockWidgetPopup",
             kind.window_title(),
-            WindowPlacement {
-                x: self.transition.last_pos[0],
-                y: self.transition.last_pos[1],
-                width: pl.width,
-                height: pl.height,
-                topmost: true,
-                click_through: false,
-                no_activate: false,
-            },
-            monitor.scale_factor,
-            Some(make_deactivate_callback(self.deactivated_flag.clone())),
+            monitor,
+            &pl,
+            initial_backdrop,
         )?;
-        if let Some(bd) = initial_backdrop {
-            surface.set_shared_backdrop(bd, pl.x, pl.y, pl.width, pl.height);
-        } else {
-            surface.refresh_backdrop_blur_rect(pl.x, pl.y, pl.width, pl.height, 2);
-        }
-        surface.show();
-        force_foreground(surface.hwnd);
-        self.deactivated_flag.store(false, Ordering::Release);
-        self.opened_at = Instant::now();
 
         if kind == WidgetPopupKind::Volume {
             self.audio_devices = list_audio_output_devices();
@@ -514,10 +431,8 @@ impl DockWidgetPopup {
             self.cal_month = u32::from(st.wMonth).clamp(1, 12);
         }
 
-        self.surface = Some(surface);
-        self.monitor = Some(monitor.clone());
-        self.open_kind = Some(kind);
-        self.monitor_id = monitor.id.clone();
+        self.shell.open_key = Some(kind);
+        self.shell.monitor_id = monitor.id.clone();
         Ok(())
     }
 
@@ -533,10 +448,11 @@ impl DockWidgetPopup {
         if !self.owns_hwnd(hwnd_raw) {
             return PopupOutcome::None;
         }
-        let Some(kind) = self.open_kind else {
+        let Some(kind) = self.shell.open_key else {
             return PopupOutcome::None;
         };
         let scale = self
+            .shell
             .monitor
             .as_ref()
             .map(|m| m.scale_factor.max(0.5))
@@ -635,7 +551,7 @@ impl DockWidgetPopup {
                 self.dragging_media_seek = true;
                 self.media_seek_preview = Some(target);
                 self.last_live_seek_sec = target;
-                if let Some(surf) = &self.surface {
+                if let Some(surf) = &self.shell.surface {
                     unsafe {
                         SetCapture(surf.hwnd);
                     }
@@ -645,7 +561,7 @@ impl DockWidgetPopup {
             }
             if kind == WidgetPopupKind::Volume && pt_in(dip_x, dip_y, self.volume_slider_rect) {
                 self.dragging_volume = true;
-                if let Some(surf) = &self.surface {
+                if let Some(surf) = &self.shell.surface {
                     unsafe {
                         SetCapture(surf.hwnd);
                     }
@@ -661,7 +577,7 @@ impl DockWidgetPopup {
                     .copied()
                 {
                     self.dragging_app_volume = Some(idx);
-                    if let Some(surf) = &self.surface {
+                    if let Some(surf) = &self.shell.surface {
                         unsafe {
                             SetCapture(surf.hwnd);
                         }
@@ -900,13 +816,13 @@ impl DockWidgetPopup {
     }
 
     pub(crate) fn render_popup(&mut self, input: &PopupRenderContext<'_>) -> Result<bool> {
-        let Some(kind) = self.open_kind else {
+        let Some(kind) = self.shell.open_key else {
             return Ok(false);
         };
-        let Some(surf) = self.surface.as_mut() else {
+        let Some(surf) = self.shell.surface.as_mut() else {
             return Ok(false);
         };
-        let Some(mon) = self.monitor.as_ref() else {
+        let Some(mon) = self.shell.monitor.as_ref() else {
             return Ok(false);
         };
 
@@ -955,13 +871,14 @@ impl DockWidgetPopup {
         apply_surface_opacity(&mut glass, input.tokens, input.cfg.glass.effective_popups());
 
         let (animating, fade, finished_closing) =
-            self.transition
+            self.shell
+                .transition
                 .step_and_apply(surf, scale, input.dt, &mut glass);
         if finished_closing {
             self.close_immediately();
             return Ok(false);
         }
-        let origin_sample = self.transition.current_sample();
+        let origin_sample = self.shell.transition.current_sample();
 
         let dwrite = surf.device.dwrite_factory.clone();
         let d2d_factory = surf.device.d2d_factory.clone();
@@ -1086,10 +1003,6 @@ pub(super) struct PopupDrawState<'a> {
     pub(super) media_seek_bar_rect: &'a mut [f32; 4],
     pub(super) media_duration_sec: &'a mut f64,
     pub(super) media_seek_preview: Option<f64>,
-}
-
-pub(super) fn pt_in(x: f32, y: f32, r: [f32; 4]) -> bool {
-    x >= r[0] && x <= r[0] + r[2] && y >= r[1] && y <= r[1] + r[3]
 }
 
 pub(super) fn header_button_width(label: &str) -> f32 {
@@ -1256,8 +1169,11 @@ mod tests {
     #[test]
     fn widget_popup_suppresses_immediate_reopen_for_same_kind_only() {
         let mut popup = DockWidgetPopup {
-            open_kind: Some(WidgetPopupKind::Volume),
-            monitor_id: "DISPLAY1".into(),
+            shell: FlyoutShell {
+                open_key: Some(WidgetPopupKind::Volume),
+                monitor_id: "DISPLAY1".into(),
+                ..Default::default()
+            },
             ..Default::default()
         };
         popup.close_popup();
@@ -1266,7 +1182,7 @@ mod tests {
         assert!(!popup.should_suppress_reopen(WidgetPopupKind::Clock, "DISPLAY1"));
         assert!(!popup.should_suppress_reopen(WidgetPopupKind::Volume, "DISPLAY2"));
 
-        popup.closed_at = Some(Instant::now() - Duration::from_millis(320));
+        popup.shell.closed_at = Some(Instant::now() - Duration::from_millis(320));
         assert!(!popup.should_suppress_reopen(WidgetPopupKind::Volume, "DISPLAY1"));
     }
 

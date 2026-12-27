@@ -4,11 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
-use windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F;
-use windows::Win32::Graphics::Direct2D::{
-    ID2D1DeviceContext, ID2D1Factory1, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND,
-    D2D1_STROKE_STYLE_PROPERTIES1,
-};
+use windows::Win32::Graphics::Direct2D::{ID2D1DeviceContext, ID2D1Factory1};
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
 use windows::Win32::Graphics::Dwm::{
     DwmQueryThumbnailSourceSize, DwmRegisterThumbnail, DwmUnregisterThumbnail,
@@ -20,11 +16,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use miniglass_core::{DockPosition, MonitorInfo, ThemeTokens};
-use miniglass_render::d2d_helpers::d2d_color;
 use miniglass_render::surface::{make_glass_uniforms_from_theme, WindowMsgCallback};
 use miniglass_render::{
-    apply_surface_opacity, draw_glass_pill, draw_text, hairline_color, surface_fill,
-    CompositionSurface, RenderDevice, SharedBackdrop, WindowPlacement,
+    apply_surface_opacity, draw_close_icon, draw_glass_pill, draw_text, hairline_color,
+    surface_fill, CompositionSurface, RenderDevice, SharedBackdrop, WindowPlacement,
 };
 
 use crate::layout::DockRect;
@@ -1071,50 +1066,7 @@ fn draw_preview_cards_d2d(
                 0.65 + 0.30 * h_card,
             ]
         };
-        draw_close_x_icon(ctx, d2d_factory, card.close_rect, close_col);
-    }
-}
-
-fn draw_close_x_icon(
-    ctx: &ID2D1DeviceContext,
-    d2d_factory: &ID2D1Factory1,
-    rect: [f32; 4],
-    color: [f32; 4],
-) {
-    let pad = (rect[2].min(rect[3]) * 0.28).max(4.5);
-    let x1 = rect[0] + pad;
-    let y1 = rect[1] + pad;
-    let x2 = rect[0] + rect[2] - pad;
-    let y2 = rect[1] + rect[3] - pad;
-    unsafe {
-        let stroke = d2d_factory
-            .CreateStrokeStyle(
-                &D2D1_STROKE_STYLE_PROPERTIES1 {
-                    startCap: D2D1_CAP_STYLE_ROUND,
-                    endCap: D2D1_CAP_STYLE_ROUND,
-                    lineJoin: D2D1_LINE_JOIN_ROUND,
-                    ..Default::default()
-                },
-                None,
-            )
-            .ok();
-        let brush = ctx.CreateSolidColorBrush(&d2d_color(color), None).ok();
-        if let (Some(brush), Some(stroke)) = (brush, stroke) {
-            ctx.DrawLine(
-                D2D_POINT_2F { x: x1, y: y1 },
-                D2D_POINT_2F { x: x2, y: y2 },
-                &brush,
-                1.35,
-                &stroke,
-            );
-            ctx.DrawLine(
-                D2D_POINT_2F { x: x2, y: y1 },
-                D2D_POINT_2F { x: x1, y: y2 },
-                &brush,
-                1.35,
-                &stroke,
-            );
-        }
+        draw_close_icon(ctx, d2d_factory, card.close_rect, close_col);
     }
 }
 

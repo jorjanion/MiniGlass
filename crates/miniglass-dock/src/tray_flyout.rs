@@ -1,15 +1,15 @@
 use anyhow::Result;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap1, ID2D1DeviceContext, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
 };
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowRect, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP,
 };
 
 use miniglass_core::{
@@ -22,14 +22,15 @@ use miniglass_render::surface::make_glass_uniforms_from_theme;
 use miniglass_render::{
     apply_surface_opacity, create_bitmap_from_bgra, create_bitmap_from_hicon, draw_glass_pill,
     draw_hairline_h, draw_text, draw_text_centered, hairline_color, show_glass_context_menu,
-    surface_fill, CompositionSurface, GlassMenuTheme, MenuIcon, MenuItem, RenderDevice,
-    SharedBackdrop, WindowPlacement,
+    surface_fill, GlassMenuTheme, MenuIcon, MenuItem, RenderDevice, SharedBackdrop,
 };
 
+use crate::flyout_shell::FlyoutShell;
 use crate::layout::DockRect;
+use crate::pt_in_rect as pt_in;
 use crate::widgets_render::{
-    compute_flyout_placement, force_foreground, make_deactivate_callback, pop_opacity_layer,
-    pop_origin_transform, push_opacity_layer, push_origin_transform, FlyoutTransition,
+    compute_flyout_placement, force_foreground, pop_opacity_layer, pop_origin_transform,
+    push_opacity_layer, push_origin_transform,
 };
 
 const FLYOUT_W_DIP: f32 = 308.0;
@@ -53,8 +54,7 @@ struct TrayHit {
 pub struct DockTrayFlyout {
     pub flyout_open: bool,
     pub flyout_monitor_id: String,
-    surface: Option<CompositionSurface>,
-    monitor: Option<MonitorInfo>,
+    shell: FlyoutShell<()>,
     anchor_screen: [i32; 2],
     apps: Vec<SystemTrayApp>,
     icon_cache: HashMap<String, Option<ID2D1Bitmap1>>,
@@ -63,11 +63,6 @@ pub struct DockTrayFlyout {
     scroll_y: f32,
     max_scroll_y: f32,
     menu_open: bool,
-    deactivated_flag: Arc<AtomicBool>,
-    opened_at: Instant,
-    closed_at: Option<Instant>,
-    closed_monitor_id: String,
-    transition: FlyoutTransition,
 }
 
 impl Default for DockTrayFlyout {
@@ -75,8 +70,7 @@ impl Default for DockTrayFlyout {
         Self {
             flyout_open: false,
             flyout_monitor_id: String::new(),
-            surface: None,
-            monitor: None,
+            shell: FlyoutShell::default(),
             anchor_screen: [0, 0],
             apps: Vec::new(),
             icon_cache: HashMap::new(),
@@ -85,28 +79,30 @@ impl Default for DockTrayFlyout {
             scroll_y: 0.0,
             max_scroll_y: 0.0,
             menu_open: false,
-            deactivated_flag: Arc::new(AtomicBool::new(false)),
-            opened_at: Instant::now(),
-            closed_at: None,
-            closed_monitor_id: String::new(),
-            transition: FlyoutTransition::default(),
         }
     }
 }
 
 impl DockTrayFlyout {
+    fn sync_pub_to_shell(&mut self) {
+        if self.flyout_open && self.shell.open_key.is_none() {
+            self.shell.open_key = Some(());
+            self.shell.monitor_id = self.flyout_monitor_id.clone();
+        } else if !self.flyout_open && self.shell.open_key.is_some() {
+            self.shell.open_key = None;
+        }
+    }
+
     pub fn owns_hwnd(&self, hwnd_raw: isize) -> bool {
-        self.surface
-            .as_ref()
-            .is_some_and(|s| s.hwnd.0 as isize == hwnd_raw)
+        self.shell.owns_hwnd(hwnd_raw)
     }
 
     pub fn is_visible(&self) -> bool {
-        self.flyout_open || self.transition.closing
+        self.flyout_open || self.shell.transition.closing
     }
 
     pub fn is_open_active(&self) -> bool {
-        self.flyout_open && !self.transition.closing
+        self.flyout_open && !self.shell.transition.closing
     }
 
     pub fn is_menu_open(&self) -> bool {
@@ -114,36 +110,23 @@ impl DockTrayFlyout {
     }
 
     pub fn opened_elapsed(&self) -> Duration {
-        self.opened_at.elapsed()
+        self.shell.opened_elapsed()
     }
 
     pub fn take_deactivated(&mut self) -> bool {
-        if self.menu_open || self.opened_at.elapsed() < Duration::from_millis(120) {
-            self.deactivated_flag.store(false, Ordering::Release);
-            return false;
-        }
-        self.deactivated_flag.swap(false, Ordering::AcqRel)
+        self.shell.take_deactivated(self.menu_open)
     }
 
     pub fn window_rect(&self) -> Option<RECT> {
-        let surf = self.surface.as_ref()?;
-        let mut rect = RECT::default();
-        unsafe {
-            GetWindowRect(surf.hwnd, &mut rect).ok()?;
-        }
-        Some(rect)
+        self.shell.window_rect()
     }
 
     pub fn hwnd(&self) -> Option<HWND> {
-        self.surface.as_ref().map(|s| s.hwnd)
+        self.shell.hwnd()
     }
 
     pub fn apply_shared_backdrop(&mut self, bd: &SharedBackdrop) {
-        if let Some(surf) = &mut self.surface {
-            let [x, y] = self.transition.target_pos;
-            let [w, h] = self.transition.size_px;
-            surf.set_shared_backdrop(bd, x, y, w, h);
-        }
+        self.shell.apply_shared_backdrop(bd);
     }
 
     pub fn active_monitor_id(&self) -> Option<&str> {
@@ -155,12 +138,8 @@ impl DockTrayFlyout {
     }
 
     pub fn close_flyout(&mut self) {
-        if !self.flyout_monitor_id.is_empty() {
-            self.closed_monitor_id = self.flyout_monitor_id.clone();
-        }
-        self.closed_at = Some(Instant::now());
-        if self.flyout_open && self.surface.is_some() {
-            self.transition.start_close();
+        self.sync_pub_to_shell();
+        if self.shell.begin_close(true) {
             self.hits.clear();
             self.cursor_local = None;
             self.menu_open = false;
@@ -170,15 +149,9 @@ impl DockTrayFlyout {
     }
 
     pub fn close_immediately(&mut self) {
-        if !self.flyout_monitor_id.is_empty() {
-            self.closed_monitor_id = self.flyout_monitor_id.clone();
-        }
-        if self.flyout_open || self.transition.closing {
-            self.closed_at = Some(Instant::now());
-        }
+        self.sync_pub_to_shell();
+        self.shell.close_immediately(true);
         self.flyout_open = false;
-        self.transition.closing = false;
-        self.surface = None;
         self.hits.clear();
         self.icon_cache.clear();
         self.cursor_local = None;
@@ -188,13 +161,13 @@ impl DockTrayFlyout {
     }
 
     pub fn handle_deactivate(&mut self, hwnd_raw: isize) {
-        if self.owns_hwnd(hwnd_raw) && !self.menu_open {
+        if self.shell.should_deactivate(hwnd_raw, self.menu_open) {
             self.close_flyout();
         }
     }
 
     pub fn handle_key(&mut self, hwnd_raw: isize, vk: u16) -> bool {
-        if self.owns_hwnd(hwnd_raw) && vk == 0x1B {
+        if self.shell.is_escape_key(hwnd_raw, vk) {
             self.close_flyout();
             return true;
         }
@@ -211,10 +184,7 @@ impl DockTrayFlyout {
         if self.flyout_open && self.flyout_monitor_id == monitor_id {
             return true;
         }
-        self.closed_monitor_id == monitor_id
-            && self
-                .closed_at
-                .is_some_and(|t| t.elapsed() < Duration::from_millis(280))
+        self.shell.should_suppress_reopen(&(), monitor_id)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -229,7 +199,7 @@ impl DockTrayFlyout {
         initial_backdrop: Option<&SharedBackdrop>,
     ) -> Result<()> {
         if self.flyout_open && self.flyout_monitor_id == monitor.id {
-            if !self.transition.closing {
+            if !self.shell.transition.closing {
                 self.close_flyout();
             }
             return Ok(());
@@ -237,7 +207,7 @@ impl DockTrayFlyout {
         if self.should_suppress_reopen(&monitor.id) {
             return Ok(());
         }
-        self.closed_at = None;
+        self.shell.closed_at = None;
 
         let scale = monitor.scale_factor.max(0.5);
         let anchor_gx = dock_rect.x + (pill_center_x_dip * scale).round() as i32;
@@ -252,42 +222,22 @@ impl DockTrayFlyout {
             FLYOUT_H_DIP,
             FLYOUT_PAD_DIP,
         );
-        self.transition.start_open(&pl);
-
-        self.deactivated_flag.store(false, Ordering::Release);
-        let mut surface = CompositionSurface::new(
-            device.clone(),
+        self.shell.open_surface(
+            device,
             "MiniGlassDockTrayFlyout",
             "MiniGlass System Tray",
-            WindowPlacement {
-                x: self.transition.last_pos[0],
-                y: self.transition.last_pos[1],
-                width: pl.width,
-                height: pl.height,
-                topmost: true,
-                click_through: false,
-                no_activate: false,
-            },
-            monitor.scale_factor,
-            Some(make_deactivate_callback(self.deactivated_flag.clone())),
+            monitor,
+            &pl,
+            initial_backdrop,
         )?;
-        if let Some(bd) = initial_backdrop {
-            surface.set_shared_backdrop(bd, pl.x, pl.y, pl.width, pl.height);
-        } else {
-            surface.refresh_backdrop_blur_rect(pl.x, pl.y, pl.width, pl.height, 2);
-        }
-        surface.show();
-        force_foreground(surface.hwnd);
-        self.deactivated_flag.store(false, Ordering::Release);
-        self.opened_at = Instant::now();
+        self.shell.open_key = Some(());
+        self.shell.monitor_id = monitor.id.clone();
 
         self.icon_cache.clear();
         self.apps = enumerate_system_tray_apps();
         self.scroll_y = 0.0;
         self.max_scroll_y = 0.0;
         self.anchor_screen = [anchor_gx, anchor_gy];
-        self.surface = Some(surface);
-        self.monitor = Some(monitor.clone());
         self.flyout_open = true;
         self.flyout_monitor_id = monitor.id.clone();
         Ok(())
@@ -308,6 +258,7 @@ impl DockTrayFlyout {
             return false;
         }
         let scale = self
+            .shell
             .monitor
             .as_ref()
             .map(|m| m.scale_factor.max(0.5))
@@ -358,7 +309,7 @@ impl DockTrayFlyout {
                 let Some(app) = self.apps.get(idx).cloned() else {
                     return false;
                 };
-                let Some(hwnd) = self.surface.as_ref().map(|s| s.hwnd) else {
+                let Some(hwnd) = self.shell.surface.as_ref().map(|s| s.hwnd) else {
                     return false;
                 };
                 if msg == WM_LBUTTONUP {
@@ -366,7 +317,7 @@ impl DockTrayFlyout {
                         self.close_flyout();
                     } else {
                         force_foreground(hwnd);
-                        self.deactivated_flag.store(false, Ordering::Release);
+                        self.shell.deactivated_flag.store(false, Ordering::Release);
                     }
                     return true;
                 }
@@ -374,7 +325,7 @@ impl DockTrayFlyout {
                 self.menu_open = true;
                 let choice = show_tray_app_context_menu(device, theme, &app);
                 self.menu_open = false;
-                self.deactivated_flag.store(false, Ordering::Release);
+                self.shell.deactivated_flag.store(false, Ordering::Release);
 
                 match choice {
                     Some(TrayAppMenuChoice::OpenFocus) => {
@@ -382,7 +333,7 @@ impl DockTrayFlyout {
                             self.close_flyout();
                         } else {
                             force_foreground(hwnd);
-                            self.deactivated_flag.store(false, Ordering::Release);
+                            self.shell.deactivated_flag.store(false, Ordering::Release);
                         }
                     }
                     Some(TrayAppMenuChoice::NativeContextMenu) => {
@@ -397,11 +348,11 @@ impl DockTrayFlyout {
                         let _ = close_tray_app(&app);
                         self.refresh_apps();
                         force_foreground(hwnd);
-                        self.deactivated_flag.store(false, Ordering::Release);
+                        self.shell.deactivated_flag.store(false, Ordering::Release);
                     }
                     None => {
                         force_foreground(hwnd);
-                        self.deactivated_flag.store(false, Ordering::Release);
+                        self.shell.deactivated_flag.store(false, Ordering::Release);
                     }
                 }
                 true
@@ -420,10 +371,11 @@ impl DockTrayFlyout {
         if !self.flyout_open {
             return Ok(false);
         }
-        let Some(surf) = self.surface.as_mut() else {
+        let Some(surf) = self.shell.surface.as_mut() else {
             return Ok(false);
         };
         let scale = self
+            .shell
             .monitor
             .as_ref()
             .map(|m| m.scale_factor.max(0.5))
@@ -451,12 +403,14 @@ impl DockTrayFlyout {
         apply_surface_opacity(&mut glass, tokens, popup_opacity);
 
         let (animating, fade, finished_closing) =
-            self.transition.step_and_apply(surf, scale, dt, &mut glass);
+            self.shell
+                .transition
+                .step_and_apply(surf, scale, dt, &mut glass);
         if finished_closing {
             self.close_immediately();
             return Ok(false);
         }
-        let origin_sample = self.transition.current_sample();
+        let origin_sample = self.shell.transition.current_sample();
 
         let dwrite = surf.device.dwrite_factory.clone();
         let apps = &self.apps;
@@ -744,13 +698,10 @@ fn draw_tray_flyout_d2d(
     );
 }
 
-fn pt_in(pt: Option<[f32; 2]>, r: [f32; 4]) -> bool {
-    pt.is_some_and(|[x, y]| x >= r[0] && x <= r[0] + r[2] && y >= r[1] && y <= r[1] + r[3])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     #[test]
     fn tray_flyout_suppresses_immediate_reopen_after_close() {
@@ -765,7 +716,7 @@ mod tests {
         assert!(flyout.should_suppress_reopen("DISPLAY1"));
         assert!(!flyout.should_suppress_reopen("DISPLAY2"));
 
-        flyout.closed_at = Some(Instant::now() - Duration::from_millis(320));
+        flyout.shell.closed_at = Some(Instant::now() - Duration::from_millis(320));
         assert!(!flyout.should_suppress_reopen("DISPLAY1"));
     }
 }

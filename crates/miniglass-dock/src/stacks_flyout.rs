@@ -3,9 +3,8 @@ use std::collections::HashMap;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -14,7 +13,7 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowRect, SW_SHOWNORMAL, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP,
+    SW_SHOWNORMAL, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP,
 };
 
 use miniglass_core::i18n::{tr, Language};
@@ -24,14 +23,14 @@ use miniglass_core::{
 use miniglass_render::surface::make_glass_uniforms_from_theme;
 use miniglass_render::{
     apply_surface_opacity, create_bitmap_from_hicon, draw_glass_pill, draw_hairline_h, draw_text,
-    draw_text_centered, hairline_color, surface_fill, CompositionSurface, RenderDevice,
-    SharedBackdrop, WindowPlacement,
+    draw_text_centered, hairline_color, surface_fill, RenderDevice, SharedBackdrop,
 };
 
+use crate::flyout_shell::{pt_in_xy as pt_in, FlyoutShell};
 use crate::layout::DockRect;
 use crate::widgets_render::{
-    compute_flyout_placement, force_foreground, make_deactivate_callback, pop_opacity_layer,
-    pop_origin_transform, push_opacity_layer, push_origin_transform, FlyoutTransition,
+    compute_flyout_placement, pop_opacity_layer, pop_origin_transform, push_opacity_layer,
+    push_origin_transform,
 };
 
 const STACKS_W_DIP: f32 = 348.0;
@@ -192,124 +191,75 @@ pub fn open_stack_folder(folder: &Path) {
         .spawn();
 }
 
-fn pt_in(x: f32, y: f32, r: [f32; 4]) -> bool {
-    x >= r[0] && x <= r[0] + r[2] && y >= r[1] && y <= r[1] + r[3]
-}
-
 pub struct DockStacksFlyout {
-    open_stack_id: Option<String>,
-    monitor_id: String,
+    shell: FlyoutShell<String>,
     title: String,
     folder_path: PathBuf,
     entries: Vec<StackFileEntry>,
     icon_cache: HashMap<String, Option<ID2D1Bitmap1>>,
     grid_mode: bool,
-    surface: Option<CompositionSurface>,
-    monitor: Option<MonitorInfo>,
     hits: Vec<StackHit>,
     cursor_local: Option<[f32; 2]>,
     scroll_y: f32,
     max_scroll_y: f32,
-    deactivated_flag: Arc<AtomicBool>,
-    opened_at: Instant,
-    closed_at: Option<Instant>,
-    closed_stack_id: Option<String>,
-    closed_monitor_id: String,
-    transition: FlyoutTransition,
 }
 
 impl Default for DockStacksFlyout {
     fn default() -> Self {
         Self {
-            open_stack_id: None,
-            monitor_id: String::new(),
+            shell: FlyoutShell::default(),
             title: "Downloads".into(),
             folder_path: default_downloads_dir(),
             entries: Vec::new(),
             icon_cache: HashMap::new(),
             grid_mode: true,
-            surface: None,
-            monitor: None,
             hits: Vec::new(),
             cursor_local: None,
             scroll_y: 0.0,
             max_scroll_y: 0.0,
-            deactivated_flag: Arc::new(AtomicBool::new(false)),
-            opened_at: Instant::now(),
-            closed_at: None,
-            closed_stack_id: None,
-            closed_monitor_id: String::new(),
-            transition: FlyoutTransition::default(),
         }
     }
 }
 
 impl DockStacksFlyout {
     pub fn owns_hwnd(&self, hwnd_raw: isize) -> bool {
-        self.surface
-            .as_ref()
-            .is_some_and(|s| s.hwnd.0 as isize == hwnd_raw)
+        self.shell.owns_hwnd(hwnd_raw)
     }
 
     pub fn is_visible(&self) -> bool {
-        self.open_stack_id.is_some() || self.transition.closing
+        self.shell.is_visible()
     }
 
     pub fn is_open_active(&self) -> bool {
-        self.open_stack_id.is_some() && !self.transition.closing
+        self.shell.is_open_active()
     }
 
     pub fn opened_elapsed(&self) -> Duration {
-        self.opened_at.elapsed()
+        self.shell.opened_elapsed()
     }
 
     pub fn take_deactivated(&mut self) -> bool {
-        if self.opened_at.elapsed() < Duration::from_millis(120) {
-            self.deactivated_flag.store(false, Ordering::Release);
-            return false;
-        }
-        self.deactivated_flag.swap(false, Ordering::AcqRel)
+        self.shell.take_deactivated(false)
     }
 
     pub fn window_rect(&self) -> Option<RECT> {
-        let surf = self.surface.as_ref()?;
-        let mut rect = RECT::default();
-        unsafe {
-            GetWindowRect(surf.hwnd, &mut rect).ok()?;
-        }
-        Some(rect)
+        self.shell.window_rect()
     }
 
     pub fn hwnd(&self) -> Option<HWND> {
-        self.surface.as_ref().map(|s| s.hwnd)
+        self.shell.hwnd()
     }
 
     pub fn apply_shared_backdrop(&mut self, bd: &SharedBackdrop) {
-        if let Some(surf) = &mut self.surface {
-            let [x, y] = self.transition.target_pos;
-            let [w, h] = self.transition.size_px;
-            surf.set_shared_backdrop(bd, x, y, w, h);
-        }
+        self.shell.apply_shared_backdrop(bd);
     }
 
     pub fn active_monitor_id(&self) -> Option<&str> {
-        if self.is_visible() && !self.monitor_id.is_empty() {
-            Some(self.monitor_id.as_str())
-        } else {
-            None
-        }
+        self.shell.active_monitor_id()
     }
 
     pub fn close_flyout(&mut self) {
-        if self.open_stack_id.is_some() {
-            self.closed_stack_id = self.open_stack_id.clone();
-            if !self.monitor_id.is_empty() {
-                self.closed_monitor_id = self.monitor_id.clone();
-            }
-            self.closed_at = Some(Instant::now());
-        }
-        if self.open_stack_id.is_some() && self.surface.is_some() {
-            self.transition.start_close();
+        if self.shell.begin_close(false) {
             self.hits.clear();
             self.cursor_local = None;
         } else {
@@ -318,18 +268,7 @@ impl DockStacksFlyout {
     }
 
     pub fn close_immediately(&mut self) {
-        if self.open_stack_id.is_some() || self.transition.closing {
-            if self.open_stack_id.is_some() {
-                self.closed_stack_id = self.open_stack_id.clone();
-            }
-            if !self.monitor_id.is_empty() {
-                self.closed_monitor_id = self.monitor_id.clone();
-            }
-            self.closed_at = Some(Instant::now());
-        }
-        self.open_stack_id = None;
-        self.transition.closing = false;
-        self.surface = None;
+        self.shell.close_immediately(false);
         self.hits.clear();
         self.icon_cache.clear();
         self.cursor_local = None;
@@ -338,13 +277,13 @@ impl DockStacksFlyout {
     }
 
     pub fn handle_deactivate(&mut self, hwnd_raw: isize) {
-        if self.owns_hwnd(hwnd_raw) {
+        if self.shell.should_deactivate(hwnd_raw, false) {
             self.close_flyout();
         }
     }
 
     pub fn handle_key(&mut self, hwnd_raw: isize, vk: u16) -> bool {
-        if self.owns_hwnd(hwnd_raw) && vk == 0x1B {
+        if self.shell.is_escape_key(hwnd_raw, vk) {
             self.close_flyout();
             return true;
         }
@@ -352,14 +291,8 @@ impl DockStacksFlyout {
     }
 
     fn should_suppress_reopen(&self, stack_id: &str, monitor_id: &str) -> bool {
-        if self.open_stack_id.as_deref() == Some(stack_id) && self.monitor_id == monitor_id {
-            return true;
-        }
-        self.closed_stack_id.as_deref() == Some(stack_id)
-            && self.closed_monitor_id == monitor_id
-            && self
-                .closed_at
-                .is_some_and(|t| t.elapsed() < Duration::from_millis(280))
+        self.shell
+            .should_suppress_reopen(&stack_id.to_string(), monitor_id)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -374,10 +307,10 @@ impl DockStacksFlyout {
         anchor_y_dip: f32,
         initial_backdrop: Option<&SharedBackdrop>,
     ) -> Result<()> {
-        if self.open_stack_id.as_deref() == Some(stack_cfg.id.as_str())
-            && self.monitor_id == monitor.id
+        if self.shell.open_key.as_deref() == Some(stack_cfg.id.as_str())
+            && self.shell.monitor_id == monitor.id
         {
-            if !self.transition.closing {
+            if !self.shell.transition.closing {
                 self.close_flyout();
             }
             return Ok(());
@@ -385,8 +318,8 @@ impl DockStacksFlyout {
         if self.should_suppress_reopen(&stack_cfg.id, &monitor.id) {
             return Ok(());
         }
-        self.closed_at = None;
-        self.closed_stack_id = None;
+        self.shell.closed_at = None;
+        self.shell.closed_key = None;
         self.close_immediately();
 
         let folder = resolve_stack_folder(&stack_cfg.folder_path);
@@ -420,39 +353,16 @@ impl DockStacksFlyout {
             STACKS_H_DIP,
             STACKS_PAD_DIP,
         );
-        self.transition.start_open(&pl);
-
-        self.deactivated_flag.store(false, Ordering::Release);
-        let mut surface = CompositionSurface::new(
-            device.clone(),
+        self.shell.open_surface(
+            device,
             "MiniGlassDockStacksFlyout",
             "MiniGlass Folder Stack",
-            WindowPlacement {
-                x: self.transition.last_pos[0],
-                y: self.transition.last_pos[1],
-                width: pl.width,
-                height: pl.height,
-                topmost: true,
-                click_through: false,
-                no_activate: false,
-            },
-            monitor.scale_factor,
-            Some(make_deactivate_callback(self.deactivated_flag.clone())),
+            monitor,
+            &pl,
+            initial_backdrop,
         )?;
-        if let Some(bd) = initial_backdrop {
-            surface.set_shared_backdrop(bd, pl.x, pl.y, pl.width, pl.height);
-        } else {
-            surface.refresh_backdrop_blur_rect(pl.x, pl.y, pl.width, pl.height, 2);
-        }
-        surface.show();
-        force_foreground(surface.hwnd);
-        self.deactivated_flag.store(false, Ordering::Release);
-        self.opened_at = Instant::now();
-
-        self.surface = Some(surface);
-        self.monitor = Some(monitor.clone());
-        self.open_stack_id = Some(stack_cfg.id.clone());
-        self.monitor_id = monitor.id.clone();
+        self.shell.open_key = Some(stack_cfg.id.clone());
+        self.shell.monitor_id = monitor.id.clone();
         Ok(())
     }
 
@@ -468,6 +378,7 @@ impl DockStacksFlyout {
             return false;
         }
         let scale = self
+            .shell
             .monitor
             .as_ref()
             .map(|m| m.scale_factor.max(0.5))
@@ -548,10 +459,10 @@ impl DockStacksFlyout {
         if !self.is_visible() {
             return Ok(false);
         }
-        let Some(surf) = self.surface.as_mut() else {
+        let Some(surf) = self.shell.surface.as_mut() else {
             return Ok(false);
         };
-        let Some(mon) = self.monitor.as_ref() else {
+        let Some(mon) = self.shell.monitor.as_ref() else {
             return Ok(false);
         };
         let scale = mon.scale_factor.max(0.5);
@@ -581,12 +492,14 @@ impl DockStacksFlyout {
         apply_surface_opacity(&mut glass, tokens, popup_opacity);
 
         let (animating, fade, finished_closing) =
-            self.transition.step_and_apply(surf, scale, dt, &mut glass);
+            self.shell
+                .transition
+                .step_and_apply(surf, scale, dt, &mut glass);
         if finished_closing {
             self.close_immediately();
             return Ok(false);
         }
-        let origin_sample = self.transition.current_sample();
+        let origin_sample = self.shell.transition.current_sample();
 
         let dwrite = surf.device.dwrite_factory.clone();
         let cursor = self.cursor_local;

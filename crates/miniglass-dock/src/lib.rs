@@ -1,6 +1,8 @@
 pub mod context_menu;
 mod events;
+mod flyout_shell;
 pub mod layout;
+mod render_dock;
 mod render_dock_widgets;
 mod render_strip;
 pub mod stacks_flyout;
@@ -10,6 +12,7 @@ pub mod widget_popups;
 pub mod widgets_render;
 pub mod window_preview;
 pub mod windows_enum;
+mod work_area;
 
 pub use events::{apply_dock_event, pin_dropped_app_event, DockEvent};
 pub use window_preview::{
@@ -41,11 +44,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use miniglass_core::i18n::Language;
 use miniglass_core::{
-    adjust_master_volume, appbar_edge_for_position, current_work_area_for_monitor,
-    get_master_volume, open_native_notification_center, query_system_battery_status,
-    query_virtual_desktops, remove_all_reserved_appbars, restore_all_work_areas, send_media_action,
-    set_power_performance_mode, switch_virtual_desktop, sync_reserved_appbars_async,
-    AppBarReservation, AudioStatus, BatterySnapshot, ConnectivitySnapshot, DockConfig,
+    adjust_master_volume, get_master_volume, open_native_notification_center,
+    query_system_battery_status, query_virtual_desktops, remove_all_reserved_appbars,
+    restore_all_work_areas, send_media_action, set_power_performance_mode, switch_virtual_desktop,
+    sync_reserved_appbars_async, AudioStatus, BatterySnapshot, ConnectivitySnapshot, DockConfig,
     DockMonitorConfig, DockPosition, DockStackConfig, DockVisibilityMode, DockWidgetConfig,
     DockWidgetKind, FocusDurations, FocusModeState, FullscreenReport, HardwareSnapshot,
     LyricsService, LyricsState, MediaAction, MediaSnapshot, MiniGlassConfig, MonitorInfo,
@@ -65,12 +67,12 @@ use crate::context_menu::{
     DockContextChoice,
 };
 use crate::events::{push_context_choice_event, DockHitZone, HitAction, PinnedDragState};
-use crate::layout::{
-    compute_dock_rect, compute_dock_reserve_px, compute_reserved_work_area, DockRect,
-};
-use crate::render_dock_widgets::{
-    compute_dock_length_dip, current_clock_strings, draw_dock_d2d, DockExtraState,
-};
+use crate::layout::{compute_dock_rect, DockRect};
+use crate::render_dock::{draw_dock_d2d, DockDrawContext};
+use crate::render_dock_widgets::{compute_dock_length_dip, current_clock_strings, DockExtraState};
+#[cfg(test)]
+use crate::work_area::compute_desired_work_area;
+use crate::work_area::WorkAreaTracker;
 #[cfg(test)]
 use crate::render_dock_widgets::{horizontal_widget_width_dip, vertical_widget_height_dip};
 #[cfg(test)]
@@ -95,7 +97,7 @@ const COMPACT_BAR_THICK_DIP_V: f32 = 46.0;
 const AUTO_HIDE_LEAVE_DELAY_MS: u64 = 260;
 const DRAG_THRESHOLD_DIP: f32 = 6.0;
 
-fn capsule_thick_dip(is_vertical: bool) -> f32 {
+pub(crate) fn capsule_thick_dip(is_vertical: bool) -> f32 {
     if is_vertical {
         CAPSULE_THICK_DIP_V
     } else {
@@ -103,21 +105,11 @@ fn capsule_thick_dip(is_vertical: bool) -> f32 {
     }
 }
 
-fn compact_capsule_thick_dip(is_vertical: bool) -> f32 {
+pub(crate) fn compact_capsule_thick_dip(is_vertical: bool) -> f32 {
     if is_vertical {
         COMPACT_BAR_THICK_DIP_V
     } else {
         COMPACT_BAR_THICK_DIP_H
-    }
-}
-
-fn work_area_cfg_and_thick(mcfg: &DockMonitorConfig, is_vertical: bool) -> (DockMonitorConfig, f32) {
-    if mcfg.adaptive_compact_bar && matches!(mcfg.visibility, DockVisibilityMode::ReserveWorkArea) {
-        let mut compact_cfg = mcfg.clone();
-        compact_cfg.edge_margin = 0;
-        (compact_cfg, compact_capsule_thick_dip(is_vertical))
-    } else {
-        (mcfg.clone(), capsule_thick_dip(is_vertical))
     }
 }
 
@@ -323,32 +315,8 @@ fn rect_shifted_significantly(a: [i32; 4], b: [i32; 4]) -> bool {
         || (a[3] - b[3]).abs() > 8
 }
 
-fn rect_to_arr(r: windows::Win32::Foundation::RECT) -> [i32; 4] {
+pub(crate) fn rect_to_arr(r: windows::Win32::Foundation::RECT) -> [i32; 4] {
     [r.left, r.top, r.right, r.bottom]
-}
-
-fn compute_desired_work_area(
-    monitor: &MonitorInfo,
-    cfg: &MiniGlassConfig,
-    mcfg: &DockMonitorConfig,
-) -> Option<windows::Win32::Foundation::RECT> {
-    let is_vertical = matches!(mcfg.position, DockPosition::Left | DockPosition::Right);
-    if cfg.dock.enabled
-        && mcfg.enabled
-        && matches!(mcfg.visibility, DockVisibilityMode::ReserveWorkArea)
-    {
-        let (wa_cfg, wa_thick) = work_area_cfg_and_thick(mcfg, is_vertical);
-        Some(compute_reserved_work_area(monitor, &wa_cfg, wa_thick))
-    } else if cfg.taskbar.hide_native {
-        Some(windows::Win32::Foundation::RECT {
-            left: monitor.x,
-            top: monitor.y,
-            right: monitor.x + monitor.width,
-            bottom: monitor.y + monitor.height,
-        })
-    } else {
-        None
-    }
 }
 
 fn point_in_dock_rect(cx: i32, cy: i32, rect: DockRect) -> bool {
@@ -513,9 +481,7 @@ pub struct DockController {
     monitors_with_dock_overlap: HashSet<isize>,
     monitors_with_open_windows: HashSet<isize>,
     audio: AudioStatus,
-    last_work_area_applied_at: HashMap<String, (Instant, [i32; 4], u8)>,
-    last_reservations: Vec<AppBarReservation>,
-    any_work_reserved: bool,
+    work_area: WorkAreaTracker,
     pub active_alarm_label: Option<String>,
     lyrics: LyricsService,
     weather: WeatherService,
@@ -546,7 +512,7 @@ pub struct DockController {
 
 impl Drop for DockController {
     fn drop(&mut self) {
-        if self.any_work_reserved {
+        if self.work_area.any_work_reserved {
             remove_all_reserved_appbars();
             restore_all_work_areas();
         }
@@ -567,9 +533,7 @@ impl DockController {
             monitors_with_dock_overlap: HashSet::new(),
             monitors_with_open_windows: HashSet::new(),
             audio: get_master_volume(),
-            last_work_area_applied_at: HashMap::new(),
-            last_reservations: Vec::new(),
-            any_work_reserved: false,
+            work_area: WorkAreaTracker::default(),
             active_alarm_label: None,
             lyrics: LyricsService::new(),
             weather: WeatherService::new(),
@@ -856,100 +820,7 @@ impl DockController {
     }
 
     pub fn reset_work_area_backoff(&mut self) {
-        self.last_work_area_applied_at.clear();
-    }
-
-    fn collect_work_area_updates(
-        &mut self,
-        cfg: &MiniGlassConfig,
-        monitors: &[MonitorInfo],
-        now: Instant,
-    ) -> (
-        Vec<AppBarReservation>,
-        Vec<windows::Win32::Foundation::RECT>,
-        bool,
-    ) {
-        const REAPPLY_COOLDOWN: Duration = Duration::from_millis(1200);
-        const MAX_CONSECUTIVE_REAPPLIES: u8 = 3;
-        const BACKOFF_COOLDOWN: Duration = Duration::from_secs(30);
-        self.last_work_area_applied_at
-            .retain(|id, _| monitors.iter().any(|m| &m.id == id));
-
-        let mut reservations = Vec::new();
-        let mut fallback_rects = Vec::new();
-        let mut any_changed = false;
-        let mut any_reserved_now = false;
-        for m in monitors {
-            let mcfg = cfg.dock.config_for_monitor(&m.id);
-            let is_reserved = cfg.dock.enabled
-                && mcfg.enabled
-                && matches!(mcfg.visibility, DockVisibilityMode::ReserveWorkArea);
-            if is_reserved {
-                any_reserved_now = true;
-                let is_vertical = matches!(mcfg.position, DockPosition::Left | DockPosition::Right);
-                let (wa_cfg, thick) = work_area_cfg_and_thick(&mcfg, is_vertical);
-                let reserve_px = compute_dock_reserve_px(m, &wa_cfg, thick);
-                let work_rect = compute_reserved_work_area(m, &wa_cfg, thick);
-                reservations.push(AppBarReservation {
-                    monitor_id: m.id.clone(),
-                    edge: appbar_edge_for_position(mcfg.position),
-                    monitor_rect: windows::Win32::Foundation::RECT {
-                        left: m.x,
-                        top: m.y,
-                        right: m.x + m.width,
-                        bottom: m.y + m.height,
-                    },
-                    reserve_px,
-                    work_rect,
-                });
-            }
-
-            if let Some(desired) = compute_desired_work_area(m, cfg, &mcfg) {
-                let desired_arr = rect_to_arr(desired);
-                let current_arr = rect_to_arr(current_work_area_for_monitor(m));
-                if current_arr != desired_arr {
-                    let next_attempts = match self.last_work_area_applied_at.get(&m.id) {
-                        Some((last_at, last_rect, attempts)) => {
-                            if *last_rect != desired_arr {
-                                Some(1)
-                            } else {
-                                let elapsed = now.saturating_duration_since(*last_at);
-                                if *attempts < MAX_CONSECUTIVE_REAPPLIES {
-                                    (elapsed >= REAPPLY_COOLDOWN)
-                                        .then_some(attempts.saturating_add(1))
-                                } else {
-                                    (elapsed >= BACKOFF_COOLDOWN).then_some(*attempts)
-                                }
-                            }
-                        }
-                        None => Some(1),
-                    };
-                    if let Some(attempts) = next_attempts {
-                        any_changed = true;
-                        if !is_reserved {
-                            fallback_rects.push(desired);
-                        }
-                        self.last_work_area_applied_at
-                            .insert(m.id.clone(), (now, desired_arr, attempts));
-                    }
-                } else {
-                    self.last_work_area_applied_at
-                        .insert(m.id.clone(), (now, desired_arr, 0));
-                }
-            } else {
-                self.last_work_area_applied_at.remove(&m.id);
-            }
-        }
-        let had_reserved = self.any_work_reserved;
-        self.any_work_reserved = any_reserved_now;
-        if had_reserved && !any_reserved_now {
-            any_changed = true;
-        }
-        if reservations != self.last_reservations {
-            self.last_reservations = reservations.clone();
-            any_changed = true;
-        }
-        (reservations, fallback_rects, any_changed)
+        self.work_area.reset_backoff();
     }
 
     /// Re-enforces ReserveWorkArea when Windows Explorer or another shell event resets `rcWork`.
@@ -958,16 +829,7 @@ impl DockController {
         cfg: &MiniGlassConfig,
         monitors: &[MonitorInfo],
     ) -> bool {
-        if monitors.is_empty() {
-            return false;
-        }
-        let (reservations, fallback_rects, changed) =
-            self.collect_work_area_updates(cfg, monitors, Instant::now());
-        if !changed {
-            return false;
-        }
-        sync_reserved_appbars_async(reservations, fallback_rects, cfg.taskbar.hide_native);
-        true
+        self.work_area.reconcile(cfg, monitors)
     }
 
     pub fn sync_monitors(&mut self, cfg: &MiniGlassConfig, monitors: &[MonitorInfo]) -> Result<bool> {
@@ -982,7 +844,7 @@ impl DockController {
         };
         self.widgets_edit_mode = cfg.widgets.edit_mode;
         let (reservations, fallback_rects, changed_work_area) =
-            self.collect_work_area_updates(cfg, monitors, Instant::now());
+            self.work_area.collect_updates(cfg, monitors, Instant::now());
 
         if !cfg.dock.enabled {
             self.instances.clear();
@@ -3459,49 +3321,50 @@ impl DockController {
                 audio_spectrum: &self.audio_spectrum,
             };
             let outcome = inst.surface.render_frame_deferred_commit(&[glass], |ctx, dip_w, dip_h| {
-                draw_dock_d2d(
+                let mut draw_ctx = DockDrawContext {
                     ctx,
-                    &dwrite,
-                    &d2d_factory,
+                    dwrite: &dwrite,
+                    d2d_factory: &d2d_factory,
                     dip_w,
                     dip_h,
-                    mcfg.position,
-                    &mcfg,
-                    morph,
-                    &effective_widgets,
+                    position: mcfg.position,
+                    mcfg: &mcfg,
+                    compact_morph: morph,
+                    widgets: &effective_widgets,
                     cfg,
                     tokens,
                     accent,
                     hw,
                     media,
                     album_bmp,
-                    active_lyric,
-                    weather_snap,
+                    lyric: active_lyric,
+                    weather: weather_snap,
                     battery,
-                    &self.last_system_battery,
+                    system_battery: &self.last_system_battery,
                     connectivity,
                     battery_pulse,
-                    &audio,
-                    &now_str,
+                    audio: &audio,
+                    now_str: &now_str,
                     pinned,
                     all_running,
-                    &unpinned_running,
-                    &self.flashing_hwnds,
+                    unpinned_running: &unpinned_running,
+                    flashing_hwnds: &self.flashing_hwnds,
                     attention_pulse,
-                    timer_badge.as_deref(),
-                    timer_active,
+                    alarm_lbl: timer_badge.as_deref(),
+                    alarm_active: timer_active,
                     cursor_dip,
                     max_mag,
                     dt,
-                    drag_ref,
+                    drag_state: drag_ref,
                     last_pinned_slots,
                     last_apps_strip_rect,
                     hits,
                     icon_cache,
                     hover_weights,
-                    &extra_state,
-                    &mut frame_animating,
-                );
+                    extra: &extra_state,
+                    any_animating: &mut frame_animating,
+                };
+                draw_dock_d2d(&mut draw_ctx);
             })?;
             if outcome == miniglass_render::RenderOutcome::DeviceLost {
                 break;
@@ -3768,32 +3631,35 @@ mod tests {
         let mut dock = DockController::new(device);
 
         let t0 = Instant::now();
-        let (res1, fb1, changed1) = dock.collect_work_area_updates(&cfg, &[mon.clone()], t0);
-        assert!(dock.any_work_reserved);
+        let (res1, fb1, changed1) = dock.work_area.collect_updates(&cfg, &[mon.clone()], t0);
+        assert!(dock.work_area.any_work_reserved);
         assert!(changed1);
         assert!(fb1.is_empty());
         assert_eq!(res1.len(), 1);
         assert!(res1[0].work_rect.bottom < mon.y + mon.height);
 
         // Immediately checking within cooldown suppresses duplicate re-application
-        let (_, _, changed2) =
-            dock.collect_work_area_updates(&cfg, &[mon.clone()], t0 + Duration::from_millis(200));
+        let (_, _, changed2) = dock
+            .work_area
+            .collect_updates(&cfg, &[mon.clone()], t0 + Duration::from_millis(200));
         assert!(!changed2);
 
         // After cooldown, drift is detected and re-queued
-        let (res3, _, changed3) =
-            dock.collect_work_area_updates(&cfg, &[mon.clone()], t0 + Duration::from_millis(1300));
+        let (res3, _, changed3) = dock
+            .work_area
+            .collect_updates(&cfg, &[mon.clone()], t0 + Duration::from_millis(1300));
         assert!(changed3);
         assert_eq!(res3.len(), 1);
 
         // Explicit change in desired work area (e.g., dock position) applies immediately
         cfg.dock.default_monitor.position = DockPosition::Top;
-        let (res4, _, changed4) =
-            dock.collect_work_area_updates(&cfg, &[mon], t0 + Duration::from_millis(1350));
+        let (res4, _, changed4) = dock
+            .work_area
+            .collect_updates(&cfg, &[mon], t0 + Duration::from_millis(1350));
         assert!(changed4);
         assert_eq!(res4.len(), 1);
         assert!(res4[0].work_rect.top > 0);
-        dock.any_work_reserved = false;
+        dock.work_area.any_work_reserved = false;
     }
 
     #[test]
@@ -3812,24 +3678,28 @@ mod tests {
 
         let t0 = Instant::now();
         // Attempt 1..3 succeed at 1.3s intervals
-        assert!(dock.collect_work_area_updates(&cfg, &[mon.clone()], t0).2);
+        assert!(dock.work_area.collect_updates(&cfg, &[mon.clone()], t0).2);
         assert!(dock
-            .collect_work_area_updates(&cfg, &[mon.clone()], t0 + Duration::from_millis(1300))
+            .work_area
+            .collect_updates(&cfg, &[mon.clone()], t0 + Duration::from_millis(1300))
             .2);
         assert!(dock
-            .collect_work_area_updates(&cfg, &[mon.clone()], t0 + Duration::from_millis(2600))
+            .work_area
+            .collect_updates(&cfg, &[mon.clone()], t0 + Duration::from_millis(2600))
             .2);
 
         // Attempt 4 at +1.3s is suppressed by 30s backoff
         assert!(!dock
-            .collect_work_area_updates(&cfg, &[mon.clone()], t0 + Duration::from_millis(3900))
+            .work_area
+            .collect_updates(&cfg, &[mon.clone()], t0 + Duration::from_millis(3900))
             .2);
 
         // After 30s backoff elapses, it retries once
         assert!(dock
-            .collect_work_area_updates(&cfg, &[mon], t0 + Duration::from_secs(33))
+            .work_area
+            .collect_updates(&cfg, &[mon], t0 + Duration::from_secs(33))
             .2);
-        dock.any_work_reserved = false;
+        dock.work_area.any_work_reserved = false;
     }
 
     #[test]

@@ -1,27 +1,27 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use windows::core::{Interface, PCWSTR};
-use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, SIZE};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, SelectObject, BITMAP,
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
 };
-use windows::Win32::Storage::FileSystem::SearchPathW;
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
-    COINIT_APARTMENTTHREADED, STGM_READ,
-};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, ExtractIconExW, FOLDERID_AppsFolder, IEnumShellItems, IShellItem,
-    IShellItemImageFactory, IShellLinkW, SHCreateItemFromParsingName, SHGetFileInfoW,
-    SHGetImageList, SHGetKnownFolderItem, ShellLink, KF_FLAG_DEFAULT, SHFILEINFOW,
+    SHGetFileInfoW, SHGetImageList, SHGetKnownFolderItem, KF_FLAG_DEFAULT, SHFILEINFOW,
     SHGFI_SYSICONINDEX, SHIL_EXTRALARGE, SHIL_JUMBO, SIGDN_DESKTOPABSOLUTEPARSING,
-    SIGDN_NORMALDISPLAY, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT,
+    SIGDN_NORMALDISPLAY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, GetIconInfo, PrivateExtractIconsW, HICON, ICONINFO,
+};
+
+use miniglass_core::{
+    expand_env_vars, extract_clean_hicon, extract_store_app_icon_bgra, resolve_executable_path,
+    resolve_shortcut_lnk,
 };
 
 #[derive(Debug, Clone)]
@@ -244,24 +244,41 @@ pub fn extract_app_icon_rgba(target: &str, preferred_size: i32) -> Option<AppIco
 
     // 2. UWP / AppsFolder item
     if lower.starts_with("shell:appsfolder\\") {
-        if let Some(img) = extract_shell_item_image(&expanded, size) {
-            return Some(img);
+        let aumid = &expanded["shell:appsfolder\\".len()..];
+        if let Some(data) = extract_store_app_icon_bgra(aumid, size as u32) {
+            return Some(AppIconRgba {
+                width: data.width,
+                height: data.height,
+                rgba: data.to_rgba(),
+            });
         }
     }
 
     // 3. Windows .lnk shortcut: resolve target + GetIconLocation to avoid shortcut overlay
     if lower.ends_with(".lnk") && Path::new(&expanded).exists() {
-        if let Some((icon_loc, icon_idx, lnk_target)) = resolve_lnk_icon_info(&expanded) {
-            if !icon_loc.is_empty() {
-                if let Some(img) = extract_from_module_or_file(&icon_loc, icon_idx, size) {
+        if let Some(resolved_lnk) = resolve_shortcut_lnk(Path::new(&expanded)) {
+            if !resolved_lnk.icon_location_path.is_empty() {
+                if let Some(img) = extract_from_module_or_file(
+                    &resolved_lnk.icon_location_path,
+                    resolved_lnk.icon_index,
+                    size,
+                ) {
                     return Some(img);
                 }
             }
-            if !lnk_target.is_empty() && !is_zero_byte_app_alias(&lnk_target) {
-                if let Some(img) = extract_from_module_or_file(&lnk_target, 0, size) {
-                    return Some(img);
+            if !resolved_lnk.target_path.is_empty()
+                && !is_zero_byte_app_alias(&resolved_lnk.target_path)
+            {
+                if let Some(ext) =
+                    extract_clean_hicon(0, &resolved_lnk.target_path, "", size as u32)
+                {
+                    if let Some(img) = hicon_to_rgba(ext.hicon) {
+                        return Some(img);
+                    }
                 }
-                if let Some(img) = extract_sys_imagelist_no_overlay(&lnk_target, size) {
+                if let Some(img) =
+                    extract_sys_imagelist_no_overlay(&resolved_lnk.target_path, size)
+                {
                     return Some(img);
                 }
             }
@@ -286,8 +303,10 @@ pub fn extract_app_icon_rgba(target: &str, preferred_size: i32) -> Option<AppIco
     // 5. Direct .exe / .dll / .ico or bare command name (e.g. notepad.exe)
     let resolved = resolve_executable_path(&expanded).unwrap_or(expanded);
     if !is_zero_byte_app_alias(&resolved) {
-        if let Some(img) = extract_from_module_or_file(&resolved, 0, size) {
-            return Some(img);
+        if let Some(ext) = extract_clean_hicon(0, &resolved, "", size as u32) {
+            if let Some(img) = hicon_to_rgba(ext.hicon) {
+                return Some(img);
+            }
         }
     }
     if Path::new(&resolved).exists() {
@@ -394,61 +413,6 @@ fn extract_sys_imagelist_no_overlay(path: &str, size: i32) -> Option<AppIconRgba
     }
 }
 
-fn extract_shell_item_image(parsing_path: &str, size: i32) -> Option<AppIconRgba> {
-    let wide: Vec<u16> = parsing_path
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    unsafe {
-        let factory: IShellItemImageFactory =
-            SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None).ok()?;
-        let sz = SIZE { cx: size, cy: size };
-        let hbmp = factory
-            .GetImage(sz, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)
-            .or_else(|_| factory.GetImage(sz, SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK))
-            .ok()?;
-        if hbmp.is_invalid() {
-            return None;
-        }
-        let res = hbitmap_to_rgba(hbmp);
-        let _ = DeleteObject(hbmp);
-        res
-    }
-}
-
-fn resolve_lnk_icon_info(lnk_path: &str) -> Option<(String, i32, String)> {
-    let wide: Vec<u16> = lnk_path.encode_utf16().chain(std::iter::once(0)).collect();
-    unsafe {
-        let shell_link: IShellLinkW =
-            CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
-        let persist: IPersistFile = shell_link.cast().ok()?;
-        persist.Load(PCWSTR(wide.as_ptr()), STGM_READ).ok()?;
-
-        let mut icon_buf = [0u16; 520];
-        let mut icon_idx = 0i32;
-        let icon_loc = if shell_link
-            .GetIconLocation(&mut icon_buf, &mut icon_idx)
-            .is_ok()
-        {
-            expand_env_vars(&utf16_slice_to_string(&icon_buf))
-        } else {
-            String::new()
-        };
-
-        let mut target_buf = [0u16; 520];
-        let target = if shell_link
-            .GetPath(&mut target_buf, std::ptr::null_mut(), 0)
-            .is_ok()
-        {
-            expand_env_vars(&utf16_slice_to_string(&target_buf))
-        } else {
-            String::new()
-        };
-
-        Some((icon_loc, icon_idx, target))
-    }
-}
-
 fn parse_url_icon_location(url_path: &str) -> Option<(String, i32)> {
     let text = fs::read_to_string(url_path).ok()?;
     let mut icon_file = None;
@@ -467,64 +431,12 @@ fn parse_url_icon_location(url_path: &str) -> Option<(String, i32)> {
     icon_file.map(|f| (f, icon_idx))
 }
 
-fn resolve_executable_path(cmd: &str) -> Option<String> {
-    let trimmed = cmd.trim().trim_matches('"');
-    if trimmed.is_empty() {
-        return None;
-    }
-    if Path::new(trimmed).exists() {
-        return Some(trimmed.to_string());
-    }
-    let wide: Vec<u16> = trimmed.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut buf = [0u16; 520];
-    unsafe {
-        let len = SearchPathW(None, PCWSTR(wide.as_ptr()), None, Some(&mut buf), None);
-        if len > 0 && (len as usize) < buf.len() {
-            return Some(String::from_utf16_lossy(&buf[..len as usize]));
-        }
-    }
-    None
-}
-
 fn is_zero_byte_app_alias(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     if !lower.contains("\\windowsapps\\") {
         return false;
     }
     fs::metadata(path).map(|m| m.len() == 0).unwrap_or(false)
-}
-
-fn expand_env_vars(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(start) = rest.find('%') {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 1..];
-        if let Some(end) = after.find('%') {
-            let var_name = &after[..end];
-            if !var_name.is_empty() {
-                if let Ok(val) = std::env::var(var_name) {
-                    out.push_str(&val);
-                } else {
-                    out.push('%');
-                    out.push_str(var_name);
-                    out.push('%');
-                }
-            }
-            rest = &after[end + 1..];
-        } else {
-            out.push('%');
-            rest = after;
-            break;
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-fn utf16_slice_to_string(buf: &[u16]) -> String {
-    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    String::from_utf16_lossy(&buf[..len]).trim().to_string()
 }
 
 const MAX_ICON_DIM: u32 = 4096;
@@ -666,83 +578,6 @@ fn hicon_to_rgba(hicon: HICON) -> Option<AppIconRgba> {
             let _ = DeleteObject(ii.hbmMask);
         }
         res
-    }
-}
-
-fn hbitmap_to_rgba(hbmp: HBITMAP) -> Option<AppIconRgba> {
-    if hbmp.is_invalid() {
-        return None;
-    }
-    unsafe {
-        let mut bmp = BITMAP::default();
-        let got = GetObjectW(
-            hbmp,
-            std::mem::size_of::<BITMAP>() as i32,
-            Some(&mut bmp as *mut BITMAP as *mut _),
-        );
-        if got <= 0 {
-            return None;
-        }
-        let (w, h, byte_len) = validated_rgba_byte_len(bmp.bmWidth, bmp.bmHeight, false)?;
-        let hdc = CreateCompatibleDC(None);
-        if hdc.is_invalid() {
-            return None;
-        }
-        let old = SelectObject(hdc, hbmp);
-        let mut bi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w as i32,
-                biHeight: -(h as i32),
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bgra = vec![0u8; byte_len];
-        let lines = GetDIBits(
-            hdc,
-            hbmp,
-            0,
-            h,
-            Some(bgra.as_mut_ptr() as *mut _),
-            &mut bi,
-            DIB_RGB_COLORS,
-        );
-        SelectObject(hdc, old);
-        let _ = DeleteDC(hdc);
-        if lines <= 0 {
-            return None;
-        }
-        let any_alpha = bgra.as_chunks::<4>().0.iter().any(|px| px[3] != 0);
-        let mut rgba = vec![0u8; byte_len];
-        let mut any_visible = false;
-        for (src, dst) in bgra
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(rgba.as_chunks_mut::<4>().0.iter_mut())
-        {
-            let a = if any_alpha { src[3] } else { 255 };
-            if a != 0 {
-                any_visible = true;
-            }
-            dst[0] = src[2];
-            dst[1] = src[1];
-            dst[2] = src[0];
-            dst[3] = a;
-        }
-        if any_visible {
-            Some(AppIconRgba {
-                width: w,
-                height: h,
-                rgba,
-            })
-        } else {
-            None
-        }
     }
 }
 

@@ -13,6 +13,7 @@ pub mod win_hook;
 
 mod helpers;
 mod modals;
+mod render_frame;
 mod render_launchpad;
 mod render_spotlight;
 
@@ -27,13 +28,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use windows::core::Interface;
-use windows::Foundation::Numerics::Matrix3x2;
-use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
-use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory1, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
-};
-use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
+use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_TAB, VK_UP,
 };
@@ -77,11 +72,8 @@ use crate::launchpad::{
     AddTileStep, ContextMenuOutcome, DragTileState, LaunchpadLayoutPlan, LaunchpadModal, ModalMode,
     SectionDragKind, SectionDragState, TileWizardKind, MIN_BLOCK_H, MIN_BLOCK_W, SECTION_SNAP_GRID,
 };
-use crate::modals::{draw_launchpad_modal, modal_rect_dip};
-use crate::render_launchpad::{
-    draw_launcher_power_button, draw_launcher_power_popover, draw_launchpad_sections,
-};
-use crate::render_spotlight::{draw_spotlight_results, draw_spotlight_search_bar};
+use crate::modals::modal_rect_dip;
+use crate::render_frame::{draw_launcher_d2d, LauncherDrawContext};
 use crate::search::{
     build_spotlight_results_ext, parse_clipboard_query, parse_file_search_query, SearchResult,
     SearchResultKind, SpotlightSearchContext,
@@ -2044,10 +2036,10 @@ impl LauncherController {
         hits.clear();
 
         let _ = surf.render_frame_deferred_commit(&panels, |ctx, dip_w, dip_h| {
-            modal_max_scroll_y = draw_launcher_d2d(
+            let mut draw_ctx = LauncherDrawContext {
                 ctx,
-                &dwrite,
-                &d2d_factory,
+                dwrite: &dwrite,
+                d2d_factory: &d2d_factory,
                 dip_w,
                 dip_h,
                 alpha,
@@ -2059,26 +2051,27 @@ impl LauncherController {
                 accent,
                 hw,
                 media,
-                &query,
+                query: &query,
                 search_focused,
                 caret_on,
-                &results,
+                results: &results,
                 selected_idx,
-                &target_layout,
-                &plan,
+                layout: &target_layout,
+                plan: &plan,
                 edit_mode,
-                drag_state.as_ref(),
-                active_section_drag_id.as_deref(),
+                drag_state: drag_state.as_ref(),
+                active_section_drag_id: active_section_drag_id.as_deref(),
                 apps,
                 modal,
                 power_menu_open,
                 pending_power_confirm,
-                cfg.language,
+                lang: cfg.language,
                 hover_dip,
                 icon_rgba_cache,
                 icon_bmp_cache,
                 hits,
-            );
+            };
+            modal_max_scroll_y = draw_launcher_d2d(&mut draw_ctx);
         })?;
 
         if let Some(m) = &mut self.modal {
@@ -2403,262 +2396,6 @@ fn make_launcher_glass_panels(
     }
 
     panels
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_launcher_d2d(
-    ctx: &ID2D1DeviceContext,
-    dwrite: &IDWriteFactory,
-    d2d_factory: &ID2D1Factory1,
-    dip_w: f32,
-    dip_h: f32,
-    alpha: f32,
-    panel_scale: f32,
-    panel_slide_y: f32,
-    res_t: f32,
-    anim_drop_h: f32,
-    tokens: &ThemeTokens,
-    accent: [f32; 4],
-    hw: &HardwareSnapshot,
-    media: &MediaSnapshot,
-    query: &str,
-    search_focused: bool,
-    caret_on: bool,
-    results: &[SearchResult],
-    selected_idx: usize,
-    layout: &LauncherLayout,
-    plan: &LaunchpadLayoutPlan,
-    edit_mode: bool,
-    drag_state: Option<&DragTileState>,
-    active_section_drag_id: Option<&str>,
-    apps: &[IndexedApp],
-    modal: Option<&LaunchpadModal>,
-    power_menu_open: bool,
-    pending_power_confirm: Option<PowerAction>,
-    lang: miniglass_core::i18n::Language,
-    hover_dip: Option<[f32; 2]>,
-    icon_rgba_cache: &mut AppIconCache,
-    icon_bmp_cache: &mut HashMap<String, Option<ID2D1Bitmap1>>,
-    hits: &mut Vec<HitRect>,
-) -> f32 {
-    if alpha <= 0.005 {
-        return 0.0;
-    }
-
-    hits.push(HitRect {
-        rect: [0.0, 0.0, dip_w, dip_h],
-        action: ClickTarget::BackgroundDismiss,
-    });
-
-    let use_anim_layer =
-        alpha < 0.998 || (panel_scale - 1.0).abs() > 0.0005 || panel_slide_y.abs() > 0.05;
-    unsafe {
-        if use_anim_layer {
-            let cx = dip_w * 0.5;
-            let cy = dip_h * 0.36;
-            let xform = Matrix3x2 {
-                M11: panel_scale,
-                M12: 0.0,
-                M21: 0.0,
-                M22: panel_scale,
-                M31: cx * (1.0 - panel_scale),
-                M32: cy * (1.0 - panel_scale) + panel_slide_y,
-            };
-            ctx.SetTransform(&xform);
-            let params = D2D1_LAYER_PARAMETERS1 {
-                contentBounds: D2D_RECT_F {
-                    left: 0.0,
-                    top: 0.0,
-                    right: dip_w,
-                    bottom: dip_h,
-                },
-                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                maskTransform: Matrix3x2::identity(),
-                opacity: alpha.clamp(0.0, 1.0),
-                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
-                ..Default::default()
-            };
-            ctx.PushLayer(&params, None);
-        }
-    }
-
-    draw_spotlight_search_bar(
-        ctx,
-        dwrite,
-        d2d_factory,
-        layout.search_rect,
-        tokens,
-        accent,
-        query,
-        search_focused && modal.is_none(),
-        caret_on && modal.is_none(),
-        results.len(),
-        lang,
-        hover_dip,
-        hits,
-    );
-
-    draw_launcher_power_button(
-        ctx,
-        d2d_factory,
-        layout.power_btn_rect,
-        tokens,
-        accent,
-        power_menu_open,
-        hover_dip,
-        hits,
-    );
-
-    if !results.is_empty() && res_t > 0.01 {
-        let anim_layout = LauncherLayout {
-            drop_rect: [
-                layout.drop_rect[0],
-                layout.drop_rect[1],
-                layout.drop_rect[2],
-                anim_drop_h.max(layout.drop_rect[3].min(60.0)),
-            ],
-            ..*layout
-        };
-        let fade_res = res_t < 0.995;
-        unsafe {
-            if fade_res {
-                let params = D2D1_LAYER_PARAMETERS1 {
-                    contentBounds: D2D_RECT_F {
-                        left: anim_layout.drop_rect[0] - 8.0,
-                        top: anim_layout.drop_rect[1] - 8.0,
-                        right: anim_layout.drop_rect[0] + anim_layout.drop_rect[2] + 8.0,
-                        bottom: anim_layout.drop_rect[1] + anim_layout.drop_rect[3] + 8.0,
-                    },
-                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                    maskTransform: Matrix3x2::identity(),
-                    opacity: res_t,
-                    layerOptions: D2D1_LAYER_OPTIONS1_NONE,
-                    ..Default::default()
-                };
-                ctx.PushLayer(&params, None);
-            }
-        }
-        draw_spotlight_results(
-            ctx,
-            dwrite,
-            d2d_factory,
-            &anim_layout,
-            tokens,
-            accent,
-            results,
-            selected_idx,
-            lang,
-            hover_dip,
-            icon_rgba_cache,
-            icon_bmp_cache,
-            hits,
-        );
-        unsafe {
-            if fade_res {
-                ctx.PopLayer();
-            }
-        }
-    }
-
-    let lp_t = 1.0 - res_t;
-    if results.is_empty() && lp_t > 0.01 {
-        let fade_lp = lp_t < 0.995;
-        unsafe {
-            if fade_lp {
-                let params = D2D1_LAYER_PARAMETERS1 {
-                    contentBounds: D2D_RECT_F {
-                        left: 0.0,
-                        top: 0.0,
-                        right: dip_w,
-                        bottom: dip_h,
-                    },
-                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                    maskTransform: Matrix3x2::identity(),
-                    opacity: lp_t,
-                    layerOptions: D2D1_LAYER_OPTIONS1_NONE,
-                    ..Default::default()
-                };
-                ctx.PushLayer(&params, None);
-            }
-        }
-
-        draw_launchpad_sections(
-            ctx,
-            dwrite,
-            d2d_factory,
-            dip_w,
-            dip_h,
-            plan,
-            tokens,
-            accent,
-            hw,
-            media,
-            edit_mode,
-            drag_state,
-            active_section_drag_id,
-            lang,
-            hover_dip,
-            icon_rgba_cache,
-            icon_bmp_cache,
-            hits,
-        );
-
-        unsafe {
-            if fade_lp {
-                ctx.PopLayer();
-            }
-        }
-    }
-
-    let mut modal_max_scroll_y = 0.0f32;
-    if let Some(m) = modal {
-        hits.push(HitRect {
-            rect: [0.0, 0.0, dip_w, dip_h],
-            action: ClickTarget::BackgroundDismiss,
-        });
-        modal_max_scroll_y = draw_launchpad_modal(
-            ctx,
-            dwrite,
-            d2d_factory,
-            dip_w,
-            dip_h,
-            m,
-            caret_on,
-            tokens,
-            accent,
-            lang,
-            hover_dip,
-            apps,
-            icon_rgba_cache,
-            icon_bmp_cache,
-            hits,
-        );
-    }
-
-    if power_menu_open {
-        let pm_rect = power_popover_rect(dip_w, dip_h, layout.power_btn_rect);
-        draw_launcher_power_popover(
-            ctx,
-            dwrite,
-            d2d_factory,
-            pm_rect,
-            tokens,
-            accent,
-            pending_power_confirm,
-            lang,
-            hover_dip,
-            hits,
-        );
-    }
-
-    unsafe {
-        if use_anim_layer {
-            ctx.PopLayer();
-            ctx.SetTransform(&Matrix3x2::identity());
-        }
-    }
-
-    modal_max_scroll_y
 }
 
 fn append_query_capped(query: &mut String, text: &str, max_chars: usize) {

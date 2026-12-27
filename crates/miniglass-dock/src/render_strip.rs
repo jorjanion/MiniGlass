@@ -1,18 +1,17 @@
 use std::collections::{HashMap, HashSet};
-use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory1, D2D1_CAP_STYLE_ROUND,
-    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_LINE_JOIN_ROUND,
-    D2D1_STROKE_STYLE_PROPERTIES1,
+    ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory1, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
 };
 
 use miniglass_core::{
     extract_aumid_from_exec_path, extract_store_app_icon_bgra, DockMonitorConfig, DockPosition,
     PinnedApp, ThemeTokens,
 };
-use miniglass_render::d2d_helpers::{d2d_color, draw_app_icon_fallback};
+use miniglass_render::d2d_helpers::draw_app_icon_fallback;
 use miniglass_render::{
-    create_bitmap_from_bgra, create_bitmap_from_hicon, draw_glass_pill, surface_fill,
+    create_bitmap_from_bgra, create_bitmap_from_hicon, draw_glass_pill, draw_terminal_vector_icon,
+    surface_fill,
 };
 
 use crate::events::{DockHitZone, HitAction, PinnedDragState};
@@ -86,83 +85,6 @@ fn draw_miniglass_lens_icon(ctx: &ID2D1DeviceContext, rect: [f32; 4], accent: [f
     );
 }
 
-fn draw_dock_terminal_icon(
-    ctx: &ID2D1DeviceContext,
-    d2d_factory: &ID2D1Factory1,
-    rect: [f32; 4],
-    accent: [f32; 4],
-) {
-    let sz = rect[2].min(rect[3]);
-    let r = sz * 0.25;
-    draw_glass_pill(
-        ctx,
-        rect,
-        r,
-        [0.08, 0.10, 0.15, 0.94],
-        [1.0, 1.0, 1.0, 0.08],
-        0.75,
-    );
-    let x = rect[0] + rect[2] * 0.26;
-    let y = rect[1] + rect[3] * 0.34;
-    let w = rect[2] * 0.48;
-    let h = rect[3] * 0.34;
-    unsafe {
-        let stroke = d2d_factory
-            .CreateStrokeStyle(
-                &D2D1_STROKE_STYLE_PROPERTIES1 {
-                    startCap: D2D1_CAP_STYLE_ROUND,
-                    endCap: D2D1_CAP_STYLE_ROUND,
-                    lineJoin: D2D1_LINE_JOIN_ROUND,
-                    ..Default::default()
-                },
-                None,
-            )
-            .ok();
-        let brush = ctx
-            .CreateSolidColorBrush(
-                &d2d_color([accent[0].max(0.45), accent[1].max(0.84), 1.0, 0.98]),
-                None,
-            )
-            .ok();
-        if let (Some(brush), Some(stroke)) = (brush, stroke) {
-            let sw = (sz * 0.078).max(1.5);
-            ctx.DrawLine(
-                D2D_POINT_2F { x, y },
-                D2D_POINT_2F {
-                    x: x + w * 0.34,
-                    y: y + h * 0.44,
-                },
-                &brush,
-                sw,
-                &stroke,
-            );
-            ctx.DrawLine(
-                D2D_POINT_2F {
-                    x: x + w * 0.34,
-                    y: y + h * 0.44,
-                },
-                D2D_POINT_2F { x, y: y + h * 0.88 },
-                &brush,
-                sw,
-                &stroke,
-            );
-            ctx.DrawLine(
-                D2D_POINT_2F {
-                    x: x + w * 0.50,
-                    y: y + h * 0.88,
-                },
-                D2D_POINT_2F {
-                    x: x + w * 0.96,
-                    y: y + h * 0.88,
-                },
-                &brush,
-                sw,
-                &stroke,
-            );
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_app_icon(
     ctx: &ID2D1DeviceContext,
@@ -211,7 +133,7 @@ pub(crate) fn draw_app_icon(
             );
         }
     } else if exec_path.eq_ignore_ascii_case("wt.exe") {
-        draw_dock_terminal_icon(ctx, d2d_factory, icon_rect, accent);
+        draw_terminal_vector_icon(ctx, d2d_factory, icon_rect, accent);
     } else {
         draw_app_icon_fallback(ctx, icon_rect, [accent[0], accent[1], accent[2], 0.86]);
     }
