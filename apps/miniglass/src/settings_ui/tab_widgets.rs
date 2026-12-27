@@ -4,7 +4,7 @@ use miniglass_render::{draw_glass_pill, draw_hairline_h, draw_text, draw_text_ce
 use super::state::{step_toggle, HitBtn, TabDrawCtx};
 use super::widgets_helpers::{draw_compact_btn, draw_section_label, draw_value_pill, draw_widget_kind_icon, push_clipped_hit};
 
-fn localized_widget_kind_name(kind: WidgetKind, lang: Language) -> &'static str {
+pub(crate) fn localized_widget_kind_name(kind: WidgetKind, lang: Language) -> &'static str {
     match kind {
         WidgetKind::MediaPlayer => tr(lang, "widgets.media_player"),
         WidgetKind::ClockCalendar => tr(lang, "widgets.clock_calendar"),

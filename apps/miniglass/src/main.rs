@@ -2,296 +2,93 @@
 
 mod color_picker;
 mod desktop_menu;
+mod event_dispatch;
+mod host_window;
+mod ipc;
 mod onboarding;
 mod settings_ui;
+mod theme_runtime;
 mod tiling_overlay;
 mod tray;
 
 use anyhow::Result;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::{Duration, Instant, UNIX_EPOCH};
-use windows::core::{w, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use std::time::{Duration, Instant};
+use windows::core::{w, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, POINT};
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, RemoveClipboardFormatListener,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::StationsAndDesktops::{
-    GetUserObjectInformationW, UOI_NAME,
-};
 use windows::Win32::System::Threading::{
-    CreateMutexW, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
-    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
-};
-use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_NOREPEAT, MOD_WIN, VK_DOWN,
-    VK_LEFT, VK_RIGHT, VK_UP,
+    OpenProcess, QueryFullProcessImageNameW, TerminateProcess, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DeregisterShellHookWindow, DispatchMessageW, FindWindowW,
-    GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, MessageBoxW, MsgWaitForMultipleObjects,
-    PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterShellHookWindow,
-    RegisterWindowMessageW, SetWindowLongPtrW, SystemParametersInfoW, TranslateMessage,
-    CREATESTRUCTW, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND,
-    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, GWLP_USERDATA,
-    MB_ICONERROR, MB_OK, MSG, OBJID_WINDOW, PM_NOREMOVE, PM_REMOVE, QS_ALLINPUT,
-    SPI_GETDESKWALLPAPER, SPI_SETDESKWALLPAPER, SPI_SETWORKAREA,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
-    WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_CONTEXTMENU,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_ENDSESSION, WM_HOTKEY,
-    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCCREATE, WM_NULL, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETTINGCHANGE, WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW,
+    DeregisterShellHookWindow, DispatchMessageW, GetCursorPos, GetForegroundWindow,
+    MsgWaitForMultipleObjects, PeekMessageW, RegisterShellHookWindow,
+    RegisterWindowMessageW, SetWindowLongPtrW, TranslateMessage, GWLP_USERDATA, MSG, PM_NOREMOVE,
+    PM_REMOVE, QS_ALLINPUT, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_DROPFILES,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER,
 };
 
-use miniglass_battery::{build_hardware_diagnostics_report, BatteryEngine};
+use miniglass_battery::BatteryEngine;
 use miniglass_core::config::TodoItem;
 use miniglass_core::{
     enable_per_monitor_dpi_v2, enforce_native_taskbars_hidden, ensure_taskbar_recovered_on_startup,
-    enumerate_monitors, evaluate_battery_policy, execute_power_action, hide_native_taskbar,
-    is_system_audio_playing, open_windows_bluetooth_settings, open_windows_network_settings,
-    open_windows_power_settings, query_fullscreen_report, query_smtc_snapshot,
-    query_system_battery_status, query_virtual_desktops, query_windows_apps_use_light_theme,
-    remove_all_reserved_appbars, resolve_effective_theme_with_battery, resolve_theme_tokens,
-    restore_native_taskbar, set_default_audio_output_device, smtc_snapshot_revision, AccentMode,
-    AudioSpectrumService, BatteryAutomationEffect, BatterySnapshot, ConnectivityService,
-    DiagnosticsSnapshot, DockWidgetKind, FocusModeState, FullscreenReport, MiniGlassConfig,
-    MonitorInfo, NotificationService, NotificationsSnapshot, PowerAction, Rgba,
-    SystemBatteryStatus, TelemetryCollector, ThemeId, ThemeScheduleMode, ThemeTokens,
-    VirtualDesktopSnapshot, WidgetInstanceConfig, WidgetKind,
+    enumerate_monitors, evaluate_battery_policy, hide_native_taskbar, is_system_audio_playing,
+    query_fullscreen_report, query_smtc_snapshot, query_system_battery_status,
+    query_virtual_desktops, query_windows_apps_use_light_theme, remove_all_reserved_appbars,
+    restore_native_taskbar, set_default_audio_output_device, smtc_snapshot_revision,
+    AudioSpectrumService, BatterySnapshot, ConnectivityService, DiagnosticsSnapshot,
+    DockWidgetKind, FocusModeState, FullscreenReport, MiniGlassConfig, MonitorInfo,
+    NotificationService, NotificationsSnapshot, TelemetryCollector,
+    VirtualDesktopSnapshot, WidgetInstanceConfig,
 };
-use miniglass_dock::{DockController, DockEvent, FocusAction, NotificationAction};
+use miniglass_dock::{DockController, FocusAction, NotificationAction};
 use miniglass_launcher::quick_actions::is_protected_system_process;
 use miniglass_launcher::win_hook::WinHotkeyGuard;
-use miniglass_launcher::{
-    LauncherAction, LauncherController, LauncherQuickCommand, OpenWindowEntry,
-};
+use miniglass_launcher::{LauncherController, LauncherQuickCommand};
 use miniglass_render::{
-    capture_shared_desktop_backdrop, is_device_lost_hresult, load_native_wallpaper_backdrops,
-    DesktopDuplicator, DuplicationConfig, DuplicationStatus, GlassMenuTheme, RenderDevice,
-    SharedBackdrop,
+    capture_shared_desktop_backdrop, is_device_lost_hresult, DesktopDuplicator, DuplicationConfig,
+    DuplicationStatus, GlassMenuTheme, RenderDevice, SharedBackdrop,
 };
 use miniglass_screensaver::ScreensaverController;
-use miniglass_updater::{
-    apply_update_if_safe, check_latest_release, download_and_verify, UpdateOutcome,
-};
+use miniglass_updater::{apply_update_if_safe, UpdateOutcome};
 use miniglass_wallpaper::{ThemeSyncState, WallpaperController};
-use miniglass_widgets::{
-    centered_widget_origin_dip, next_unique_widget_id, WidgetEvent, WidgetsController,
-};
+use miniglass_widgets::{next_unique_widget_id, WidgetsController};
 
 use crate::color_picker::{ColorPickerEvent, ColorPickerOverlay, RgbColor};
 use crate::desktop_menu::{
     show_context_menu_for_trigger, ContextMenuTrigger, DesktopContextHookGuard, DesktopMenuOutcome,
 };
+use crate::event_dispatch::{
+    apply_config_changes, apply_tray_command, handle_dock_events, handle_launcher_action,
+    handle_settings_event, handle_widget_events, spawn_update_check, sync_launcher_open_windows,
+    AppContext, BgUpdateMsg, DockEventExtras,
+};
+use crate::host_window::{
+    create_hidden_host_window, sync_tiling_hotkeys, HostEvent, WinEventHookGuard,
+    WINDOW_MOVESIZE_ACTIVE, WIN_GEOMETRY_DIRTY,
+};
+use crate::ipc::{
+    acquire_single_instance_mutex, current_desktop_name, handle_cli_flags, init_logging,
+    install_panic_hook, show_fatal_error,
+};
 use crate::onboarding::{OnboardingEvent, OnboardingWindow};
-use crate::settings_ui::{SettingsEvent, SettingsTab, SettingsWindow};
-use crate::tiling_overlay::{TilingDirection, TilingEvent, TilingOverlay};
-use crate::tray::{TrayCommand, TrayIcon, WM_OPEN_SETTINGS, WM_TRAY_CALLBACK};
+use crate::settings_ui::{SettingsEvent, SettingsWindow};
+use crate::theme_runtime::{
+    apply_clean_backdrops, current_local_hour, custom_theme_file_stamp, native_wallpaper_signature,
+    refresh_backdrops_if_changed, resolve_accent, resolve_frame_theme_and_battery,
+    schedule_backdrop_refresh, CustomThemeCache, ThemeAnimator,
+};
+use crate::tiling_overlay::{TilingEvent, TilingOverlay};
+use crate::tray::TrayIcon;
 
-enum BgUpdateMsg {
-    Checked(String),
-    Downloaded { version: String, pkg: PathBuf },
-    Error(String),
-}
-
-const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
-const HSHELL_FLASH: usize = 0x8006;
-const HOTKEY_TILE_LEFT: i32 = 9101;
-const HOTKEY_TILE_RIGHT: i32 = 9102;
-const HOTKEY_TILE_UP: i32 = 9103;
-const HOTKEY_TILE_DOWN: i32 = 9104;
-
-const PBT_APMSUSPEND: usize = 0x0004;
-const PBT_APMRESUMESUSPEND: usize = 0x0007;
-const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 const DISPLAY_CHANGE_DEBOUNCE: Duration = Duration::from_millis(600);
-
-#[derive(Debug, Clone, Copy)]
-enum HostEvent {
-    TrayClick(u32),
-    OpenSettings,
-    DisplayChanged,
-    WorkAreaChanged,
-    WallpaperChanged,
-    TaskbarCreated,
-    ClipboardUpdated,
-    WindowFlashing(isize),
-    ThemeSettingChanged,
-    PowerStatusChanged,
-    PowerSuspend,
-    TilingArrow(TilingDirection),
-}
-
-struct HostState {
-    tx: mpsc::Sender<HostEvent>,
-    wm_taskbar_created: u32,
-    wm_shell_hook: u32,
-    cfg_path: PathBuf,
-    shutdown_cfg: Arc<Mutex<MiniGlassConfig>>,
-}
-
-static WIN_GEOMETRY_DIRTY: AtomicBool = AtomicBool::new(false);
-static WINDOW_MOVESIZE_ACTIVE: AtomicBool = AtomicBool::new(false);
-static WIN_EVENT_WAKE_HWND: AtomicIsize = AtomicIsize::new(0);
-
-unsafe extern "system" fn win_event_proc(
-    _hook: HWINEVENTHOOK,
-    event: u32,
-    _hwnd: HWND,
-    id_object: i32,
-    id_child: i32,
-    _event_thread: u32,
-    _event_time: u32,
-) {
-    if event == EVENT_SYSTEM_MOVESIZESTART {
-        WINDOW_MOVESIZE_ACTIVE.store(true, Ordering::Release);
-        let hwnd_raw = WIN_EVENT_WAKE_HWND.load(Ordering::Acquire);
-        if hwnd_raw != 0 {
-            let _ = PostMessageW(
-                HWND(hwnd_raw as *mut std::ffi::c_void),
-                WM_NULL,
-                WPARAM(0),
-                LPARAM(0),
-            );
-        }
-        return;
-    }
-    if event == EVENT_SYSTEM_MOVESIZEEND {
-        WINDOW_MOVESIZE_ACTIVE.store(false, Ordering::Release);
-        let hwnd_raw = WIN_EVENT_WAKE_HWND.load(Ordering::Acquire);
-        if hwnd_raw != 0 {
-            let _ = PostMessageW(
-                HWND(hwnd_raw as *mut std::ffi::c_void),
-                WM_NULL,
-                WPARAM(0),
-                LPARAM(0),
-            );
-        }
-        return;
-    }
-    if event == EVENT_OBJECT_LOCATIONCHANGE && (id_object != OBJID_WINDOW.0 || id_child != 0) {
-        return;
-    }
-    WIN_GEOMETRY_DIRTY.store(true, Ordering::Release);
-}
-
-struct WinEventHookGuard {
-    system_hook: HWINEVENTHOOK,
-    location_hook: HWINEVENTHOOK,
-}
-
-impl WinEventHookGuard {
-    fn install() -> Self {
-        WINDOW_MOVESIZE_ACTIVE.store(false, Ordering::Release);
-        let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
-        let system_hook = unsafe {
-            SetWinEventHook(
-                EVENT_SYSTEM_FOREGROUND,
-                EVENT_SYSTEM_MINIMIZEEND,
-                None,
-                Some(win_event_proc),
-                0,
-                0,
-                flags,
-            )
-        };
-        let location_hook = unsafe {
-            SetWinEventHook(
-                EVENT_OBJECT_LOCATIONCHANGE,
-                EVENT_OBJECT_LOCATIONCHANGE,
-                None,
-                Some(win_event_proc),
-                0,
-                0,
-                flags,
-            )
-        };
-        Self {
-            system_hook,
-            location_hook,
-        }
-    }
-
-    fn set_wake_hwnd(&self, hwnd_raw: isize) {
-        WIN_EVENT_WAKE_HWND.store(hwnd_raw, Ordering::Release);
-    }
-}
-
-impl Drop for WinEventHookGuard {
-    fn drop(&mut self) {
-        WIN_EVENT_WAKE_HWND.store(0, Ordering::Release);
-        WINDOW_MOVESIZE_ACTIVE.store(false, Ordering::Release);
-        unsafe {
-            if !self.system_hook.0.is_null() {
-                let _ = UnhookWinEvent(self.system_hook);
-            }
-            if !self.location_hook.0.is_null() {
-                let _ = UnhookWinEvent(self.location_hook);
-            }
-        }
-    }
-}
-
-struct InstanceMutexGuard(HANDLE);
-
-impl Drop for InstanceMutexGuard {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            unsafe {
-                let _ = CloseHandle(self.0);
-            }
-        }
-    }
-}
-
-fn current_desktop_name() -> String {
-    unsafe {
-        if let Ok(hdesk) =
-            windows::Win32::System::StationsAndDesktops::GetThreadDesktop(GetCurrentThreadId())
-        {
-            let mut buf = [0u16; 128];
-            let mut needed = 0u32;
-            if GetUserObjectInformationW(
-                windows::Win32::Foundation::HANDLE(hdesk.0),
-                UOI_NAME,
-                Some(buf.as_mut_ptr() as *mut _),
-                (buf.len() * 2) as u32,
-                Some(&mut needed),
-            )
-            .is_ok()
-            {
-                let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-                let raw = String::from_utf16_lossy(&buf[..end]);
-                let clean: String = raw
-                    .chars()
-                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-                    .collect();
-                if !clean.is_empty() {
-                    return clean;
-                }
-            }
-        }
-    }
-    "Default".to_string()
-}
-
-fn show_fatal_error(msg: &str) {
-    let text: Vec<u16> = msg.encode_utf16().chain(std::iter::once(0)).collect();
-    unsafe {
-        let _ = MessageBoxW(
-            None,
-            PCWSTR(text.as_ptr()),
-            w!("MiniGlass Startup Error"),
-            MB_OK | MB_ICONERROR,
-        );
-    }
-}
 
 fn main() {
     let mut acquired_mutex = false;
@@ -312,70 +109,22 @@ fn main() {
 fn run_app(acquired_mutex: &mut bool) -> Result<()> {
     let boot_t0 = Instant::now();
     let args: Vec<String> = std::env::args().collect();
-    if args.iter().any(|a| a == "--restore-taskbar") {
-        restore_native_taskbar();
-        return Ok(());
-    }
-    if args.iter().any(|a| a == "--disable-autostart") {
-        let exe = std::env::current_exe()?;
-        miniglass_core::autostart::set_autostart(false, &exe.to_string_lossy())?;
-        return Ok(());
-    }
-    if args.iter().any(|a| a == "--enable-autostart") {
-        let exe = std::env::current_exe()?;
-        miniglass_core::autostart::set_autostart(true, &exe.to_string_lossy())?;
-        return Ok(());
-    }
-    if args.iter().any(|a| a == "--version") {
-        println!("MiniGlass {}", env!("CARGO_PKG_VERSION"));
+    if handle_cli_flags(&args)? {
         return Ok(());
     }
 
     enable_per_monitor_dpi_v2();
 
     // Desktop-scoped single-instance check; if already running on this desktop, open Settings
-    let mutex_name = format!("Local\\MiniGlassSingleInstanceMutex_{}", current_desktop_name());
-    let mutex_w: Vec<u16> = mutex_name.encode_utf16().chain(std::iter::once(0)).collect();
-    let _instance_mutex = unsafe {
-        let m = CreateMutexW(None, true, PCWSTR(mutex_w.as_ptr()))?;
-        let guard = InstanceMutexGuard(m);
-        if windows::Win32::Foundation::GetLastError()
-            == windows::Win32::Foundation::ERROR_ALREADY_EXISTS
-        {
-            if let Ok(existing) = FindWindowW(w!("MiniGlassHostWindow"), None) {
-                if !existing.0.is_null() {
-                    let _ = PostMessageW(existing, WM_OPEN_SETTINGS, WPARAM(0), LPARAM(0));
-                }
-            }
-            return Ok(());
-        }
-        *acquired_mutex = true;
-        guard
+    let Some(_instance_mutex) = acquire_single_instance_mutex(acquired_mutex)? else {
+        return Ok(());
     };
 
     // Guarantee crash logging and native taskbar restoration on any panic
     // (installed only after acquiring the single-instance mutex).
-    let prev_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let crash_path = MiniGlassConfig::config_dir().join("miniglass-crash.log");
-        write_panic_crash_log(&crash_path, info);
-        remove_all_reserved_appbars();
-        restore_native_taskbar();
-        prev_hook(info);
-    }));
+    install_panic_hook();
 
-    let log_dir = MiniGlassConfig::config_dir();
-    let _ = std::fs::create_dir_all(&log_dir);
-    rotate_log_file(&log_dir);
-    if let Some(log_writer) = SizeCappedLogWriter::new(log_dir.clone(), MAX_LOG_BYTES) {
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter("info")
-            .with_ansi(false)
-            .with_writer(log_writer)
-            .try_init();
-    } else {
-        let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
-    }
+    init_logging(&MiniGlassConfig::config_dir());
 
     let cfg_path = MiniGlassConfig::default_config_path();
     let mut cfg = MiniGlassConfig::load_or_default(&cfg_path);
@@ -603,6 +352,38 @@ fn run_app(acquired_mutex: &mut bool) -> Result<()> {
     }
     let mut needs_redraw = true;
     let mut running = true;
+    macro_rules! app_ctx {
+        () => {
+            AppContext {
+                device: &device,
+                cfg: &mut cfg,
+                cfg_path: &cfg_path,
+                monitors: &mut monitors,
+                last_hide_native: &mut last_hide_native,
+                last_backdrop_cfg_key: &mut last_backdrop_cfg_key,
+                pending_backdrop_refreshes: &mut pending_backdrop_refreshes,
+                custom_theme_cache: &mut custom_theme_cache,
+                hotkey_guard: &hotkey_guard,
+                desktop_hook: &desktop_hook,
+                dock: &mut dock,
+                launcher: &mut launcher,
+                widgets: &mut widgets,
+                wallpaper: &mut wallpaper,
+                screensaver: &mut screensaver,
+                settings: &mut settings,
+                onboarding: &mut onboarding,
+                tiling_overlay: &mut tiling_overlay,
+                battery_engine: &mut battery_engine,
+                battery_snap: &mut battery_snap,
+                last_battery_rev: &mut last_battery_rev,
+                upd_tx: &upd_tx,
+                wake_hwnd_raw: host_hwnd_raw,
+                update_check_in_progress: &update_check_in_progress,
+                running: &mut running,
+            }
+        };
+    }
+
 
     while running {
         let now = Instant::now();
@@ -772,36 +553,7 @@ fn run_app(acquired_mutex: &mut bool) -> Result<()> {
                         if !matches!(ev, SettingsEvent::None) || settings.is_dirty() {
                             settings_redraw = true;
                         }
-                        handle_settings_event(
-                            ev,
-                            now,
-                            &device,
-                            &mut cfg,
-                            &cfg_path,
-                            &mut monitors,
-                            &mut last_hide_native,
-                            &mut last_backdrop_cfg_key,
-                            &mut pending_backdrop_refreshes,
-                            &mut custom_theme_cache,
-                            &hotkey_guard,
-                            &desktop_hook,
-                            &mut dock,
-                            &mut launcher,
-                            &mut widgets,
-                            &mut wallpaper,
-                            &mut screensaver,
-                            &mut settings,
-                            &mut onboarding,
-                            &mut tiling_overlay,
-                            &mut battery_engine,
-                            &mut battery_snap,
-                            &mut last_battery_rev,
-                            fullscreen_report.is_any_fullscreen(),
-                            &upd_tx,
-                            host_hwnd_raw,
-                            &update_check_in_progress,
-                            &mut running,
-                        );
+                        handle_settings_event(&mut app_ctx!(), ev, now, fullscreen_report.is_any_fullscreen());
                     }
                     if settings_redraw {
                         needs_redraw = true;
@@ -809,72 +561,14 @@ fn run_app(acquired_mutex: &mut bool) -> Result<()> {
                 } else if settings.owns_hwnd(hwnd_raw) && msg.message == WM_KEYDOWN {
                     let _ = TranslateMessage(&msg);
                     let ev = settings.handle_key(msg.wParam.0 as u16, &mut cfg);
-                    handle_settings_event(
-                        ev,
-                        now,
-                        &device,
-                        &mut cfg,
-                        &cfg_path,
-                        &mut monitors,
-                        &mut last_hide_native,
-                        &mut last_backdrop_cfg_key,
-                        &mut pending_backdrop_refreshes,
-                        &mut custom_theme_cache,
-                        &hotkey_guard,
-                        &desktop_hook,
-                        &mut dock,
-                        &mut launcher,
-                        &mut widgets,
-                        &mut wallpaper,
-                        &mut screensaver,
-                        &mut settings,
-                        &mut onboarding,
-                        &mut tiling_overlay,
-                        &mut battery_engine,
-                        &mut battery_snap,
-                        &mut last_battery_rev,
-                        fullscreen_report.is_any_fullscreen(),
-                        &upd_tx,
-                        host_hwnd_raw,
-                        &update_check_in_progress,
-                        &mut running,
-                    );
+                    handle_settings_event(&mut app_ctx!(), ev, now, fullscreen_report.is_any_fullscreen());
                     needs_redraw = true;
                     let _ = DispatchMessageW(&msg);
                     continue;
                 } else if settings.owns_hwnd(hwnd_raw) && msg.message == WM_CHAR {
                     if let Some(ch) = char::from_u32(msg.wParam.0 as u32) {
                         let ev = settings.handle_char(ch, &mut cfg);
-                        handle_settings_event(
-                            ev,
-                            now,
-                            &device,
-                            &mut cfg,
-                            &cfg_path,
-                            &mut monitors,
-                            &mut last_hide_native,
-                            &mut last_backdrop_cfg_key,
-                            &mut pending_backdrop_refreshes,
-                            &mut custom_theme_cache,
-                            &hotkey_guard,
-                            &desktop_hook,
-                            &mut dock,
-                            &mut launcher,
-                            &mut widgets,
-                            &mut wallpaper,
-                            &mut screensaver,
-                            &mut settings,
-                            &mut onboarding,
-                            &mut tiling_overlay,
-                            &mut battery_engine,
-                            &mut battery_snap,
-                            &mut last_battery_rev,
-                            fullscreen_report.is_any_fullscreen(),
-                            &upd_tx,
-                            host_hwnd_raw,
-                            &update_check_in_progress,
-                            &mut running,
-                        );
+                        handle_settings_event(&mut app_ctx!(), ev, now, fullscreen_report.is_any_fullscreen());
                     }
                     needs_redraw = true;
                 } else if launcher.hwnd_raw() == Some(hwnd_raw) {
@@ -892,25 +586,7 @@ fn run_app(acquired_mutex: &mut bool) -> Result<()> {
                         }
                         WM_KEYDOWN => {
                             let act = launcher.handle_key(msg.wParam.0 as u16, &cfg);
-                            handle_launcher_action(
-                                act,
-                                now,
-                                &device,
-                                &mut cfg,
-                                &cfg_path,
-                                &mut monitors,
-                                &mut last_hide_native,
-                                &mut last_backdrop_cfg_key,
-                                &mut pending_backdrop_refreshes,
-                                &mut custom_theme_cache,
-                                &mut settings,
-                                &mut dock,
-                                &mut widgets,
-                                &mut wallpaper,
-                                &mut screensaver,
-                                &mut onboarding,
-                                &mut tiling_overlay,
-                            );
+                            handle_launcher_action(&mut app_ctx!(), act, now);
                             needs_redraw = true;
                         }
                         WM_MOUSEWHEEL => {
@@ -928,25 +604,7 @@ fn run_app(acquired_mutex: &mut bool) -> Result<()> {
                         }
                         WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP => {
                             let act = launcher.handle_mouse(msg.message, lx, ly, &cfg);
-                            handle_launcher_action(
-                                act,
-                                now,
-                                &device,
-                                &mut cfg,
-                                &cfg_path,
-                                &mut monitors,
-                                &mut last_hide_native,
-                                &mut last_backdrop_cfg_key,
-                                &mut pending_backdrop_refreshes,
-                                &mut custom_theme_cache,
-                                &mut settings,
-                                &mut dock,
-                                &mut widgets,
-                                &mut wallpaper,
-                                &mut screensaver,
-                                &mut onboarding,
-                                &mut tiling_overlay,
-                            );
+                            handle_launcher_action(&mut app_ctx!(), act, now);
                             needs_redraw = true;
                         }
                         _ => {}
@@ -984,16 +642,7 @@ fn run_app(acquired_mutex: &mut bool) -> Result<()> {
                             &mut cfg,
                             &monitors,
                         );
-                        handle_widget_events(
-                            widget_events,
-                            &mut cfg,
-                            &cfg_path,
-                            &monitors,
-                            &mut settings,
-                            &mut dock,
-                            &mut widgets,
-                            battery_engine.as_ref(),
-                        );
+                        handle_widget_events(&mut app_ctx!(), widget_events);
                         if widgets.config_dirty {
                             widgets.config_dirty = false;
                             let _ = cfg.save(&cfg_path);
@@ -1045,38 +694,16 @@ fn run_app(acquired_mutex: &mut bool) -> Result<()> {
                     let had_events = !pending.is_empty();
                     if had_events {
                         handle_dock_events(
+                            &mut app_ctx!(),
                             pending,
                             now,
-                            &device,
-                            &tray,
-                            &theme_anim,
-                            &mut cfg,
-                            &cfg_path,
-                            &mut monitors,
-                            &mut last_hide_native,
-                            &mut last_backdrop_cfg_key,
-                            &mut pending_backdrop_refreshes,
-                            &mut last_tray_menu_closed,
-                            &mut custom_theme_cache,
-                            &hotkey_guard,
-                            &desktop_hook,
-                            &mut dock,
-                            &mut launcher,
-                            &mut widgets,
-                            &mut wallpaper,
-                            &mut screensaver,
-                            &mut settings,
-                            &mut onboarding,
-                            &mut tiling_overlay,
-                            &mut battery_engine,
-                            &mut battery_snap,
-                            &mut last_battery_rev,
-                            &connectivity_svc,
-                            fullscreen_report.is_any_fullscreen(),
-                            &upd_tx,
-                            host_hwnd_raw,
-                            &update_check_in_progress,
-                            &mut running,
+                            &mut DockEventExtras {
+                                tray: &tray,
+                                theme_anim: &theme_anim,
+                                last_tray_menu_closed: &mut last_tray_menu_closed,
+                                connectivity_svc: &connectivity_svc,
+                                any_fullscreen: fullscreen_report.is_any_fullscreen(),
+                            },
                         );
                     }
                     if dropped || had_events {
@@ -1095,38 +722,16 @@ fn run_app(acquired_mutex: &mut bool) -> Result<()> {
                 {
                     let events = dock.handle_mouse_input(hwnd_raw, msg.message, lx, ly, wheel);
                     handle_dock_events(
+                        &mut app_ctx!(),
                         events,
                         now,
-                        &device,
-                        &tray,
-                        &theme_anim,
-                        &mut cfg,
-                        &cfg_path,
-                        &mut monitors,
-                        &mut last_hide_native,
-                        &mut last_backdrop_cfg_key,
-                        &mut pending_backdrop_refreshes,
-                        &mut last_tray_menu_closed,
-                        &mut custom_theme_cache,
-                        &hotkey_guard,
-                        &desktop_hook,
-                        &mut dock,
-                        &mut launcher,
-                        &mut widgets,
-                        &mut wallpaper,
-                        &mut screensaver,
-                        &mut settings,
-                        &mut onboarding,
-                        &mut tiling_overlay,
-                        &mut battery_engine,
-                        &mut battery_snap,
-                        &mut last_battery_rev,
-                        &connectivity_svc,
-                        fullscreen_report.is_any_fullscreen(),
-                        &upd_tx,
-                        host_hwnd_raw,
-                        &update_check_in_progress,
-                        &mut running,
+                        &mut DockEventExtras {
+                            tray: &tray,
+                            theme_anim: &theme_anim,
+                            last_tray_menu_closed: &mut last_tray_menu_closed,
+                            connectivity_svc: &connectivity_svc,
+                            any_fullscreen: fullscreen_report.is_any_fullscreen(),
+                        },
                     );
                     needs_redraw = true;
                 }
@@ -1240,35 +845,7 @@ fn run_app(acquired_mutex: &mut bool) -> Result<()> {
                             cfg.widgets.edit_mode,
                             cfg.language,
                         ) {
-                            apply_tray_command(
-                                cmd,
-                                now,
-                                &device,
-                                &mut cfg,
-                                &cfg_path,
-                                &mut monitors,
-                                &mut last_hide_native,
-                                &mut last_backdrop_cfg_key,
-                                &mut pending_backdrop_refreshes,
-                                &mut custom_theme_cache,
-                                &hotkey_guard,
-                                &desktop_hook,
-                                &mut dock,
-                                &mut launcher,
-                                &mut widgets,
-                                &mut wallpaper,
-                                &mut screensaver,
-                                &mut settings,
-                                &mut onboarding,
-                                &mut tiling_overlay,
-                                &mut battery_engine,
-                                &mut battery_snap,
-                                &mut last_battery_rev,
-                                &upd_tx,
-                                host_hwnd_raw,
-                                &update_check_in_progress,
-                                &mut running,
-                            );
+                            apply_tray_command(&mut app_ctx!(), cmd, now);
                             if !cfg.battery.enabled && battery_snap.engine_running {
                                 battery_snap = BatterySnapshot::default();
                                 last_battery_rev = 0;
@@ -2208,38 +1785,16 @@ fn run_app(acquired_mutex: &mut bool) -> Result<()> {
                         let pending_dock_events = dock.take_pending_events();
                         if !pending_dock_events.is_empty() {
                             handle_dock_events(
+                                &mut app_ctx!(),
                                 pending_dock_events,
                                 now,
-                                &device,
-                                &tray,
-                                &theme_anim,
-                                &mut cfg,
-                                &cfg_path,
-                                &mut monitors,
-                                &mut last_hide_native,
-                                &mut last_backdrop_cfg_key,
-                                &mut pending_backdrop_refreshes,
-                                &mut last_tray_menu_closed,
-                                &mut custom_theme_cache,
-                                &hotkey_guard,
-                                &desktop_hook,
-                                &mut dock,
-                                &mut launcher,
-                                &mut widgets,
-                                &mut wallpaper,
-                                &mut screensaver,
-                                &mut settings,
-                                &mut onboarding,
-                                &mut tiling_overlay,
-                                &mut battery_engine,
-                                &mut battery_snap,
-                                &mut last_battery_rev,
-                                &connectivity_svc,
-                                any_fullscreen,
-                                &upd_tx,
-                                host_hwnd_raw,
-                                &update_check_in_progress,
-                                &mut running,
+                                &mut DockEventExtras {
+                                    tray: &tray,
+                                    theme_anim: &theme_anim,
+                                    last_tray_menu_closed: &mut last_tray_menu_closed,
+                                    connectivity_svc: &connectivity_svc,
+                                    any_fullscreen,
+                                },
                             );
                             animating = true;
                         }
@@ -2545,892 +2100,6 @@ fn run_app(acquired_mutex: &mut bool) -> Result<()> {
     Ok(())
 }
 
-type BackdropCfgKey = (
-    bool,
-    ThemeId,
-    miniglass_core::config::WallpaperPackMode,
-    String,
-);
-
-type CustomThemeCache = Option<(String, Option<(u64, u128)>, ThemeTokens)>;
-
-fn custom_theme_file_stamp(custom_id: &str) -> Option<(u64, u128)> {
-    let dir = miniglass_core::user_themes_dir();
-    let slug: String = custom_id
-        .trim()
-        .to_ascii_lowercase()
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if !slug.is_empty() {
-        let direct = dir.join(format!("{slug}.json"));
-        if let Some(stamp) = file_stamp(&direct) {
-            return Some(stamp);
-        }
-    }
-    file_stamp(&dir)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn refresh_backdrops_if_changed(
-    now: Instant,
-    cfg: &MiniGlassConfig,
-    device: &RenderDevice,
-    monitors: &[MonitorInfo],
-    wallpaper: &WallpaperController,
-    dock: &mut DockController,
-    widgets: &mut WidgetsController,
-    settings: &mut SettingsWindow,
-    onboarding: &mut OnboardingWindow,
-    tiling_overlay: &mut TilingOverlay,
-    last_backdrop_cfg_key: &mut BackdropCfgKey,
-    pending_backdrop_refreshes: &mut Vec<Instant>,
-) {
-    let next_backdrop_cfg_key = (
-        cfg.wallpaper.enabled,
-        cfg.theme,
-        cfg.wallpaper.pack_mode,
-        cfg.wallpaper.folder_path.clone(),
-    );
-    if next_backdrop_cfg_key != *last_backdrop_cfg_key {
-        *last_backdrop_cfg_key = next_backdrop_cfg_key;
-        if !apply_clean_backdrops(
-            cfg,
-            device,
-            monitors,
-            wallpaper,
-            dock,
-            widgets,
-            settings,
-            onboarding,
-            tiling_overlay,
-        ) && !cfg.wallpaper.enabled
-        {
-            schedule_backdrop_refresh(pending_backdrop_refreshes, now, false);
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn restore_all_defaults(
-    now: Instant,
-    device: &RenderDevice,
-    cfg: &mut MiniGlassConfig,
-    cfg_path: &Path,
-    monitors: &mut Vec<MonitorInfo>,
-    last_hide_native: &mut bool,
-    last_backdrop_cfg_key: &mut BackdropCfgKey,
-    pending_backdrop_refreshes: &mut Vec<Instant>,
-    custom_theme_cache: &mut CustomThemeCache,
-    hotkey_guard: &WinHotkeyGuard,
-    desktop_hook: &DesktopContextHookGuard,
-    dock: &mut DockController,
-    widgets: &mut WidgetsController,
-    wallpaper: &mut WallpaperController,
-    settings: &mut SettingsWindow,
-    onboarding: &mut OnboardingWindow,
-    tiling_overlay: &mut TilingOverlay,
-    battery_engine: &mut Option<BatteryEngine>,
-    battery_snap: &mut BatterySnapshot,
-    last_battery_rev: &mut u64,
-) {
-    *custom_theme_cache = None;
-    cfg.restore_windows_defaults();
-    *last_hide_native = false;
-    *last_backdrop_cfg_key = (
-        cfg.wallpaper.enabled,
-        cfg.theme,
-        cfg.wallpaper.pack_mode,
-        cfg.wallpaper.folder_path.clone(),
-    );
-    restore_native_taskbar();
-    hotkey_guard.set_enabled(false, cfg.launcher.hotkey_mode);
-    desktop_hook.set_enabled(false);
-    sync_battery_engine(battery_engine, cfg, false);
-    *battery_snap = BatterySnapshot::default();
-    *last_battery_rev = 0;
-    if dock.sync_monitors(cfg, monitors).unwrap_or(false) {
-        *monitors = enumerate_monitors();
-    }
-    let _ = widgets.sync_widgets(cfg, monitors);
-    let _ = wallpaper.sync_monitors(cfg, monitors);
-    let _ = cfg.save(cfg_path);
-    if !apply_clean_backdrops(
-        cfg,
-        device,
-        monitors,
-        wallpaper,
-        dock,
-        widgets,
-        settings,
-        onboarding,
-        tiling_overlay,
-    ) && !cfg.wallpaper.enabled
-    {
-        schedule_backdrop_refresh(pending_backdrop_refreshes, now, false);
-    }
-}
-
-fn sync_launcher_open_windows(dock: &DockController, launcher: &mut LauncherController) {
-    let entries: Vec<OpenWindowEntry> = dock
-        .running_windows_snapshot()
-        .iter()
-        .map(|w| OpenWindowEntry {
-            hwnd_raw: w.hwnd_raw,
-            title: w.title.clone(),
-            exe_path: w.exe_path.clone(),
-        })
-        .collect();
-    launcher.set_open_windows(entries);
-}
-
-fn current_local_hour() -> u8 {
-    let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-    (st.wHour % 24) as u8
-}
-
-fn apply_battery_blur_policy(tokens: &mut ThemeTokens, reduce_blur: bool) {
-    if reduce_blur {
-        tokens.blur_radius = (tokens.blur_radius * 0.45).clamp(0.0, 8.0);
-    }
-}
-
-fn resolve_target_tokens_with_loader<F>(
-    cfg: &MiniGlassConfig,
-    local_hour: u8,
-    windows_light_theme: Option<bool>,
-    sys_battery: SystemBatteryStatus,
-    load_custom: F,
-) -> (ThemeTokens, BatteryAutomationEffect)
-where
-    F: FnOnce(&MiniGlassConfig) -> ThemeTokens,
-{
-    let battery_policy = evaluate_battery_policy(cfg, sys_battery);
-    let effective_theme =
-        resolve_effective_theme_with_battery(cfg, local_hour, windows_light_theme, sys_battery);
-    let mut target_tokens = if let Some(override_theme) = battery_policy.override_theme {
-        ThemeTokens::from_preset(override_theme)
-    } else if cfg.automation.theme_schedule_mode == ThemeScheduleMode::Manual
-        && cfg.active_custom_theme.is_some()
-    {
-        load_custom(cfg)
-    } else {
-        ThemeTokens::from_preset(effective_theme)
-    };
-    apply_battery_blur_policy(&mut target_tokens, battery_policy.reduce_blur);
-    (target_tokens, battery_policy)
-}
-
-fn resolve_frame_theme_and_battery(
-    cfg: &MiniGlassConfig,
-    local_hour: u8,
-    windows_light_theme: Option<bool>,
-    sys_battery: SystemBatteryStatus,
-    custom_theme_cache: &mut CustomThemeCache,
-) -> (ThemeTokens, BatteryAutomationEffect) {
-    resolve_target_tokens_with_loader(cfg, local_hour, windows_light_theme, sys_battery, |c| {
-        if let Some(ref custom_id) = c.active_custom_theme {
-            if let Some((cached_id, _, cached_tokens)) = custom_theme_cache.as_ref() {
-                if cached_id == custom_id {
-                    return cached_tokens.clone();
-                }
-            }
-            let stamp = custom_theme_file_stamp(custom_id);
-            let loaded = resolve_theme_tokens(c);
-            *custom_theme_cache = Some((custom_id.clone(), stamp, loaded.clone()));
-            return loaded;
-        }
-        *custom_theme_cache = None;
-        ThemeTokens::from_preset(c.theme)
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn handle_settings_event(
-    ev: SettingsEvent,
-    now: Instant,
-    device: &RenderDevice,
-    cfg: &mut MiniGlassConfig,
-    cfg_path: &Path,
-    monitors: &mut Vec<MonitorInfo>,
-    last_hide_native: &mut bool,
-    last_backdrop_cfg_key: &mut BackdropCfgKey,
-    pending_backdrop_refreshes: &mut Vec<Instant>,
-    custom_theme_cache: &mut CustomThemeCache,
-    hotkey_guard: &WinHotkeyGuard,
-    desktop_hook: &DesktopContextHookGuard,
-    dock: &mut DockController,
-    launcher: &mut LauncherController,
-    widgets: &mut WidgetsController,
-    wallpaper: &mut WallpaperController,
-    screensaver: &mut ScreensaverController,
-    settings: &mut SettingsWindow,
-    onboarding: &mut OnboardingWindow,
-    tiling_overlay: &mut TilingOverlay,
-    battery_engine: &mut Option<BatteryEngine>,
-    battery_snap: &mut BatterySnapshot,
-    last_battery_rev: &mut u64,
-    any_fullscreen: bool,
-    upd_tx: &mpsc::Sender<BgUpdateMsg>,
-    wake_hwnd_raw: isize,
-    update_check_in_progress: &Arc<AtomicBool>,
-    running: &mut bool,
-) {
-    match ev {
-        SettingsEvent::ConfigChanged => {
-            *custom_theme_cache = None;
-            apply_config_changes(
-                cfg,
-                cfg_path,
-                monitors,
-                last_hide_native,
-                hotkey_guard,
-                desktop_hook,
-                dock,
-                widgets,
-                wallpaper,
-                battery_engine,
-                any_fullscreen,
-            );
-            if !cfg.battery.enabled {
-                *battery_snap = BatterySnapshot::default();
-                *last_battery_rev = 0;
-            }
-            refresh_backdrops_if_changed(
-                now,
-                cfg,
-                device,
-                monitors,
-                wallpaper,
-                dock,
-                widgets,
-                settings,
-                onboarding,
-                tiling_overlay,
-                last_backdrop_cfg_key,
-                pending_backdrop_refreshes,
-            );
-        }
-        SettingsEvent::RestoreTaskbarNow => {
-            cfg.taskbar.hide_native = false;
-            *last_hide_native = false;
-            restore_native_taskbar();
-            let _ = cfg.save(cfg_path);
-        }
-        SettingsEvent::RestoreAllDefaults => {
-            restore_all_defaults(
-                now,
-                device,
-                cfg,
-                cfg_path,
-                monitors,
-                last_hide_native,
-                last_backdrop_cfg_key,
-                pending_backdrop_refreshes,
-                custom_theme_cache,
-                hotkey_guard,
-                desktop_hook,
-                dock,
-                widgets,
-                wallpaper,
-                settings,
-                onboarding,
-                tiling_overlay,
-                battery_engine,
-                battery_snap,
-                last_battery_rev,
-            );
-        }
-        SettingsEvent::CheckUpdatesNow => {
-            settings.status_banner = "Checking GitHub Releases...".into();
-            spawn_update_check(
-                cfg.updater.github_repo.clone(),
-                upd_tx.clone(),
-                wake_hwnd_raw,
-                update_check_in_progress.clone(),
-            );
-        }
-        SettingsEvent::PreviewScreensaver => {
-            let _ = screensaver.trigger_preview(cfg, monitors);
-        }
-        SettingsEvent::PrevWallpaper => {
-            wallpaper.prev_wallpaper();
-        }
-        SettingsEvent::NextWallpaper => {
-            wallpaper.next_wallpaper();
-        }
-        SettingsEvent::SelectWallpaper(idx) => {
-            let _ = wallpaper.select_wallpaper(idx);
-        }
-        SettingsEvent::SyncOnlineWallpaperPack => {
-            let pack_theme = match cfg.wallpaper.pack_mode {
-                miniglass_core::config::WallpaperPackMode::ThemePack(id) => id,
-                _ => cfg.theme,
-            };
-            wallpaper.sync_theme_pack(pack_theme);
-            settings.status_banner = format!(
-                "Syncing {} online wallpaper pack...",
-                pack_theme.display_name()
-            );
-        }
-        SettingsEvent::RefreshBattery => {
-            if let Some(engine) = battery_engine {
-                engine.trigger_refresh();
-                settings.status_banner = "Scanning wireless peripherals...".into();
-            } else {
-                settings.status_banner = "Enable Peripheral Batteries engine first".into();
-            }
-        }
-        SettingsEvent::ExportBatteryDiagnostics => {
-            let report = build_hardware_diagnostics_report(&battery_snap.devices);
-            let diag_path = MiniGlassConfig::config_dir().join("battery_diagnostics.md");
-            match std::fs::write(&diag_path, report) {
-                Ok(()) => {
-                    settings.status_banner = format!("Saved {}", diag_path.display());
-                }
-                Err(err) => {
-                    settings.status_banner = format!("Diagnostics export failed: {err}");
-                }
-            }
-        }
-        SettingsEvent::OpenLaunchpadEdit => {
-            settings.close();
-            sync_launcher_open_windows(dock, launcher);
-            let _ = launcher.open_in_edit_mode(cfg, None);
-        }
-        SettingsEvent::QuitApp => {
-            *running = false;
-        }
-        SettingsEvent::None => {}
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn handle_dock_events(
-    events: Vec<DockEvent>,
-    now: Instant,
-    device: &std::sync::Arc<RenderDevice>,
-    tray: &TrayIcon,
-    theme_anim: &ThemeAnimator,
-    cfg: &mut MiniGlassConfig,
-    cfg_path: &Path,
-    monitors: &mut Vec<MonitorInfo>,
-    last_hide_native: &mut bool,
-    last_backdrop_cfg_key: &mut BackdropCfgKey,
-    pending_backdrop_refreshes: &mut Vec<Instant>,
-    last_tray_menu_closed: &mut Instant,
-    custom_theme_cache: &mut CustomThemeCache,
-    hotkey_guard: &WinHotkeyGuard,
-    desktop_hook: &DesktopContextHookGuard,
-    dock: &mut DockController,
-    launcher: &mut LauncherController,
-    widgets: &mut WidgetsController,
-    wallpaper: &mut WallpaperController,
-    screensaver: &mut ScreensaverController,
-    settings: &mut SettingsWindow,
-    onboarding: &mut OnboardingWindow,
-    tiling_overlay: &mut TilingOverlay,
-    battery_engine: &mut Option<BatteryEngine>,
-    battery_snap: &mut BatterySnapshot,
-    last_battery_rev: &mut u64,
-    connectivity_svc: &ConnectivityService,
-    any_fullscreen: bool,
-    upd_tx: &mpsc::Sender<BgUpdateMsg>,
-    wake_hwnd_raw: isize,
-    update_check_in_progress: &Arc<AtomicBool>,
-    running: &mut bool,
-) {
-    for ev in events {
-        if miniglass_dock::apply_dock_event(cfg, &ev) {
-            if dock.sync_monitors(cfg, monitors).unwrap_or(false) {
-                *monitors = enumerate_monitors();
-            }
-            let _ = cfg.save(cfg_path);
-        }
-        match ev {
-            DockEvent::OpenLauncher(mon_id) => {
-                dock.close_all_popups();
-                sync_launcher_open_windows(dock, launcher);
-                let _ = launcher.toggle(cfg, Some(&mon_id));
-            }
-            DockEvent::OpenSettings => {
-                dock.close_all_popups();
-                let _ = settings.toggle(monitors);
-            }
-            DockEvent::EditPinnedApp { id, index } => {
-                settings.focus_dock_pinned_app(index);
-                settings.status_banner =
-                    format!("Reorder or manage pinned app #{} ({id})", index + 1);
-                let _ = settings.open_tab(SettingsTab::Dock, monitors);
-            }
-            DockEvent::ConfigureDockWidget {
-                monitor_id,
-                widget_id,
-                kind,
-            } => {
-                if kind == DockWidgetKind::Battery {
-                    let _ = settings.open_tab(SettingsTab::Battery, monitors);
-                } else {
-                    settings.select_monitor_by_id(&monitor_id, monitors);
-                    settings.focus_dock_widget(&widget_id);
-                    settings.status_banner = format!(
-                        "Configuring {} on {}",
-                        kind.display_name(),
-                        monitor_id
-                    );
-                    let _ = settings.open_tab(SettingsTab::Dock, monitors);
-                }
-            }
-            DockEvent::AddCustomDockButton { monitor_id } => {
-                settings.select_monitor_by_id(&monitor_id, monitors);
-                settings.status_banner = format!(
-                    "Click '+ Add Custom Shortcut' to add a button for {monitor_id}"
-                );
-                let _ = settings.open_tab(SettingsTab::Dock, monitors);
-            }
-            DockEvent::CloseAppWindow { .. } => {
-                dock.refresh_running_windows();
-                if launcher.is_open() {
-                    sync_launcher_open_windows(dock, launcher);
-                }
-                dock.refresh_desktop_window_presence(cfg);
-            }
-            DockEvent::OpenContextMenu
-                if last_tray_menu_closed.elapsed() >= Duration::from_millis(180) =>
-            {
-                let menu_theme = GlassMenuTheme {
-                    tokens: theme_anim.tokens.clone(),
-                    accent: theme_anim.accent,
-                    opacity: cfg.glass.effective_popups(),
-                };
-                if let Some(cmd) = tray.show_context_menu(
-                    device,
-                    &menu_theme,
-                    cfg.taskbar.hide_native,
-                    cfg.widgets.edit_mode,
-                    cfg.language,
-                ) {
-                    apply_tray_command(
-                        cmd,
-                        now,
-                        device,
-                        cfg,
-                        cfg_path,
-                        monitors,
-                        last_hide_native,
-                        last_backdrop_cfg_key,
-                        pending_backdrop_refreshes,
-                        custom_theme_cache,
-                        hotkey_guard,
-                        desktop_hook,
-                        dock,
-                        launcher,
-                        widgets,
-                        wallpaper,
-                        screensaver,
-                        settings,
-                        onboarding,
-                        tiling_overlay,
-                        battery_engine,
-                        battery_snap,
-                        last_battery_rev,
-                        upd_tx,
-                        wake_hwnd_raw,
-                        update_check_in_progress,
-                        running,
-                    );
-                    if !cfg.battery.enabled && battery_snap.engine_running {
-                        *battery_snap = BatterySnapshot::default();
-                        *last_battery_rev = 0;
-                    }
-                }
-                *last_tray_menu_closed = Instant::now();
-            }
-            DockEvent::OpenContextMenu
-            | DockEvent::NextMedia
-            | DockEvent::PrevMedia
-            | DockEvent::PlayPauseMedia
-            | DockEvent::VolumeChanged(_)
-            | DockEvent::ReorderPinnedApp { .. }
-            | DockEvent::MovePinnedAppLeft { .. }
-            | DockEvent::MovePinnedAppRight { .. }
-            | DockEvent::PinRunningApp { .. }
-            | DockEvent::UnpinApp { .. }
-            | DockEvent::MoveDockWidgetLeft { .. }
-            | DockEvent::MoveDockWidgetRight { .. }
-            | DockEvent::SetDockWidgetZone { .. }
-            | DockEvent::HideDockWidget { .. }
-            | DockEvent::AddDockWidget { .. }
-            | DockEvent::UpdateDockAlarms { .. }
-            | DockEvent::ToggleClockSeconds
-            | DockEvent::UpdateWorldClocks { .. }
-            | DockEvent::ToggleDesktopWidgetsEdit => {}
-            DockEvent::RefreshBattery => {
-                if let Some(engine) = battery_engine {
-                    engine.trigger_refresh();
-                }
-            }
-            DockEvent::OpenBatterySettings => {
-                dock.close_all_popups();
-                let _ = settings.open_tab(SettingsTab::Battery, monitors);
-            }
-            DockEvent::MoveBatteryDevice { .. }
-            | DockEvent::ToggleBatteryDeviceMute { .. }
-            | DockEvent::ToggleBatteryDeviceHidden { .. }
-            | DockEvent::UnhideAllBatteryDevices => {
-                sync_battery_engine(battery_engine, cfg, any_fullscreen);
-            }
-            DockEvent::RefreshConnectivity => {
-                connectivity_svc.trigger_refresh();
-            }
-            DockEvent::ScanWifi => {
-                connectivity_svc.scan_wifi();
-            }
-            DockEvent::ToggleWifi(enabled) => {
-                connectivity_svc.set_wifi_enabled(enabled);
-            }
-            DockEvent::ConnectWifi { ssid, profile_name } => {
-                connectivity_svc.connect_wifi(ssid, profile_name);
-            }
-            DockEvent::DisconnectWifi => {
-                connectivity_svc.disconnect_wifi();
-            }
-            DockEvent::ToggleBluetooth(enabled) => {
-                connectivity_svc.set_bluetooth_enabled(enabled);
-            }
-            DockEvent::OpenWindowsNetworkSettings => {
-                dock.close_all_popups();
-                open_windows_network_settings();
-            }
-            DockEvent::OpenWindowsBluetoothSettings => {
-                dock.close_all_popups();
-                open_windows_bluetooth_settings();
-            }
-            DockEvent::OpenWindowsPowerSettings => {
-                dock.close_all_popups();
-                open_windows_power_settings();
-            }
-            DockEvent::PowerAction(action) => {
-                dock.close_all_popups();
-                execute_power_action(action);
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn apply_tray_command(
-    cmd: TrayCommand,
-    now: Instant,
-    device: &RenderDevice,
-    cfg: &mut MiniGlassConfig,
-    cfg_path: &Path,
-    monitors: &mut Vec<MonitorInfo>,
-    last_hide_native: &mut bool,
-    last_backdrop_cfg_key: &mut BackdropCfgKey,
-    pending_backdrop_refreshes: &mut Vec<Instant>,
-    custom_theme_cache: &mut CustomThemeCache,
-    hotkey_guard: &WinHotkeyGuard,
-    desktop_hook: &DesktopContextHookGuard,
-    dock: &mut DockController,
-    launcher: &mut LauncherController,
-    widgets: &mut WidgetsController,
-    wallpaper: &mut WallpaperController,
-    screensaver: &mut ScreensaverController,
-    settings: &mut SettingsWindow,
-    onboarding: &mut OnboardingWindow,
-    tiling_overlay: &mut TilingOverlay,
-    battery_engine: &mut Option<BatteryEngine>,
-    battery_snap: &mut BatterySnapshot,
-    last_battery_rev: &mut u64,
-    upd_tx: &mpsc::Sender<BgUpdateMsg>,
-    wake_hwnd_raw: isize,
-    update_check_in_progress: &Arc<AtomicBool>,
-    running: &mut bool,
-) {
-    match cmd {
-        TrayCommand::OpenLauncher => {
-            sync_launcher_open_windows(dock, launcher);
-            let _ = launcher.toggle(cfg, None);
-        }
-        TrayCommand::OpenSettings => {
-            let _ = settings.open(monitors);
-        }
-        TrayCommand::ToggleWidgetEdit => {
-            cfg.widgets.edit_mode = !cfg.widgets.edit_mode;
-            let _ = dock.sync_monitors(cfg, monitors);
-            let _ = cfg.save(cfg_path);
-        }
-        TrayCommand::NextWallpaper => {
-            wallpaper.next_wallpaper();
-        }
-        TrayCommand::PreviewScreensaver => {
-            let _ = screensaver.trigger_preview(cfg, monitors);
-        }
-        TrayCommand::RestoreTaskbar => {
-            cfg.taskbar.hide_native = !cfg.taskbar.hide_native;
-            *last_hide_native = cfg.taskbar.hide_native;
-            if cfg.taskbar.hide_native {
-                hide_native_taskbar();
-            } else {
-                restore_native_taskbar();
-            }
-            if dock.sync_monitors(cfg, monitors).unwrap_or(false) {
-                *monitors = enumerate_monitors();
-            }
-            let _ = cfg.save(cfg_path);
-        }
-        TrayCommand::RestoreAllDefaults => {
-            restore_all_defaults(
-                now,
-                device,
-                cfg,
-                cfg_path,
-                monitors,
-                last_hide_native,
-                last_backdrop_cfg_key,
-                pending_backdrop_refreshes,
-                custom_theme_cache,
-                hotkey_guard,
-                desktop_hook,
-                dock,
-                widgets,
-                wallpaper,
-                settings,
-                onboarding,
-                tiling_overlay,
-                battery_engine,
-                battery_snap,
-                last_battery_rev,
-            );
-        }
-        TrayCommand::CheckUpdates => {
-            spawn_update_check(
-                cfg.updater.github_repo.clone(),
-                upd_tx.clone(),
-                wake_hwnd_raw,
-                update_check_in_progress.clone(),
-            );
-        }
-        TrayCommand::Exit => {
-            *running = false;
-        }
-    }
-}
-
-fn lerp_f32(cur: &mut f32, target: f32, rate: f32) -> bool {
-    let diff = (target - *cur).abs();
-    if diff > 0.002 {
-        *cur += (target - *cur) * rate;
-        if (target - *cur).abs() <= 0.002 {
-            *cur = target;
-            false
-        } else {
-            true
-        }
-    } else {
-        *cur = target;
-        false
-    }
-}
-
-fn lerp_rgba(cur: &mut [f32; 4], target: [f32; 4], rate: f32) -> bool {
-    let mut anim = false;
-    for i in 0..4 {
-        anim |= lerp_f32(&mut cur[i], target[i], rate);
-    }
-    anim
-}
-
-struct ThemeAnimator {
-    tokens: ThemeTokens,
-    accent: [f32; 4],
-}
-
-impl ThemeAnimator {
-    fn new(tokens: ThemeTokens, accent: [f32; 4]) -> Self {
-        Self { tokens, accent }
-    }
-
-    fn step(&mut self, target: &ThemeTokens, target_accent: [f32; 4], dt: f32) -> bool {
-        let rate = 1.0 - (-14.0 * dt.clamp(0.001, 0.05)).exp();
-        let mut anim = false;
-        self.tokens.id = target.id.clone();
-        self.tokens.name = target.name.clone();
-        self.tokens.dark = target.dark;
-        self.tokens.oled_pure = target.oled_pure;
-        anim |= lerp_rgba(&mut self.tokens.tint, target.tint, rate);
-        anim |= lerp_rgba(&mut self.tokens.card_tint, target.card_tint, rate);
-        anim |= lerp_rgba(&mut self.tokens.specular, target.specular, rate);
-        anim |= lerp_rgba(&mut self.tokens.text_primary, target.text_primary, rate);
-        anim |= lerp_rgba(&mut self.tokens.text_secondary, target.text_secondary, rate);
-        anim |= lerp_rgba(&mut self.tokens.default_accent, target.default_accent, rate);
-        anim |= lerp_f32(&mut self.tokens.refraction_strength, target.refraction_strength, rate);
-        anim |= lerp_f32(&mut self.tokens.chromatic_strength, target.chromatic_strength, rate);
-        anim |= lerp_f32(&mut self.tokens.blur_radius, target.blur_radius, rate);
-        anim |= lerp_f32(&mut self.tokens.corner_radius, target.corner_radius, rate);
-        anim |= lerp_rgba(&mut self.accent, target_accent, rate);
-        anim
-    }
-}
-
-fn resolve_accent(
-    cfg: &MiniGlassConfig,
-    tokens: &ThemeTokens,
-    wallpaper: &WallpaperController,
-) -> [f32; 4] {
-    match cfg.accent_mode {
-        AccentMode::AdaptiveWallpaper => {
-            if cfg.wallpaper.enabled {
-                wallpaper.current_palette.accent.to_array()
-            } else {
-                tokens.default_accent
-            }
-        }
-        AccentMode::Manual => Rgba::from_hex(&cfg.manual_accent_hex)
-            .map(|c| c.to_array())
-            .unwrap_or(tokens.default_accent),
-    }
-}
-
-fn get_cursor_screen() -> Option<[i32; 2]> {
-    let mut pt = POINT::default();
-    unsafe {
-        if GetCursorPos(&mut pt).is_ok() {
-            return Some([pt.x, pt.y]);
-        }
-    }
-    None
-}
-
-fn current_clock_signature(_use_24h: bool, show_seconds: bool) -> (u16, u16, u16, u16) {
-    let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-    let sec = if show_seconds { st.wSecond } else { 0 };
-    (st.wDay, st.wHour, st.wMinute, sec)
-}
-
-fn rotate_log_file(log_dir: &Path) {
-    let current = log_dir.join("miniglass.log");
-    let prev = log_dir.join("miniglass.prev.log");
-    if current.exists() {
-        let _ = std::fs::remove_file(&prev);
-        let _ = std::fs::rename(&current, &prev);
-    }
-}
-
-struct LogWriterInner {
-    log_dir: PathBuf,
-    file: Option<std::fs::File>,
-    bytes_written: u64,
-    max_bytes: u64,
-}
-
-#[derive(Clone)]
-struct SizeCappedLogWriter {
-    inner: Arc<Mutex<LogWriterInner>>,
-}
-
-impl SizeCappedLogWriter {
-    fn new(log_dir: PathBuf, max_bytes: u64) -> Option<Self> {
-        let file = std::fs::File::create(log_dir.join("miniglass.log")).ok()?;
-        Some(Self {
-            inner: Arc::new(Mutex::new(LogWriterInner {
-                log_dir,
-                file: Some(file),
-                bytes_written: 0,
-                max_bytes,
-            })),
-        })
-    }
-}
-
-struct SizeCappedLogGuard<'a> {
-    inner: &'a Arc<Mutex<LogWriterInner>>,
-}
-
-impl Write for SizeCappedLogGuard<'_> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let Ok(mut st) = self.inner.lock() else {
-            return Ok(buf.len());
-        };
-        if st.max_bytes > 0 && st.bytes_written.saturating_add(buf.len() as u64) > st.max_bytes {
-            if let Some(mut f) = st.file.take() {
-                let _ = f.flush();
-            }
-            let prev = st.log_dir.join("miniglass.prev.log");
-            let cur = st.log_dir.join("miniglass.log");
-            let _ = std::fs::remove_file(&prev);
-            let _ = std::fs::rename(&cur, &prev);
-            st.file = std::fs::File::create(&cur).ok();
-            st.bytes_written = 0;
-        }
-        let Some(file) = st.file.as_mut() else {
-            return Ok(buf.len());
-        };
-        let written = file.write(buf)?;
-        st.bytes_written = st.bytes_written.saturating_add(written as u64);
-        Ok(written)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        let Ok(mut st) = self.inner.lock() else {
-            return Ok(());
-        };
-        if let Some(file) = st.file.as_mut() {
-            file.flush()?;
-        }
-        Ok(())
-    }
-}
-
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SizeCappedLogWriter {
-    type Writer = SizeCappedLogGuard<'a>;
-
-    fn make_writer(&'a self) -> Self::Writer {
-        SizeCappedLogGuard { inner: &self.inner }
-    }
-}
-
-fn append_crash_log_entry(crash_path: &Path, payload: &str, location: &str) {
-    let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-    let entry = format!(
-        "[{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}] PANIC at {location}: {payload}\n",
-        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds
-    );
-    if let Some(parent) = crash_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(crash_path)
-    {
-        let _ = std::io::Write::write_all(&mut file, entry.as_bytes());
-        let _ = std::io::Write::flush(&mut file);
-    }
-}
-
-fn write_panic_crash_log(crash_path: &Path, info: &std::panic::PanicHookInfo<'_>) {
-    let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
-        (*s).to_string()
-    } else if let Some(s) = info.payload().downcast_ref::<String>() {
-        s.clone()
-    } else {
-        "<non-string panic payload>".to_string()
-    };
-    let location = info
-        .location()
-        .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()))
-        .unwrap_or_else(|| "<unknown location>".to_string());
-    append_crash_log_entry(crash_path, &payload, &location);
-}
-
 fn is_device_lost_error(err: &anyhow::Error) -> bool {
     for cause in err.chain() {
         if let Some(win_err) = cause.downcast_ref::<windows::core::Error>() {
@@ -3450,556 +2119,21 @@ fn is_device_lost_error(err: &anyhow::Error) -> bool {
         || msg.contains("D2DERR_RECREATE_TARGET")
 }
 
-fn sync_battery_engine(
-    engine: &mut Option<BatteryEngine>,
-    cfg: &MiniGlassConfig,
-    is_fullscreen: bool,
-) {
-    if cfg.battery.enabled {
-        if let Some(existing) = engine.as_ref() {
-            existing.update_config(cfg.battery.clone());
-            existing.set_fullscreen(is_fullscreen);
-        } else {
-            let started = BatteryEngine::start(cfg.battery.clone());
-            started.set_fullscreen(is_fullscreen);
-            *engine = Some(started);
-        }
-    } else if let Some(mut running) = engine.take() {
-        running.stop();
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn apply_config_changes(
-    cfg: &MiniGlassConfig,
-    cfg_path: &Path,
-    monitors: &mut Vec<MonitorInfo>,
-    last_hide_native: &mut bool,
-    hotkey_guard: &WinHotkeyGuard,
-    desktop_hook: &DesktopContextHookGuard,
-    dock: &mut DockController,
-    widgets: &mut WidgetsController,
-    wallpaper: &mut WallpaperController,
-    battery_engine: &mut Option<BatteryEngine>,
-    is_fullscreen: bool,
-) {
-    if cfg.taskbar.hide_native != *last_hide_native {
-        *last_hide_native = cfg.taskbar.hide_native;
-        if cfg.taskbar.hide_native {
-            hide_native_taskbar();
-        } else {
-            restore_native_taskbar();
-        }
-    }
-    hotkey_guard.set_enabled(cfg.launcher.enabled, cfg.launcher.hotkey_mode);
-    desktop_hook.set_scope(cfg.context_menu.scope);
-    desktop_hook.set_enabled(cfg.context_menu.desktop_enabled && !is_fullscreen);
-    sync_battery_engine(battery_engine, cfg, is_fullscreen);
-    if dock.sync_monitors(cfg, monitors).unwrap_or(false) {
-        *monitors = enumerate_monitors();
-    }
-    dock.refresh_desktop_window_presence(cfg);
-    let _ = widgets.sync_widgets(cfg, monitors);
-    let _ = wallpaper.sync_monitors(cfg, monitors);
-    if cfg.taskbar.hide_native {
-        enforce_native_taskbars_hidden();
-    }
-    let _ = cfg.save(cfg_path);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn handle_widget_events(
-    events: Vec<WidgetEvent>,
-    cfg: &mut MiniGlassConfig,
-    cfg_path: &Path,
-    monitors: &[MonitorInfo],
-    settings: &mut SettingsWindow,
-    dock: &mut DockController,
-    widgets: &mut WidgetsController,
-    battery_engine: Option<&BatteryEngine>,
-) {
-    let mut dirty = false;
-    for ev in events {
-        match ev {
-            WidgetEvent::ConfigureWidget { widget_id, kind } => {
-                settings.focus_desktop_widget(&widget_id);
-                settings.status_banner = format!("Configuring {} widget", kind.display_name());
-                let _ = settings.open_tab(SettingsTab::Widgets, monitors);
-            }
-            WidgetEvent::ToggleEditMode { enabled } => {
-                cfg.widgets.edit_mode = enabled;
-                let _ = dock.sync_monitors(cfg, monitors);
-                dirty = true;
-            }
-            WidgetEvent::SetThemeOverride { widget_id, theme } => {
-                if let Some(inst) = cfg.widgets.instances.iter_mut().find(|i| i.id == widget_id) {
-                    inst.theme_override = theme;
-                }
-                dirty = true;
-            }
-            WidgetEvent::RemoveWidget { widget_id } => {
-                cfg.widgets.instances.retain(|i| i.id != widget_id);
-                let _ = widgets.sync_widgets(cfg, monitors);
-                dirty = true;
-            }
-            WidgetEvent::AddWidget { .. } => {
-                let _ = widgets.sync_widgets(cfg, monitors);
-                dirty = true;
-            }
-            WidgetEvent::RefreshBattery => {
-                if let Some(engine) = battery_engine {
-                    engine.trigger_refresh();
-                }
-            }
-        }
-    }
-    if dirty {
-        widgets.config_dirty = false;
-        let _ = cfg.save(cfg_path);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn handle_launcher_action(
-    act: LauncherAction,
-    now: Instant,
-    device: &RenderDevice,
-    cfg: &mut MiniGlassConfig,
-    cfg_path: &Path,
-    monitors: &mut Vec<MonitorInfo>,
-    last_hide_native: &mut bool,
-    last_backdrop_cfg_key: &mut BackdropCfgKey,
-    pending_backdrop_refreshes: &mut Vec<Instant>,
-    custom_theme_cache: &mut CustomThemeCache,
-    settings: &mut SettingsWindow,
-    dock: &mut DockController,
-    widgets: &mut WidgetsController,
-    wallpaper: &mut WallpaperController,
-    screensaver: &mut ScreensaverController,
-    onboarding: &mut OnboardingWindow,
-    tiling_overlay: &mut TilingOverlay,
-) {
-    match act {
-        LauncherAction::OpenSettings => {
-            let _ = settings.open(monitors);
-        }
-        LauncherAction::OpenLauncherSettings => {
-            let _ = settings.open_tab(SettingsTab::Launcher, monitors);
-        }
-        LauncherAction::ConfigUpdated(new_cfg) => {
-            cfg.launcher = new_cfg;
-            let _ = cfg.save(cfg_path);
-        }
-        LauncherAction::LaunchWidget(action) => {
-            cfg.widgets.enabled = true;
-            let kind = match action.as_str() {
-                "widget:clock_calendar" => Some(WidgetKind::ClockCalendar),
-                "widget:media_player" => Some(WidgetKind::MediaPlayer),
-                "widget:system_monitor" => Some(WidgetKind::SystemMonitor),
-                "widget:todo_notes" => Some(WidgetKind::TodoNotes),
-                "widget:calculator" => Some(WidgetKind::Calculator),
-                "widget:alarm_stopwatch" => Some(WidgetKind::AlarmStopwatch),
-                "widget:battery" => Some(WidgetKind::Battery),
-                _ => None,
-            };
-            if let Some(k) = kind {
-                if let Some(existing) = cfg.widgets.instances.iter_mut().find(|i| i.kind == k) {
-                    existing.visible = true;
-                } else {
-                    let (w, h) = k.default_size();
-                    let id = next_unique_widget_id(&cfg.widgets.instances);
-                    let mon = miniglass_core::cursor_monitor().or_else(|| monitors.first().cloned());
-                    let (mon_id, cx, cy) = if let Some(m) = mon {
-                        let (x, y) = centered_widget_origin_dip(&m, w, h, cfg.widgets.instances.len());
-                        (m.id, x, y)
-                    } else {
-                        (String::new(), 120, 120)
-                    };
-                    cfg.widgets.instances.push(WidgetInstanceConfig {
-                        id,
-                        kind: k,
-                        monitor_id: mon_id,
-                        x: cx,
-                        y: cy,
-                        width: w,
-                        height: h,
-                        opacity: 1.0,
-                        theme_override: None,
-                        visible: true,
-                    });
-                }
-            }
-            let _ = widgets.sync_widgets(cfg, monitors);
-            let _ = cfg.save(cfg_path);
-        }
-        LauncherAction::SystemCommand(cmd) => match cmd.as_str() {
-            "restore_taskbar" => {
-                cfg.taskbar.hide_native = false;
-                *last_hide_native = false;
-                restore_native_taskbar();
-                if dock.sync_monitors(cfg, monitors).unwrap_or(false) {
-                    *monitors = enumerate_monitors();
-                }
-                let _ = cfg.save(cfg_path);
-            }
-            "edit_widgets" => {
-                cfg.widgets.edit_mode = !cfg.widgets.edit_mode;
-                let _ = dock.sync_monitors(cfg, monitors);
-                let _ = cfg.save(cfg_path);
-            }
-            "prev_wallpaper" => wallpaper.prev_wallpaper(),
-            "next_wallpaper" => wallpaper.next_wallpaper(),
-            "screensaver" => {
-                let _ = screensaver.trigger_preview(cfg, monitors);
-            }
-            "theme_liquid" | "theme_matte" | "theme_oled" | "theme_light" => {
-                cfg.theme = match cmd.as_str() {
-                    "theme_liquid" => ThemeId::LiquidGlass,
-                    "theme_matte" => ThemeId::FrostedMatte,
-                    "theme_oled" => ThemeId::OledPure,
-                    _ => ThemeId::CrystalLight,
-                };
-                cfg.active_custom_theme = None;
-                *custom_theme_cache = None;
-                let _ = wallpaper.sync_monitors(cfg, monitors);
-                refresh_backdrops_if_changed(
-                    now,
-                    cfg,
-                    device,
-                    monitors,
-                    wallpaper,
-                    dock,
-                    widgets,
-                    settings,
-                    onboarding,
-                    tiling_overlay,
-                    last_backdrop_cfg_key,
-                    pending_backdrop_refreshes,
-                );
-                let _ = cfg.save(cfg_path);
-            }
-            other => {
-                if let Some(action) = PowerAction::from_id(other) {
-                    execute_power_action(action);
-                }
-            }
-        },
-        LauncherAction::None => {}
-    }
-}
-
-fn spawn_update_check(
-    repo: String,
-    tx: mpsc::Sender<BgUpdateMsg>,
-    wake_hwnd_raw: isize,
-    in_progress: Arc<AtomicBool>,
-) {
-    if in_progress
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return;
-    }
-
-    struct ResetInProgress(Arc<AtomicBool>);
-    impl Drop for ResetInProgress {
-        fn drop(&mut self) {
-            self.0.store(false, Ordering::SeqCst);
-        }
-    }
-
-    let reset = ResetInProgress(in_progress);
-    let spawn_res = std::thread::Builder::new()
-        .name("miniglass-updater".into())
-        .spawn(move || {
-            let _reset = reset;
-            match check_latest_release(&repo, env!("CARGO_PKG_VERSION")) {
-                Ok(None) => {
-                    let _ = tx.send(BgUpdateMsg::Checked(format!(
-                        "Up to date (v{})",
-                        env!("CARGO_PKG_VERSION")
-                    )));
-                }
-                Ok(Some(info)) => match download_and_verify(&info) {
-                    Ok(pkg) => {
-                        let _ = tx.send(BgUpdateMsg::Downloaded {
-                            version: info.version,
-                            pkg,
-                        });
-                    }
-                    Err(e) => {
-                        let _ = tx.send(BgUpdateMsg::Error(e.to_string()));
-                    }
-                },
-                Err(e) => {
-                    let _ = tx.send(BgUpdateMsg::Error(e.to_string()));
-                }
-            }
-            if wake_hwnd_raw != 0 {
-                unsafe {
-                    let _ = PostMessageW(
-                        HWND(wake_hwnd_raw as *mut std::ffi::c_void),
-                        WM_NULL,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
-            }
-        });
-    if spawn_res.is_err() {
-        tracing::warn!("Failed to spawn updater thread");
-    }
-}
-
-fn create_hidden_host_window(
-    tx: mpsc::Sender<HostEvent>,
-    wm_taskbar_created: u32,
-    wm_shell_hook: u32,
-    cfg_path: PathBuf,
-    shutdown_cfg: Arc<Mutex<MiniGlassConfig>>,
-) -> Result<(HWND, Box<HostState>)> {
-    let mut state = Box::new(HostState {
-        tx,
-        wm_taskbar_created,
-        wm_shell_hook,
-        cfg_path,
-        shutdown_cfg,
-    });
-    let state_ptr = &mut *state as *mut HostState as isize;
+fn get_cursor_screen() -> Option<[i32; 2]> {
+    let mut pt = POINT::default();
     unsafe {
-        let hinst = GetModuleHandleW(None)?;
-        let cls = w!("MiniGlassHostWindow");
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(host_wnd_proc),
-            hInstance: hinst.into(),
-            lpszClassName: cls,
-            ..Default::default()
-        };
-        let _ = RegisterClassExW(&wc);
-        let hwnd = CreateWindowExW(
-            Default::default(),
-            cls,
-            w!("MiniGlassHost"),
-            Default::default(),
-            0,
-            0,
-            0,
-            0,
-            None,
-            None,
-            hinst,
-            Some(state_ptr as *const _),
-        )?;
-        Ok((hwnd, state))
+        if GetCursorPos(&mut pt).is_ok() {
+            return Some([pt.x, pt.y]);
+        }
     }
+    None
 }
 
-unsafe extern "system" fn host_wnd_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    if msg == WM_NCCREATE {
-        let cs = &*(lparam.0 as *const CREATESTRUCTW);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
-    }
-
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut HostState;
-    if !ptr.is_null() {
-        let st = &*ptr;
-        if st.wm_taskbar_created != 0 && msg == st.wm_taskbar_created {
-            let _ = st.tx.send(HostEvent::TaskbarCreated);
-            return LRESULT(0);
-        }
-        if st.wm_shell_hook != 0 && msg == st.wm_shell_hook {
-            if wparam.0 == HSHELL_FLASH {
-                let _ = st.tx.send(HostEvent::WindowFlashing(lparam.0));
-            }
-            return LRESULT(0);
-        }
-        if msg == WM_CLIPBOARDUPDATE {
-            let _ = st.tx.send(HostEvent::ClipboardUpdated);
-            return LRESULT(0);
-        }
-        if msg == WM_POWERBROADCAST {
-            let _ = st.tx.send(HostEvent::PowerStatusChanged);
-            if wparam.0 == PBT_APMSUSPEND {
-                let _ = st.tx.send(HostEvent::PowerSuspend);
-            } else if matches!(wparam.0, PBT_APMRESUMESUSPEND | PBT_APMRESUMEAUTOMATIC) {
-                let _ = st.tx.send(HostEvent::DisplayChanged);
-            }
-        }
-        if msg == WM_HOTKEY {
-            let dir = match wparam.0 as i32 {
-                HOTKEY_TILE_LEFT => Some(TilingDirection::Left),
-                HOTKEY_TILE_RIGHT => Some(TilingDirection::Right),
-                HOTKEY_TILE_UP => Some(TilingDirection::Up),
-                HOTKEY_TILE_DOWN => Some(TilingDirection::Down),
-                _ => None,
-            };
-            if let Some(dir) = dir {
-                let _ = st.tx.send(HostEvent::TilingArrow(dir));
-                return LRESULT(0);
-            }
-        }
-        if msg == WM_OPEN_SETTINGS {
-            let _ = st.tx.send(HostEvent::OpenSettings);
-            return LRESULT(0);
-        }
-        if msg == WM_DISPLAYCHANGE || msg == WM_DPICHANGED {
-            let _ = st.tx.send(HostEvent::DisplayChanged);
-        }
-        if msg == WM_SETTINGCHANGE && wparam.0 == SPI_SETWORKAREA.0 as usize {
-            let _ = st.tx.send(HostEvent::WorkAreaChanged);
-        }
-        if (msg == WM_SETTINGCHANGE && wparam.0 == SPI_SETDESKWALLPAPER.0 as usize)
-            || msg == WM_THEMECHANGED
-        {
-            let _ = st.tx.send(HostEvent::WallpaperChanged);
-        }
-        if msg == WM_SETTINGCHANGE || msg == WM_THEMECHANGED {
-            let _ = st.tx.send(HostEvent::ThemeSettingChanged);
-        }
-        if msg == WM_TRAY_CALLBACK {
-            let event = (lparam.0 & 0xFFFF) as u32;
-            if matches!(
-                event,
-                WM_RBUTTONUP | WM_LBUTTONUP | WM_CONTEXTMENU | WM_LBUTTONDBLCLK
-            ) {
-                let _ = st.tx.send(HostEvent::TrayClick(event));
-            }
-            return LRESULT(0);
-        }
-    }
-
-    if msg == WM_QUERYENDSESSION {
-        return LRESULT(1);
-    }
-    if msg == WM_ENDSESSION {
-        if wparam.0 != 0 {
-            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut HostState;
-            if let Some(st) = ptr.as_ref() {
-                if let Ok(guard) = st.shutdown_cfg.try_lock() {
-                    let _ = guard.save(&st.cfg_path);
-                }
-            }
-            remove_all_reserved_appbars();
-            restore_native_taskbar();
-        }
-        return LRESULT(0);
-    }
-    if msg == WM_DESTROY {
-        PostQuitMessage(0);
-        return LRESULT(0);
-    }
-    DefWindowProcW(hwnd, msg, wparam, lparam)
+fn current_clock_signature(_use_24h: bool, show_seconds: bool) -> (u16, u16, u16, u16) {
+    let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    let sec = if show_seconds { st.wSecond } else { 0 };
+    (st.wDay, st.wHour, st.wMinute, sec)
 }
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct NativeWallpaperSig {
-    path: String,
-    file_stamp: Option<(u64, u128)>,
-    transcoded_stamp: Option<(u64, u128)>,
-}
-
-fn file_stamp(path: &Path) -> Option<(u64, u128)> {
-    let meta = std::fs::metadata(path).ok()?;
-    let modified = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    Some((meta.len(), modified))
-}
-
-fn native_wallpaper_signature() -> NativeWallpaperSig {
-    let mut buf = [0u16; 520];
-    let ok = unsafe {
-        SystemParametersInfoW(
-            SPI_GETDESKWALLPAPER,
-            buf.len() as u32,
-            Some(buf.as_mut_ptr() as *mut _),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        )
-        .is_ok()
-    };
-    let path = if ok {
-        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        String::from_utf16_lossy(&buf[..end])
-    } else {
-        String::new()
-    };
-    let file_stamp_val = if path.is_empty() {
-        None
-    } else {
-        file_stamp(Path::new(&path))
-    };
-    let transcoded_stamp = std::env::var_os("APPDATA").and_then(|appdata| {
-        let p = PathBuf::from(appdata).join(r"Microsoft\Windows\Themes\TranscodedWallpaper");
-        file_stamp(&p)
-    });
-    NativeWallpaperSig {
-        path,
-        file_stamp: file_stamp_val,
-        transcoded_stamp,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn apply_clean_backdrops(
-    cfg: &MiniGlassConfig,
-    device: &RenderDevice,
-    monitors: &[MonitorInfo],
-    wallpaper: &WallpaperController,
-    dock: &mut DockController,
-    widgets: &mut WidgetsController,
-    settings: &mut SettingsWindow,
-    onboarding: &mut OnboardingWindow,
-    tiling_overlay: &mut TilingOverlay,
-) -> bool {
-    let mbs = if cfg.wallpaper.enabled {
-        wallpaper.monitor_backdrops()
-    } else {
-        load_native_wallpaper_backdrops(device, monitors)
-    };
-    if mbs.is_empty() {
-        return false;
-    }
-    dock.apply_monitor_backdrops(cfg, &mbs);
-    widgets.apply_monitor_backdrops(&mbs);
-    settings.apply_monitor_backdrops(&mbs);
-    onboarding.apply_monitor_backdrops(&mbs);
-    tiling_overlay.apply_monitor_backdrops(&mbs);
-    true
-}
-
-fn schedule_backdrop_refresh(
-    queue: &mut Vec<Instant>,
-    now: Instant,
-    with_fade_followup: bool,
-) {
-    let push_coalesced = |q: &mut Vec<Instant>, target: Instant, window_ms: u64| {
-        if !q.iter().any(|&t| {
-            t.saturating_duration_since(target) < Duration::from_millis(window_ms)
-                && target.saturating_duration_since(t) < Duration::from_millis(window_ms)
-        }) {
-            q.push(target);
-        }
-    };
-    let first = now + Duration::from_millis(if with_fade_followup { 30 } else { 20 });
-    push_coalesced(queue, first, 25);
-    if with_fade_followup {
-        push_coalesced(queue, now + Duration::from_millis(260), 80);
-        push_coalesced(queue, now + Duration::from_millis(620), 80);
-    }
-    queue.sort();
-    queue.truncate(3);
-}
-
 fn has_visible_dock_widget(
     cfg: &MiniGlassConfig,
     monitors: &[MonitorInfo],
@@ -4084,36 +2218,6 @@ impl FpsTracker {
 
     fn fps(&self) -> f32 {
         self.smoothed_fps
-    }
-}
-
-fn sync_tiling_hotkeys(host_hwnd: HWND, enabled: bool, registered: &mut bool) {
-    if host_hwnd.0.is_null() || enabled == *registered {
-        return;
-    }
-    let bindings = [
-        (HOTKEY_TILE_LEFT, VK_LEFT.0 as u32),
-        (HOTKEY_TILE_RIGHT, VK_RIGHT.0 as u32),
-        (HOTKEY_TILE_UP, VK_UP.0 as u32),
-        (HOTKEY_TILE_DOWN, VK_DOWN.0 as u32),
-    ];
-    if enabled {
-        let mods = HOT_KEY_MODIFIERS(MOD_WIN.0 | MOD_ALT.0 | MOD_NOREPEAT.0);
-        for (id, vk) in bindings {
-            unsafe {
-                if let Err(err) = RegisterHotKey(host_hwnd, id, mods, vk) {
-                    tracing::debug!("Could not register tiling hotkey id={id} vk={vk}: {err}");
-                }
-            }
-        }
-        *registered = true;
-    } else {
-        for (id, _) in bindings {
-            unsafe {
-                let _ = UnregisterHotKey(host_hwnd, id);
-            }
-        }
-        *registered = false;
     }
 }
 
@@ -4244,86 +2348,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn backdrop_refresh_schedule_deduplicates_and_keeps_fade_followup() {
-        let base = Instant::now();
-        let mut q = Vec::new();
-        schedule_backdrop_refresh(&mut q, base, true);
-        assert_eq!(q.len(), 3);
-        assert_eq!(q[0], base + Duration::from_millis(30));
-        assert_eq!(q[1], base + Duration::from_millis(260));
-        assert_eq!(q[2], base + Duration::from_millis(620));
-
-        // Duplicate call within coalescing window keeps queue bounded cleanly.
-        schedule_backdrop_refresh(&mut q, base + Duration::from_millis(10), true);
-        assert_eq!(q.len(), 3);
-    }
-
-    #[test]
-    fn log_rotation_moves_current_to_prev_and_replaces_old_prev() {
-        let dir = std::env::temp_dir().join("miniglass_log_rotation_test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let cur = dir.join("miniglass.log");
-        let prev = dir.join("miniglass.prev.log");
-        std::fs::write(&cur, "session-1").unwrap();
-        rotate_log_file(&dir);
-        assert!(!cur.exists());
-        assert_eq!(std::fs::read_to_string(&prev).unwrap(), "session-1");
-
-        std::fs::write(&cur, "session-2").unwrap();
-        rotate_log_file(&dir);
-        assert!(!cur.exists());
-        assert_eq!(std::fs::read_to_string(&prev).unwrap(), "session-2");
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn size_capped_log_writer_rotates_when_limit_exceeded() {
-        let dir = std::env::temp_dir().join("miniglass_size_capped_log_test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let writer = SizeCappedLogWriter::new(dir.clone(), 10).unwrap();
-        {
-            use tracing_subscriber::fmt::MakeWriter;
-            let mut w = writer.make_writer();
-            w.write_all(b"12345678").unwrap();
-            w.write_all(b"abcdef").unwrap();
-            w.flush().unwrap();
-        }
-        drop(writer);
-
-        assert_eq!(
-            std::fs::read_to_string(dir.join("miniglass.prev.log")).unwrap(),
-            "12345678"
-        );
-        assert_eq!(
-            std::fs::read_to_string(dir.join("miniglass.log")).unwrap(),
-            "abcdef"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn crash_log_appends_timestamped_entries() {
-        let dir = std::env::temp_dir().join("miniglass_crash_log_test");
-        let _ = std::fs::remove_dir_all(&dir);
-        let crash_path = dir.join("miniglass-crash.log");
-
-        append_crash_log_entry(&crash_path, "boom-1", "src/main.rs:42:5");
-        append_crash_log_entry(&crash_path, "boom-2", "src/dock.rs:99:1");
-        let contents = std::fs::read_to_string(&crash_path).unwrap();
-        assert!(contents.contains("PANIC at src/main.rs:42:5: boom-1"));
-        assert!(contents.contains("PANIC at src/dock.rs:99:1: boom-2"));
-        assert_eq!(contents.lines().count(), 2);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn is_device_lost_error_detects_win32_hresults_and_wrapped_chains() {
         let removed: anyhow::Error =
             windows::core::Error::from(windows::core::HRESULT(0x887A_0005u32 as i32)).into();
@@ -4337,81 +2361,6 @@ mod tests {
         let unrelated: anyhow::Error =
             windows::core::Error::from(windows::core::HRESULT(0x8000_4005u32 as i32)).into();
         assert!(!is_device_lost_error(&unrelated));
-    }
-
-    #[test]
-    fn target_tokens_respect_custom_theme_schedule_and_battery_policy() {
-        let mut cfg = MiniGlassConfig {
-            theme: ThemeId::LiquidGlass,
-            active_custom_theme: Some("aurora".into()),
-            ..Default::default()
-        };
-        cfg.automation.theme_schedule_mode = ThemeScheduleMode::Manual;
-
-        let mut custom = ThemeTokens::from_preset(ThemeId::FrostedMatte);
-        custom.id = "aurora".into();
-        custom.name = "Aurora".into();
-        custom.blur_radius = 24.0;
-
-        let ac_battery = SystemBatteryStatus {
-            has_battery: true,
-            percent: 80,
-            ac_online: true,
-            is_charging: false,
-            battery_saver: false,
-            remaining_secs: None,
-            power_mode: miniglass_core::PowerPerformanceMode::Balanced,
-            ..Default::default()
-        };
-
-        let (tokens, policy) = resolve_target_tokens_with_loader(
-            &cfg,
-            14,
-            Some(true),
-            ac_battery,
-            |_| custom.clone(),
-        );
-        assert_eq!(tokens.id, "aurora");
-        assert!(!policy.active);
-        assert_eq!(tokens.blur_radius, 24.0);
-
-        // Battery saver with reduce_blur + override_theme overrides custom theme without mutating cfg
-        cfg.automation.battery_saver_enabled = true;
-        cfg.automation.battery_reduce_blur = true;
-        cfg.automation.battery_pause_wallpaper_rotation = true;
-        cfg.automation.battery_target_theme = Some(ThemeId::OledPure);
-
-        let on_battery = SystemBatteryStatus {
-            ac_online: false,
-            ..ac_battery
-        };
-        let (bat_tokens, bat_policy) = resolve_target_tokens_with_loader(
-            &cfg,
-            14,
-            Some(true),
-            on_battery,
-            |_| custom.clone(),
-        );
-        assert!(bat_policy.active);
-        assert!(bat_policy.pause_wallpaper_rotation);
-        assert!(bat_policy.reduce_blur);
-        assert_eq!(bat_tokens.id, ThemeTokens::from_preset(ThemeId::OledPure).id);
-        assert!(bat_tokens.blur_radius <= 8.0);
-        assert_eq!(cfg.theme, ThemeId::LiquidGlass);
-        assert_eq!(cfg.active_custom_theme.as_deref(), Some("aurora"));
-
-        // Without override_theme, reduce_blur lowers custom blur radius safely
-        cfg.automation.battery_target_theme = None;
-        let (reduced_custom, _) = resolve_target_tokens_with_loader(
-            &cfg,
-            14,
-            Some(true),
-            on_battery,
-            |_| custom.clone(),
-        );
-        assert_eq!(reduced_custom.id, "aurora");
-        assert!(reduced_custom.blur_radius < custom.blur_radius);
-        assert!(reduced_custom.blur_radius <= 8.0);
     }
 
     #[test]

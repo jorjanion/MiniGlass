@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use windows::core::w;
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN, D2D_POINT_2F,
@@ -15,9 +15,8 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FileOpenDialog, FileSaveDialog, IFileOpenDialog, IFileSaveDialog, IShellItem, BROWSEINFOW,
-    FOS_FILEMUSTEXIST, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, SHBrowseForFolderW,
-    SHGetPathFromIDListW, SIGDN_FILESYSPATH,
+    FileOpenDialog, FileSaveDialog, IFileDialog, IFileOpenDialog, IFileSaveDialog, IShellItem,
+    FOS_FILEMUSTEXIST, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
 };
 
 use miniglass_core::i18n::{tr, Language};
@@ -569,147 +568,101 @@ pub(super) fn draw_compact_btn(
     }
 }
 
-pub(super) fn browse_for_folder(owner: HWND) -> Option<String> {
-    unsafe {
-        let bi = BROWSEINFOW {
-            hwndOwner: owner,
-            lpszTitle: w!("Select Wallpaper Folder for MiniGlass"),
-            ulFlags: 0x0041, // BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE
-            ..Default::default()
-        };
-        let pidl = SHBrowseForFolderW(&bi);
-        if pidl.is_null() {
-            return None;
-        }
-        let mut buf = [0u16; 260];
-        let ok = SHGetPathFromIDListW(pidl, &mut buf).as_bool();
-        CoTaskMemFree(Some(pidl as *const _));
-        if ok {
-            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-            Some(String::from_utf16_lossy(&buf[..len]))
-        } else {
-            None
-        }
-    }
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-pub(super) fn pick_export_toml_path(owner: HWND) -> Option<PathBuf> {
-    unsafe {
-        let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
-        let res = (|| -> Option<PathBuf> {
-            let dialog: IFileSaveDialog =
-                CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-            let filter = [COMDLG_FILTERSPEC {
-                pszName: w!("MiniGlass Config (*.toml)"),
-                pszSpec: w!("*.toml"),
-            }];
-            let _ = dialog.SetFileTypes(&filter);
-            let _ = dialog.SetFileTypeIndex(1);
-            let _ = dialog.SetDefaultExtension(w!("toml"));
-            let _ = dialog.SetFileName(w!("miniglass-config.toml"));
-            let _ = dialog.SetTitle(w!("Export MiniGlass Configuration"));
-            if let Ok(opts) = dialog.GetOptions() {
-                let _ = dialog.SetOptions(opts | FOS_OVERWRITEPROMPT | FOS_PATHMUSTEXIST);
-            }
-            dialog.Show(owner).ok()?;
-            let item: IShellItem = dialog.GetResult().ok()?;
-            let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-            let path = pwstr.to_string().ok().map(PathBuf::from);
-            CoTaskMemFree(Some(pwstr.0 as *const _));
-            path
-        })();
-        if com_ok {
-            CoUninitialize();
-        }
-        res
+/// Runs a modal COM `IFileDialog` with common title, filters, extension, and options setup.
+unsafe fn run_file_dialog(
+    dialog: &IFileDialog,
+    owner: HWND,
+    title: &str,
+    filters: &[(&str, &str)],
+    default_ext: Option<&str>,
+    default_name: Option<&str>,
+    extra_options: windows::Win32::UI::Shell::FILEOPENDIALOGOPTIONS,
+) -> Option<PathBuf> {
+    let owned_filters: Vec<(Vec<u16>, Vec<u16>)> = filters
+        .iter()
+        .map(|(name, spec)| (to_wide_null(name), to_wide_null(spec)))
+        .collect();
+    if !owned_filters.is_empty() {
+        let specs: Vec<COMDLG_FILTERSPEC> = owned_filters
+            .iter()
+            .map(|(name, spec)| COMDLG_FILTERSPEC {
+                pszName: PCWSTR(name.as_ptr()),
+                pszSpec: PCWSTR(spec.as_ptr()),
+            })
+            .collect();
+        let _ = dialog.SetFileTypes(&specs);
+        let _ = dialog.SetFileTypeIndex(1);
     }
+    if let Some(ext) = default_ext {
+        let ext_w = to_wide_null(ext);
+        let _ = dialog.SetDefaultExtension(PCWSTR(ext_w.as_ptr()));
+    }
+    if let Some(name) = default_name {
+        let name_w = to_wide_null(name);
+        let _ = dialog.SetFileName(PCWSTR(name_w.as_ptr()));
+    }
+    let title_w = to_wide_null(title);
+    let _ = dialog.SetTitle(PCWSTR(title_w.as_ptr()));
+    if let Ok(opts) = dialog.GetOptions() {
+        let _ = dialog.SetOptions(opts | extra_options);
+    }
+    dialog.Show(owner).ok()?;
+    let item: IShellItem = dialog.GetResult().ok()?;
+    let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+    let path = pwstr.to_string().ok().map(PathBuf::from);
+    CoTaskMemFree(Some(pwstr.0 as *const _));
+    path
 }
 
-pub(super) fn pick_import_toml_path(owner: HWND) -> Option<PathBuf> {
-    unsafe {
-        let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
-        let res = (|| -> Option<PathBuf> {
-            let dialog: IFileOpenDialog =
-                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-            let filter = [COMDLG_FILTERSPEC {
-                pszName: w!("MiniGlass Config (*.toml)"),
-                pszSpec: w!("*.toml"),
-            }];
-            let _ = dialog.SetFileTypes(&filter);
-            let _ = dialog.SetFileTypeIndex(1);
-            let _ = dialog.SetDefaultExtension(w!("toml"));
-            let _ = dialog.SetTitle(w!("Import MiniGlass Configuration"));
-            if let Ok(opts) = dialog.GetOptions() {
-                let _ = dialog.SetOptions(opts | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST);
-            }
-            dialog.Show(owner).ok()?;
-            let item: IShellItem = dialog.GetResult().ok()?;
-            let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-            let path = pwstr.to_string().ok().map(PathBuf::from);
-            CoTaskMemFree(Some(pwstr.0 as *const _));
-            path
-        })();
-        if com_ok {
-            CoUninitialize();
-        }
-        res
-    }
-}
-
-pub(super) fn pick_export_diagnostics_zip_path(owner: HWND) -> Option<PathBuf> {
-    unsafe {
-        let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
-        let res = (|| -> Option<PathBuf> {
-            let dialog: IFileSaveDialog =
-                CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-            let filter = [COMDLG_FILTERSPEC {
-                pszName: w!("MiniGlass Diagnostics (*.zip)"),
-                pszSpec: w!("*.zip"),
-            }];
-            let _ = dialog.SetFileTypes(&filter);
-            let _ = dialog.SetFileTypeIndex(1);
-            let _ = dialog.SetDefaultExtension(w!("zip"));
-            let _ = dialog.SetFileName(w!("miniglass-diagnostics.zip"));
-            let _ = dialog.SetTitle(w!("Export MiniGlass Diagnostics"));
-            if let Ok(opts) = dialog.GetOptions() {
-                let _ = dialog.SetOptions(opts | FOS_OVERWRITEPROMPT | FOS_PATHMUSTEXIST);
-            }
-            dialog.Show(owner).ok()?;
-            let item: IShellItem = dialog.GetResult().ok()?;
-            let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-            let path = pwstr.to_string().ok().map(PathBuf::from);
-            CoTaskMemFree(Some(pwstr.0 as *const _));
-            path
-        })();
-        if com_ok {
-            CoUninitialize();
-        }
-        res
-    }
-}
-
-pub(super) fn pick_video_file_path(owner: HWND) -> Option<PathBuf> {
+/// Opens a modal COM `IFileOpenDialog` for picking either a file or a folder (`pick_folder = true`).
+pub(super) fn pick_open_path(
+    owner: HWND,
+    title: &str,
+    filters: &[(&str, &str)],
+    default_ext: Option<&str>,
+    pick_folder: bool,
+) -> Option<PathBuf> {
     unsafe {
         let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
         let res = (|| -> Option<PathBuf> {
             let dialog: IFileOpenDialog =
                 CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-            let filter = [COMDLG_FILTERSPEC {
-                pszName: w!("Video Files (*.mp4, *.webm)"),
-                pszSpec: w!("*.mp4;*.webm"),
-            }];
-            let _ = dialog.SetFileTypes(&filter);
-            let _ = dialog.SetFileTypeIndex(1);
-            let _ = dialog.SetTitle(w!("Select Video Wallpaper"));
-            if let Ok(opts) = dialog.GetOptions() {
-                let _ = dialog.SetOptions(opts | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST);
+            let mut opts = FOS_PATHMUSTEXIST;
+            if pick_folder {
+                opts |= FOS_PICKFOLDERS;
+            } else {
+                opts |= FOS_FILEMUSTEXIST;
             }
-            dialog.Show(owner).ok()?;
-            let item: IShellItem = dialog.GetResult().ok()?;
-            let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-            let path = pwstr.to_string().ok().map(PathBuf::from);
-            CoTaskMemFree(Some(pwstr.0 as *const _));
-            path
+            let base: IFileDialog = windows::core::Interface::cast(&dialog).ok()?;
+            run_file_dialog(&base, owner, title, filters, default_ext, None, opts)
+        })();
+        if com_ok {
+            CoUninitialize();
+        }
+        res
+    }
+}
+
+/// Opens a modal COM `IFileSaveDialog` for choosing an output file path.
+pub(super) fn pick_save_path(
+    owner: HWND,
+    title: &str,
+    filters: &[(&str, &str)],
+    default_ext: Option<&str>,
+    default_name: Option<&str>,
+) -> Option<PathBuf> {
+    unsafe {
+        let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let res = (|| -> Option<PathBuf> {
+            let dialog: IFileSaveDialog =
+                CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            let opts = FOS_OVERWRITEPROMPT | FOS_PATHMUSTEXIST;
+            let base: IFileDialog = windows::core::Interface::cast(&dialog).ok()?;
+            run_file_dialog(&base, owner, title, filters, default_ext, default_name, opts)
         })();
         if com_ok {
             CoUninitialize();

@@ -8,7 +8,7 @@ use std::sync::{mpsc, Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use miniglass_core::config::ContextMenuScope;
-use miniglass_core::i18n::{tr, truncate_chars, Language};
+use miniglass_core::i18n::{tr, truncate_chars};
 use miniglass_core::{copy_text_to_clipboard, system32_exe, MiniGlassConfig, ThemeId, WidgetKind};
 use miniglass_render::{
     show_glass_context_menu, GlassMenuTheme, MenuIcon, MenuItem, RenderDevice,
@@ -1563,18 +1563,6 @@ fn truncate_header(raw: &str, max_chars: usize) -> String {
     truncate_chars(raw, max_chars)
 }
 
-fn localized_desktop_widget_name(kind: WidgetKind, lang: Language) -> &'static str {
-    match kind {
-        WidgetKind::MediaPlayer => tr(lang, "widgets.media_player"),
-        WidgetKind::ClockCalendar => tr(lang, "widgets.clock_calendar"),
-        WidgetKind::TodoNotes => tr(lang, "widgets.todo_notes"),
-        WidgetKind::Calculator => tr(lang, "widgets.calculator"),
-        WidgetKind::AlarmStopwatch => tr(lang, "widgets.alarm_stopwatch"),
-        WidgetKind::SystemMonitor => tr(lang, "widgets.system_monitor"),
-        WidgetKind::Battery => tr(lang, "widgets.battery"),
-    }
-}
-
 const CMD_NEW_FOLDER: u32 = 5001;
 const CMD_NEW_TEXT_DOC: u32 = 5002;
 const CMD_REFRESH_DESKTOP: u32 = 5003;
@@ -2220,7 +2208,7 @@ fn build_desktop_empty_menu_items(
         .map(|(i, k)| {
             MenuItem::action(
                 CMD_ADD_WIDGET_BASE + i as u32,
-                localized_desktop_widget_name(*k, lang),
+                crate::settings_ui::localized_widget_kind_name(*k, lang),
             )
             .with_icon(MenuIcon::Widgets)
         })
@@ -2511,6 +2499,7 @@ pub fn show_context_menu_for_trigger(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use miniglass_core::i18n::Language;
 
     #[test]
     fn unique_desktop_entry_name_increments_cleanly() {
