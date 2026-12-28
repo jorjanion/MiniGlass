@@ -2,6 +2,17 @@
 
 All notable changes to MiniGlass are documented in this file.
 
+## [1.0.8] - 2026-12-28
+
+### Fixed
+- Updated `batterydock-core` to `08a9c28`, bringing gamepad input activity tracking for DualSense, XInput, and Nintendo controllers so active controllers no longer enter sleep mode prematurely.
+- Improved peripheral battery autonomy estimation by resetting samples on charging state transitions, reconnects, and OS suspend/resume gaps, measuring full bucket intervals for quantized battery percentages, and excluding sleep intervals from active discharge rates (via `batterydock-core`).
+- Kept racing wheels and VR headsets awake during active audio playback (via `batterydock-core`).
+- Hardened the Logitech G HUB WebSocket decoder against integer overflow and unbounded buffering, and redacted Bluetooth MAC addresses across all PnP instance ID segments in hardware diagnostics (via `batterydock-core`).
+
+### Performance
+- Coalesced HID device enumeration per poll cycle with automatic `HidApi` initialization retry on failure (via `batterydock-core`).
+
 ## [1.0.7] - 2026-12-27
 
 ### Changed
