@@ -329,12 +329,14 @@ fn current_username() -> String {
     std::env::var("USERNAME").unwrap_or_default()
 }
 
-/// Writes the diagnostics archive using `log_dir` as the folder that holds the log files.
-pub fn export_diagnostics_zip_from_dir(
+/// Writes the diagnostics archive using `log_dir` as the folder that holds the log files,
+/// optionally bundling an anonymized hardware/battery diagnostics report (`battery_diagnostics.md`).
+pub fn export_diagnostics_zip_with_hardware(
     dest_path: &Path,
     cfg: &MiniGlassConfig,
     log_dir: &Path,
     snapshot: Option<&DiagnosticsSnapshot>,
+    hardware_report: Option<&str>,
 ) -> anyhow::Result<()> {
     if let Some(parent) = dest_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -379,8 +381,24 @@ pub fn export_diagnostics_zip_from_dir(
     zip.start_file("diagnostics.txt", options)?;
     zip.write_all(report.as_bytes())?;
 
+    if let Some(hw) = hardware_report {
+        let scrubbed_hw = redact_pii(hw, &username, profile_leaf.as_deref(), &computer);
+        zip.start_file("battery_diagnostics.md", options)?;
+        zip.write_all(scrubbed_hw.as_bytes())?;
+    }
+
     zip.finish()?;
     Ok(())
+}
+
+/// Writes the diagnostics archive using `log_dir` as the folder that holds the log files.
+pub fn export_diagnostics_zip_from_dir(
+    dest_path: &Path,
+    cfg: &MiniGlassConfig,
+    log_dir: &Path,
+    snapshot: Option<&DiagnosticsSnapshot>,
+) -> anyhow::Result<()> {
+    export_diagnostics_zip_with_hardware(dest_path, cfg, log_dir, snapshot, None)
 }
 
 /// Packages the logs (`miniglass.log`, `miniglass.prev.log`, `miniglass-crash.log`) and an
@@ -564,6 +582,27 @@ mod tests {
             .unwrap();
         assert!(!config_text.contains("private words"));
         assert!(!config_text.contains("Springfield"));
+        let _ = std::fs::remove_dir_all(&log_dir);
+    }
+
+    #[test]
+    fn zip_bundles_battery_diagnostics_when_provided() {
+        let log_dir = temp_dir("logs_hw");
+        std::fs::write(log_dir.join("miniglass.log"), "ok").unwrap();
+        let dest = log_dir.join("out").join("diag_hw.zip");
+
+        let cfg = MiniGlassConfig::default();
+        let hw = "### MiniGlass Hardware Diagnostics\nVID_046D PID_0ADF | UsagePage=0xFF00\n";
+        export_diagnostics_zip_with_hardware(&dest, &cfg, &log_dir, None, Some(hw)).unwrap();
+
+        let mut archive = zip::ZipArchive::new(File::open(&dest).unwrap()).unwrap();
+        let mut hw_text = String::new();
+        archive
+            .by_name("battery_diagnostics.md")
+            .unwrap()
+            .read_to_string(&mut hw_text)
+            .unwrap();
+        assert!(hw_text.contains("VID_046D PID_0ADF"));
         let _ = std::fs::remove_dir_all(&log_dir);
     }
 }

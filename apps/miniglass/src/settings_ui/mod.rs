@@ -158,6 +158,7 @@ pub enum SettingsEvent {
     SyncOnlineWallpaperPack,
     RefreshBattery,
     ExportBatteryDiagnostics,
+    ExportDiagnosticsZip(std::path::PathBuf),
     OpenLaunchpadEdit,
     QuitApp,
 }
@@ -305,6 +306,10 @@ impl SettingsWindow {
                 self.dirty = true;
             }
         }
+    }
+
+    pub fn diagnostics(&self) -> &DiagnosticsSnapshot {
+        &self.diagnostics
     }
 
     pub fn take_open_onboarding_request(&mut self) -> bool {

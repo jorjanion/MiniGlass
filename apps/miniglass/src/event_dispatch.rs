@@ -6,6 +6,8 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_NULL};
 
 use miniglass_battery::{build_hardware_diagnostics_report, BatteryEngine};
+use miniglass_core::diagnostics::export_diagnostics_zip_with_hardware;
+use miniglass_core::i18n::tr;
 use miniglass_core::{
     enforce_native_taskbars_hidden, enumerate_monitors, execute_power_action, hide_native_taskbar,
     open_windows_bluetooth_settings, open_windows_network_settings, open_windows_power_settings,
@@ -289,6 +291,30 @@ pub(crate) fn handle_settings_event(
                 }
                 Err(err) => {
                     app.settings.status_banner = format!("Diagnostics export failed: {err}");
+                }
+            }
+        }
+        SettingsEvent::ExportDiagnosticsZip(path) => {
+            let hw_report = build_hardware_diagnostics_report(&app.battery_snap.devices);
+            match export_diagnostics_zip_with_hardware(
+                &path,
+                app.cfg,
+                &MiniGlassConfig::config_dir(),
+                Some(app.settings.diagnostics()),
+                Some(&hw_report),
+            ) {
+                Ok(()) => {
+                    app.settings.status_banner = format!(
+                        "{}: {}",
+                        tr(app.cfg.language, "diagnostics.exported"),
+                        path.display()
+                    );
+                }
+                Err(err) => {
+                    app.settings.status_banner = format!(
+                        "{}: {err}",
+                        tr(app.cfg.language, "diagnostics.export_failed")
+                    );
                 }
             }
         }

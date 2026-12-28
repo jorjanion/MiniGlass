@@ -4,7 +4,6 @@ use miniglass_core::autostart::set_autostart;
 use miniglass_core::config::{
     ContextMenuConfig, DockStackConfig, LauncherHotkeyMode, WallpaperPackMode,
 };
-use miniglass_core::diagnostics::export_diagnostics_zip_from_dir;
 use miniglass_core::i18n::tr;
 use miniglass_core::profiles::sanitize_imported_config;
 use miniglass_core::{
@@ -1131,30 +1130,18 @@ impl SettingsWindow {
             HitBtn::CheckUpdatesNow => SettingsEvent::CheckUpdatesNow,
             HitBtn::ExportDiagnosticsZip => {
                 let hwnd = self.surface.as_ref().map(|s| s.hwnd).unwrap_or_default();
-                if let Some(path) = pick_save_path(hwnd, "Export MiniGlass Diagnostics", &[("MiniGlass Diagnostics (*.zip)", "*.zip")], Some("zip"), Some("miniglass-diagnostics.zip")) {
-                    match export_diagnostics_zip_from_dir(
-                        &path,
-                        cfg,
-                        &MiniGlassConfig::config_dir(),
-                        Some(&self.diagnostics),
-                    ) {
-                        Ok(()) => {
-                            self.status_banner = format!(
-                                "{}: {}",
-                                tr(cfg.language, "diagnostics.exported"),
-                                path.display()
-                            );
-                        }
-                        Err(err) => {
-                            self.status_banner = format!(
-                                "{}: {err}",
-                                tr(cfg.language, "diagnostics.export_failed")
-                            );
-                        }
-                    }
-                }
+                let picked = pick_save_path(
+                    hwnd,
+                    "Export MiniGlass Diagnostics",
+                    &[("MiniGlass Diagnostics (*.zip)", "*.zip")],
+                    Some("zip"),
+                    Some("miniglass-diagnostics.zip"),
+                );
                 self.dirty = true;
-                SettingsEvent::None
+                match picked {
+                    Some(path) => SettingsEvent::ExportDiagnosticsZip(path),
+                    None => SettingsEvent::None,
+                }
             }
             HitBtn::ToggleBatteryHideWhenEmpty => {
                 cfg.battery.hide_when_empty = !cfg.battery.hide_when_empty;
