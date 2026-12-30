@@ -3,7 +3,7 @@ use std::cell::RefCell;
 use std::sync::Arc;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Direct2D::Common::D2D1_ALPHA_MODE_PREMULTIPLIED;
+use windows::Win32::Graphics::Direct2D::Common::{D2D1_ALPHA_MODE_PREMULTIPLIED, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap1, ID2D1DeviceContext, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET,
     D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
@@ -480,6 +480,28 @@ impl CompositionSurface {
     pub fn hide(&self) {
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+    }
+
+    /// Clips the DirectComposition visual to a surface-local physical pixel rect
+    /// (`[left, top, right, bottom]`), or clears the clip when `None`.
+    pub fn set_visual_clip(&self, clip_px: Option<[f32; 4]>) {
+        let _guard = self.device.lock.lock();
+        unsafe {
+            match clip_px {
+                Some([left, top, right, bottom]) => {
+                    let rect = D2D_RECT_F {
+                        left,
+                        top,
+                        right,
+                        bottom,
+                    };
+                    let _ = self.dcomp_visual.SetClip2(&rect);
+                }
+                None => {
+                    let _ = self.dcomp_visual.SetClip(None);
+                }
+            }
         }
     }
 
@@ -1301,6 +1323,25 @@ pub fn load_native_wallpaper_backdrops(
     out
 }
 
+pub fn compute_surface_monitor_clip(rect: [i32; 4], monitor_rect: [i32; 4]) -> Option<[f32; 4]> {
+    let [rx, ry, rw, rh] = rect;
+    let [mx, my, mw, mh] = monitor_rect;
+    let rr = rx.saturating_add(rw);
+    let rb = ry.saturating_add(rh);
+    let mr = mx.saturating_add(mw);
+    let mb = my.saturating_add(mh);
+
+    if rx >= mx && ry >= my && rr <= mr && rb <= mb {
+        return None;
+    }
+
+    let left = (mx - rx).clamp(0, rw) as f32;
+    let top = (my - ry).clamp(0, rh) as f32;
+    let right = (mr - rx).clamp(0, rw) as f32;
+    let bottom = (mb - ry).clamp(0, rh) as f32;
+    Some([left, top, right.max(left), bottom.max(top)])
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn make_glass_uniforms_from_theme(
     tokens: &miniglass_core::ThemeTokens,
@@ -1647,5 +1688,32 @@ mod tests {
             .expect("render deferred commit");
         assert_eq!(deferred, RenderOutcome::Presented);
         dev.commit_frame();
+    }
+
+    #[test]
+    fn compute_surface_monitor_clip_clamps_to_monitor_bounds() {
+        let mon = [0, 0, 1920, 1080];
+        // Fully inside monitor -> no clip needed.
+        assert_eq!(compute_surface_monitor_clip([500, 1000, 800, 72], mon), None);
+        // Sliding past bottom edge -> clip bottom at monitor height.
+        assert_eq!(
+            compute_surface_monitor_clip([500, 1040, 800, 72], mon),
+            Some([0.0, 0.0, 800.0, 40.0])
+        );
+        // Sliding past left edge -> clip left inside surface coordinates.
+        assert_eq!(
+            compute_surface_monitor_clip([-30, 400, 80, 300], mon),
+            Some([30.0, 0.0, 80.0, 300.0])
+        );
+        // Sliding past right edge -> clip right.
+        assert_eq!(
+            compute_surface_monitor_clip([1880, 400, 80, 300], mon),
+            Some([0.0, 0.0, 40.0, 300.0])
+        );
+        // Completely offscreen below monitor -> empty rect clip.
+        assert_eq!(
+            compute_surface_monitor_clip([500, 1100, 800, 72], mon),
+            Some([0.0, 0.0, 800.0, 0.0])
+        );
     }
 }

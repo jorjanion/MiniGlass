@@ -294,6 +294,8 @@ struct DockMonitorInstance {
     last_render_hash: u64,
     force_redraw: bool,
     was_internal_animating: bool,
+    is_window_hidden: bool,
+    last_clip_rect: Option<[f32; 4]>,
 }
 
 fn rect_intersects_dock(win_rect: [i32; 4], dock_rect: DockRect) -> bool {
@@ -987,6 +989,8 @@ impl DockController {
                 last_render_hash: 0,
                 force_redraw: true,
                 was_internal_animating: false,
+                is_window_hidden: false,
+                last_clip_rect: None,
             });
         }
 
@@ -1390,6 +1394,14 @@ impl DockController {
         })
     }
 
+    pub fn has_pending_cursor_timer(&self) -> bool {
+        self.window_preview.has_pending_timer()
+            || self
+                .instances
+                .iter()
+                .any(|inst| inst.leave_started_at.is_some())
+    }
+
     pub fn needs_cursor_poll(&self, cfg: &MiniGlassConfig) -> bool {
         self.has_auto_hide(cfg)
             || self.has_active_hover()
@@ -1398,11 +1410,11 @@ impl DockController {
             || self.stacks_flyout.is_visible()
             || self.widget_popup.is_visible()
             || self.window_preview.is_visible()
-            || self.window_preview.has_pending_hover()
+            || self.has_pending_cursor_timer()
             || self
                 .instances
                 .iter()
-                .any(|inst| inst.hide_spring.target > 0.5 || inst.leave_started_at.is_some())
+                .any(|inst| inst.hide_spring.target > 0.5)
     }
 
     pub fn needs_desktop_window_poll(&self, cfg: &MiniGlassConfig) -> bool {
@@ -1876,6 +1888,9 @@ impl DockController {
                     }
                 }
             } else if msg == WM_MOUSEMOVE {
+                if inst.is_window_hidden {
+                    continue;
+                }
                 inst.hide_spring.set_target(0.0);
                 inst.leave_started_at = None;
                 if let Some(ds) = inst.drag_state.as_mut() {
@@ -2957,6 +2972,18 @@ impl DockController {
                 width: (inst.width_spring.value.round() as i32).max(32),
                 height: (inst.height_spring.value.round() as i32).max(32),
             };
+            let fully_hidden = inst.hide_spring.value >= 0.995
+                && inst.hide_spring.target > 0.5
+                && !bounds_animating;
+            if fully_hidden {
+                if !inst.is_window_hidden {
+                    inst.surface.hide();
+                    inst.is_window_hidden = true;
+                    inst.cursor_local = None;
+                    inst.hover_spring.set_target(0.0);
+                }
+                continue;
+            }
             if inst.last_rect != Some(rect) {
                 inst.surface.set_bounds(
                     rect.x,
@@ -2968,10 +2995,23 @@ impl DockController {
                 inst.last_rect = Some(rect);
                 inst.force_redraw = true;
             }
-
-            // Skip GPU rendering when auto-hide has completely slid offscreen to avoid idle work.
-            if inst.hide_spring.value >= 0.999 && inst.hide_spring.target > 0.5 && !bounds_animating {
-                continue;
+            let clip = miniglass_render::surface::compute_surface_monitor_clip(
+                [rect.x, rect.y, rect.width, rect.height],
+                [
+                    inst.monitor.x,
+                    inst.monitor.y,
+                    inst.monitor.width,
+                    inst.monitor.height,
+                ],
+            );
+            if clip != inst.last_clip_rect {
+                inst.surface.set_visual_clip(clip);
+                inst.last_clip_rect = clip;
+            }
+            if inst.is_window_hidden {
+                inst.surface.show();
+                inst.is_window_hidden = false;
+                inst.force_redraw = true;
             }
 
             let cached_bd = self
@@ -4678,5 +4718,22 @@ mod tests {
         assert!(should_consider_dismissing_popup(WM_RBUTTONUP, false, true, false, false));
         assert!(!should_consider_dismissing_popup(WM_LBUTTONDOWN, false, false, false, false));
         assert!(!should_consider_dismissing_popup(WM_MOUSEMOVE, true, true, true, true));
+    }
+
+    #[test]
+    fn has_pending_cursor_timer_tracks_leave_delay() {
+        let dev = RenderDevice::new().expect("render device");
+        let mon = sample_monitor();
+        let cfg = MiniGlassConfig::default();
+        let mut dock = DockController::new(dev);
+        dock.sync_monitors(&cfg, &[mon]).expect("sync dock");
+        assert!(!dock.has_pending_cursor_timer());
+
+        dock.instances[0].leave_started_at = Some(Instant::now());
+        assert!(dock.has_pending_cursor_timer());
+        assert!(dock.needs_cursor_poll(&cfg));
+
+        dock.instances[0].leave_started_at = None;
+        assert!(!dock.has_pending_cursor_timer());
     }
 }

@@ -1308,6 +1308,8 @@ fn run_app(acquired_mutex: &mut bool) -> Result<()> {
                                 || a.y != b.y
                                 || a.width != b.width
                                 || a.height != b.height
+                                || a.dpi_x != b.dpi_x
+                                || a.hmonitor_raw != b.hmonitor_raw
                         });
                     if topology_changed {
                         pending_display_change = Some(now + DISPLAY_CHANGE_DEBOUNCE);
@@ -1537,7 +1539,7 @@ fn run_app(acquired_mutex: &mut bool) -> Result<()> {
 
         if !needs_redraw && dock.needs_cursor_poll(&cfg) {
             let cursor_pt = get_cursor_screen();
-            if cursor_pt != last_cursor_screen {
+            if cursor_pt != last_cursor_screen || dock.has_pending_cursor_timer() {
                 last_cursor_screen = cursor_pt;
                 if dock.poll_cursor_state_changed(&cfg, cursor_pt, &fullscreen_report) {
                     last_fullscreen_check = now;

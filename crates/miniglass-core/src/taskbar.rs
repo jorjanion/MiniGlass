@@ -411,9 +411,19 @@ fn unregister_appbar_hwnd(hwnd: HWND) {
         .retain(|&raw| raw != hwnd.0 as isize);
 }
 
-fn register_and_position_appbar(entry: &mut AppBarSentinelEntry) {
+fn appbar_reservation_accepted(
+    applied_bar_rc: RECT,
+    monitor_rect: RECT,
+    observed_work_rc: Option<RECT>,
+    desired_work_rc: RECT,
+) -> bool {
+    rect_contained_in(applied_bar_rc, monitor_rect)
+        && observed_work_rc.is_some_and(|cur| rects_equal(cur, desired_work_rc))
+}
+
+fn register_and_position_appbar(entry: &mut AppBarSentinelEntry) -> bool {
     if !active_monitor_matches_rect(entry.reservation.monitor_rect) {
-        return;
+        return false;
     }
     let hwnd = HWND(entry.hwnd_raw as *mut std::ffi::c_void);
     let desired_edge_rc = compute_appbar_edge_rect(
@@ -456,9 +466,20 @@ fn register_and_position_appbar(entry: &mut AppBarSentinelEntry) {
     }
     entry.last_rc = Some(abd.rc);
     entry.last_positioned_at = Some(Instant::now());
+    let observed_work = current_work_area_for_target(entry.reservation.work_rect);
+    appbar_reservation_accepted(
+        abd.rc,
+        entry.reservation.monitor_rect,
+        observed_work,
+        entry.reservation.work_rect,
+    )
 }
 
-fn create_appbar_sentinel_window(monitor_id: &str, state_ptr: isize) -> Option<HWND> {
+fn create_appbar_sentinel_window(
+    monitor_id: &str,
+    state_ptr: isize,
+    initial_rect: RECT,
+) -> Option<HWND> {
     unsafe {
         let hinst = GetModuleHandleW(None).ok()?;
         let cls = w!("MiniGlassAppBarSentinel");
@@ -474,15 +495,17 @@ fn create_appbar_sentinel_window(monitor_id: &str, state_ptr: isize) -> Option<H
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
+        let init_w = (initial_rect.right - initial_rect.left).max(1);
+        let init_h = (initial_rect.bottom - initial_rect.top).max(1);
         let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED,
             cls,
             windows::core::PCWSTR(title.as_ptr()),
             WS_POPUP,
-            0,
-            0,
-            1,
-            1,
+            initial_rect.left,
+            initial_rect.top,
+            init_w,
+            init_h,
             None,
             None,
             hinst,
@@ -542,15 +565,20 @@ fn sync_appbar_entries(
 
     // When AppBar sentinels are active, never mix ABM_SETPOS with SPI_SETWORKAREA on the same
     // monitor, because Explorer reacts by reverting rcWork and sending ABN_POSCHANGED in a loop.
+    // On Windows 10 secondary monitors where Explorer rejects or ignores the AppBar, remove the
+    // sentinel and fall back to SPI_SETWORKAREA directly for that monitor.
     for res in reservations {
         if !is_workarea_generation_current(gen) {
             return;
         }
+        let mut fallback_work_rect = None;
         if let Some(entry) = state.sentinels.get_mut(&res.monitor_id) {
             if entry.reservation != res {
                 entry.reposition_attempts = 0;
-                entry.reservation = res;
-                register_and_position_appbar(entry);
+                entry.reservation = res.clone();
+                if !register_and_position_appbar(entry) {
+                    fallback_work_rect = Some(res.work_rect);
+                }
             } else {
                 let drifted = current_work_area_for_target(res.work_rect)
                     .is_some_and(|cur| !rects_equal(cur, res.work_rect));
@@ -561,33 +589,61 @@ fn sync_appbar_entries(
                         Instant::now(),
                     ) {
                         entry.reposition_attempts = next_attempts;
-                        register_and_position_appbar(entry);
+                        if !register_and_position_appbar(entry) {
+                            fallback_work_rect = Some(res.work_rect);
+                        }
                     }
                 } else {
                     entry.reposition_attempts = 0;
                 }
             }
-        } else if let Some(hwnd) = create_appbar_sentinel_window(&res.monitor_id, state_ptr) {
-            let mut abd_new = APPBARDATA {
-                cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-                hWnd: hwnd,
-                uCallbackMessage: WM_APPBAR_CALLBACK,
-                ..Default::default()
-            };
-            unsafe {
-                let _ = SHAppBarMessage(ABM_NEW, &mut abd_new);
+        } else {
+            let initial_rect = compute_appbar_edge_rect(res.monitor_rect, res.edge, res.reserve_px);
+            if let Some(hwnd) =
+                create_appbar_sentinel_window(&res.monitor_id, state_ptr, initial_rect)
+            {
+                let mut abd_new = APPBARDATA {
+                    cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+                    hWnd: hwnd,
+                    uCallbackMessage: WM_APPBAR_CALLBACK,
+                    ..Default::default()
+                };
+                unsafe {
+                    let _ = SHAppBarMessage(ABM_NEW, &mut abd_new);
+                }
+                let raw = hwnd.0 as isize;
+                registered_appbar_hwnds().lock().push(raw);
+                let mut entry = AppBarSentinelEntry {
+                    hwnd_raw: raw,
+                    reservation: res.clone(),
+                    last_rc: None,
+                    last_positioned_at: None,
+                    reposition_attempts: 0,
+                };
+                if register_and_position_appbar(&mut entry) {
+                    state.sentinels.insert(res.monitor_id.clone(), entry);
+                } else {
+                    unregister_appbar_hwnd(hwnd);
+                    unsafe {
+                        let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                        let _ = DestroyWindow(hwnd);
+                    }
+                    fallback_work_rect = Some(res.work_rect);
+                }
+            } else {
+                fallback_work_rect = Some(res.work_rect);
             }
-            let raw = hwnd.0 as isize;
-            registered_appbar_hwnds().lock().push(raw);
-            let mut entry = AppBarSentinelEntry {
-                hwnd_raw: raw,
-                reservation: res.clone(),
-                last_rc: None,
-                last_positioned_at: None,
-                reposition_attempts: 0,
-            };
-            register_and_position_appbar(&mut entry);
-            state.sentinels.insert(res.monitor_id, entry);
+        }
+        if let Some(work_rect) = fallback_work_rect {
+            if let Some(entry) = state.sentinels.remove(&res.monitor_id) {
+                let hwnd = HWND(entry.hwnd_raw as *mut std::ffi::c_void);
+                unregister_appbar_hwnd(hwnd);
+                unsafe {
+                    let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    let _ = DestroyWindow(hwnd);
+                }
+            }
+            let _ = apply_work_areas_deduped(&[work_rect]);
         }
     }
 
@@ -1382,5 +1438,75 @@ mod tests {
             should_reposition_appbar(Some(t0), 3, t0 + Duration::from_secs(31)),
             Some(1)
         );
+    }
+
+    #[test]
+    fn appbar_reservation_accepted_rejects_clamped_or_ignored_secondary_monitor() {
+        let primary_mon = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let sec_mon = RECT {
+            left: 1920,
+            top: 0,
+            right: 3840,
+            bottom: 1080,
+        };
+        let primary_bar = RECT {
+            left: 0,
+            top: 1020,
+            right: 1920,
+            bottom: 1080,
+        };
+        let primary_work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1020,
+        };
+        assert!(appbar_reservation_accepted(
+            primary_bar,
+            primary_mon,
+            Some(primary_work),
+            primary_work
+        ));
+
+        let sec_bar = RECT {
+            left: 1920,
+            top: 1020,
+            right: 3840,
+            bottom: 1080,
+        };
+        let sec_work = RECT {
+            left: 1920,
+            top: 0,
+            right: 3840,
+            bottom: 1020,
+        };
+        // Secondary bar clamped back onto primary monitor -> rejected.
+        assert!(!appbar_reservation_accepted(
+            primary_bar,
+            sec_mon,
+            Some(sec_work),
+            sec_work
+        ));
+        // Explorer kept full monitor work area unchanged -> rejected.
+        assert!(!appbar_reservation_accepted(
+            sec_bar,
+            sec_mon,
+            Some(sec_mon),
+            sec_work
+        ));
+        // Missing monitor work area -> rejected.
+        assert!(!appbar_reservation_accepted(sec_bar, sec_mon, None, sec_work));
+        // Properly applied on secondary monitor -> accepted.
+        assert!(appbar_reservation_accepted(
+            sec_bar,
+            sec_mon,
+            Some(sec_work),
+            sec_work
+        ));
     }
 }

@@ -344,6 +344,10 @@ impl WindowPreviewPopup {
         self.pending_hover.is_some()
     }
 
+    pub fn has_pending_timer(&self) -> bool {
+        self.pending_hover.is_some() || self.leave_started_at.is_some()
+    }
+
     pub fn active_monitor_id(&self) -> Option<&str> {
         if self.is_visible() && !self.monitor_id.is_empty() {
             Some(self.monitor_id.as_str())
