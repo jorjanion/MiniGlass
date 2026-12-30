@@ -28,16 +28,16 @@ use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{SetActiveWindow, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    GetForegroundWindow, GetSystemMetrics, GetWindowDisplayAffinity, GetWindowLongPtrW,
-    GetWindowThreadProcessId, IsWindowVisible, LoadCursorW, RegisterClassExW,
-    SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    ASFW_ANY, CREATESTRUCTW, GWLP_USERDATA, GWL_EXSTYLE, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST,
-    IDC_ARROW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNA,
-    SPI_GETDESKWALLPAPER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
-    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_DISPLAY_AFFINITY, WM_NCCREATE, WNDCLASSEXW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    GetAncestor, GetDesktopWindow, GetForegroundWindow, GetSystemMetrics, GetWindowDisplayAffinity,
+    GetWindowLongPtrW, GetWindowThreadProcessId, IsWindowVisible, LoadCursorW, RegisterClassExW,
+    SetForegroundWindow, SetParent, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, ASFW_ANY, CREATESTRUCTW, GA_PARENT, GWLP_USERDATA, GWL_EXSTYLE, HWND_BOTTOM,
+    HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_GETDESKWALLPAPER, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNA,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    WINDOW_DISPLAY_AFFINITY, WM_NCCREATE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::device::{BlurScratch, RenderDevice};
@@ -969,8 +969,27 @@ impl CompositionSurface {
 impl Drop for CompositionSurface {
     fn drop(&mut self) {
         crate::d2d_helpers::evict_d2d_context_cache(&self.d2d_ctx);
+        {
+            let _guard = self.device.lock.lock();
+            unsafe {
+                self.d2d_ctx.SetTarget(None);
+                self.device.d3d_context.OMSetRenderTargets(None, None);
+                self.target_bitmap.take();
+                self.rtv.take();
+                let _ = self.dcomp_visual.SetContent(None);
+                let _ = self.dcomp_target.SetRoot(None);
+                let _ = self.device.dcomp_device.Commit();
+                self.device.d3d_context.Flush();
+            }
+        }
         unsafe {
             if !self.hwnd.0.is_null() {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+                let parent = GetAncestor(self.hwnd, GA_PARENT);
+                let desktop = GetDesktopWindow();
+                if !parent.0.is_null() && parent != desktop {
+                    let _ = SetParent(self.hwnd, HWND::default());
+                }
                 let _ = SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
                 let _ = DestroyWindow(self.hwnd);
             }

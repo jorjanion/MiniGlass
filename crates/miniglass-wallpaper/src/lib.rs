@@ -317,6 +317,17 @@ impl WallpaperController {
         }
     }
 
+    fn clear_surfaces_and_refresh_desktop(&mut self) {
+        if self.surfaces.is_empty() {
+            return;
+        }
+        for mw in &self.surfaces {
+            progman::detach_from_desktop_layer(mw.surface.hwnd);
+        }
+        self.surfaces.clear();
+        progman::refresh_desktop_after_detach();
+    }
+
     pub fn replace_device(&mut self, device: Arc<RenderDevice>) {
         self.device = device;
         self.surfaces.clear();
@@ -436,7 +447,7 @@ impl WallpaperController {
 
     pub fn sync_monitors(&mut self, cfg: &MiniGlassConfig, monitors: &[MonitorInfo]) -> Result<()> {
         if !cfg.wallpaper.enabled {
-            self.surfaces.clear();
+            self.clear_surfaces_and_refresh_desktop();
             return Ok(());
         }
 
@@ -1093,7 +1104,7 @@ impl WallpaperController {
         self.poll_loaded_wallpapers();
         if !cfg.wallpaper.enabled {
             if !self.surfaces.is_empty() {
-                self.surfaces.clear();
+                self.clear_surfaces_and_refresh_desktop();
                 self.backdrop_invalidated = true;
             }
             if let Some(player) = &self.video_player {
@@ -1392,6 +1403,12 @@ impl WallpaperController {
         }
 
         Ok(any_animating)
+    }
+}
+
+impl Drop for WallpaperController {
+    fn drop(&mut self) {
+        self.clear_surfaces_and_refresh_desktop();
     }
 }
 

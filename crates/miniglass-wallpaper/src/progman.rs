@@ -1,8 +1,14 @@
 use windows::core::w;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, WPARAM};
+use windows::Win32::Graphics::Dwm::DwmFlush;
+use windows::Win32::Graphics::Gdi::{
+    RedrawWindow, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, FindWindowW, GetAncestor, GetClassNameW, GetDesktopWindow,
-    IsWindow, SendMessageTimeoutW, SetParent, ShowWindow, GA_PARENT, SMTO_NORMAL, SW_SHOWNA,
+    IsWindow, SendMessageTimeoutW, SetParent, ShowWindow, SystemParametersInfoW, GA_PARENT,
+    SMTO_NORMAL, SPIF_SENDCHANGE, SPI_GETDESKWALLPAPER, SPI_SETDESKWALLPAPER, SW_HIDE, SW_SHOWNA,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
 };
 
 unsafe fn find_existing_workerw(progman: HWND) -> Option<HWND> {
@@ -118,4 +124,76 @@ pub fn ensure_desktop_layer_attached(hwnd: HWND) -> bool {
         return false;
     }
     attach_to_desktop_layer(hwnd)
+}
+
+/// Safely hides and detaches `hwnd` from `WorkerW`/`Progman` back to the desktop root.
+pub fn detach_from_desktop_layer(hwnd: HWND) {
+    unsafe {
+        if hwnd.0.is_null() || !IsWindow(hwnd).as_bool() {
+            return;
+        }
+        let _ = ShowWindow(hwnd, SW_HIDE);
+        let parent = GetAncestor(hwnd, GA_PARENT);
+        let desktop = GetDesktopWindow();
+        if !parent.0.is_null() && parent != desktop {
+            let _ = SetParent(hwnd, HWND::default());
+        }
+    }
+}
+
+/// Flushes DWM and requests Windows Explorer to repaint the desktop wallpaper layer
+/// after wallpaper surfaces are detached (prevents black screen on Windows 10 exit).
+pub fn refresh_desktop_after_detach() {
+    unsafe {
+        let _ = DwmFlush();
+        if let Ok(progman) = FindWindowW(w!("Progman"), None) {
+            if !progman.0.is_null() {
+                let _ = RedrawWindow(
+                    progman,
+                    None,
+                    None,
+                    RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
+                );
+                if let Some(workerw) = find_existing_workerw(progman) {
+                    let _ = RedrawWindow(
+                        workerw,
+                        None,
+                        None,
+                        RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
+                    );
+                }
+            }
+        }
+
+        let mut buf = [0u16; 520];
+        let got = SystemParametersInfoW(
+            SPI_GETDESKWALLPAPER,
+            buf.len() as u32,
+            Some(buf.as_mut_ptr() as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok();
+        if got {
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            if end > 0 {
+                let raw = String::from_utf16_lossy(&buf[..end]);
+                if std::path::Path::new(&raw).is_file() {
+                    // Explicitly omit SPIF_UPDATEINIFILE so user wallpaper/slideshow settings stay untouched.
+                    let _ = SystemParametersInfoW(
+                        SPI_SETDESKWALLPAPER,
+                        0,
+                        Some(buf.as_mut_ptr() as *mut _),
+                        SPIF_SENDCHANGE,
+                    );
+                }
+            }
+        }
+
+        let _ = RedrawWindow(
+            HWND::default(),
+            None,
+            None,
+            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+        );
+    }
 }

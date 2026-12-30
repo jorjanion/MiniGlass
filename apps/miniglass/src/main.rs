@@ -2059,13 +2059,12 @@ fn run_app(acquired_mutex: &mut bool) -> Result<()> {
         }
     }
 
-    // Guaranteed clean restoration on exit: drop hooks and UI controllers before destroying host_hwnd
-    // and clearing Direct2D resource caches.
+    // Guaranteed clean restoration on exit: disable input hooks immediately, tear down DirectComposition
+    // and WorkerW surfaces, flush DWM, restore the native Windows taskbar right away, then stop services.
     sync_tiling_hotkeys(host_hwnd, false, &mut tiling_hotkeys_registered);
     drop(win_event_hook);
-    drop(desktop_hook);
     drop(hotkey_guard);
-    drop(tray);
+    desktop_hook.set_enabled(false);
     drop(tiling_overlay);
     drop(color_picker);
     drop(onboarding);
@@ -2073,9 +2072,18 @@ fn run_app(acquired_mutex: &mut bool) -> Result<()> {
     drop(screensaver);
     drop(launcher);
     drop(widgets);
-    drop(wallpaper);
     drop(dock);
+    drop(wallpaper);
     drop(desktop_dup);
+    device.commit_frame();
+    unsafe {
+        let _ = DwmFlush();
+    }
+    remove_all_reserved_appbars();
+    restore_native_taskbar();
+    let _ = cfg.save(&cfg_path);
+    drop(desktop_hook);
+    drop(tray);
     drop(audio_spectrum_svc);
     drop(notifications_svc);
     drop(connectivity_svc);
@@ -2092,9 +2100,6 @@ fn run_app(acquired_mutex: &mut bool) -> Result<()> {
         }
     }
     drop(host_state_box);
-    remove_all_reserved_appbars();
-    restore_native_taskbar();
-    let _ = cfg.save(&cfg_path);
     miniglass_render::clear_d2d_resource_caches();
     miniglass_core::clear_audio_endpoint_cache();
     Ok(())
