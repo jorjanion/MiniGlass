@@ -2,6 +2,18 @@
 
 All notable changes to MiniGlass are documented in this file.
 
+## [1.0.9] - 2026-12-30
+
+### Added
+- Updated `batterydock-core` to `4bcd1c9`, adding Logitech G435 wireless headset battery support.
+- Added a Pause Wallpaper Rotation toggle in Wallpaper settings, the desktop right-click menu, and the system tray menu (localized across all 10 languages), pinning the active wallpaper across restarts even when shuffle is enabled.
+- Bundled `battery_diagnostics.md` inside the exported diagnostics `.zip` archive.
+
+### Fixed
+- Fixed Windows 10 black screen and unresponsive desktop on exit by clearing Direct2D/DirectComposition targets, committing/flushing, hiding and detaching `WorkerW`-parented surfaces before `DestroyWindow`, repainting the desktop layer, and restoring AppBars and the native Windows taskbar early in shutdown.
+- Fixed dual-monitor dock auto-hide getting stuck over windows when the cursor stops moving, prevented auto-hidden docks from bleeding onto adjacent monitors (`SW_HIDE` plus DirectComposition monitor clipping), refreshed dock topology on DPI/`HMONITOR` changes, and fixed Windows 10 secondary-monitor `ReserveWorkArea` by creating AppBar sentinels on their target monitor with automatic `SPI_SETWORKAREA` fallback.
+- Fixed `Win+Shift+S` screen snipping on Windows 10 while the native taskbar is hidden (passing all key events through untouched and falling back to `ms-screenclip:` only if no native snipping overlay appears), and fixed pre-held modifier `Win` chords such as `Shift+Win+S`.
+
 ## [1.0.8] - 2026-12-28
 
 ### Fixed
