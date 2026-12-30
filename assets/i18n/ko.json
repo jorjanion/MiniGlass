@@ -113,6 +113,7 @@
   "themes.open_themes_folder": "테마 폴더 열기",
   "wallpaper.title": "배경화면 및 화면 보호기",
   "wallpaper.next": "다음 배경화면",
+  "wallpaper.pause_rotation": "배경화면 자동 전환 일시 중지",
   "wallpaper.transition": "전환 효과",
   "wallpaper.interval": "전환 간격",
   "wallpaper.pause_fullscreen": "전체 화면에서 일시 정지",

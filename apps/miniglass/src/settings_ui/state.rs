@@ -207,8 +207,8 @@ pub const SETTINGS_SEARCH_CATALOG: &[SettingsSearchEntry] = &[
     SettingsSearchEntry {
         tab: SettingsTab::WallpaperOled,
         title: "Wallpaper Packs & Transitions",
-        subtitle: "Theme packs, custom folder, rotation interval, shader transitions, veto",
-        keywords: "wallpaper pack folder transition ripple interval rotation online sync veto",
+        subtitle: "Theme packs, custom folder, rotation interval, shader transitions, pause, veto",
+        keywords: "wallpaper pack folder transition ripple interval rotation pause keep static fixed online sync veto",
     },
     SettingsSearchEntry {
         tab: SettingsTab::WallpaperOled,
@@ -468,6 +468,7 @@ pub(super) enum HitBtn {
     PrevWallpaper,
     NextWallpaper,
     SelectWallpaper(usize),
+    ToggleWallpaperRotationPaused,
     ToggleWallpaperVeto(PathBuf),
     SetWallpaperTransition(WallpaperTransition),
     SetWallpaperInterval(u32),

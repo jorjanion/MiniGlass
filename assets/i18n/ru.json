@@ -113,6 +113,7 @@
   "themes.open_themes_folder": "Открыть папку тем",
   "wallpaper.title": "Обои и заставка",
   "wallpaper.next": "Следующие обои",
+  "wallpaper.pause_rotation": "Приостановить смену обоев",
   "wallpaper.transition": "Переход",
   "wallpaper.interval": "Интервал смены",
   "wallpaper.pause_fullscreen": "Пауза в полноэкранном режиме",

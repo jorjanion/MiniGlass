@@ -844,6 +844,7 @@ fn run_app(acquired_mutex: &mut bool) -> Result<()> {
                             &menu_theme,
                             cfg.taskbar.hide_native,
                             cfg.widgets.edit_mode,
+                            cfg.wallpaper.rotation_paused,
                             cfg.language,
                         ) {
                             apply_tray_command(&mut app_ctx!(), cmd, now);
@@ -903,9 +904,32 @@ fn run_app(acquired_mutex: &mut bool) -> Result<()> {
                 DesktopMenuOutcome::None | DesktopMenuOutcome::HandledLocally => {}
                 DesktopMenuOutcome::NextWallpaper => {
                     wallpaper.next_wallpaper();
+                    if cfg.wallpaper.rotation_paused {
+                        cfg.wallpaper.pinned_wallpaper = wallpaper
+                            .current_wallpaper_path()
+                            .map(miniglass_core::WallpaperConfig::wallpaper_key);
+                        let _ = cfg.save(&cfg_path);
+                    }
                 }
                 DesktopMenuOutcome::PrevWallpaper => {
                     wallpaper.prev_wallpaper();
+                    if cfg.wallpaper.rotation_paused {
+                        cfg.wallpaper.pinned_wallpaper = wallpaper
+                            .current_wallpaper_path()
+                            .map(miniglass_core::WallpaperConfig::wallpaper_key);
+                        let _ = cfg.save(&cfg_path);
+                    }
+                }
+                DesktopMenuOutcome::TogglePauseWallpaperRotation => {
+                    cfg.wallpaper.rotation_paused = !cfg.wallpaper.rotation_paused;
+                    cfg.wallpaper.pinned_wallpaper = if cfg.wallpaper.rotation_paused {
+                        wallpaper
+                            .current_wallpaper_path()
+                            .map(miniglass_core::WallpaperConfig::wallpaper_key)
+                    } else {
+                        None
+                    };
+                    let _ = cfg.save(&cfg_path);
                 }
                 DesktopMenuOutcome::ExcludeCurrentWallpaper => {
                     if let Some(path) = wallpaper.current_wallpaper_path().map(Path::to_path_buf) {

@@ -83,7 +83,7 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
 
     let row_h = 42.0;
     let show_folder_row = matches!(cfg.wallpaper.pack_mode, WallpaperPackMode::CustomFolder);
-    let card_rows = if show_folder_row { 4.0 } else { 3.0 };
+    let card_rows = if show_folder_row { 5.0 } else { 4.0 };
     draw_glass_pill(ctx, [cx, cy, cw, row_h * card_rows], 14.0, soft_group, card_border, 0.75);
 
     if show_folder_row {
@@ -165,6 +165,42 @@ pub(super) fn draw(c: &mut TabDrawCtx<'_>) {
         );
     }
     draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
+    cy += row_h;
+
+    let w_pause_tog = [cx, cy, cw, row_h];
+    draw_text(
+        ctx,
+        dwrite,
+        tr(lang, "wallpaper.pause_rotation"),
+        [w_pause_tog[0] + 16.0, w_pause_tog[1] + 12.0, cw - 92.0, 20.0],
+        13.0,
+        500,
+        pri,
+        false,
+        false,
+    );
+    let pause_prog = step_toggle(
+        toggle_anim,
+        "wp_rot_paused",
+        cfg.wallpaper.rotation_paused,
+        dt,
+        any_anim,
+    );
+    draw_toggle_switch_animated(
+        ctx,
+        [w_pause_tog[0] + cw - 58.0, w_pause_tog[1] + 10.0, 42.0, 22.0],
+        pause_prog,
+        accent,
+        tokens,
+    );
+    draw_hairline_h(ctx, cx + 16.0, cy + row_h, cw - 32.0, row_divider);
+    push_clipped_hit(
+        hits,
+        w_pause_tog,
+        HitBtn::ToggleWallpaperRotationPaused,
+        vp.top,
+        vp.bottom,
+    );
     cy += row_h;
 
     let w_sync_tog = [cx, cy, cw, row_h];

@@ -227,6 +227,12 @@ pub(crate) fn handle_settings_event(
 ) {
     match ev {
         SettingsEvent::ConfigChanged => {
+            if app.cfg.wallpaper.rotation_paused && app.cfg.wallpaper.pinned_wallpaper.is_none() {
+                app.cfg.wallpaper.pinned_wallpaper = app
+                    .wallpaper
+                    .current_wallpaper_path()
+                    .map(miniglass_core::WallpaperConfig::wallpaper_key);
+            }
             *app.custom_theme_cache = None;
             app.apply_config_changes(any_fullscreen);
             if !app.cfg.battery.enabled {
@@ -258,12 +264,32 @@ pub(crate) fn handle_settings_event(
         }
         SettingsEvent::PrevWallpaper => {
             app.wallpaper.prev_wallpaper();
+            if app.cfg.wallpaper.rotation_paused {
+                app.cfg.wallpaper.pinned_wallpaper = app
+                    .wallpaper
+                    .current_wallpaper_path()
+                    .map(miniglass_core::WallpaperConfig::wallpaper_key);
+                let _ = app.cfg.save(app.cfg_path);
+            }
         }
         SettingsEvent::NextWallpaper => {
             app.wallpaper.next_wallpaper();
+            if app.cfg.wallpaper.rotation_paused {
+                app.cfg.wallpaper.pinned_wallpaper = app
+                    .wallpaper
+                    .current_wallpaper_path()
+                    .map(miniglass_core::WallpaperConfig::wallpaper_key);
+                let _ = app.cfg.save(app.cfg_path);
+            }
         }
         SettingsEvent::SelectWallpaper(idx) => {
-            let _ = app.wallpaper.select_wallpaper(idx);
+            if app.wallpaper.select_wallpaper(idx) && app.cfg.wallpaper.rotation_paused {
+                app.cfg.wallpaper.pinned_wallpaper = app
+                    .wallpaper
+                    .current_wallpaper_path()
+                    .map(miniglass_core::WallpaperConfig::wallpaper_key);
+                let _ = app.cfg.save(app.cfg_path);
+            }
         }
         SettingsEvent::SyncOnlineWallpaperPack => {
             let pack_theme = match app.cfg.wallpaper.pack_mode {
@@ -415,6 +441,7 @@ pub(crate) fn handle_dock_events(
                     &menu_theme,
                     app.cfg.taskbar.hide_native,
                     app.cfg.widgets.edit_mode,
+                    app.cfg.wallpaper.rotation_paused,
                     app.cfg.language,
                 ) {
                     apply_tray_command(app, cmd, now);
@@ -513,6 +540,24 @@ pub(crate) fn apply_tray_command(app: &mut AppContext<'_>, cmd: TrayCommand, now
         }
         TrayCommand::NextWallpaper => {
             app.wallpaper.next_wallpaper();
+            if app.cfg.wallpaper.rotation_paused {
+                app.cfg.wallpaper.pinned_wallpaper = app
+                    .wallpaper
+                    .current_wallpaper_path()
+                    .map(miniglass_core::WallpaperConfig::wallpaper_key);
+                let _ = app.cfg.save(app.cfg_path);
+            }
+        }
+        TrayCommand::TogglePauseWallpaperRotation => {
+            app.cfg.wallpaper.rotation_paused = !app.cfg.wallpaper.rotation_paused;
+            app.cfg.wallpaper.pinned_wallpaper = if app.cfg.wallpaper.rotation_paused {
+                app.wallpaper
+                    .current_wallpaper_path()
+                    .map(miniglass_core::WallpaperConfig::wallpaper_key)
+            } else {
+                None
+            };
+            let _ = app.cfg.save(app.cfg_path);
         }
         TrayCommand::PreviewScreensaver => {
             let _ = app.screensaver.trigger_preview(app.cfg, app.monitors);
@@ -670,8 +715,26 @@ pub(crate) fn handle_launcher_action(
                 let _ = app.dock.sync_monitors(app.cfg, app.monitors);
                 let _ = app.cfg.save(app.cfg_path);
             }
-            "prev_wallpaper" => app.wallpaper.prev_wallpaper(),
-            "next_wallpaper" => app.wallpaper.next_wallpaper(),
+            "prev_wallpaper" => {
+                app.wallpaper.prev_wallpaper();
+                if app.cfg.wallpaper.rotation_paused {
+                    app.cfg.wallpaper.pinned_wallpaper = app
+                        .wallpaper
+                        .current_wallpaper_path()
+                        .map(miniglass_core::WallpaperConfig::wallpaper_key);
+                    let _ = app.cfg.save(app.cfg_path);
+                }
+            }
+            "next_wallpaper" => {
+                app.wallpaper.next_wallpaper();
+                if app.cfg.wallpaper.rotation_paused {
+                    app.cfg.wallpaper.pinned_wallpaper = app
+                        .wallpaper
+                        .current_wallpaper_path()
+                        .map(miniglass_core::WallpaperConfig::wallpaper_key);
+                    let _ = app.cfg.save(app.cfg_path);
+                }
+            }
             "screensaver" => {
                 let _ = app.screensaver.trigger_preview(app.cfg, app.monitors);
             }

@@ -33,6 +33,7 @@ pub enum TrayCommand {
     RestoreAllDefaults = 1007,
     CheckUpdates = 1008,
     Exit = 1009,
+    TogglePauseWallpaperRotation = 1010,
 }
 
 pub fn tray_version_label() -> String {
@@ -74,6 +75,7 @@ pub struct TrayIcon {
 pub fn build_tray_menu_items(
     taskbar_hidden: bool,
     edit_mode: bool,
+    wallpaper_rotation_paused: bool,
     language: Language,
 ) -> Vec<MenuItem> {
     vec![
@@ -92,6 +94,12 @@ pub fn build_tray_menu_items(
         .checked(edit_mode),
         MenuItem::action(TrayCommand::NextWallpaper as u32, tr(language, "tray.next_wallpaper"))
             .with_icon(MenuIcon::Wallpaper),
+        MenuItem::action(
+            TrayCommand::TogglePauseWallpaperRotation as u32,
+            tr(language, "wallpaper.pause_rotation"),
+        )
+        .with_icon(MenuIcon::Wallpaper)
+        .checked(wallpaper_rotation_paused),
         MenuItem::action(
             TrayCommand::PreviewScreensaver as u32,
             tr(language, "tray.preview_screensaver"),
@@ -168,9 +176,11 @@ impl TrayIcon {
         theme: &GlassMenuTheme,
         taskbar_hidden: bool,
         edit_mode: bool,
+        wallpaper_rotation_paused: bool,
         language: Language,
     ) -> Option<TrayCommand> {
-        let items = build_tray_menu_items(taskbar_hidden, edit_mode, language);
+        let items =
+            build_tray_menu_items(taskbar_hidden, edit_mode, wallpaper_rotation_paused, language);
 
         match show_glass_context_menu(device, theme, &items, None)? {
             1001 => Some(TrayCommand::OpenLauncher),
@@ -182,6 +192,7 @@ impl TrayIcon {
             1007 => Some(TrayCommand::RestoreAllDefaults),
             1008 => Some(TrayCommand::CheckUpdates),
             1009 => Some(TrayCommand::Exit),
+            1010 => Some(TrayCommand::TogglePauseWallpaperRotation),
             _ => None,
         }
     }
@@ -229,8 +240,8 @@ mod tests {
 
     #[test]
     fn tray_menu_items_localize_labels_and_taskbar_toggle() {
-        let en_hidden = build_tray_menu_items(true, false, Language::En);
-        let es_visible = build_tray_menu_items(false, true, Language::Es);
+        let en_hidden = build_tray_menu_items(true, false, true, Language::En);
+        let es_visible = build_tray_menu_items(false, true, false, Language::Es);
 
         let label_for = |items: &[MenuItem], target_id: TrayCommand| -> Option<String> {
             items.iter().find_map(|item| match item {
@@ -238,10 +249,28 @@ mod tests {
                 _ => None,
             })
         };
+        let checked_for = |items: &[MenuItem], target_id: TrayCommand| -> Option<bool> {
+            items.iter().find_map(|item| match item {
+                MenuItem::Action { id, checked, .. } if *id == target_id as u32 => Some(*checked),
+                _ => None,
+            })
+        };
 
         assert_eq!(
             label_for(&en_hidden, TrayCommand::OpenLauncher).as_deref(),
             Some(tr(Language::En, "tray.open_launcher"))
+        );
+        assert_eq!(
+            label_for(&en_hidden, TrayCommand::TogglePauseWallpaperRotation).as_deref(),
+            Some(tr(Language::En, "wallpaper.pause_rotation"))
+        );
+        assert_eq!(
+            checked_for(&en_hidden, TrayCommand::TogglePauseWallpaperRotation),
+            Some(true)
+        );
+        assert_eq!(
+            checked_for(&es_visible, TrayCommand::TogglePauseWallpaperRotation),
+            Some(false)
         );
         assert_eq!(
             label_for(&en_hidden, TrayCommand::RestoreTaskbar).as_deref(),

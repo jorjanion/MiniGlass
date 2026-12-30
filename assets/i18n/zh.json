@@ -113,6 +113,7 @@
   "themes.open_themes_folder": "打开主题文件夹",
   "wallpaper.title": "壁纸与屏保",
   "wallpaper.next": "下一张壁纸",
+  "wallpaper.pause_rotation": "暂停壁纸自动切换",
   "wallpaper.transition": "过渡效果",
   "wallpaper.interval": "轮换间隔",
   "wallpaper.pause_fullscreen": "全屏时暂停",

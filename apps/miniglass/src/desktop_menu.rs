@@ -87,6 +87,7 @@ pub enum DesktopMenuOutcome {
     HandledLocally,
     NextWallpaper,
     PrevWallpaper,
+    TogglePauseWallpaperRotation,
     ExcludeCurrentWallpaper,
     ToggleWidgetEdit,
     AddWidget(WidgetKind),
@@ -1583,6 +1584,7 @@ const CMD_PREV_WALLPAPER: u32 = 5041;
 const CMD_TOGGLE_EDIT_WIDGETS: u32 = 5042;
 const CMD_PREVIEW_SCREENSAVER: u32 = 5043;
 const CMD_EXCLUDE_WALLPAPER: u32 = 5044;
+const CMD_TOGGLE_PAUSE_WALLPAPER: u32 = 5045;
 const CMD_ADD_WIDGET_BASE: u32 = 5100;
 const CMD_THEME_BASE: u32 = 5200;
 const CMD_DISPLAY_SETTINGS: u32 = 5300;
@@ -2219,6 +2221,10 @@ fn build_desktop_empty_menu_items(
             .with_icon(MenuIcon::Wallpaper),
         MenuItem::action(CMD_PREV_WALLPAPER, tr(lang, "common.back"))
             .with_icon(MenuIcon::Wallpaper),
+        MenuItem::action(CMD_TOGGLE_PAUSE_WALLPAPER, tr(lang, "wallpaper.pause_rotation"))
+            .with_icon(MenuIcon::Wallpaper)
+            .checked(cfg.wallpaper.rotation_paused)
+            .enabled(cfg.wallpaper.enabled),
         MenuItem::action(CMD_EXCLUDE_WALLPAPER, "Exclude Current Wallpaper from Rotation")
             .with_icon(MenuIcon::Eye)
             .enabled(cfg.wallpaper.enabled),
@@ -2425,6 +2431,7 @@ fn show_desktop_empty_menu(
         }
         CMD_NEXT_WALLPAPER => DesktopMenuOutcome::NextWallpaper,
         CMD_PREV_WALLPAPER => DesktopMenuOutcome::PrevWallpaper,
+        CMD_TOGGLE_PAUSE_WALLPAPER => DesktopMenuOutcome::TogglePauseWallpaperRotation,
         CMD_EXCLUDE_WALLPAPER => DesktopMenuOutcome::ExcludeCurrentWallpaper,
         CMD_TOGGLE_EDIT_WIDGETS => DesktopMenuOutcome::ToggleWidgetEdit,
         CMD_PREVIEW_SCREENSAVER => DesktopMenuOutcome::PreviewScreensaver,

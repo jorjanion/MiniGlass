@@ -116,6 +116,7 @@
   "wallpaper.transition": "Transition",
   "wallpaper.interval": "Rotation Interval",
   "wallpaper.pause_fullscreen": "Pause in Fullscreen",
+  "wallpaper.pause_rotation": "Pause Wallpaper Rotation",
   "wallpaper.shuffle": "Shuffle",
   "screensaver.title": "Screensaver",
   "screensaver.preview": "Preview Screensaver",

@@ -113,6 +113,7 @@
   "themes.open_themes_folder": "テーマフォルダーを開く",
   "wallpaper.title": "壁紙とスクリーンセーバー",
   "wallpaper.next": "次の壁紙",
+  "wallpaper.pause_rotation": "壁紙の自動切り替えを一時停止",
   "wallpaper.transition": "切り替え効果",
   "wallpaper.interval": "切り替え間隔",
   "wallpaper.pause_fullscreen": "フルスクリーン時に一時停止",

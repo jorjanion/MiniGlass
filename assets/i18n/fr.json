@@ -113,6 +113,7 @@
   "themes.open_themes_folder": "Ouvrir le dossier des thèmes",
   "wallpaper.title": "Fond d'écran et veille",
   "wallpaper.next": "Fond suivant",
+  "wallpaper.pause_rotation": "Mettre en pause la rotation des fonds",
   "wallpaper.transition": "Transition",
   "wallpaper.interval": "Intervalle de rotation",
   "wallpaper.pause_fullscreen": "Pause en plein écran",

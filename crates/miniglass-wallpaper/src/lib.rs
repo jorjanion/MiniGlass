@@ -595,11 +595,20 @@ impl WallpaperController {
         self.image_paths = Self::scan_folder(&folder.to_string_lossy());
         self.last_shuffle = cfg.wallpaper.shuffle;
         self.last_excluded = cfg.wallpaper.excluded_wallpapers.clone();
+        let pinned_idx = if cfg.wallpaper.rotation_paused {
+            cfg.wallpaper.pinned_wallpaper.as_deref().and_then(|pin| {
+                self.image_paths
+                    .iter()
+                    .position(|p| miniglass_core::WallpaperConfig::wallpaper_key(p) == pin)
+            })
+        } else {
+            None
+        };
         self.play_order = build_play_order(
             &self.image_paths,
             &cfg.wallpaper.excluded_wallpapers,
             cfg.wallpaper.shuffle,
-            None,
+            pinned_idx,
         );
         self.order_cursor = 0;
         self.current_index = self.play_order.first().copied().unwrap_or(0);
@@ -783,6 +792,7 @@ impl WallpaperController {
         fullscreen_active: bool,
     ) -> bool {
         if !cfg.wallpaper.enabled
+            || cfg.wallpaper.rotation_paused
             || self.surfaces.is_empty()
             || self.active_mode != WallpaperActiveMode::StaticImage
             || self.play_order.len() <= 1
@@ -1241,7 +1251,8 @@ impl WallpaperController {
             let _ = self.apply_current_wallpaper();
         }
 
-        let paused = cfg.wallpaper.pause_in_fullscreen && fullscreen_active;
+        let paused = cfg.wallpaper.rotation_paused
+            || (cfg.wallpaper.pause_in_fullscreen && fullscreen_active);
         if !paused && self.play_order.len() > 1 {
             let interval_sec = cfg.wallpaper.effective_rotate_interval_seconds() as f32;
             self.elapsed_since_rotate += dt.max(0.0);
@@ -1632,5 +1643,41 @@ mod tests {
         cfg.wallpaper.live_shader = LiveShaderKind::None;
         let _ = ctrl.update_and_render(&cfg, 0.016, false).expect("render");
         assert_eq!(ctrl.active_mode(), WallpaperActiveMode::StaticImage);
+    }
+
+    #[test]
+    fn rotation_paused_stops_idle_rotation_and_restores_pinned_wallpaper_with_shuffle() {
+        let dev = RenderDevice::new().expect("render device");
+        let mut ctrl = WallpaperController::new(dev);
+
+        let mut cfg = MiniGlassConfig::default();
+        cfg.wallpaper.enabled = true;
+        cfg.wallpaper.shuffle = true;
+        cfg.wallpaper.pack_mode = WallpaperPackMode::AutoMatchTheme;
+        cfg.theme = ThemeId::LiquidGlass;
+        cfg.wallpaper.rotate_interval_seconds = 5;
+
+        assert!(ctrl.refresh_source_if_needed(&cfg));
+        let all_paths = ctrl.list_pack_wallpapers().to_vec();
+        assert!(all_paths.len() >= 4);
+
+        let target_idx = 3;
+        let target_key = miniglass_core::WallpaperConfig::wallpaper_key(&all_paths[target_idx]);
+        cfg.wallpaper.rotation_paused = true;
+        cfg.wallpaper.pinned_wallpaper = Some(target_key.clone());
+
+        // Simulate restart: reset last_source and refresh again with shuffle=true.
+        ctrl.last_source = None;
+        assert!(ctrl.refresh_source_if_needed(&cfg));
+        assert_eq!(ctrl.current_wallpaper_index(), target_idx);
+        assert_eq!(
+            ctrl.current_wallpaper_path()
+                .map(miniglass_core::WallpaperConfig::wallpaper_key),
+            Some(target_key)
+        );
+
+        // Even after advancing far past the rotation interval, paused rotation must stay put.
+        assert!(!ctrl.tick_idle_rotation(&cfg, 9999.0, false));
+        assert_eq!(ctrl.current_wallpaper_index(), target_idx);
     }
 }

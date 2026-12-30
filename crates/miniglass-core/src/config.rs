@@ -1355,6 +1355,8 @@ pub struct WallpaperConfig {
     pub transition_duration_ms: u32,
     pub sync_across_monitors: bool,
     pub pause_in_fullscreen: bool,
+    pub rotation_paused: bool,
+    pub pinned_wallpaper: Option<String>,
     pub shuffle: bool,
     pub online_sync_enabled: bool,
     #[serde(default)]
@@ -1375,6 +1377,8 @@ impl Default for WallpaperConfig {
             transition_duration_ms: 950,
             sync_across_monitors: true,
             pause_in_fullscreen: true,
+            rotation_paused: false,
+            pinned_wallpaper: None,
             shuffle: true,
             online_sync_enabled: false,
             excluded_wallpapers: Vec::new(),

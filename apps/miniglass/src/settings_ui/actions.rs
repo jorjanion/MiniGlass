@@ -1034,6 +1034,20 @@ impl SettingsWindow {
             HitBtn::PrevWallpaper => SettingsEvent::PrevWallpaper,
             HitBtn::NextWallpaper => SettingsEvent::NextWallpaper,
             HitBtn::SelectWallpaper(idx) => SettingsEvent::SelectWallpaper(idx),
+            HitBtn::ToggleWallpaperRotationPaused => {
+                cfg.wallpaper.rotation_paused = !cfg.wallpaper.rotation_paused;
+                if cfg.wallpaper.rotation_paused {
+                    cfg.wallpaper.pinned_wallpaper = self
+                        .current_wallpaper_path
+                        .as_deref()
+                        .map(WallpaperConfig::wallpaper_key);
+                    self.status_banner = tr(cfg.language, "wallpaper.pause_rotation").to_string();
+                } else {
+                    cfg.wallpaper.pinned_wallpaper = None;
+                    self.status_banner = "Wallpaper rotation resumed".to_string();
+                }
+                SettingsEvent::ConfigChanged
+            }
             HitBtn::ToggleWallpaperVeto(path) => {
                 let vetoed = cfg.wallpaper.toggle_wallpaper_excluded(&path);
                 let name = format_wallpaper_label(&path);
