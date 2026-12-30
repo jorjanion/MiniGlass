@@ -168,6 +168,7 @@ fn run_app(acquired_mutex: &mut bool) -> Result<()> {
     let hotkey_guard = WinHotkeyGuard::install(cfg.launcher.hotkey_mode, win_tx)?;
     hotkey_guard.set_wake_hwnd(host_hwnd_raw);
     hotkey_guard.set_enabled(cfg.launcher.enabled, cfg.launcher.hotkey_mode);
+    hotkey_guard.set_screenclip_fallback(cfg.taskbar.hide_native);
 
     let (desktop_menu_tx, desktop_menu_rx) = mpsc::channel::<ContextMenuTrigger>();
     let desktop_hook = DesktopContextHookGuard::install(

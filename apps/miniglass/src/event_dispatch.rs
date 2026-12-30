@@ -163,6 +163,7 @@ pub(crate) fn apply_config_changes(
         }
     }
     hotkey_guard.set_enabled(cfg.launcher.enabled, cfg.launcher.hotkey_mode);
+    hotkey_guard.set_screenclip_fallback(cfg.taskbar.hide_native);
     desktop_hook.set_scope(cfg.context_menu.scope);
     desktop_hook.set_enabled(cfg.context_menu.desktop_enabled && !is_fullscreen);
     sync_battery_engine(battery_engine, cfg, is_fullscreen);
@@ -191,6 +192,7 @@ pub(crate) fn restore_all_defaults(app: &mut AppContext<'_>, now: Instant) {
     restore_native_taskbar();
     app.hotkey_guard
         .set_enabled(false, app.cfg.launcher.hotkey_mode);
+    app.hotkey_guard.set_screenclip_fallback(false);
     app.desktop_hook.set_enabled(false);
     sync_battery_engine(app.battery_engine, app.cfg, false);
     *app.battery_snap = BatterySnapshot::default();

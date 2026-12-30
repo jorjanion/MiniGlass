@@ -1,18 +1,30 @@
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
-use std::sync::mpsc::{self, Sender};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use std::sync::mpsc::{self, Sender, SyncSender};
+use std::time::{Duration, Instant};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
+use windows::Win32::System::Threading::{
+    GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_LCONTROL, VK_LMENU,
     VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE,
 };
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetMessageW, PeekMessageW, PostMessageW, PostThreadMessageW,
-    SetWindowsHookExW, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, PM_NOREMOVE,
-    WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_NULL, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, EnumWindows, GetClassNameW, GetForegroundWindow, GetMessageW, GetWindowRect,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, PeekMessageW, PostMessageW,
+    PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
+    MSG, PM_NOREMOVE, SW_SHOWNORMAL, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_NULL, WM_QUIT,
+    WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 use miniglass_core::config::LauncherHotkeyMode;
@@ -72,11 +84,21 @@ impl WinKeyStateMachine {
         let is_ctrl_vk = vk == VK_CONTROL.0 || vk == VK_LCONTROL.0 || vk == VK_RCONTROL.0;
         let is_shift_vk = vk == VK_SHIFT.0 || vk == VK_LSHIFT.0 || vk == VK_RSHIFT.0;
 
-        if self.lwin_down && !os_lwin && vk != VK_LWIN.0 {
-            self.lwin_down = false;
+        if vk != VK_LWIN.0 {
+            if self.lwin_down && !os_lwin {
+                self.lwin_down = false;
+            } else if !self.lwin_down && os_lwin {
+                self.lwin_down = true;
+                self.combo_used = true;
+            }
         }
-        if self.rwin_down && !os_rwin && vk != VK_RWIN.0 {
-            self.rwin_down = false;
+        if vk != VK_RWIN.0 {
+            if self.rwin_down && !os_rwin {
+                self.rwin_down = false;
+            } else if !self.rwin_down && os_rwin {
+                self.rwin_down = true;
+                self.combo_used = true;
+            }
         }
         if !self.win_down() {
             self.combo_used = false;
@@ -187,8 +209,12 @@ impl WinKeyStateMachine {
                     } else {
                         self.rwin_down = true;
                     }
-                    if other_win_down {
-                        // Pressing LWin+RWin together is a combo, not a solo Win tap.
+                    if other_win_down
+                        || self.alt_down()
+                        || self.ctrl_down()
+                        || self.shift_down()
+                    {
+                        // Pressing Win while another Win or modifier is already held is a combo.
                         self.combo_used = true;
                     } else {
                         self.combo_used = false;
@@ -260,9 +286,156 @@ static HOOK_STATE: Lazy<Mutex<WinKeyStateMachine>> =
     Lazy::new(|| Mutex::new(WinKeyStateMachine::default()));
 static HOOK_MODE: AtomicU8 = AtomicU8::new(0);
 static HOOK_ENABLED: AtomicBool = AtomicBool::new(false);
+static SCREENCLIP_FALLBACK_ENABLED: AtomicBool = AtomicBool::new(false);
 static HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 static WAKE_HWND: AtomicIsize = AtomicIsize::new(0);
 static TRIGGER_TX: Lazy<Mutex<Option<Sender<()>>>> = Lazy::new(|| Mutex::new(None));
+static SCREENCLIP_TX: Lazy<Mutex<Option<SyncSender<()>>>> = Lazy::new(|| Mutex::new(None));
+
+/// Returns `true` for a physical `Win+Shift+S` key-down chord without `Ctrl` or `Alt`.
+pub fn is_win_shift_s_chord(
+    vk: u16,
+    is_down: bool,
+    is_injected: bool,
+    win_down: bool,
+    shift_down: bool,
+    ctrl_down: bool,
+    alt_down: bool,
+) -> bool {
+    !is_injected && is_down && vk == b'S' as u16 && win_down && shift_down && !ctrl_down && !alt_down
+}
+
+unsafe fn query_process_basename(hwnd: HWND) -> Option<String> {
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if pid == 0 {
+        return None;
+    }
+    let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+    let mut buf = [0u16; 512];
+    let mut size = buf.len() as u32;
+    let res = QueryFullProcessImageNameW(
+        handle,
+        PROCESS_NAME_WIN32,
+        windows::core::PWSTR(buf.as_mut_ptr()),
+        &mut size,
+    );
+    let _ = CloseHandle(handle);
+    res.ok()?;
+    let full = String::from_utf16_lossy(&buf[..size as usize]);
+    let name = std::path::Path::new(&full)
+        .file_name()
+        .and_then(|s| s.to_str())?
+        .to_ascii_lowercase();
+    Some(name)
+}
+
+unsafe fn is_window_screenclip_overlay(hwnd: HWND, is_foreground: bool) -> bool {
+    if hwnd.0.is_null() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+        return false;
+    }
+    let mut cloaked = 0u32;
+    if DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_CLOAKED,
+        &mut cloaked as *mut u32 as *mut std::ffi::c_void,
+        std::mem::size_of::<u32>() as u32,
+    )
+    .is_ok()
+        && cloaked != 0
+    {
+        return false;
+    }
+    let Some(exe) = query_process_basename(hwnd) else {
+        return false;
+    };
+    if matches!(
+        exe.as_str(),
+        "screenclippinghost.exe" | "snippingtool.exe" | "screensketch.exe"
+    ) {
+        return true;
+    }
+    if exe == "shellexperiencehost.exe" {
+        let mut cls_buf = [0u16; 96];
+        let clen = GetClassNameW(hwnd, &mut cls_buf).clamp(0, cls_buf.len() as i32) as usize;
+        let cls = String::from_utf16_lossy(&cls_buf[..clen]);
+        if cls == "Windows.UI.Core.CoreWindow" {
+            if is_foreground {
+                return true;
+            }
+            let mut wr = RECT::default();
+            let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetWindowRect(hwnd, &mut wr).is_ok()
+                && !hmon.is_invalid()
+                && GetMonitorInfoW(hmon, &mut mi).as_bool()
+            {
+                let mr = mi.rcMonitor;
+                return wr.left <= mr.left + 1
+                    && wr.top <= mr.top + 1
+                    && wr.right >= mr.right - 1
+                    && wr.bottom >= mr.bottom - 1;
+            }
+        }
+    }
+    false
+}
+
+unsafe fn is_screenclip_overlay_active() -> bool {
+    let fg = GetForegroundWindow();
+    if is_window_screenclip_overlay(fg, true) {
+        return true;
+    }
+    struct SearchState {
+        fg: HWND,
+        found: bool,
+    }
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let st = &mut *(lparam.0 as *mut SearchState);
+        if is_window_screenclip_overlay(hwnd, hwnd == st.fg) {
+            st.found = true;
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    let mut state = SearchState { fg, found: false };
+    let _ = EnumWindows(Some(enum_proc), LPARAM(&mut state as *mut SearchState as isize));
+    state.found
+}
+
+fn spawn_screenclip_fallback_thread(rx: mpsc::Receiver<()>) -> Option<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("miniglass-screenclip-fallback".into())
+        .spawn(move || {
+            let mut last_fired: Option<Instant> = None;
+            while rx.recv().is_ok() {
+                if last_fired.is_some_and(|t| t.elapsed() < Duration::from_millis(800)) {
+                    continue;
+                }
+                last_fired = Some(Instant::now());
+                std::thread::sleep(Duration::from_millis(240));
+                if !SCREENCLIP_FALLBACK_ENABLED.load(Ordering::Acquire) {
+                    continue;
+                }
+                unsafe {
+                    if !is_screenclip_overlay_active() {
+                        let _ = ShellExecuteW(
+                            None,
+                            w!("open"),
+                            w!("ms-screenclip:"),
+                            PCWSTR::null(),
+                            PCWSTR::null(),
+                            SW_SHOWNORMAL,
+                        );
+                    }
+                }
+            }
+        })
+        .ok()
+}
 
 fn notify_trigger() {
     if let Some(tx) = &*TRIGGER_TX.lock() {
@@ -292,6 +465,7 @@ pub fn notify_mouse_click() {
 pub struct WinHotkeyGuard {
     tid: u32,
     hook_thread: Option<std::thread::JoinHandle<()>>,
+    screenclip_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl WinHotkeyGuard {
@@ -305,8 +479,12 @@ impl WinHotkeyGuard {
 
         HOOK_MODE.store(mode_to_u8(mode), Ordering::Release);
         *TRIGGER_TX.lock() = Some(tx);
+        let (sc_tx, sc_rx) = mpsc::sync_channel::<()>(1);
+        *SCREENCLIP_TX.lock() = Some(sc_tx);
         *HOOK_STATE.lock() = WinKeyStateMachine::default();
         HOOK_ENABLED.store(true, Ordering::SeqCst);
+
+        let screenclip_thread = spawn_screenclip_fallback_thread(sc_rx);
 
         let (ready_tx, ready_rx) = mpsc::sync_channel::<anyhow::Result<u32>>(1);
         let hook_thread = match std::thread::Builder::new()
@@ -336,7 +514,12 @@ impl WinHotkeyGuard {
             Ok(handle) => handle,
             Err(err) => {
                 HOOK_ENABLED.store(false, Ordering::SeqCst);
+                SCREENCLIP_FALLBACK_ENABLED.store(false, Ordering::SeqCst);
                 *TRIGGER_TX.lock() = None;
+                *SCREENCLIP_TX.lock() = None;
+                if let Some(h) = screenclip_thread {
+                    let _ = h.join();
+                }
                 WAKE_HWND.store(0, Ordering::Release);
                 HOOK_INSTALLED.store(false, Ordering::SeqCst);
                 return Err(err.into());
@@ -347,10 +530,16 @@ impl WinHotkeyGuard {
             Ok(Ok(tid)) => Ok(Self {
                 tid,
                 hook_thread: Some(hook_thread),
+                screenclip_thread,
             }),
             Ok(Err(err)) => {
                 HOOK_ENABLED.store(false, Ordering::SeqCst);
+                SCREENCLIP_FALLBACK_ENABLED.store(false, Ordering::SeqCst);
                 *TRIGGER_TX.lock() = None;
+                *SCREENCLIP_TX.lock() = None;
+                if let Some(h) = screenclip_thread {
+                    let _ = h.join();
+                }
                 WAKE_HWND.store(0, Ordering::Release);
                 let _ = hook_thread.join();
                 HOOK_INSTALLED.store(false, Ordering::SeqCst);
@@ -358,7 +547,12 @@ impl WinHotkeyGuard {
             }
             Err(err) => {
                 HOOK_ENABLED.store(false, Ordering::SeqCst);
+                SCREENCLIP_FALLBACK_ENABLED.store(false, Ordering::SeqCst);
                 *TRIGGER_TX.lock() = None;
+                *SCREENCLIP_TX.lock() = None;
+                if let Some(h) = screenclip_thread {
+                    let _ = h.join();
+                }
                 WAKE_HWND.store(0, Ordering::Release);
                 let _ = hook_thread.join();
                 HOOK_INSTALLED.store(false, Ordering::SeqCst);
@@ -380,11 +574,16 @@ impl WinHotkeyGuard {
             *HOOK_STATE.lock() = WinKeyStateMachine::default();
         }
     }
+
+    pub fn set_screenclip_fallback(&self, enabled: bool) {
+        SCREENCLIP_FALLBACK_ENABLED.store(enabled, Ordering::SeqCst);
+    }
 }
 
 impl Drop for WinHotkeyGuard {
     fn drop(&mut self) {
         HOOK_ENABLED.store(false, Ordering::SeqCst);
+        SCREENCLIP_FALLBACK_ENABLED.store(false, Ordering::SeqCst);
         WAKE_HWND.store(0, Ordering::Release);
         *HOOK_STATE.lock() = WinKeyStateMachine::default();
         if self.tid != 0 {
@@ -393,6 +592,12 @@ impl Drop for WinHotkeyGuard {
             }
         }
         if let Some(handle) = self.hook_thread.take() {
+            if std::thread::current().id() != handle.thread().id() {
+                let _ = handle.join();
+            }
+        }
+        *SCREENCLIP_TX.lock() = None;
+        if let Some(handle) = self.screenclip_thread.take() {
             if std::thread::current().id() != handle.thread().id() {
                 let _ = handle.join();
             }
@@ -407,7 +612,9 @@ unsafe extern "system" fn ll_keyboard_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if code >= 0 && HOOK_ENABLED.load(Ordering::Relaxed) {
+    let hook_enabled = HOOK_ENABLED.load(Ordering::Relaxed);
+    let screenclip_enabled = SCREENCLIP_FALLBACK_ENABLED.load(Ordering::Relaxed);
+    if code >= 0 && (hook_enabled || screenclip_enabled) {
         let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
         let msg = wparam.0 as u32;
         let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
@@ -416,26 +623,70 @@ unsafe extern "system" fn ll_keyboard_proc(
             let injected = (kb.flags.0 & LLKHF_INJECTED.0) != 0;
             let mode = mode_from_u8(HOOK_MODE.load(Ordering::Relaxed));
             let vk = kb.vkCode as u16;
-            let action = {
+            let os_lwin = if is_down && !injected {
+                is_vk_physically_down(VK_LWIN)
+            } else {
+                false
+            };
+            let os_rwin = if is_down && !injected {
+                is_vk_physically_down(VK_RWIN)
+            } else {
+                false
+            };
+            let os_alt = if is_down && !injected {
+                is_vk_physically_down(VK_MENU)
+                    || is_vk_physically_down(VK_LMENU)
+                    || is_vk_physically_down(VK_RMENU)
+            } else {
+                false
+            };
+            let os_ctrl = if is_down && !injected {
+                is_vk_physically_down(VK_CONTROL)
+                    || is_vk_physically_down(VK_LCONTROL)
+                    || is_vk_physically_down(VK_RCONTROL)
+            } else {
+                false
+            };
+            let os_shift = if is_down && !injected {
+                is_vk_physically_down(VK_SHIFT)
+                    || is_vk_physically_down(VK_LSHIFT)
+                    || is_vk_physically_down(VK_RSHIFT)
+            } else {
+                false
+            };
+
+            let (action, trigger_screenclip) = {
                 let mut state = HOOK_STATE.lock();
                 if is_down && !injected {
-                    let os_lwin = is_vk_physically_down(VK_LWIN);
-                    let os_rwin = is_vk_physically_down(VK_RWIN);
-                    let os_alt = is_vk_physically_down(VK_MENU)
-                        || is_vk_physically_down(VK_LMENU)
-                        || is_vk_physically_down(VK_RMENU);
-                    let os_ctrl = is_vk_physically_down(VK_CONTROL)
-                        || is_vk_physically_down(VK_LCONTROL)
-                        || is_vk_physically_down(VK_RCONTROL);
-                    let os_shift = is_vk_physically_down(VK_SHIFT)
-                        || is_vk_physically_down(VK_LSHIFT)
-                        || is_vk_physically_down(VK_RSHIFT);
                     state.resync_modifiers_on_key_down(
                         vk, os_lwin, os_rwin, os_alt, os_ctrl, os_shift,
                     );
                 }
-                state.on_key_event(vk, is_down, injected, mode)
+                let action = if hook_enabled {
+                    state.on_key_event(vk, is_down, injected, mode)
+                } else {
+                    HookAction::PassThrough
+                };
+                let trigger_screenclip = screenclip_enabled
+                    && is_win_shift_s_chord(
+                        vk,
+                        is_down,
+                        injected,
+                        state.win_down() || os_lwin || os_rwin,
+                        state.shift_down() || os_shift,
+                        state.ctrl_down() || os_ctrl,
+                        state.alt_down() || os_alt,
+                    );
+                (action, trigger_screenclip)
             };
+
+            if trigger_screenclip {
+                if let Some(guard) = SCREENCLIP_TX.try_lock() {
+                    if let Some(tx) = guard.as_ref() {
+                        let _ = tx.try_send(());
+                    }
+                }
+            }
 
             match action {
                 HookAction::TriggerLauncherAndMaskWinMenu(vk_win) => {
@@ -681,5 +932,105 @@ mod tests {
         );
 
         *HOOK_STATE.lock() = WinKeyStateMachine::default();
+    }
+
+    #[test]
+    fn preheld_shift_win_s_passes_through_without_triggering_launcher() {
+        let mut sm = WinKeyStateMachine::default();
+        let mode = LauncherHotkeyMode::WinKeySolo;
+
+        assert_eq!(
+            sm.on_key_event(VK_LSHIFT.0, true, false, mode),
+            HookAction::PassThrough
+        );
+        assert_eq!(
+            sm.on_key_event(VK_LWIN.0, true, false, mode),
+            HookAction::PassThrough
+        );
+        assert_eq!(
+            sm.on_key_event(b'S' as u16, true, false, mode),
+            HookAction::PassThrough
+        );
+        assert_eq!(
+            sm.on_key_event(VK_LWIN.0, false, false, mode),
+            HookAction::PassThrough
+        );
+        assert_eq!(
+            sm.on_key_event(VK_LSHIFT.0, false, false, mode),
+            HookAction::PassThrough
+        );
+    }
+
+    #[test]
+    fn is_win_shift_s_chord_matches_only_exact_physical_keydown() {
+        assert!(is_win_shift_s_chord(
+            b'S' as u16,
+            true,
+            false,
+            true,
+            true,
+            false,
+            false
+        ));
+        assert!(!is_win_shift_s_chord(
+            b'S' as u16,
+            false,
+            false,
+            true,
+            true,
+            false,
+            false
+        ));
+        assert!(!is_win_shift_s_chord(
+            b'S' as u16,
+            true,
+            true,
+            true,
+            true,
+            false,
+            false
+        ));
+        assert!(!is_win_shift_s_chord(
+            b'S' as u16,
+            true,
+            false,
+            true,
+            true,
+            true,
+            false
+        ));
+        assert!(!is_win_shift_s_chord(
+            b'S' as u16,
+            true,
+            false,
+            true,
+            true,
+            false,
+            true
+        ));
+        assert!(!is_win_shift_s_chord(
+            b'E' as u16,
+            true,
+            false,
+            true,
+            true,
+            false,
+            false
+        ));
+    }
+
+    #[test]
+    fn resync_sets_win_down_and_combo_used_when_os_win_held() {
+        let mut sm = WinKeyStateMachine::default();
+        let mode = LauncherHotkeyMode::WinKeySolo;
+
+        sm.resync_modifiers_on_key_down(b'S' as u16, true, false, false, false, true);
+        assert!(sm.lwin_down);
+        assert!(sm.win_down());
+        assert!(sm.combo_used);
+        assert_eq!(
+            sm.on_key_event(VK_LWIN.0, false, false, mode),
+            HookAction::PassThrough
+        );
     }
 }
