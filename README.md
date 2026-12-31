@@ -155,6 +155,10 @@ Windows `.msi` installer definitions live in [`installer/wix/Product.wxs`](insta
 
 ---
 
+## Privacy
+
+MiniGlass stores settings locally and only makes external requests for optional features you enable or use. See [PRIVACY.md](PRIVACY.md) for full details.
+
 ## License
 
 MiniGlass is licensed under the **GNU General Public License v3.0 (GPL-3.0)**. See [LICENSE](LICENSE) for full details.
